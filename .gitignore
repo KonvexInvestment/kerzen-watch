@@ -1,0 +1,4 @@
+# Rohdaten fürs KI-Lab, nie ins öffentliche Repo
+.ki-lab-rohdaten/
+# Private lokale Angaben (IPs, andere Programme, Hardware)
+lokal/
