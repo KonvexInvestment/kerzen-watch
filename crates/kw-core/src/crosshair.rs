@@ -1,10 +1,13 @@
 //! Fadenkreuz (Plan S4.4).
 //!
-//! - **Treffer:** die gezeichnete Spalte. Ab einem Pixel je Kerze ist es die
-//!   Kerze, in deren Platz die Maus steht; das Kreuz sitzt auf ihrer Spalte.
-//!   Unter einem Pixel je Kerze ist es die Pixelspalte unter der Maus mit
-//!   allen Kerzen, deren Mitte dort liegt, zusammengefasst wie beim
-//!   Zeichnen ([`crate::geometry::columns`]).
+//! - **Treffer:** die gezeichnete Spalte. Ab einem Pixel je Kerze ist es
+//!   die Kerze, die in der Pixelspalte unter der Maus gezeichnet ist (Docht
+//!   oder Körper); nur in einer Lücke zwischen zwei Kerzen die, in deren
+//!   Platz die Maus steht (Codex S4 R1). Das Kreuz sitzt auf ihrer Spalte.
+//!   Liegt die Mitte dieser Kerze außerhalb der Fläche (angeschnittener
+//!   Körper am Rand), trifft nichts. Unter einem Pixel je Kerze ist es die
+//!   Pixelspalte unter der Maus mit allen Kerzen, deren Mitte dort liegt,
+//!   zusammengefasst wie beim Zeichnen ([`crate::geometry::columns`]).
 //! - **Werte:** O H L C der Spalte mit max(Stellen von minTick,
 //!   tatsächliche Stellen der vier Werte), höchstens [`MAX_DECIMALS`]; die
 //!   tatsächlichen Stellen sind die der kürzesten Darstellung, also des
@@ -59,9 +62,9 @@ fn column(bars: &[Bar], view: &Viewport, first: usize, last: usize) -> Column {
     }
 }
 
-/// Getroffene Spalte an der physischen x-Position, wenn sie in der Fläche
-/// liegt.
-pub fn hit(bars: &[Bar], view: &Viewport, x: f64) -> Option<Column> {
+/// Erste und letzte Kerze der getroffenen Spalte an der physischen
+/// x-Position, ohne die Werte zusammenzufassen.
+pub fn hit_range(bars: &[Bar], view: &Viewport, x: f64) -> Option<(usize, usize)> {
     let len = bars.len();
     if len == 0 || !view.plot.is_drawable() || !x.is_finite() {
         return None;
@@ -72,36 +75,67 @@ pub fn hit(bars: &[Bar], view: &Viewport, x: f64) -> Option<Column> {
         return None;
     }
     if view.spacing >= SUBPIXEL {
-        // Höchstens eine Kerze je Spalte: die, in deren Platz die Maus steht.
+        // Höchstens eine Kerze je Spalte, Körper überlappen nicht
+        // (Breite ≤ 0,8 · Abstand). Zuerst die in dieser Spalte gezeichnete.
+        let half = view.body_half();
+        let i = first_true(len, |i| view.local_column(i) + half >= px);
+        if i < len && view.local_column(i) - half <= px {
+            return (0..width).contains(&view.local_column(i)).then_some((i, i));
+        }
+        // In einer Lücke: die Kerze, in deren Platz die Maus steht.
         let i = view.x_to_index(x).floor();
         if !(i >= 0.0 && i < len as f64) {
             return None;
         }
         let i = i as usize;
         let c = view.local_column(i);
-        return (0..width).contains(&c).then(|| column(bars, view, i, i));
+        return (0..width).contains(&c).then_some((i, i));
     }
     let first = first_true(len, |i| view.local_column(i) >= px);
     let end = first_true(len, |i| view.local_column(i) > px);
-    (first < end).then(|| column(bars, view, first, end - 1))
+    (first < end).then(|| (first, end - 1))
+}
+
+/// Getroffene Spalte an der physischen x-Position, wenn sie in der Fläche
+/// liegt.
+pub fn hit(bars: &[Bar], view: &Viewport, x: f64) -> Option<Column> {
+    hit_range(bars, view, x).map(|(first, last)| column(bars, view, first, last))
+}
+
+/// Zeile unter der Maus relativ zum oberen Rand der Fläche.
+fn row_of(view: &Viewport, y: f64) -> Option<i64> {
+    if !y.is_finite() {
+        return None;
+    }
+    let row = y.floor() as i128 - i128::from(view.plot.y0);
+    (0..i128::from(view.plot.height))
+        .contains(&row)
+        .then_some(row as i64)
+}
+
+/// Was das Fadenkreuz trifft: erste und letzte Kerze der Spalte und die
+/// Zeile. Ändert sich das nicht, zeigt ein neues Bild dasselbe Fadenkreuz;
+/// die App fordert dann kein Bild an. Fasst keine Werte zusammen, kostet
+/// also auch bei vielen Kerzen je Spalte nur zwei Binärsuchen.
+pub fn cross_key(
+    bars: &[Bar],
+    view: &Viewport,
+    cursor: Option<(f64, f64)>,
+) -> Option<(usize, usize, i64)> {
+    let (x, y) = cursor?;
+    let row = row_of(view, y)?;
+    let (first, last) = hit_range(bars, view, x)?;
+    Some((first, last, row))
 }
 
 /// Fadenkreuz für die Mausposition (physische Pixel im Fenster), wenn die
 /// Maus über der Fläche steht und eine Spalte trifft.
 pub fn crosshair(bars: &[Bar], view: &Viewport, cursor: Option<(f64, f64)>) -> Option<Crosshair> {
-    let (x, y) = cursor?;
-    if !y.is_finite() {
-        return None;
-    }
-    let row = y.floor() as i128 - i128::from(view.plot.y0);
-    if !(0..i128::from(view.plot.height)).contains(&row) {
-        return None;
-    }
-    let column = hit(bars, view, x)?;
+    let (first, last, row) = cross_key(bars, view, cursor)?;
     let center = f64::from(view.plot.y0) + row as f64 + 0.5;
     Some(Crosshair {
-        column,
-        row: row as i64,
+        column: column(bars, view, first, last),
+        row,
         price: view.y_to_price(center),
     })
 }
@@ -114,21 +148,56 @@ pub fn ohlc_decimals(column: &Column, tick: Option<Tick>) -> u32 {
         .map(|v| shortest_decimals(*v))
         .max()
         .unwrap_or(0);
-    tick.map_or(MAX_DECIMALS, |t| t.decimals)
+    tick.map_or(MAX_DECIMALS, |t| t.decimals())
         .max(actual)
         .min(MAX_DECIMALS)
 }
 
-/// Werte einer Spalte, etwa `O 4500.25  H 4501.00  L 4499.75  C 4500.50`.
-pub fn legend(column: &Column, tick: Option<Tick>) -> String {
+/// Die vier Werte einer Spalte, etwa `O 4500.25`, `H 4501.00`, `L 4499.75`,
+/// `C 4500.50`.
+pub fn legend_parts(column: &Column, tick: Option<Tick>) -> [String; 4] {
     let d = ohlc_decimals(column, tick);
-    format!(
-        "O {}  H {}  L {}  C {}",
-        format_fixed(column.open, d),
-        format_fixed(column.high, d),
-        format_fixed(column.low, d),
-        format_fixed(column.close, d)
-    )
+    [
+        format!("O {}", format_fixed(column.open, d)),
+        format!("H {}", format_fixed(column.high, d)),
+        format!("L {}", format_fixed(column.low, d)),
+        format!("C {}", format_fixed(column.close, d)),
+    ]
+}
+
+/// Werte einer Spalte in einer Zeile, etwa
+/// `O 4500.25  H 4501.00  L 4499.75  C 4500.50`.
+pub fn legend(column: &Column, tick: Option<Tick>) -> String {
+    legend_parts(column, tick).join("  ")
+}
+
+/// Höchstens so viele Zeichen hat ein Teil der Werte (`O 4500.25`) bei
+/// diesen Kerzen, auch zusammengefasst: Zusammenfassen nimmt nur Werte der
+/// Kerzen und keine Stellen dazu. Ein Zeichen Reserve für einen Übertrag
+/// beim Runden auf [`MAX_DECIMALS`] Stellen.
+pub fn legend_part_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
+    let d = bars
+        .iter()
+        .map(|b| {
+            let one = Column {
+                x: 0,
+                first: 0,
+                last: 0,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+            };
+            ohlc_decimals(&one, tick)
+        })
+        .max()
+        .unwrap_or(MAX_DECIMALS) as usize;
+    let top = bars
+        .iter()
+        .map(|b| b.high.abs().max(b.low.abs()))
+        .fold(0.0, f64::max);
+    let int = format_fixed(top.trunc(), 0).len();
+    2 + int + if d > 0 { 1 + d } else { 0 } + 1
 }
 
 /// Preis an der Maus mit den Stellen der Preisachse; nie `-0.00`.
@@ -241,6 +310,94 @@ mod tests {
         assert_eq!(price_text(12.0, 0), "12");
     }
 
+    #[test]
+    fn around_one_pixel_the_drawn_candle_wins() {
+        // Codex S4 R1: Bei 1 px je Kerze und verschobener linker Kante lag
+        // der Platz einer Kerze über der Spalte ihrer Nachbarin.
+        let bars: Vec<Bar> = (0..200)
+            .map(|i| {
+                let p = 10.0 + i as f64;
+                b(p, p + 1.0, p - 1.0, p)
+            })
+            .collect();
+        for spacing in [
+            1.0,
+            1.0 + 1.0 / 65_536.0,
+            1.25,
+            1.5,
+            2.0,
+            2.5,
+            3.0,
+            4.0,
+            5.0,
+        ] {
+            for first in [0.0, 0.25, 0.5, 0.75, -0.25, -0.75] {
+                let v = view(first, spacing, 120);
+                let drawn = columns(&bars, &v);
+                let half = v.body_half() as i64;
+                for px in 0..120i64 {
+                    let on = drawn.iter().find(|c| (c.x - px).abs() <= half);
+                    for dx in [0.0, 0.3, 0.7, 0.999] {
+                        let got = hit(&bars, &v, px as f64 + dx);
+                        match on {
+                            // Angeschnittener Körper mit der Mitte außerhalb: nichts.
+                            Some(c) if !(0..120).contains(&c.x) => assert_eq!(got, None),
+                            Some(c) => assert_eq!(
+                                got.as_ref(),
+                                Some(c),
+                                "s {spacing}, Kante {first}, x {px}+{dx}"
+                            ),
+                            None => {}
+                        }
+                        if let Some(g) = &got {
+                            assert!(drawn.contains(g), "s {spacing}, x {px}+{dx}: {g:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_names_the_hit_without_reducing() {
+        let bars: Vec<Bar> = (0..400)
+            .map(|i| b(10.0, 11.0 + i as f64, 9.0, 10.5))
+            .collect();
+        let v = view(0.0, 0.25, 100);
+        assert_eq!(cross_key(&bars, &v, Some((3.5, 40.2))), Some((12, 15, 40)));
+        let c = crosshair(&bars, &v, Some((3.5, 40.2))).unwrap();
+        assert_eq!((c.column.first, c.column.last, c.row), (12, 15, 40));
+        assert_eq!(c.column.high, 26.0);
+        assert_eq!(cross_key(&bars, &v, Some((3.5, 100.0))), None);
+    }
+
+    #[test]
+    fn legend_parts_fit_the_reserved_width() {
+        let bars = vec![
+            b(4500.25, 4501.0, 4499.75, 4500.5),
+            b(17.05, 17.125, 17.0, 17.1),
+        ];
+        let n = legend_part_chars(&bars, Tick::of(0.05));
+        // „O 4500.250“: 2 + 4 + 1 + 3, dazu ein Zeichen Reserve.
+        assert_eq!(n, 11);
+        let one = |o, h, l, c| Column {
+            x: 0,
+            first: 0,
+            last: 0,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+        };
+        for p in legend_parts(&one(4500.25, 4501.0, 4499.75, 4500.5), Tick::of(0.05)) {
+            assert!(p.chars().count() <= n, "{p}");
+        }
+        assert_eq!(
+            legend(&one(4500.25, 4501.0, 4499.75, 4500.5), Tick::of(0.25)),
+            "O 4500.25  H 4501.00  L 4499.75  C 4500.50"
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
 
@@ -272,11 +429,28 @@ mod tests {
                 } else {
                     prop_assert_eq!(got, None);
                 }
-            } else if let Some(c) = got {
-                prop_assert_eq!(c.first, c.last);
-                prop_assert!(drawn.contains(&c), "{c:?} nicht gezeichnet");
-                prop_assert!(v.index_to_x(c.first as f64) <= x + 1e-9);
-                prop_assert!(x < v.index_to_x(c.first as f64 + 1.0) + 1e-9);
+            } else {
+                // Unabhängig: die Kerze, deren Docht oder Körper die Spalte
+                // unter der Maus bedeckt (Mitte in der Fläche), sonst der Platz.
+                let half = v.body_half();
+                let on = (0..n).find(|&i| (v.local_column(i) - i128::from(px)).abs() <= half);
+                match on {
+                    _ if !(0..i64::from(width)).contains(&px) => prop_assert_eq!(got, None),
+                    Some(i) if (0..i128::from(width)).contains(&v.local_column(i)) => {
+                        prop_assert_eq!(got.map(|c| c.first), Some(i));
+                    }
+                    Some(_) => prop_assert_eq!(got, None),
+                    None => {
+                        if let Some(c) = got {
+                            prop_assert!(v.index_to_x(c.first as f64) <= x + 1e-9);
+                            prop_assert!(x < v.index_to_x(c.first as f64 + 1.0) + 1e-9);
+                        }
+                    }
+                }
+                if let Some(c) = got {
+                    prop_assert_eq!(c.first, c.last);
+                    prop_assert!(drawn.contains(&c), "{:?} nicht gezeichnet", c);
+                }
             }
         }
     }

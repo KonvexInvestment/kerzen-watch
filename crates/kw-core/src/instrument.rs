@@ -59,6 +59,13 @@ impl Instrument {
                 self.min_tick
             ));
         }
+        if crate::decimal::Tick::of(self.min_tick).is_none() {
+            return Err(format!(
+                "minTick {} hat mehr als {} Nachkommastellen oder ist zu groß",
+                self.min_tick,
+                crate::decimal::MAX_TICK_DECIMALS
+            ));
+        }
         if self.exchange_time_zone().is_none() {
             return Err(format!("unbekannte Zeitzone {:?}", self.time_zone));
         }
@@ -134,7 +141,7 @@ mod tests {
                 .is_err()
         );
         assert!(spy("Mars/Olympus", 756_733).validate().is_err());
-        for tick in [0.0, -0.01, f64::NAN, f64::INFINITY] {
+        for tick in [0.0, -0.01, f64::NAN, f64::INFINITY, 1e-17, 1e40] {
             let mut i = spy("US/Eastern", 756_733);
             i.min_tick = tick;
             assert!(i.validate().is_err(), "{tick}");

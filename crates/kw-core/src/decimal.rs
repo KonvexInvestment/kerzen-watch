@@ -10,8 +10,14 @@
 //! ([`scaled`]); ihr Wert als `f64` ist der gelesene Text, also derselbe
 //! `f64`, den eine Kerze mit diesem Preis hätte.
 
-/// Höchstens so viele Nachkommastellen zeigt die Anzeige.
+/// Höchstens so viele Nachkommastellen zeigt die Anzeige von O H L C
+/// (Plan S4.4).
 pub const MAX_DECIMALS: u32 = 8;
+
+/// Höchstens so viele Nachkommastellen hat ein Tick. Die Preisachse zeigt
+/// die Stellen des Ticks, auch über [`MAX_DECIMALS`] hinaus (Codex S4 R1);
+/// mehr Stellen trägt ein `f64` ohnehin nicht.
+pub const MAX_TICK_DECIMALS: u32 = 16;
 
 /// Größte Zahl der Einheiten eines Ticks. Darüber bleibt die Preisachse
 /// leer; so passt jede Rechnung mit einem Rest modulo `units` in `u128`.
@@ -50,29 +56,45 @@ pub fn format_fixed(x: f64, decimals: u32) -> String {
 }
 
 /// Ein Tick als `units · 10^−decimals`, exakt aus seiner kürzesten
-/// Darstellung.
+/// Darstellung. Nur über [`Tick::of`] zu bauen, also immer `units ≥ 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
-    pub units: u128,
-    pub decimals: u32,
+    units: u128,
+    decimals: u32,
 }
 
 impl Tick {
     /// `None`, wenn `tick` nicht endlich und positiv ist, mehr als
-    /// [`MAX_DECIMALS`] Stellen hat oder zu groß ist. Solche Ticks kommen bei
-    /// IB nicht vor; dann bleibt die Preisachse leer, und Preise zeigen
-    /// [`MAX_DECIMALS`] Stellen.
+    /// [`MAX_TICK_DECIMALS`] Stellen hat oder mehr als 2¹²⁰ Einheiten. Die
+    /// Instrumentprüfung weist solche Ticks beim Laden ab.
     pub fn of(tick: f64) -> Option<Tick> {
         if !(tick.is_finite() && tick > 0.0) {
             return None;
         }
         let decimals = shortest_decimals(tick);
-        if decimals > MAX_DECIMALS {
+        if decimals > MAX_TICK_DECIMALS {
             return None;
         }
         let digits: String = tick.to_string().chars().filter(|c| *c != '.').collect();
         let units: u128 = digits.parse().ok()?;
         (units > 0 && units <= MAX_TICK_UNITS).then_some(Tick { units, decimals })
+    }
+
+    /// Einheiten von `10^−decimals`, mindestens 1.
+    pub fn units(&self) -> u128 {
+        self.units
+    }
+
+    /// Nachkommastellen des Ticks.
+    pub fn decimals(&self) -> u32 {
+        self.decimals
+    }
+
+    /// Wert als nächstgelegener `f64`.
+    pub fn value(&self) -> f64 {
+        format!("{}e-{}", self.units, self.decimals)
+            .parse()
+            .unwrap_or(f64::INFINITY)
     }
 
     /// Nur Primfaktoren 2 und 5: Dann gibt es Schritte `{1, 2, 5} · 10^k`,
@@ -107,6 +129,10 @@ impl Tick {
 /// Verlangt `decimals ≥ −exp`; sonst wird `decimals` entsprechend erhöht.
 pub fn scaled(n: i128, exp: i32, decimals: u32) -> String {
     let decimals = decimals.max(exp.min(0).unsigned_abs());
+    if n == 0 {
+        // Sonst stünden die Nullen des Exponenten vorn: „000.00“ (Codex S4 R1).
+        return format_fixed(0.0, decimals);
+    }
     // n · 10^exp · 10^decimals ist ganz: n gefolgt von exp + decimals Nullen.
     let shift = (i64::from(exp) + i64::from(decimals)) as usize;
     let mut digits = n.unsigned_abs().to_string();
@@ -197,7 +223,9 @@ mod tests {
         assert_eq!(Tick::of(1.0), t(1, 0));
         assert_eq!(Tick::of(5.0), t(5, 0));
         assert_eq!(Tick::of(0.03125), t(3125, 5));
-        assert_eq!(Tick::of(1e-9), None);
+        assert_eq!(Tick::of(1e-9), t(1, 9));
+        assert_eq!(Tick::of(1e-16), t(1, 16));
+        assert_eq!(Tick::of(1e-17), None);
         assert_eq!(Tick::of(1e40), None);
         assert_eq!(Tick::of(0.0), None);
         assert_eq!(Tick::of(-0.01), None);
@@ -227,6 +255,8 @@ mod tests {
         assert_eq!(scaled(2, 3, 0), "2000");
         assert_eq!(scaled(2, 3, 2), "2000.00");
         assert_eq!(scaled(0, -2, 2), "0.00");
+        assert_eq!(scaled(0, 2, 2), "0.00");
+        assert_eq!(scaled(0, 3, 0), "0");
         assert_eq!(scaled(5, -1, 2), "0.50");
         assert_eq!(scaled(45001, -1, 2), "4500.10");
         // Zu wenige Stellen verlangt: so viele wie nötig.

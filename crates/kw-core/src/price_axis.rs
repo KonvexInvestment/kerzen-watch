@@ -6,8 +6,12 @@
 //!   des Ticks selbst.
 //! - Gewählt wird der kleinste Schritt, dessen Abstand auf dem Bildschirm
 //!   mindestens [`PITCH_LINES`] Zeilenhöhen beträgt; die Zeilenhöhe ist an
-//!   der Schrift gemessen. Damit folgen Abstand und Anzahl aus der Texthöhe,
-//!   und keine zwei Beschriftungen überlappen.
+//!   der Schrift gemessen. Damit folgen Abstand und Anzahl aus der Texthöhe.
+//! - Bei sehr großen Preisen kann ein `f64` benachbarte Vielfache nicht
+//!   mehr trennen; zwei Texte ergäben denselben Wert und dieselbe Zeile.
+//!   Deshalb wird jede Wahl an den tatsächlichen Werten und Zeilen geprüft:
+//!   Werte streng steigend, Kästen mindestens eine Kastenhöhe getrennt.
+//!   Sonst gilt der nächstgröbere Schritt (Codex S4 R1).
 //! - Nachkommastellen = max(Stellen von minTick, Stellen des Schritts).
 //! - Jede Beschriftung ist ein exakter Dezimaltext; ihr Wert ist dieser
 //!   Text als `f64` gelesen und liegt in `price_lo ..= price_hi`. Gezeigt
@@ -67,7 +71,7 @@ pub struct PriceAxis {
 /// Schritts); ohne lesbaren Tick [`MAX_DECIMALS`].
 pub fn axis_decimals(tick: Option<Tick>, step: Option<Step>) -> u32 {
     match tick {
-        Some(t) => t.decimals.max(step.map_or(0, |s| s.decimals())),
+        Some(t) => t.decimals().max(step.map_or(0, |s| s.decimals())),
         None => MAX_DECIMALS,
     }
 }
@@ -75,7 +79,7 @@ pub fn axis_decimals(tick: Option<Tick>, step: Option<Step>) -> u32 {
 /// Mögliche Schritte in steigender Reihenfolge.
 pub fn candidates(tick: Tick) -> impl Iterator<Item = Step> {
     let friendly = tick.is_decimal_friendly();
-    let d = tick.decimals as i32;
+    let d = tick.decimals() as i32;
     (0..=MAX_EXP).flat_map(move |e| {
         [1u128, 2, 5].into_iter().filter_map(move |c| {
             let exp = e as i32 - d;
@@ -85,7 +89,7 @@ pub fn candidates(tick: Tick) -> impl Iterator<Item = Step> {
             } else {
                 // c · 10^e Ticks; units ≤ 2¹²⁰, also passt c · units.
                 Some(Step {
-                    n: c * tick.units,
+                    n: c * tick.units(),
                     exp,
                 })
             }
@@ -119,39 +123,27 @@ pub fn choose_step(tick: Tick, view: &Viewport, pitch: f64) -> Option<Step> {
     None
 }
 
-/// Preisachse für die Ansicht; `box_h` ist die Höhe eines Textkastens in
-/// physischen Pixeln.
-pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis {
-    let empty = |step| PriceAxis {
-        step,
-        decimals: axis_decimals(tick, step),
-        labels: Vec::new(),
-    };
-    let (Some(tick), true) = (tick, view.plot.is_drawable()) else {
-        return empty(None);
-    };
-    let h = i64::from(box_h.max(1));
+/// Jenseits von 2⁵³ sind die Vielfachen eines Schritts nicht mehr exakt
+/// zählbar.
+const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// Beschriftungen für einen Schritt; `None`, wenn die Werte nicht streng
+/// steigen oder zwei Kästen einander näher als `h` kommen.
+fn labels_for(view: &Viewport, step: Step, decimals: u32, h: i64) -> Option<Vec<PriceLabel>> {
     let height = i64::from(view.plot.height);
-    let pitch = (PITCH_LINES as f64) * h as f64;
-    let Some(step) = choose_step(tick, view, pitch) else {
-        return empty(None);
-    };
-    let decimals = axis_decimals(Some(tick), Some(step));
     let s = step.value();
     let (lo, hi) = (view.price_lo, view.price_hi);
     let (j_lo, j_hi) = ((lo / s).ceil(), (hi / s).floor());
-    // Jenseits von 2⁵³ sind die Vielfachen nicht mehr exakt zählbar.
-    const LIMIT: f64 = 9_007_199_254_740_992.0;
-    if !(j_lo.abs() <= LIMIT && j_hi.abs() <= LIMIT) {
-        return empty(Some(step));
+    if !(j_lo.abs() <= EXACT_LIMIT && j_hi.abs() <= EXACT_LIMIT) {
+        return None;
     }
     let (j_lo, j_hi) = (j_lo as i64 - 1, j_hi as i64 + 1);
     // Mehr Vielfache als Zeilen kann es bei pitch ≥ 2 nicht geben; die
     // Grenze schützt nur vor Rundungsfehlern bei riesigen Spannen.
     if j_hi - j_lo > height + 3 {
-        return empty(Some(step));
+        return None;
     }
-    let mut labels = Vec::new();
+    let mut labels: Vec<PriceLabel> = Vec::new();
     for j in j_lo..=j_hi {
         let Some(n) = i128::from(j).checked_mul(step.n as i128) else {
             continue;
@@ -168,13 +160,48 @@ pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis 
         if top < 0 || top + h > height {
             continue;
         }
+        if let Some(prev) = labels.last()
+            && !(prev.value < value && prev.top - top >= h)
+        {
+            return None;
+        }
         labels.push(PriceLabel { text, value, top });
     }
-    PriceAxis {
-        step: Some(step),
-        decimals,
-        labels,
+    Some(labels)
+}
+
+/// Preisachse für die Ansicht; `box_h` ist die Höhe eines Textkastens in
+/// physischen Pixeln.
+pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis {
+    let empty = |step| PriceAxis {
+        step,
+        decimals: axis_decimals(tick, step),
+        labels: Vec::new(),
+    };
+    let (Some(tick), true) = (tick, view.plot.is_drawable()) else {
+        return empty(None);
+    };
+    let h = i64::from(box_h.max(1));
+    let pitch = (PITCH_LINES as f64) * h as f64;
+    let Some(first) = choose_step(tick, view, pitch) else {
+        return empty(None);
+    };
+    // Vom kleinsten passenden Schritt an der erste, dessen Werte und Zeilen
+    // getrennt sind.
+    for step in candidates(tick).skip_while(|c| *c != first) {
+        if !step.value().is_finite() {
+            break;
+        }
+        let decimals = axis_decimals(Some(tick), Some(step));
+        if let Some(labels) = labels_for(view, step, decimals, h) {
+            return PriceAxis {
+                step: Some(step),
+                decimals,
+                labels,
+            };
+        }
     }
+    empty(None)
 }
 
 #[cfg(test)]
@@ -272,10 +299,62 @@ mod tests {
         assert!(axis.labels.is_empty());
     }
 
+    /// Prüft, was jede Achse erfüllen muss: Werte im Bereich und streng
+    /// steigend, exakte Vielfache des Ticks, Kästen getrennt und in der Fläche.
+    fn check_axis(axis: &PriceAxis, v: &Viewport, tick: Tick, h: i64) {
+        let d = axis.decimals;
+        let tick_units = (tick.units() as i128) * 10i128.pow(d - tick.decimals());
+        for l in &axis.labels {
+            assert!(v.price_lo <= l.value && l.value <= v.price_hi, "{}", l.text);
+            assert!(l.top >= 0 && l.top + h <= i64::from(v.plot.height));
+            assert_eq!(
+                parse_units(&l.text, d).unwrap() % tick_units,
+                0,
+                "{}",
+                l.text
+            );
+            assert_eq!(l.text.parse::<f64>().unwrap(), l.value);
+        }
+        for p in axis.labels.windows(2) {
+            assert!(p[0].value < p[1].value, "{} / {}", p[0].text, p[1].text);
+            assert!(p[0].top - p[1].top >= h, "{} / {}", p[0].text, p[1].text);
+        }
+    }
+
+    #[test]
+    fn huge_prices_never_share_a_row() {
+        // Codex S4 R1: Bei 7,5 · 10¹³ ist der Abstand zweier f64 1/64; die
+        // Cent-Texte „….01“ und „….02“ ergäben denselben Wert und dieselbe Zeile.
+        let lo = 75_000_000_000_000.0;
+        let tick = Tick::of(0.01).unwrap();
+        let v = view(lo, lo + 0.125, 1000);
+        let axis = price_axis(&v, Some(tick), 32);
+        check_axis(&axis, &v, tick, 32);
+        // Jenseits von 2⁵³ Cent bleibt ein gröberer Schritt statt nichts.
+        let v = view(1e15, 1e15 + 64.0, 1000);
+        let axis = price_axis(&v, Some(tick), 16);
+        assert!(!axis.labels.is_empty());
+        check_axis(&axis, &v, tick, 16);
+    }
+
+    #[test]
+    fn a_zero_crossing_label_reads_zero() {
+        let tick = Tick::of(0.01).unwrap();
+        let v = view(-450.0, 450.0, 100);
+        let axis = price_axis(&v, Some(tick), 16);
+        check_axis(&axis, &v, tick, 16);
+        assert!(
+            axis.labels.iter().any(|l| l.text == "0.00"),
+            "{:?}",
+            texts(&axis)
+        );
+    }
+
     #[test]
     fn huge_prices_stay_exact_or_stay_empty() {
-        // Nur 4 Ticks Spanne bei 10¹⁵: Vielfache jenseits von 2⁵³.
-        let axis = price_axis(&view(1e15, 1e15 + 0.25, 1000), Tick::of(0.01), 16);
+        // Nur 4 Ticks Spanne bei 10¹⁵: Vielfache jenseits von 2⁵³, und kein
+        // gröberer Schritt hat eine Beschriftung im Bereich.
+        let axis = price_axis(&view(1e15, 1e15 + 0.04, 1000), Tick::of(0.01), 16);
         assert!(axis.labels.is_empty());
         // Riesige Spanne: Schritte bis 10³⁰⁰ bleiben exakt.
         let axis = price_axis(&view(-1e300, 1e300, 1000), Tick::of(0.01), 16);
@@ -310,8 +389,8 @@ mod tests {
             let h = (16.0 * scale) as u32;
             let axis = price_axis(&v, Some(tick), h);
             let d = axis.decimals;
-            prop_assert_eq!(d, tick.decimals.max(axis.step.map_or(0, |s| s.decimals())));
-            let tick_units = (tick.units as i128) * 10i128.pow(d - tick.decimals);
+            prop_assert_eq!(d, tick.decimals().max(axis.step.map_or(0, |s| s.decimals())));
+            let tick_units = (tick.units() as i128) * 10i128.pow(d - tick.decimals());
             let mut prev: Option<(&PriceLabel, i128)> = None;
             for l in &axis.labels {
                 prop_assert!(lo <= l.value && l.value <= hi, "{} außerhalb", l.text);
@@ -340,6 +419,26 @@ mod tests {
                 }
                 prop_assert!(axis.labels.len() as f64 <= f64::from(height) / pitch + 1.0);
             }
+        }
+
+        /// Große Preise bis jenseits von 2⁵³ Ticks: nie zwei Texte mit
+        /// gleichem Wert oder überlappenden Kästen.
+        #[test]
+        fn huge_prices_stay_apart(
+            tick_i in 0usize..TICKS.len(),
+            lo_log in 10.0f64..18.0,
+            ticks_log in 0.0f64..5.0,
+            height in 40u32..3000,
+            scale in prop::sample::select(vec![1.5f64, 2.0]),
+        ) {
+            let tick = Tick::of(TICKS[tick_i]).unwrap();
+            let lo = 10f64.powf(lo_log);
+            let hi = lo + TICKS[tick_i] * 10f64.powf(ticks_log);
+            prop_assume!(hi > lo);
+            let v = view(lo, hi, height);
+            let h = (16.0 * scale) as u32;
+            let axis = price_axis(&v, Some(tick), h);
+            check_axis(&axis, &v, tick, i64::from(h));
         }
     }
 }

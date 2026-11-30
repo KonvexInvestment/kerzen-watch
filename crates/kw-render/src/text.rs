@@ -153,12 +153,6 @@ impl TextLayer {
         // gesammelt haben, während die Zeilen noch die alten sind.
         self.active = false;
         let scale = scale as f32;
-        let whole = PlotRect {
-            x0: 0,
-            y0: 0,
-            width,
-            height,
-        };
         // (Text, links, oben, Farbe, Ausschnitt)
         let mut lines: Vec<(&str, f32, f32, Srgb8, PlotRect)> = Vec::new();
         if let Some(hint) = &scene.hint {
@@ -169,7 +163,7 @@ impl TextLayer {
             let (w, h) = extent(b);
             let left = (hint.center_x as f32 - w * scale / 2.0).round();
             let top = (hint.center_y as f32 - h * scale / 2.0).round();
-            lines.push((hint.text, left, top, palette.text, whole));
+            lines.push((hint.text, left, top, palette.text, hint.clip));
         }
         for l in &scene.labels {
             if !self.shaped.contains_key(&l.text) {
@@ -198,7 +192,8 @@ impl TextLayer {
             default_color: color(*c),
             custom_glyphs: &[],
         });
-        self.renderer
+        let prepared = self
+            .renderer
             .prepare(
                 device,
                 queue,
@@ -208,7 +203,9 @@ impl TextLayer {
                 areas,
                 &mut self.swash,
             )
-            .map_err(|e| TextError(e.to_string()))?;
+            .map_err(|e| TextError(e.to_string()));
+        // Auch nach einem Fehler kürzen, sonst wüchse der Speicher bei
+        // wiederholten Fehlern mit wechselnden Texten (Codex S4 R1).
         if self.shaped.len() > CACHE_LIMIT {
             let used: std::collections::HashSet<&str> = lines.iter().map(|l| l.0).collect();
             let keep: HashMap<String, Buffer> = self
@@ -218,6 +215,7 @@ impl TextLayer {
                 .collect();
             self.shaped = keep;
         }
+        prepared?;
         self.active = true;
         Ok(())
     }

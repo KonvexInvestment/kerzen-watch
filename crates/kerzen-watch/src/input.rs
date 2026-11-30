@@ -10,6 +10,8 @@
 //! - Mausbewegung, Verlassen des Fensters und die linke Taste steuern das
 //!   Ziehen; es geht über den Fensterrand hinaus. Verliert das Fenster den
 //!   Fokus, endet das Ziehen.
+//! - Der Eintritt ins Fenster wird `CursorEntered`: Der Navigator nimmt
+//!   dann die zuletzt bekannte Position wieder auf (Plan S4).
 //! - Rohe Geräteereignisse der Tasten werden nicht genutzt: Sie kennen
 //!   weder vertauschte Tasten noch die Maus, die das Ziehen begann, und am
 //!   Mac kommen sie vor der letzten Bewegung an (Codex S3 R3).
@@ -26,6 +28,7 @@ pub fn translate(event: &WindowEvent) -> Option<Input> {
             x: position.x,
             y: position.y,
         }),
+        WindowEvent::CursorEntered { .. } => Some(Input::CursorEntered),
         WindowEvent::CursorLeft { .. } => Some(Input::CursorLeft),
         WindowEvent::MouseInput {
             state,

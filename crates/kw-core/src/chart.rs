@@ -4,19 +4,27 @@
 //! ┌────────────────────────────┬────────┐
 //! │ Fläche (Kerzen)            │ Preis- │
 //! │  O … H … L … C …           │ achse  │
-//! ├────────────────────────────┼────────┤
-//! │ Zeitachse                  │        │
-//! └────────────────────────────┴────────┘
+//! ├────────────────────────────┴────────┤
+//! │ Zeitachse                           │
+//! └─────────────────────────────────────┘
 //! ```
 //!
 //! Die Preisachse ist so breit wie der längste Preis, der in dieser Reihe
 //! vorkommen kann ([`price_chars`]); sie springt also beim Verschieben nicht.
-//! Die Zeitachse ist eine Textzeile hoch. Beide Trennlinien sind 1 px
-//! breit. Ist das Fenster kleiner als die Achsen, ist die Fläche leer, und
-//! es wird nichts gezeichnet.
+//! Die Zeitachse ist eine Textzeile hoch und reicht unter der Preisachse
+//! bis zum rechten Rand. Beide Trennlinien sind 1 px breit; die senkrechte
+//! endet an der Zeitachse. Ist das Fenster kleiner als die Achsen, ist die
+//! Fläche leer, und es wird nichts gezeichnet.
+//!
+//! Die Texte des Fadenkreuzes bleiben vollständig: Passen die Werte nicht
+//! in eine Zeile über der Fläche, stehen sie in zwei oder vier Zeilen;
+//! passt die Zeit nicht in die Breite des Fensters, steht sie in zwei
+//! Zeilen, und ihr Kasten wächst nach oben über die Fläche. Ab der
+//! Mindestgröße [`min_window_logical`] passt so jeder Text in seinen
+//! Ausschnitt (Codex S4 R1).
 
 use crate::bar::Bar;
-use crate::crosshair::{self, legend, price_text};
+use crate::crosshair::{self, legend_parts, price_text};
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed};
 use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
@@ -29,8 +37,12 @@ use crate::view::{PRICE_PADDING, PlotRect, Viewport};
 pub const PAD_X_LOGICAL: f64 = 8.0;
 pub const PAD_Y_LOGICAL: f64 = 4.0;
 
-/// Höchstens so viele Zeichen breit wird die Preisachse.
+/// Höchstens so viele Zeichen breit wird die Preisachse. Reihen mit
+/// längeren Preisen weist die Prüfung beim Laden ab.
 pub const MAX_PRICE_CHARS: usize = 24;
+
+/// Untergrenze der Fenstergröße in logischen Pixeln.
+pub const MIN_WINDOW_LOGICAL: (f64, f64) = (360.0, 240.0);
 
 /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,20 +96,17 @@ impl ChartLayout {
 /// Zeichen des längsten Preises, der in dieser Reihe an der Achse stehen
 /// kann: Beträge bis zum größten Preis plus Spanne und Rand, mit den
 /// Stellen des Ticks, dazu ein Minus, wenn die Achse unter 0 reichen kann.
-/// Höchstens [`MAX_PRICE_CHARS`].
+/// Nicht begrenzt; mehr als [`MAX_PRICE_CHARS`] weist die Prüfung beim
+/// Laden ab.
 pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
-    let decimals = tick.map_or(MAX_DECIMALS, |t| t.decimals);
+    let decimals = tick.map_or(MAX_DECIMALS, |t| t.decimals());
     let (lo, hi) = bars
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| {
             (lo.min(b.low), hi.max(b.high))
         });
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (0.0, 1.0) };
-    let tick_f = tick.map_or(0.0, |t| {
-        format!("{}e-{}", t.units, t.decimals)
-            .parse()
-            .unwrap_or(0.0)
-    });
+    let tick_f = tick.map_or(0.0, |t| t.value());
     // Weiteste Ausdehnung einer Ansicht: Spanne mit Rand oder 4 Ticks.
     let reach = (hi - lo) * (1.0 + 2.0 * PRICE_PADDING) + 4.0 * tick_f + 1.0;
     let top = (hi.abs().max(lo.abs()) + reach).min(f64::MAX);
@@ -105,7 +114,30 @@ pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
     if lo - reach < 0.0 {
         chars += 1;
     }
-    chars.min(MAX_PRICE_CHARS)
+    chars
+}
+
+/// Kleinste Fenstergröße in logischen Pixeln, bei der jeder Text des
+/// Fadenkreuzes ganz in seinen Ausschnitt passt: Preisachse und vier
+/// Zeilen Werte nebeneinander, zwei Zeilen Zeit in der Breite, Zeitachse,
+/// vier Zeilen Werte und eine weitere Zeile Zeit übereinander. Dazu
+/// Spielraum für das Runden auf physische Pixel; mindestens
+/// [`MIN_WINDOW_LOGICAL`].
+pub fn min_window_logical(
+    price_chars: usize,
+    legend_part_chars: usize,
+    time_line_chars: usize,
+    metrics: TextMetrics,
+) -> (f64, f64) {
+    const SLACK: f64 = 4.0;
+    let (adv, line) = (metrics.advance, metrics.line_height);
+    let axis_w = price_chars.min(MAX_PRICE_CHARS) as f64 * adv + 2.0 * PAD_X_LOGICAL + 1.0;
+    let legend_w = legend_part_chars as f64 * adv + 2.0 * PAD_X_LOGICAL;
+    let time_w = time_line_chars as f64 * adv + 2.0 * PAD_X_LOGICAL;
+    let w = (axis_w + legend_w).max(time_w) + SLACK;
+    let axis_h = line + 2.0 * PAD_Y_LOGICAL + 1.0;
+    let h = axis_h + 4.0 * line + 2.0 * PAD_Y_LOGICAL + line + SLACK;
+    (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
 }
 
 /// Was neben den Kerzen zum Bild gehört.
@@ -139,6 +171,16 @@ fn label(text: String, left: i64, top: i64, style: TextStyle, clip: PlotRect) ->
     })
 }
 
+/// Ausschnitt aus Werten, die schon in `i32` bzw. `u32` liegen.
+fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
+    PlotRect {
+        x0: i32::try_from(x0).unwrap_or(i32::MAX),
+        y0: i32::try_from(y0).unwrap_or(i32::MAX),
+        width: u32::try_from(width.max(0)).unwrap_or(0),
+        height: u32::try_from(height.max(0)).unwrap_or(0),
+    }
+}
+
 /// Bild eines Fensters: Kerzen der Ansicht, Achsen und, wenn die Maus über
 /// der Fläche steht, das Fadenkreuz. `view` gehört zu `layout.plot`.
 pub fn chart_scene(
@@ -150,7 +192,10 @@ pub fn chart_scene(
 ) -> Scene {
     let mut scene = geometry::scene(bars, view);
     let p = layout.plot;
-    if !p.is_drawable() || view.plot != p {
+    // Fenster über i32::MAX Pixel gibt es nicht; so passt jede Rechnung
+    // unten in i64 und jedes Ergebnis wieder in i32 (Codex S4 R1).
+    let fits_i32 = i32::try_from(layout.width).is_ok() && i32::try_from(layout.height).is_ok();
+    if !p.is_drawable() || view.plot != p || !fits_i32 {
         return scene;
     }
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
@@ -159,20 +204,11 @@ pub fn chart_scene(
     let box_h = i64::from(layout.box_h);
     let scale = layout.scale;
     let metrics = decor.metrics;
-    let price_clip = PlotRect {
-        x0: p.width as i32 + 1,
-        y0: 0,
-        width: (w - pw - 1).max(0) as u32,
-        height: p.height,
-    };
-    let time_clip = PlotRect {
-        x0: 0,
-        y0: p.height as i32 + 1,
-        width: layout.width,
-        height: (h - ph - 1).max(0) as u32,
-    };
-    // Trennlinien.
-    scene.overlays.extend(overlay(pw, 0, 1, h, Ink::Axis));
+    let width_of = |text: &str| i64::from(metrics.box_width(text, scale));
+    let price_clip = area(pw + 1, 0, w - pw - 1, ph);
+    let time_clip = area(0, ph + 1, w, h - ph - 1);
+    // Trennlinien; die senkrechte endet an der Zeitachse.
+    scene.overlays.extend(overlay(pw, 0, 1, ph, Ink::Axis));
     scene.overlays.extend(overlay(0, ph, w, 1, Ink::Axis));
 
     let axis = price_axis(view, decor.tick, layout.box_h);
@@ -208,11 +244,16 @@ pub fn chart_scene(
             .overlays
             .extend(overlay(0, c.row, pw, 1, Ink::Crosshair));
 
-        // Preis an der Maus im Kasten auf der Preisachse.
+        // Preis an der Maus im Kasten auf der Preisachse, nie unter die
+        // Fläche hinaus.
         let top = (c.row - (box_h - 1) / 2).clamp(0, (ph - box_h).max(0));
-        scene
-            .overlays
-            .extend(overlay(pw + 1, top, w - pw - 1, box_h, Ink::LabelBack));
+        scene.overlays.extend(overlay(
+            pw + 1,
+            top,
+            w - pw - 1,
+            box_h.min(ph - top),
+            Ink::LabelBack,
+        ));
         let text = price_text(c.price, axis.decimals);
         scene
             .labels
@@ -220,38 +261,60 @@ pub fn chart_scene(
         // Achsenbeschriftungen weichen dem Kasten samt Rand.
         prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
 
-        // Zeit der Spalte im Kasten auf der Zeitachse.
-        let text = decor
-            .index
-            .crosshair_text(bars, c.column.first, c.column.last);
-        let box_w = i64::from(metrics.box_width(&text, scale)) + 2 * pad_x;
+        // Zeit der Spalte im Kasten auf der Zeitachse; passt sie nicht in
+        // die Breite des Fensters, in zwei Zeilen nach oben über die Fläche.
+        let (first, last) = (c.column.first, c.column.last);
+        let one = decor.index.crosshair_text(bars, first, last);
+        let lines: Vec<String> = if width_of(&one) + 2 * pad_x <= w {
+            vec![one]
+        } else {
+            decor.index.crosshair_lines(bars, first, last).to_vec()
+        };
+        let box_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
+        let box_top = (h - lines.len() as i64 * box_h - 2 * pad_y).max(0);
         let left =
             ((cx as f64 + 0.5 - box_w as f64 / 2.0).round() as i64).clamp(0, (w - box_w).max(0));
         scene
             .overlays
-            .extend(overlay(left, ph + 1, box_w, h - ph - 1, Ink::LabelBack));
-        scene.labels.extend(label(
-            text,
-            left + pad_x,
-            time_y,
-            TextStyle::Crosshair,
-            time_clip,
-        ));
+            .extend(overlay(left, box_top, box_w, h - box_top, Ink::LabelBack));
+        let clip = area(0, box_top, w, h - box_top);
+        for (k, text) in lines.into_iter().enumerate() {
+            let top = box_top + pad_y + k as i64 * box_h;
+            scene
+                .labels
+                .extend(label(text, left + pad_x, top, TextStyle::Crosshair, clip));
+        }
         times.retain(|(l, r, _)| *r + pad_x <= left || *l >= left + box_w + pad_x);
 
-        // Werte links oben in der Fläche.
-        let text = legend(&c.column, decor.tick);
-        let legend_w = i64::from(metrics.box_width(&text, scale)) + 2 * pad_x;
+        // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
+        // eine, zwei oder vier.
+        let parts = legend_parts(&c.column, decor.tick);
+        let avail = pw - 2 * pad_x;
+        let lines = [
+            vec![parts.join("  ")],
+            vec![
+                format!("{}  {}", parts[0], parts[1]),
+                format!("{}  {}", parts[2], parts[3]),
+            ],
+        ]
+        .into_iter()
+        .find(|ls| ls.iter().all(|t| width_of(t) <= avail))
+        .unwrap_or_else(|| parts.to_vec());
+        let legend_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
+        let legend_h = lines.len() as i64 * box_h + 2 * pad_y;
         scene.overlays.extend(overlay(
             0,
             0,
             legend_w.min(pw),
-            (box_h + 2 * pad_y).min(ph),
+            legend_h.min(ph),
             Ink::LabelBack,
         ));
-        scene
-            .labels
-            .extend(label(text, pad_x, pad_y, TextStyle::Crosshair, p));
+        for (k, text) in lines.into_iter().enumerate() {
+            let top = pad_y + k as i64 * box_h;
+            scene
+                .labels
+                .extend(label(text, pad_x, top, TextStyle::Crosshair, p));
+        }
     }
     // Achsentext vor dem Text des Fadenkreuzes, damit dessen Kästen oben liegen.
     let mut labels: Vec<Label> = prices.into_iter().map(|(_, l)| l).collect();
@@ -264,7 +327,7 @@ pub fn chart_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nav::Navigator;
+    use crate::nav::{Input, Navigator};
     use jiff::tz::TimeZone;
 
     const METRICS: TextMetrics = TextMetrics {
@@ -330,7 +393,101 @@ mod tests {
             low: 1e300,
             close: 1e300,
         }];
-        assert_eq!(price_chars(&huge, Tick::of(0.01)), MAX_PRICE_CHARS);
+        assert!(price_chars(&huge, Tick::of(0.01)) > MAX_PRICE_CHARS);
+    }
+
+    /// Kerzen um 98 765 mit vier Stellen, Tick 0,0001.
+    fn long_prices(n: usize) -> Vec<Bar> {
+        (0..n)
+            .map(|i| {
+                let p = 98_765.0 + ((i * 7) % 40) as f64 * 0.0125;
+                Bar {
+                    time: 1_796_000_000 + 300 * i as i64,
+                    open: p,
+                    high: p + 1.0,
+                    low: p - 1.0,
+                    close: p + 0.5,
+                }
+            })
+            .collect()
+    }
+
+    /// Codex S4 R1: Ab der Mindestgröße steht jeder Text ganz in seinem
+    /// Ausschnitt, auch Werte und Zeitraum des Fadenkreuzes über Mitternacht
+    /// bei zusammengefassten Spalten; der Kasten des Preises bleibt in der
+    /// Höhe der Fläche.
+    #[test]
+    fn every_text_fits_its_clip_from_the_minimum_size() {
+        let tz = TimeZone::get("America/Chicago").unwrap();
+        for (data, tick_f) in [(bars(3000), 0.25), (long_prices(3000), 0.0001)] {
+            let tick = Tick::of(tick_f);
+            let index = TimeIndex::new(&data, tz.clone(), 300);
+            let pc = price_chars(&data, tick);
+            let (wl, hl) = min_window_logical(
+                pc,
+                crosshair::legend_part_chars(&data, tick),
+                index.crosshair_line_chars(),
+                METRICS,
+            );
+            let decor = Decor {
+                index: &index,
+                tick,
+                metrics: METRICS,
+            };
+            for scale in [1.25, 1.5, 2.0] {
+                let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
+                for (w, h) in [(wmin, hmin), (wmin + 37, hmin + 11), (1800, 1050)] {
+                    let layout = ChartLayout::new(w, h, scale, METRICS, pc);
+                    let (pw, ph) = (f64::from(layout.plot.width), f64::from(layout.plot.height));
+                    let mut nav = Navigator::new(tick_f);
+                    let mut views = vec![nav.layout(&data, layout.plot, scale)];
+                    for _ in 0..6 {
+                        nav.input(&data, Input::Pinch(-1.0));
+                    }
+                    views.push(nav.layout(&data, layout.plot, scale));
+                    assert!(views[1].spacing_px() < 1.0);
+                    let box_h = i64::from(layout.box_h);
+                    for view in &views {
+                        for k in 0..24 {
+                            for y in [0.5, ph / 2.0, ph - 0.5] {
+                                let x = (f64::from(k) + 0.5) * pw / 24.0;
+                                let scene = chart_scene(&data, view, &layout, decor, Some((x, y)));
+                                let cross = scene
+                                    .labels
+                                    .iter()
+                                    .filter(|l| l.style == TextStyle::Crosshair)
+                                    .count();
+                                assert!(cross >= 3, "{w}×{h} @{scale}: {cross}");
+                                for l in &scene.labels {
+                                    let width = i64::from(METRICS.box_width(&l.text, scale));
+                                    let c = l.clip;
+                                    let (left, top) = (i64::from(l.left), i64::from(l.top));
+                                    assert!(
+                                        left >= i64::from(c.x0)
+                                            && left + width <= i64::from(c.x0) + i64::from(c.width)
+                                            && top >= i64::from(c.y0)
+                                            && top + box_h <= i64::from(c.y0) + i64::from(c.height),
+                                        "{w}×{h} @{scale}: {l:?}"
+                                    );
+                                }
+                                for o in &scene.overlays {
+                                    if o.x == layout.plot.width as i32 + 1 {
+                                        assert!(o.y + o.h as i32 <= layout.plot.height as i32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_minimum_window_has_a_floor() {
+        assert_eq!(min_window_logical(7, 9, 23, METRICS), MIN_WINDOW_LOGICAL);
+        let (w, _) = min_window_logical(24, 30, 23, METRICS);
+        assert!(w > MIN_WINDOW_LOGICAL.0);
     }
 
     #[test]

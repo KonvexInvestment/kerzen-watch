@@ -47,8 +47,15 @@ pub enum FixtureError {
         expected: u32,
     },
     Series(SeriesError),
-    /// conId außerhalb des IB-Bereichs oder unbekannte Zeitzone.
+    /// conId außerhalb des IB-Bereichs, unbrauchbarer minTick oder
+    /// unbekannte Zeitzone.
     Instrument(String),
+    /// Ein Preis der Reihe wäre an der Achse länger als
+    /// [`crate::chart::MAX_PRICE_CHARS`] Zeichen und würde abgeschnitten
+    /// (Codex S4 R1).
+    PriceTooLong {
+        chars: usize,
+    },
 }
 
 impl fmt::Display for FixtureError {
@@ -60,6 +67,11 @@ impl fmt::Display for FixtureError {
             }
             FixtureError::Series(e) => write!(f, "Kerzen ungültig: {e}"),
             FixtureError::Instrument(e) => write!(f, "Instrument ungültig: {e}"),
+            FixtureError::PriceTooLong { chars } => write!(
+                f,
+                "Preise mit {chars} Zeichen passen nicht auf die Preisachse (höchstens {})",
+                crate::chart::MAX_PRICE_CHARS
+            ),
         }
     }
 }
@@ -88,6 +100,11 @@ impl Fixture {
             .validate()
             .map_err(FixtureError::Instrument)?;
         fixture.series().map_err(FixtureError::Series)?;
+        let tick = crate::decimal::Tick::of(fixture.instrument.min_tick);
+        let chars = crate::chart::price_chars(&fixture.bars, tick);
+        if chars > crate::chart::MAX_PRICE_CHARS {
+            return Err(FixtureError::PriceTooLong { chars });
+        }
         Ok(fixture)
     }
 
@@ -226,5 +243,42 @@ mod tests {
             Fixture::from_json(&f.to_json_pretty()),
             Err(FixtureError::Instrument(_))
         ));
+    }
+
+    #[test]
+    fn prices_too_long_for_the_axis_are_rejected_on_load() {
+        // Codex S4 R1: Bei 10³⁰ verlöre die Achse Stellen.
+        let mut f = sample();
+        for b in &mut f.bars {
+            (b.open, b.high, b.low, b.close) = (1e30, 1e30, 1e30, 1e30);
+        }
+        match Fixture::from_json(&f.to_json_pretty()) {
+            Err(FixtureError::PriceTooLong { chars }) => assert!(chars > 24),
+            other => panic!("{other:?}"),
+        }
+        let mut f = sample();
+        f.instrument.min_tick = 1e-20;
+        assert!(matches!(
+            Fixture::from_json(&f.to_json_pretty()),
+            Err(FixtureError::Instrument(_))
+        ));
+    }
+
+    #[test]
+    fn prices_are_read_exactly() {
+        // float_roundtrip (Codex S4 R1): serde_json liest jede Zahl als den
+        // nächstgelegenen f64, wie `str::parse`; ohne die Eigenschaft liegt
+        // es bei langen Zahlen gelegentlich eine Stelle daneben.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let int = state % 1_000_000;
+            let frac = (state >> 20) % 100_000_000_000;
+            let text = format!("{int}.{frac:011}");
+            let via_serde: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(via_serde, text.parse::<f64>().unwrap(), "{text}");
+        }
     }
 }

@@ -15,14 +15,19 @@
 //!   Arbeitszeit ist beides zusammen; bestanden heißt p99 ≤ 6,9 ms.
 //! - Die ersten [`WARMUP`] gezeichneten Bilder zählen nicht (Pipelines,
 //!   Puffer, Schrift).
-//! - Seit S4 enthält jedes Bild Preisachse und Zeitachse, im vierten
-//!   Abschnitt (Maus über der Fläche) auch das Fadenkreuz; die Fläche der
-//!   Kerzen ist entsprechend kleiner. Zeitachse und Breite der Preisachse
-//!   werden wie im Fenster einmal vor dem Lauf berechnet.
+//! - Seit S4 enthält jedes Bild Preisachse und Zeitachse, mit der Maus
+//!   über der Fläche auch das Fadenkreuz; die Fläche der Kerzen ist
+//!   entsprechend kleiner. Zeitachse und Breite der Preisachse werden wie
+//!   im Fenster einmal vor dem Lauf berechnet.
+//! - Ein Bild entsteht wie im Fenster, wenn sich die Ansicht oder das
+//!   Fadenkreuz ändert ([`crosshair::cross_key`]); die Entscheidung liegt in
+//!   der Messung. Der fünfte Abschnitt bewegt nur die Maus über der ganz
+//!   herausgezoomten Reihe (Codex S4 R1): viele Kerzen je Spalte, die
+//!   Werte des Fadenkreuzes werden zusammengefasst.
 
 use std::time::{Duration, Instant};
 
-use kw_core::{Bar, ChartLayout, Input, Navigator, PlotRect, chart_scene};
+use kw_core::{Bar, ChartLayout, Input, Navigator, PlotRect, chart_scene, crosshair};
 use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT, gpu, offscreen};
 
 use crate::chart::{Axes, Chart};
@@ -41,10 +46,17 @@ pub const WARMUP: usize = 30;
 pub const MAX_STEPS: usize = 1_000_000;
 
 /// Abschnitte des Skripts.
-pub const PHASES: usize = 4;
+pub const PHASES: usize = 5;
 
-/// Mindestens so viele bewegte, gemessene Bilder je Abschnitt.
+/// Abschnitt, in dem nur die Maus das Fadenkreuz bewegt.
+pub const CROSS_PHASE: usize = 4;
+
+/// Mindestens so viele bewegte, gemessene Bilder je Abschnitt außer
+/// [`CROSS_PHASE`].
 pub const MIN_MOVED_PER_PHASE: usize = 150;
+
+/// Mindestens so viele gemessene Bilder, in denen nur das Fadenkreuz wandert.
+pub const MIN_CROSS_ONLY: usize = 150;
 
 /// Mindestens so viele gemessene Bilder, die ganz herausgezoomt verschieben.
 pub const MIN_PANNED_AT_MIN: usize = 150;
@@ -131,7 +143,7 @@ pub struct Step {
     pub inputs: Vec<Input>,
 }
 
-/// Ein Schritt je Bild, in vier Abschnitten:
+/// Ein Schritt je Bild, in fünf Abschnitten:
 /// 1. Verschieben beim Startabstand zu den älteren Kerzen hin (dort ist
 ///    die Reihe lang genug, keine Grenze), Maus wandert mit.
 /// 2. Zoom mit dem Touchpad heraus bis „alle Kerzen in der Fläche“ und
@@ -139,6 +151,7 @@ pub struct Step {
 /// 3. Ganz herausgezoomt hin und her verschieben (größte Verdichtung).
 /// 4. Mausrad-Zoom und Ziehen im Wechsel; ein Ziehschritt ist Drücken,
 ///    Bewegen und Loslassen vor demselben Bild.
+/// 5. Ganz herauszoomen, dann nur die Maus über die Fläche bewegen.
 pub fn script(width: u32, steps: usize) -> Vec<Step> {
     let w = f64::from(width);
     let quarter = steps.div_ceil(PHASES).max(1);
@@ -168,6 +181,11 @@ pub fn script(width: u32, steps: usize) -> Vec<Step> {
                         -7.0
                     },
                     y: 0.0,
+                }],
+                CROSS_PHASE.. if j < 60 => vec![Input::Pinch(-1.0)],
+                CROSS_PHASE.. => vec![Input::CursorMoved {
+                    x,
+                    y: 100.0 + (j % 40) as f64 * 9.0,
                 }],
                 _ if j.is_multiple_of(2) => vec![
                     Input::CursorMoved { x, y: 200.0 },
@@ -217,18 +235,29 @@ pub fn apply(nav: &mut Navigator, bars: &[Bar], step: &Step) -> bool {
 pub struct Coverage {
     /// Bewegte, gemessene Bilder je Abschnitt.
     pub moved: [usize; PHASES],
+    /// Gemessene Bilder, in denen nur das Fadenkreuz wanderte.
+    pub cross_only: usize,
     /// Davon ganz herausgezoomt verschoben (Abstand vorher und nachher am
     /// kleinsten Wert).
     pub panned_at_min: usize,
-    /// Schritte ohne Änderung der Ansicht (nicht gezeichnet).
+    /// Schritte ohne Änderung von Ansicht und Fadenkreuz (nicht gezeichnet).
     pub skipped: usize,
 }
 
 impl Coverage {
     pub fn ok(&self) -> bool {
-        self.moved.iter().all(|&n| n >= MIN_MOVED_PER_PHASE)
+        self.moved[..CROSS_PHASE]
+            .iter()
+            .all(|&n| n >= MIN_MOVED_PER_PHASE)
+            && self.cross_only >= MIN_CROSS_ONLY
             && self.panned_at_min >= MIN_PANNED_AT_MIN
     }
+}
+
+/// Fadenkreuz wie im Fenster: was es in der aktuellen Ansicht trifft.
+fn cross_key(nav: &Navigator, bars: &[Bar]) -> Option<(usize, usize, i64)> {
+    nav.view()
+        .and_then(|v| crosshair::cross_key(bars, v, nav.cursor()))
 }
 
 /// Spielt das Skript ohne GPU durch: Abdeckung wie in [`run`].
@@ -242,18 +271,23 @@ pub fn simulate(config: BenchConfig) -> Coverage {
     nav.layout(&bars, plot, config.scale);
     let mut coverage = Coverage::default();
     let mut drawn = 0;
+    let mut drawn_cross = None;
     for step in script(config.width, config.frames + WARMUP) {
         let before = nav.view().map(|v| v.spacing);
-        if !apply(&mut nav, &bars, &step) {
+        let changed = apply(&mut nav, &bars, &step);
+        let cross = cross_key(&nav, &bars);
+        if !changed && Some(cross) == drawn_cross {
             coverage.skipped += 1;
             continue;
         }
+        drawn_cross = Some(cross);
         let view = nav.layout(&bars, plot, config.scale);
         drawn += 1;
         if drawn > WARMUP {
             count(
                 &mut coverage,
                 &step,
+                changed,
                 before,
                 view.spacing,
                 plot,
@@ -269,15 +303,20 @@ fn layout_for(config: &BenchConfig, axes: &Axes) -> ChartLayout {
     axes.layout(config.width, config.height, config.scale)
 }
 
-/// Zählt ein bewegtes, gemessenes Bild.
+/// Zählt ein gemessenes Bild: Ansicht bewegt oder nur das Fadenkreuz.
 fn count(
     c: &mut Coverage,
     step: &Step,
+    changed: bool,
     before: Option<i64>,
     after: i64,
     plot: PlotRect,
     scale: f64,
 ) {
+    if !changed {
+        c.cross_only += 1;
+        return;
+    }
     c.moved[step.phase] += 1;
     let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
     if before == Some(min) && after == min {
@@ -350,7 +389,7 @@ impl Report {
             (true, false) => "nicht bestanden, Skript deckt nicht alles ab (mehr Bilder nötig)",
         };
         format!(
-            "kerzen-watch Bench (Beweis 7)\n{}\nZiel {} × {} px, Skalierung {}, {} Kerzen, {} Schritte: {} bewegte Bilder gemessen (+{} zum Aufwärmen), {} ohne Änderung übersprungen\nBewegte Bilder je Abschnitt {:?} (mindestens {MIN_MOVED_PER_PHASE}), ganz herausgezoomt verschoben {} (mindestens {MIN_PANNED_AT_MIN})\nRechtecke je Bild {} bis {}, kleinster Abstand {:.4} px je Kerze\n{}\n{}\np99 der Arbeitszeit {:.3} ms, Grenze {LIMIT_MS} ms: {verdict}",
+            "kerzen-watch Bench (Beweis 7)\n{}\nZiel {} × {} px, Skalierung {}, {} Kerzen, {} Schritte: {} bewegte Bilder gemessen (+{} zum Aufwärmen), {} ohne Änderung übersprungen\nBewegte Bilder je Abschnitt {:?} (mindestens {MIN_MOVED_PER_PHASE} in den ersten {CROSS_PHASE}), ganz herausgezoomt verschoben {} (mindestens {MIN_PANNED_AT_MIN}), nur Fadenkreuz bewegt {} (mindestens {MIN_CROSS_ONLY})\nRechtecke je Bild {} bis {}, kleinster Abstand {:.4} px je Kerze\n{}\n{}\np99 der Arbeitszeit {:.3} ms, Grenze {LIMIT_MS} ms: {verdict}",
             self.adapter,
             c.width,
             c.height,
@@ -362,6 +401,7 @@ impl Report {
             cov.skipped,
             cov.moved,
             cov.panned_at_min,
+            cov.cross_only,
             self.rects.0,
             self.rects.1,
             self.min_spacing_px,
@@ -399,14 +439,18 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
     let mut min_spacing = f64::INFINITY;
     let mut coverage = Coverage::default();
     let mut drawn = 0;
+    let mut drawn_cross = None;
     for step in script(config.width, config.frames + WARMUP) {
         let before = nav.view().map(|v| v.spacing);
         let t0 = Instant::now();
-        // Wie im Fenster: ohne Änderung kein Bild.
-        if !apply(&mut nav, &bars, &step) {
+        // Wie im Fenster: ohne Änderung von Ansicht oder Fadenkreuz kein Bild.
+        let changed = apply(&mut nav, &bars, &step);
+        let cross = cross_key(&nav, &bars);
+        if !changed && Some(cross) == drawn_cross {
             coverage.skipped += 1;
             continue;
         }
+        drawn_cross = Some(cross);
         let view = nav.layout(&bars, plot, config.scale);
         let scene = chart_scene(&bars, &view, &layout, axes.decor(), nav.cursor());
         renderer
@@ -440,6 +484,7 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
             count(
                 &mut coverage,
                 &step,
+                changed,
                 before,
                 view.spacing,
                 plot,
@@ -592,6 +637,7 @@ mod tests {
             min_spacing_px: 0.03,
             coverage: Coverage {
                 moved: [MIN_MOVED_PER_PHASE; PHASES],
+                cross_only: MIN_CROSS_ONLY,
                 panned_at_min: MIN_PANNED_AT_MIN,
                 skipped: 0,
             },
@@ -605,5 +651,8 @@ mod tests {
         r.coverage.moved[2] -= 1;
         assert!(!r.passed());
         assert!(r.text().contains("deckt nicht alles ab"));
+        r.coverage.moved[2] += 1;
+        r.coverage.cross_only -= 1;
+        assert!(!r.passed());
     }
 }

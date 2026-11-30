@@ -26,6 +26,13 @@
 //! nach dem Wiedereintritt auf denselben Pixel, winit meldet dann keine
 //! Bewegung), legt die erste Bewegung den Ausgangspunkt fest.
 //!
+//! **Mausposition und Fadenkreuz** (Plan S4): Wechselt die Skalierung,
+//! bleibt die Maus an derselben logischen Stelle; die gespeicherte Position
+//! in physischen Pixeln wächst deshalb mit (Codex S4 R1). Verlässt die
+//! Maus das Fenster, wird die letzte Position gemerkt; kommt sie zurück
+//! (`CursorEntered`), gilt sie wieder. Windows meldet beim Wiedereintritt
+//! auf denselben Pixel keine Bewegung, sonst bliebe das Fadenkreuz weg.
+//!
 //! Grenze: Übernimmt ein anderes Fenster die Maus, ohne dass kerzen-watch
 //! den Fokus verliert, und wird die Taste dort losgelassen, meldet winit
 //! nichts; das Ziehen läuft dann bis zum nächsten Klick weiter.
@@ -92,6 +99,8 @@ pub enum Input {
         x: f64,
         y: f64,
     },
+    /// Die Maus ist wieder im Fenster, Position noch unbekannt.
+    CursorEntered,
     CursorLeft,
     /// Linke Maustaste gedrückt.
     Press,
@@ -104,6 +113,8 @@ pub enum Input {
 pub struct Navigator {
     view: Option<Viewport>,
     cursor: Option<(f64, f64)>,
+    /// Letzte Position vor dem Verlassen des Fensters.
+    parked: Option<(f64, f64)>,
     /// Linke Taste gedrückt (seit `Press`, bis `Release`).
     held: bool,
     /// Letzte x-Position beim Ziehen; `None`, solange sie unbekannt ist.
@@ -264,6 +275,7 @@ impl Navigator {
         Navigator {
             view: None,
             cursor: None,
+            parked: None,
             held: false,
             drag: None,
             exact: None,
@@ -301,7 +313,17 @@ impl Navigator {
                 v
             }
             Some(v) if v.plot == plot && v.scale == scale => return v,
-            Some(v) => self.refit(bars, &v, plot, scale),
+            Some(v) => {
+                if v.scale != scale {
+                    // Die Maus bleibt an ihrer logischen Stelle.
+                    let r = scale / v.scale;
+                    let grow = |(x, y): (f64, f64)| (x * r, y * r);
+                    self.cursor = self.cursor.map(grow);
+                    self.parked = self.parked.map(grow);
+                    self.drag = self.drag.map(|d| d * r);
+                }
+                self.refit(bars, &v, plot, scale)
+            }
         };
         self.view = Some(next);
         next
@@ -370,8 +392,14 @@ impl Navigator {
                     None => false,
                 }
             }
+            Input::CursorEntered => {
+                if self.cursor.is_none() {
+                    self.cursor = self.parked;
+                }
+                false
+            }
             Input::CursorLeft => {
-                self.cursor = None;
+                self.parked = self.cursor.take();
                 false
             }
             Input::Press => {
@@ -781,6 +809,36 @@ mod tests {
         assert_eq!(slot_at(&v2, 2880 * SUB - 1).0, 99_999);
     }
 
+    /// Codex S4 R1: Nach einem Wechsel der Skalierung steht die Maus an
+    /// derselben logischen Stelle, auch beim Ziehen und außerhalb.
+    #[test]
+    fn the_cursor_follows_a_scale_change() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 1800, 1.5);
+        n.input(&b, Input::CursorMoved { x: 150.0, y: 150.0 });
+        n.layout(&b, plot(2400, 600), 2.0);
+        assert_eq!(n.cursor(), Some((200.0, 200.0)));
+        // Ziehen nach dem Wechsel: Ausgangspunkt mitgewachsen.
+        n.input(&b, Input::Press);
+        n.layout(&b, plot(1800, 600), 1.5);
+        assert_eq!(n.cursor(), Some((150.0, 150.0)));
+        let before = *n.view().unwrap();
+        assert!(!n.input(&b, Input::CursorMoved { x: 150.0, y: 150.0 }));
+        assert_eq!(*n.view().unwrap(), before);
+        n.input(&b, Input::Release);
+        // Verlassen, Wechsel, Wiedereintritt ohne Bewegung (Windows).
+        n.input(&b, Input::CursorLeft);
+        assert_eq!(n.cursor(), None);
+        n.layout(&b, plot(2400, 600), 2.0);
+        n.input(&b, Input::CursorEntered);
+        assert_eq!(n.cursor(), Some((200.0, 200.0)));
+        // Eintritt mit Bewegung: die neue Position gilt.
+        n.input(&b, Input::CursorLeft);
+        n.input(&b, Input::CursorEntered);
+        n.input(&b, Input::CursorMoved { x: 10.0, y: 20.0 });
+        assert_eq!(n.cursor(), Some((10.0, 20.0)));
+    }
+
     /// Codex R1: Eine einzelne Kerze steht wie in der Startansicht in der
     /// Mitte, beide Grenzen sind die Mitte.
     #[test]
@@ -1018,6 +1076,7 @@ mod tests {
             (-2.0f64..2.0).prop_map(Input::Pinch),
             (-50.0f64..2500.0, 0.0f64..600.0).prop_map(|(x, y)| Input::CursorMoved { x, y }),
             Just(Input::CursorLeft),
+            Just(Input::CursorEntered),
             Just(Input::Press),
             Just(Input::Release),
         ]

@@ -172,6 +172,10 @@ pub enum SeriesError {
         previous: i64,
         time: i64,
     },
+    /// Die Zeit von Kerze `index` liegt außerhalb der Jahre −9999 bis 9999,
+    /// etwa Millisekunden statt Sekunden. Sie hätte keine Börsenzeit
+    /// (Codex S4 R1).
+    TimeOutOfRange { index: usize, time: i64 },
 }
 
 impl fmt::Display for SeriesError {
@@ -188,6 +192,10 @@ impl fmt::Display for SeriesError {
                     "Kerze {index}: Zeit {time} folgt nicht streng auf {previous}"
                 )
             }
+            SeriesError::TimeOutOfRange { index, time } => write!(
+                f,
+                "Kerze {index}: Zeit {time} liegt außerhalb der Jahre -9999 bis 9999 (Sekunden erwartet)"
+            ),
         }
     }
 }
@@ -200,6 +208,12 @@ impl Series {
         for (index, bar) in bars.iter().enumerate() {
             bar.validate()
                 .map_err(|error| SeriesError::InvalidBar { index, error })?;
+            if jiff::Timestamp::from_second(bar.time).is_err() {
+                return Err(SeriesError::TimeOutOfRange {
+                    index,
+                    time: bar.time,
+                });
+            }
         }
         for (index, pair) in bars.windows(2).enumerate() {
             if pair[1].time <= pair[0].time {
@@ -388,6 +402,22 @@ mod tests {
             })
         );
         assert!(Series::new(BarSize::M5, vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn milliseconds_are_not_a_time() {
+        // Codex S4 R1: Millisekunden statt Sekunden steigen streng, liegen
+        // aber jenseits des Jahres 9999.
+        let mk = |time| Bar {
+            time,
+            ..bar(10.0, 12.0, 9.0, 11.0)
+        };
+        let ms = 1_796_000_000_000;
+        assert_eq!(
+            Series::new(BarSize::M5, vec![mk(ms), mk(ms + 300_000)]),
+            Err(SeriesError::TimeOutOfRange { index: 0, time: ms })
+        );
+        assert!(Series::new(BarSize::M5, vec![mk(-377_000_000_000)]).is_ok());
     }
 
     #[test]

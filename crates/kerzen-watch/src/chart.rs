@@ -5,7 +5,8 @@
 use std::path::Path;
 
 use jiff::tz::TimeZone;
-use kw_core::chart::price_chars;
+use kw_core::chart::{min_window_logical, price_chars};
+use kw_core::crosshair::legend_part_chars;
 use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
 
 /// Was das Fenster zeigt.
@@ -60,27 +61,40 @@ impl Chart {
     }
 }
 
-/// Zeitachse, Tick, Breite der Preisachse und Textmaße eines Charts.
+/// Zeitachse, Tick, Breite der Preisachse, Textmaße und Mindestgröße des
+/// Fensters eines Charts.
 #[derive(Debug, Clone)]
 pub struct Axes {
     pub index: TimeIndex,
     pub tick: Option<Tick>,
     pub price_chars: usize,
     pub metrics: TextMetrics,
+    /// Ab dieser Größe in logischen Pixeln passt jeder Text des
+    /// Fadenkreuzes ganz ([`min_window_logical`]).
+    pub min_window: (f64, f64),
 }
 
 impl Axes {
     pub fn new(chart: &Chart, metrics: TextMetrics) -> Axes {
         let tick = Tick::of(chart.min_tick);
-        Axes {
-            index: TimeIndex::new(
-                &chart.bars,
-                chart.time_zone.clone(),
-                chart.bar_size.seconds(),
-            ),
-            tick,
-            price_chars: price_chars(&chart.bars, tick),
+        let index = TimeIndex::new(
+            &chart.bars,
+            chart.time_zone.clone(),
+            chart.bar_size.seconds(),
+        );
+        let price_chars = price_chars(&chart.bars, tick);
+        let min_window = min_window_logical(
+            price_chars,
+            legend_part_chars(&chart.bars, tick),
+            index.crosshair_line_chars(),
             metrics,
+        );
+        Axes {
+            index,
+            tick,
+            price_chars,
+            metrics,
+            min_window,
         }
     }
 

@@ -14,7 +14,13 @@
 //! - Achsen und Fadenkreuz (Plan S4): Das Fenster teilt sich in Fläche,
 //!   Preisachse rechts und Zeitachse unten ([`kw_core::ChartLayout`]). Eine
 //!   Mausbewegung fordert nur dann ein Bild an, wenn das Fadenkreuz eine
-//!   andere Spalte oder Zeile trifft oder verschwindet.
+//!   andere Spalte oder Zeile trifft oder verschwindet; der Vergleich kostet
+//!   zwei Binärsuchen ([`crosshair::cross_key`]). Das Fenster hat eine
+//!   Mindestgröße, ab der jeder Text des Fadenkreuzes ganz zu sehen ist.
+//! - Ist die Fläche leer (Fenster kleiner als die Achsen), bleibt die
+//!   Ansicht unverändert, und das Bild ist leer (Codex S4 R1).
+//! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
+//!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
 //! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
 //!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
@@ -29,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kw_core::{ChartLayout, Input, Navigator, PlotRect, chart_scene, crosshair};
+use kw_core::{ChartLayout, Input, Navigator, PlotRect, Scene, chart_scene, crosshair};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
@@ -99,12 +105,18 @@ impl Gfx {
 /// Was das Fadenkreuz trifft: erste und letzte Kerze der Spalte, Zeile.
 type CrossKey = Option<(usize, usize, i64)>;
 
+/// Höchstens so viele Bilder folgen auf ein Bild ohne Text.
+pub const TEXT_RETRIES: u32 = 3;
+
 pub struct App {
     chart: Chart,
     axes: Axes,
     nav: Navigator,
-    /// Fadenkreuz des zuletzt gezeigten Bildes.
-    drawn_cross: CrossKey,
+    /// Fadenkreuz des zuletzt gezeigten Bildes; `None`, wenn unbekannt
+    /// (noch kein Bild oder Text gescheitert).
+    drawn_cross: Option<CrossKey>,
+    /// Bilder ohne Text in Folge.
+    text_failures: u32,
     proxy: EventLoopProxy<UserEvent>,
     gfx: Option<Gfx>,
     failure: Option<String>,
@@ -120,6 +132,7 @@ impl App {
             nav: Navigator::new(chart.min_tick),
             axes,
             drawn_cross: None,
+            text_failures: 0,
             chart,
             proxy,
             gfx: None,
@@ -150,14 +163,15 @@ impl App {
     /// Fadenkreuz der aktuellen Ansicht an der aktuellen Mausposition.
     fn cross_key(&self) -> CrossKey {
         let view = self.nav.view()?;
-        crosshair::crosshair(&self.chart.bars, view, self.nav.cursor())
-            .map(|c| (c.column.first, c.column.last, c.row))
+        crosshair::cross_key(&self.chart.bars, view, self.nav.cursor())
     }
 
     fn start(&self, event_loop: &ActiveEventLoop) -> Result<Gfx, String> {
+        let (min_w, min_h) = self.axes.min_window;
         let attrs = Window::default_attributes()
             .with_title(self.chart.title.clone())
-            .with_inner_size(LogicalSize::new(1200.0, 700.0));
+            .with_inner_size(LogicalSize::new(1200.0f64.max(min_w), 700.0f64.max(min_h)))
+            .with_min_inner_size(LogicalSize::new(min_w, min_h));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -252,17 +266,20 @@ impl App {
         if let (true, Some(frame)) = (reaction.draw, frame) {
             let scale = g.window.scale_factor();
             let layout = self.axes.layout(g.config.width, g.config.height, scale);
-            let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
-            let scene = chart_scene(
-                &self.chart.bars,
-                &view,
-                &layout,
-                self.axes.decor(),
-                self.nav.cursor(),
-            );
-            self.drawn_cross = crosshair::crosshair(&self.chart.bars, &view, self.nav.cursor())
-                .map(|c| (c.column.first, c.column.last, c.row));
-            if let Err(e) = g.renderer.prepare(
+            // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
+            // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
+            let (scene, cross) = if layout.plot.is_drawable() {
+                let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
+                let cursor = self.nav.cursor();
+                (
+                    chart_scene(&self.chart.bars, &view, &layout, self.axes.decor(), cursor),
+                    crosshair::cross_key(&self.chart.bars, &view, cursor),
+                )
+            } else {
+                (Scene::default(), None)
+            };
+            let mut retry = false;
+            match g.renderer.prepare(
                 &g.device,
                 &g.queue,
                 g.config.width,
@@ -270,7 +287,16 @@ impl App {
                 scale,
                 &scene,
             ) {
-                log::error!("{e}");
+                Ok(()) => {
+                    self.drawn_cross = Some(cross);
+                    self.text_failures = 0;
+                }
+                Err(e) => {
+                    log::error!("{e}");
+                    self.drawn_cross = None;
+                    self.text_failures += 1;
+                    retry = self.text_failures <= TEXT_RETRIES;
+                }
             }
             let target = frame
                 .texture
@@ -290,6 +316,9 @@ impl App {
             g.policy.presented(reaction.request_redraw);
             self.frames += 1;
             log::debug!("Bild {} gezeigt", self.frames);
+            if retry {
+                g.want_frame();
+            }
             if let Some(auto) = self.auto_pan.as_mut() {
                 let mut stuck = false;
                 if auto.presented(Instant::now()) {
@@ -445,13 +474,19 @@ impl ApplicationHandler<UserEvent> for App {
                         self.nav
                             .layout(&self.chart.bars, plot, g.window.scale_factor());
                     }
-                    None if !matches!(input, Input::Release | Input::CursorLeft) => return,
+                    None if !matches!(
+                        input,
+                        Input::Release | Input::CursorLeft | Input::CursorEntered
+                    ) =>
+                    {
+                        return;
+                    }
                     None => {}
                 }
             }
             let changed = self.nav.input(&self.chart.bars, input);
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
-            let cross_moved = self.cross_key() != self.drawn_cross;
+            let cross_moved = Some(self.cross_key()) != self.drawn_cross;
             let Some(g) = self.gfx.as_mut() else { return };
             if changed || cross_moved {
                 g.want_frame();

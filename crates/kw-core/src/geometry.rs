@@ -167,12 +167,14 @@ pub fn rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
 /// Hinweistext für eine Reihe ohne Kerzen.
 pub const EMPTY_HINT: &str = "Keine Kerzen";
 
-/// Text, der mittig um einen Punkt in physischen Pixeln steht.
+/// Text, der mittig um einen Punkt in physischen Pixeln steht; gezeichnet
+/// nur innerhalb von `clip` (der Fläche, nicht über die Achsen).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hint {
     pub text: &'static str,
     pub center_x: f64,
     pub center_y: f64,
+    pub clip: PlotRect,
 }
 
 /// Farbe eines Zusatzrechtecks (Achsen und Fadenkreuz).
@@ -233,6 +235,7 @@ pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
         text: EMPTY_HINT,
         center_x: f64::from(view.plot.x0) + f64::from(view.plot.width) / 2.0,
         center_y: f64::from(view.plot.y0) + f64::from(view.plot.height) / 2.0,
+        clip: view.plot,
     });
     Scene {
         rects: rects(bars, view),
@@ -470,7 +473,8 @@ mod tests {
             Some(Hint {
                 text: EMPTY_HINT,
                 center_x: 50.0,
-                center_y: 50.0
+                center_y: 50.0,
+                clip: view(0.0, 8.0, 100, 1.0).plot,
             })
         );
         let one = scene(&[b(50.0, 60.0, 40.0, 55.0)], &view(0.0, 8.0, 8, 1.0));

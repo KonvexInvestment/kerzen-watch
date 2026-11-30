@@ -11,20 +11,38 @@
 //!   Kalenderabschnitte in Börsenzeit: Minuten- und Stundenstufen zählen ab
 //!   Mitternacht, Tage ab dem 1.1.1970, Wochen beginnen am Montag.
 //!   Nacht, Wochenende und Sitzungspausen erzeugen deshalb keine Lücke,
-//!   sondern nur eine Grenze an der ersten Kerze danach.
+//!   sondern nur eine Grenze an der ersten Kerze danach. Bis zur
+//!   Stundenstufe gehört der UTC-Versatz zum Abschnitt: Am Ende der
+//!   Sommerzeit kommt 01:00 zweimal (erst EDT, dann EST), und beide sind
+//!   Grenzen (Codex S4 R1).
 //! - **Text:** nach der größten Einheit, die an der Kerze wechselt: Jahr
-//!   (`2027`), Monat (`Dez`), Tag (`30`), sonst Uhrzeit (`14:30`).
+//!   (`2027`), Monat (`Dez`), Tag (`30`), sonst Uhrzeit (`14:30`). Diese
+//!   vier Textarten sind die Einheiten der Achse; die volle Stunde ist keine
+//!   eigene Einheit, sie steht als Uhrzeit wie jede andere.
 //! - **Betont** ist eine Beschriftung, deren Einheit größer ist als die der
-//!   Stufe, etwa der Tageswechsel zwischen Uhrzeiten.
+//!   Stufe, etwa der Tageswechsel zwischen Uhrzeiten oder der Monatswechsel
+//!   zwischen Wochen. Das ist der „Wechsel der nächstgrößeren Einheit“ des
+//!   Plans.
 //! - **Wahl der Stufe:** die feinste, bei der zwischen benachbarten
 //!   gleichrangigen Beschriftungen (Einheit der Stufe) mindestens
 //!   [`GAP_CHARS`] Zeichenbreiten frei bleiben, gemessen an der Breite jedes
-//!   Texts. Passt keine, gilt die gröbste Stufe mit sichtbaren Grenzen.
-//! - **Setzen:** erst die größeren Einheiten, dann die der Stufe, je von
-//!   links; eine Beschriftung erscheint nur, wenn sie neben den schon
-//!   gesetzten diesen Abstand hat. So verdrängt der Tageswechsel um 9:30
-//!   die Stunde 10:00 daneben, statt die ganze Stufe zu vergröbern, und es
-//!   überlappt nie etwas.
+//!   Texts, und bei der auch die Wechsel größerer Einheiten untereinander
+//!   diesen Abstand haben. Passt keine (Jahreswechsel dichter als
+//!   Beschriftungen), gilt die Jahresstufe, ausgedünnt auf so viele
+//!   Kandidaten, wie nebeneinander passen.
+//! - **Setzen:** Kandidaten sind die gleichrangigen Grenzen der Stufe und
+//!   alle Wechsel größerer Einheiten, auch wenn sie keine Grenze der Stufe
+//!   sind (der 1. Oktober an einem Donnerstag auf einer Wochenachse, Codex
+//!   S4 R1). Erst die größeren Einheiten, dann die der Stufe, je von links;
+//!   eine Beschriftung erscheint nur, wenn sie neben den schon gesetzten
+//!   diesen Abstand hat. So verdrängt der Tageswechsel um 9:30 die Stunde
+//!   10:00 daneben, statt die ganze Stufe zu vergröbern, und es überlappt
+//!   nie etwas.
+//! - **Ohne Beschriftung** (etwa eine einzige Kerze) steht die erste
+//!   sichtbare Kerze mit dem Text der Stufe da, wenn sie Platz hat.
+//! - **Aufwand je Bild:** Binärsuchen und höchstens so viele Kandidaten,
+//!   wie Beschriftungen nebeneinander passen, unabhängig von der Länge der
+//!   Reihe.
 //!
 //! Die Börsenzeit jeder Kerze und die Grenzen jeder Stufe werden einmal je
 //! Reihe berechnet ([`TimeIndex::new`]); ein Bild sucht nur noch per
@@ -159,6 +177,16 @@ pub struct TimeLabel {
     pub strong: bool,
 }
 
+/// Grenzen einer Stufe.
+#[derive(Debug, Clone)]
+struct LevelMarks {
+    level: Level,
+    /// Alle Grenzen, aufsteigend.
+    marks: Vec<usize>,
+    /// Davon die gleichrangigen (Rang = Einheit der Stufe).
+    same: Vec<usize>,
+}
+
 /// Börsenzeiten und Grenzen einer Reihe.
 #[derive(Debug, Clone)]
 pub struct TimeIndex {
@@ -166,16 +194,23 @@ pub struct TimeIndex {
     civil: Vec<DateTime>,
     /// Größte Einheit, die an der Kerze wechselt (Kerze 0: `Time`).
     rank: Vec<Unit>,
-    /// Je Stufe die Grenzen, aufsteigend.
-    levels: Vec<(Level, Vec<usize>)>,
+    levels: Vec<LevelMarks>,
+    /// Kerzen, an denen mindestens der Tag, der Monat bzw. das Jahr wechselt.
+    changes: [Vec<usize>; 3],
+    /// Längstes Zonenkürzel der Reihe in Zeichen.
+    zone_chars: usize,
 }
 
 impl TimeIndex {
     pub fn new(bars: &[Bar], tz: TimeZone, bar_seconds: i64) -> TimeIndex {
-        let civil: Vec<DateTime> = bars
-            .iter()
-            .map(|b| tz.to_datetime(timestamp(b.time)))
-            .collect();
+        let stamps: Vec<Timestamp> = bars.iter().map(|b| timestamp(b.time)).collect();
+        let civil: Vec<DateTime> = stamps.iter().map(|&t| tz.to_datetime(t)).collect();
+        let offsets: Vec<i32> = stamps.iter().map(|&t| tz.to_offset(t).seconds()).collect();
+        let zone_chars = (0..stamps.len())
+            .filter(|&i| i == 0 || offsets[i] != offsets[i - 1])
+            .map(|i| tz.to_offset_info(stamps[i]).abbreviation().chars().count())
+            .max()
+            .unwrap_or(0);
         let rank = (0..civil.len())
             .map(|i| match i.checked_sub(1).map(|p| civil[p]) {
                 None => Unit::Time,
@@ -192,22 +227,46 @@ impl TimeIndex {
                     }
                 }
             })
-            .collect();
+            .collect::<Vec<Unit>>();
         let levels = LEVELS
             .iter()
             .filter(|l| l.applies(bar_seconds))
-            .map(|&l| {
-                let marks = (1..civil.len())
-                    .filter(|&i| l.key(civil[i]) != l.key(civil[i - 1]))
+            .map(|&level| {
+                // Bis zur Stunde zählt der Versatz mit: die zweite 01:00.
+                let offset_counts = matches!(level, Level::Minutes(n) if n <= 60);
+                let marks: Vec<usize> = (1..civil.len())
+                    .filter(|&i| {
+                        level.key(civil[i]) != level.key(civil[i - 1])
+                            || (offset_counts && offsets[i] != offsets[i - 1])
+                    })
                     .collect();
-                (l, marks)
+                let same = marks
+                    .iter()
+                    .copied()
+                    .filter(|&i| rank[i] == level.unit())
+                    .collect();
+                LevelMarks { level, marks, same }
             })
             .collect();
+        let changes = [Unit::Day, Unit::Month, Unit::Year]
+            .map(|u| (1..civil.len()).filter(|&i| rank[i] >= u).collect());
         TimeIndex {
             tz,
             civil,
             rank,
             levels,
+            changes,
+            zone_chars,
+        }
+    }
+
+    /// Wechsel größerer Einheiten als `unit`, aufsteigend.
+    fn higher(&self, unit: Unit) -> &[usize] {
+        match unit {
+            Unit::Time => &self.changes[0],
+            Unit::Day => &self.changes[1],
+            Unit::Month => &self.changes[2],
+            Unit::Year => &[],
         }
     }
 
@@ -232,8 +291,8 @@ impl TimeIndex {
     pub fn marks(&self, level: Level) -> &[usize] {
         self.levels
             .iter()
-            .find(|(l, _)| *l == level)
-            .map_or(&[], |(_, m)| m.as_slice())
+            .find(|lm| lm.level == level)
+            .map_or(&[], |lm| lm.marks.as_slice())
     }
 
     /// Größte Einheit, die an Kerze `i` wechselt.
@@ -243,8 +302,13 @@ impl TimeIndex {
 
     /// Text der Beschriftung an Kerze `i`.
     pub fn label_text(&self, i: usize) -> String {
+        self.unit_text(i, self.rank[i])
+    }
+
+    /// Text von Kerze `i` in einer Einheit.
+    fn unit_text(&self, i: usize, unit: Unit) -> String {
         let t = self.civil[i];
-        match self.rank[i] {
+        match unit {
             Unit::Year => t.year().to_string(),
             Unit::Month => MONTHS[(t.month() - 1) as usize].to_string(),
             Unit::Day => t.day().to_string(),
@@ -286,6 +350,27 @@ impl TimeIndex {
         } else {
             format!("{d1} {t1} {z1} – {d2} {t2} {z2}")
         }
+    }
+
+    /// Dieselbe Zeit in zwei Zeilen für ein schmales Fenster: Datum über
+    /// Uhrzeit, bei einem Zeitraum Beginn über Ende. Nichts fällt weg.
+    pub fn crosshair_lines(&self, bars: &[Bar], first: usize, last: usize) -> [String; 2] {
+        let (d1, t1, z1) = self.stamp(bars, first);
+        if first == last {
+            return [d1, format!("{t1} {z1}")];
+        }
+        let (d2, t2, z2) = self.stamp(bars, last);
+        if d1 == d2 && z1 == z2 {
+            [format!("{d1} {t1} –"), format!("{t2} {z1}")]
+        } else {
+            [format!("{d1} {t1} {z1} –"), format!("{d2} {t2} {z2}")]
+        }
+    }
+
+    /// Höchstens so viele Zeichen hat eine Zeile von
+    /// [`Self::crosshair_lines`] bei dieser Reihe: „Mo 30.11.26 14:35 CST –“.
+    pub fn crosshair_line_chars(&self) -> usize {
+        "Mo 30.11.26 14:35  –".chars().count() + self.zone_chars
     }
 
     /// Zeichen der Beschriftung an Kerze `i`, ohne den Text zu bauen.
@@ -340,57 +425,54 @@ impl TimeIndex {
         // Höchstens so viele Beschriftungen von mindestens einem Zeichen
         // passen mit Abstand nebeneinander.
         let most = (view.plot.width as f64 / (adv + gap)).floor() as usize + 1;
-        // Gleichrangige Beschriftungen (Einheit der Stufe) passen alle mit
-        // Abstand nebeneinander; abgebrochen wird beim ersten Engpass.
-        let fits = |level: Level, visible: &[usize]| {
-            let unit = level.unit();
-            let mut prev: Option<(f64, f64)> = None;
-            let mut count = 0usize;
-            for &i in visible.iter().filter(|&&i| self.rank[i] == unit) {
-                count += 1;
-                if count > most {
-                    return false;
-                }
-                let (c, w) = (center(i), w_of(i));
-                if let Some((pc, pw)) = prev
-                    && c - pc < (pw + w) / 2.0 + gap
-                {
-                    return false;
-                }
-                prev = Some((c, w));
-            }
-            true
+        let visible = |list: &'_ [usize]| -> Vec<usize> {
+            list[list.partition_point(|&i| i < a)..list.partition_point(|&i| i < b)].to_vec()
         };
-        let mut chosen = None;
-        let mut coarsest = None;
-        for (level, marks) in &self.levels {
-            let visible =
-                &marks[marks.partition_point(|&i| i < a)..marks.partition_point(|&i| i < b)];
-            if visible.is_empty() {
-                continue;
+        let count =
+            |list: &[usize]| list.partition_point(|&i| i < b) - list.partition_point(|&i| i < a);
+        // Benachbarte Beschriftungen haben den Abstand; bei mehr als `most`
+        // ist das unmöglich und wird gar nicht erst geprüft.
+        let fits = |list: &[usize]| {
+            count(list) <= most && {
+                let vis = visible(list);
+                vis.windows(2).all(|p| {
+                    let (c0, w0, c1, w1) = (center(p[0]), w_of(p[0]), center(p[1]), w_of(p[1]));
+                    c1 - c0 >= (w0 + w1) / 2.0 + gap
+                })
             }
-            coarsest = Some((*level, visible));
-            // Vorprüfung nur gegen Aufwand: Bei so vielen Grenzen können die
-            // gleichrangigen nicht passen, solange höhere Einheiten nicht
-            // dreimal so häufig sind wie die der Stufe.
-            if visible.len() <= 4 * most + 16 && fits(*level, visible) {
-                chosen = Some((*level, visible));
-                break;
-            }
-        }
-        let Some((level, visible)) = chosen.or(coarsest) else {
-            return Vec::new();
         };
+        let chosen = self.levels.iter().find_map(|lm| {
+            let unit = lm.level.unit();
+            let higher = self.higher(unit);
+            (fits(&lm.same) && fits(higher)).then(|| {
+                let mut cands = visible(&lm.same);
+                cands.extend(visible(higher));
+                (unit, cands)
+            })
+        });
+        let (unit, cands) = chosen.unwrap_or_else(|| {
+            // Jahreswechsel dichter als Beschriftungen: Jahresstufe,
+            // gleichmäßig ausgedünnt auf höchstens `most` Kandidaten.
+            let same = self.levels.last().map_or(&[][..], |lm| lm.same.as_slice());
+            let (lo, hi) = (
+                same.partition_point(|&i| i < a),
+                same.partition_point(|&i| i < b),
+            );
+            let stride = (hi - lo).div_ceil(most).max(1);
+            (
+                Unit::Year,
+                (lo..hi).step_by(stride).map(|k| same[k]).collect(),
+            )
+        });
         // Setzen nach Rang: größere Einheiten zuerst, dann von links; jede
         // Beschriftung nur, wenn sie neben den schon gesetzten Platz hat.
-        let mut order: Vec<usize> = visible
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let (c, w) = (center(i), w_of(i));
-                let left = (c - w / 2.0).round() as i64;
-                left >= 0 && left + w.ceil() as i64 <= right
-            })
+        let inside = |c: f64, w: f64| {
+            let left = (c - w / 2.0).round() as i64;
+            left >= 0 && left + w.ceil() as i64 <= right
+        };
+        let mut order: Vec<usize> = cands
+            .into_iter()
+            .filter(|&i| inside(center(i), w_of(i)))
             .collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(self.rank[i]), i));
         let mut placed: Vec<(f64, f64, usize)> = Vec::new();
@@ -409,6 +491,23 @@ impl TimeIndex {
                 placed.insert(pos, (c, w, i));
             }
         }
+        if placed.is_empty() {
+            // Keine Grenze zu sehen (etwa eine einzige Kerze): die erste
+            // sichtbare Kerze mit dem Text der Stufe.
+            let text = self.unit_text(a, unit);
+            let (c, w) = (center(a), text.chars().count() as f64 * adv);
+            return if inside(c, w) {
+                vec![TimeLabel {
+                    index: a,
+                    text,
+                    left: (c - w / 2.0).round() as i64,
+                    width: w.ceil() as u32,
+                    strong: false,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
         placed
             .into_iter()
             .map(|(c, w, i)| TimeLabel {
@@ -416,7 +515,7 @@ impl TimeIndex {
                 text: self.label_text(i),
                 left: (c - w / 2.0).round() as i64,
                 width: w.ceil() as u32,
-                strong: self.rank[i] > level.unit(),
+                strong: self.rank[i] > unit,
             })
             .collect()
     }
@@ -637,6 +736,133 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_weekly_axis_still_shows_the_month_change() {
+        // Codex S4 R1: 14.9. bis 16.10.2026, sieben Stundenkerzen je
+        // Werktag, 3 px je Kerze bei 1,5. Der 1. Oktober ist ein Donnerstag,
+        // also keine Wochengrenze; „Okt“ muss trotzdem stehen.
+        let tz = ny();
+        let mut days = Vec::new();
+        let mut d = date(2026, 9, 14);
+        while d <= date(2026, 10, 16) {
+            if d.weekday().to_monday_zero_offset() < 5 {
+                days.push(d);
+            }
+            d = d.tomorrow().unwrap();
+        }
+        let bars: Vec<Bar> = days
+            .iter()
+            .flat_map(|d| {
+                let first = at(&tz, d.at(9, 30, 0, 0));
+                let hour = at(&tz, d.at(10, 0, 0, 0));
+                std::iter::once(bar(first)).chain((0..6).map(move |k| bar(hour + k * 3600)))
+            })
+            .collect();
+        let idx = TimeIndex::new(&bars, tz, 3600);
+        let width = bars.len() as u32 * 3;
+        let v = Viewport::with_left_edge(0.0, 3.0, 0.0, 2.0, plot(width), 1.5);
+        let labels = idx.labels(&v, METRICS, 1.5, i64::from(width));
+        let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        let okt = labels
+            .iter()
+            .find(|l| l.text == "Okt")
+            .unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(okt.strong);
+        assert_eq!(idx.civil(okt.index).date(), date(2026, 10, 1));
+        // Wochenachse: die Tageszahlen sind Montage.
+        let days: Vec<&TimeLabel> = labels
+            .iter()
+            .filter(|l| idx.rank(l.index) == Unit::Day)
+            .collect();
+        assert!(days.len() >= 2, "{texts:?}");
+        for l in days {
+            assert_eq!(
+                idx.civil(l.index).weekday(),
+                jiff::civil::Weekday::Monday,
+                "{texts:?}"
+            );
+        }
+        check_no_overlap(&labels, METRICS.advance * 1.5 * GAP_CHARS);
+    }
+
+    #[test]
+    fn the_repeated_hour_is_a_boundary_too() {
+        // Codex S4 R1: 1.11.2026 in New York, 05:00Z und 06:00Z sind beide 01:00.
+        let tz = ny();
+        let start = at(&TimeZone::UTC, date(2026, 11, 1).at(3, 0, 0, 0));
+        let bars: Vec<Bar> = (0..5).map(|k| bar(start + k * 3600)).collect();
+        let idx = TimeIndex::new(&bars, tz, 3600);
+        assert_eq!(idx.civil(2), idx.civil(3));
+        assert_eq!(idx.marks(Level::Minutes(60)), [1, 2, 3, 4]);
+        assert_eq!(idx.label_text(3), "01:00");
+        assert_eq!(idx.crosshair_text(&bars, 2, 2), "So 01.11.26 01:00 EDT");
+        assert_eq!(idx.crosshair_text(&bars, 3, 3), "So 01.11.26 01:00 EST");
+        // Der Tag beginnt nur einmal.
+        assert_eq!(idx.marks(Level::Days(1)), [1]);
+    }
+
+    #[test]
+    fn a_single_bar_gets_its_time() {
+        let tz = ny();
+        let bars = vec![bar(at(&tz, date(2026, 11, 30).at(9, 30, 0, 0)))];
+        let idx = TimeIndex::new(&bars, tz, 300);
+        let v = Viewport::with_left_edge(-10.0, 16.0, 0.0, 2.0, plot(400), 2.0);
+        let labels = idx.labels(&v, METRICS, 2.0, 400);
+        assert_eq!(labels.len(), 1);
+        assert_eq!((labels[0].index, labels[0].text.as_str()), (0, "09:30"));
+        assert!(!labels[0].strong);
+    }
+
+    #[test]
+    fn sparse_and_ancient_series_stay_bounded() {
+        let tz = ny();
+        // Jede 5-min-Kerze an einem neuen Tag: die Tageswechsel sind zu
+        // dicht für eine Minutenstufe, es gilt eine gröbere.
+        let start = at(&tz, date(2000, 1, 3).at(9, 30, 0, 0));
+        let daily: Vec<Bar> = (0..20_000).map(|k| bar(start + k * 86_400)).collect();
+        // Ein Kerze je Jahr über 10 000 Jahre: dichter als jede Beschriftung.
+        let yearly: Vec<Bar> = (0..10_000)
+            .map(|k| bar(at(&tz, date(-4000 + k as i16, 6, 1).at(12, 0, 0, 0))))
+            .collect();
+        for (bars, secs) in [(daily, 300), (yearly, 3600)] {
+            let idx = TimeIndex::new(&bars, tz.clone(), secs);
+            for scale in [1.5, 2.0] {
+                let width = (300.0 * scale) as u32;
+                let spacing = f64::from(width) / bars.len() as f64;
+                let v = Viewport::with_left_edge(0.0, spacing, 0.0, 2.0, plot(width), scale);
+                let labels = idx.labels(&v, METRICS, scale, i64::from(width));
+                assert!(!labels.is_empty());
+                assert!(labels.len() <= 10, "{}", labels.len());
+                check_no_overlap(&labels, METRICS.advance * scale * GAP_CHARS);
+            }
+        }
+    }
+
+    #[test]
+    fn two_line_crosshair_keeps_everything() {
+        let bars = rth(&[date(2026, 10, 30), date(2026, 11, 2)], 5);
+        let idx = TimeIndex::new(&bars, ny(), 300);
+        assert_eq!(
+            idx.crosshair_lines(&bars, 0, 0),
+            ["Fr 30.10.26", "09:30 EDT"]
+        );
+        assert_eq!(
+            idx.crosshair_lines(&bars, 78, 83),
+            ["Mo 02.11.26 09:30 –", "09:55 EST"]
+        );
+        assert_eq!(
+            idx.crosshair_lines(&bars, 77, 78),
+            ["Fr 30.10.26 15:55 EDT –", "Mo 02.11.26 09:30 EST"]
+        );
+        let n = idx.crosshair_line_chars();
+        assert_eq!(n, 23);
+        for (f, l) in [(0, 0), (78, 83), (77, 78)] {
+            for line in idx.crosshair_lines(&bars, f, l) {
+                assert!(line.chars().count() <= n, "{line}");
+            }
+        }
+    }
+
     fn check_no_overlap(labels: &[TimeLabel], gap: f64) {
         for w in labels.windows(2) {
             let (p, n) = (&w[0], &w[1]);
@@ -673,12 +899,20 @@ mod tests {
             let right = i64::from(width) + 80;
             let labels = idx.labels(&v, METRICS, scale, right);
             let gap = METRICS.advance * scale * GAP_CHARS;
+            let is_mark = |i: usize| idx.levels.iter().any(|lm| lm.marks.binary_search(&i).is_ok());
+            let first_visible = (0..bars.len()).find(|&i| v.local_column(i) >= 0);
             for l in &labels {
                 prop_assert!(l.left >= 0 && l.left + i64::from(l.width) <= right);
-                prop_assert!(l.index >= 1 && l.index < bars.len());
+                prop_assert!(l.index < bars.len());
                 let c = v.local_column(l.index);
                 prop_assert!(c >= 0 && c < i128::from(width));
-                prop_assert_eq!(&l.text, &idx.label_text(l.index));
+                if is_mark(l.index) {
+                    prop_assert_eq!(&l.text, &idx.label_text(l.index));
+                } else {
+                    // Rückfall: einzige Beschriftung, an der ersten sichtbaren Kerze.
+                    prop_assert_eq!(labels.len(), 1);
+                    prop_assert_eq!(Some(l.index), first_visible);
+                }
                 prop_assert_eq!(f64::from(l.width), METRICS.width(&l.text, scale).ceil());
             }
             for w in labels.windows(2) {
@@ -690,11 +924,9 @@ mod tests {
                     "{} und {} zu nah", p.text, n.text
                 );
             }
-            // Alle Beschriftungen stammen aus einer Stufe.
-            if !labels.is_empty() {
-                let from_one = idx.levels.iter().any(|(_, m)| labels.iter().all(|l| m.binary_search(&l.index).is_ok()));
-                prop_assert!(from_one);
-            }
+            // Höchstens so viele, wie nebeneinander passen.
+            let most = (f64::from(width) / (METRICS.advance * scale * (1.0 + GAP_CHARS))).floor() as usize + 2;
+            prop_assert!(labels.len() <= most, "{} Beschriftungen", labels.len());
         }
     }
 }

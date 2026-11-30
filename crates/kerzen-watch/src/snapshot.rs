@@ -2,12 +2,14 @@
 //! `cargo test -p kerzen-watch -- --ignored snapshot` zeichnet jede Datei
 //! unter `fixtures/real/` offscreen wie im Fenster, mit und ohne
 //! Fadenkreuz, und legt PPM-Bilder unter `captures/s4/` ab. Beide Ordner
-//! sind lokal und ignoriert; es öffnet sich kein Fenster.
+//! sind lokal und ignoriert; es öffnet sich kein Fenster. Größen: Mac,
+//! Windows und die Mindestgröße bei 1,5 („schmal“, ganz herausgezoomt, das
+//! Fadenkreuz zeigt einen Zeitraum).
 
 use std::io::Write;
 use std::path::Path;
 
-use kw_core::{Navigator, chart_scene};
+use kw_core::{Input, Navigator, chart_scene};
 use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT};
 
 use crate::chart::{Axes, Chart};
@@ -39,9 +41,21 @@ fn snapshot() {
         let chart = Chart::load(path).unwrap();
         let axes = Axes::new(&chart, kw_render::metrics());
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        for (w, h, scale, tag) in [(2400u32, 1400u32, 2.0f64, "mac"), (1800, 1050, 1.5, "win")] {
+        let (min_w, min_h) = axes.min_window;
+        let narrow = ((min_w * 1.5).ceil() as u32, (min_h * 1.5).ceil() as u32);
+        for (w, h, scale, tag) in [
+            (2400u32, 1400u32, 2.0f64, "mac"),
+            (1800, 1050, 1.5, "win"),
+            (narrow.0, narrow.1, 1.5, "schmal"),
+        ] {
             let layout = axes.layout(w, h, scale);
             let mut nav = Navigator::new(chart.min_tick);
+            nav.layout(&chart.bars, layout.plot, scale);
+            if tag == "schmal" {
+                for _ in 0..8 {
+                    nav.input(&chart.bars, Input::Pinch(-1.0));
+                }
+            }
             let view = nav.layout(&chart.bars, layout.plot, scale);
             let cursor = (
                 f64::from(layout.plot.width) * 0.6,
