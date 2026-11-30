@@ -35,3 +35,5 @@ Das Projekt ist ein Werkzeug- und Lernprojekt und keine Anlageberatung.
 ## Lizenz
 
 Wahlweise unter [MIT](LICENSE-MIT) oder [Apache-2.0](LICENSE-APACHE).
+
+Ausgenommen ist die mitgelieferte Schrift Fira Mono (`crates/kw-render/assets/FiraMono-Medium.ttf`, © Mozilla Foundation und Telefonica S.A.). Sie steht unter der [SIL Open Font License 1.1](crates/kw-render/assets/FiraMono-LICENSE). Das Programm enthält die Schrift; `kerzen-watch --lizenzen` gibt ihren Lizenztext aus.

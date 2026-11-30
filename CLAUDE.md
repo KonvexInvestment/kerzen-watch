@@ -32,3 +32,4 @@ cargo run -p check-public
 ## Startbefehle
 
 - S1: `cargo run -p kw-ib --bin kw-probe -- check [--host H --port 7496 --client-id 81] [--record]` und `… -- fetch SYMBOL BARSIZE [--month JJJJ-MM] [--exchange X] [--end ZEIT] [--duration "10 D"] [--schedule]`
+- S2: `cargo run -p kerzen-watch -- --file fixtures/real/<datei>.json` (Log mit `KW_LOG=debug`, je gezeigtes Bild eine Zeile „Bild n gezeigt“); `cargo run -p kerzen-watch -- --lizenzen`

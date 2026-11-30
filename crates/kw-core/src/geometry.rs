@@ -1,0 +1,483 @@
+//! Kerzenform (Plan S2.1): Verdichtung pro Pixelspalte und Rechtecke mit
+//! ganzzahligen Kanten in physischen Pixeln.
+//!
+//! Regeln, `s` = physische Pixel je Kerze:
+//! - Jede Kerze gehört zur Pixelspalte ihrer Mitte (exakt in ganzen Zahlen,
+//!   siehe [`crate::view`]). Für `s ≥ 1` liegen die Mitten zweier Nachbarn
+//!   mindestens `⌊s⌋ ≥ 1` Spalten auseinander, jede Spalte hat also
+//!   höchstens eine Kerze. Für `s < 1` fallen mehrere Kerzen in eine Spalte
+//!   und werden zusammengefasst: erstes Open, letztes Close, größtes High,
+//!   kleinstes Low.
+//! - `s ≥ 4`: Körper mit der größten ungeraden Breite `w ≤ 0,8·s`, mittig um
+//!   die Spalte `c`; Docht 1 px in Spalte `c`. Weil `w ≤ ⌊s⌋ − 1` gilt
+//!   (für `s ∈ [4, 5)` ist `w = 3`, ab `s ≥ 5` ist `0,8·s ≤ s − 1`), bleibt
+//!   zwischen zwei Körpern mindestens 1 px frei.
+//! - `s < 4`: Körper und Docht 1 px in Spalte `c`. Für `2 ≤ s < 4` bleibt
+//!   mindestens 1 px Lücke, für `1 ≤ s < 2` 0–1 px, für `s < 1` keine.
+//! - Senkrecht gehört jeder Preis zur Pixelzeile, in der er liegt:
+//!   `r(p) = ⌊y(p)⌋`. Docht: Zeilen `r(High) ..= r(Low)`, Körper: Zeilen
+//!   `r(max(O, C)) ..= r(min(O, C))`; jeder Körper ist mindestens 1 px hoch.
+//! - Rand: Docht und Körper werden je für sich mit der Plotfläche
+//!   geschnitten, waagrecht wie senkrecht. Was ganz außerhalb liegt, fällt
+//!   weg; nichts wird an den Rand geklemmt. Eine Kerze, deren Körper nur
+//!   teilweise in der Fläche liegt, wird beschnitten gezeichnet; ihr Docht
+//!   nur, wenn seine Spalte in der Fläche liegt.
+//!
+//! Die erzeugte Geometrie umfasst höchstens zwei Rechtecke je Pixelspalte
+//! der Mitte.
+//!
+//! [`scene`] fasst das Bild einer Plotfläche zusammen: die Rechtecke und,
+//! wenn es keine Kerzen gibt, einen Hinweis mittig in der Fläche.
+
+use crate::bar::Bar;
+use crate::view::Viewport;
+
+/// Richtung einer Kerze oder Spalte, bestimmt die Farbe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Up,
+    Down,
+    Flat,
+}
+
+/// Rolle eines Rechtecks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Wick,
+    Body,
+}
+
+/// Achsparalleles Rechteck in physischen Pixeln, `x..x+w`, `y..y+h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub direction: Direction,
+    pub part: Part,
+}
+
+/// Eine gezeichnete Pixelspalte mit den zusammengefassten Kerzen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Column {
+    /// Physische Pixelspalte der Mitte.
+    pub x: i64,
+    /// Erste und letzte Kerze (Index) in dieser Spalte.
+    pub first: usize,
+    pub last: usize,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+impl Column {
+    pub fn direction(&self) -> Direction {
+        if self.close > self.open {
+            Direction::Up
+        } else if self.close < self.open {
+            Direction::Down
+        } else {
+            Direction::Flat
+        }
+    }
+}
+
+/// Fasst die gezeichneten Kerzen pro Pixelspalte zusammen (von links nach rechts).
+pub fn columns(bars: &[Bar], view: &Viewport) -> Vec<Column> {
+    let mut out: Vec<Column> = Vec::new();
+    for i in view.drawn_range(bars.len()) {
+        let b = &bars[i];
+        let x = view.column_of(i);
+        match out.last_mut() {
+            Some(col) if col.x == x => {
+                col.last = i;
+                col.high = col.high.max(b.high);
+                col.low = col.low.min(b.low);
+                col.close = b.close;
+            }
+            _ => out.push(Column {
+                x,
+                first: i,
+                last: i,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+            }),
+        }
+    }
+    out
+}
+
+pub use crate::view::body_width;
+
+/// Zeilen `[r(oben), r(unten)]` relativ zur Fläche, geschnitten mit
+/// `0..Höhe`; `None`, wenn nichts davon in der Fläche liegt.
+fn rows(view: &Viewport, upper: f64, lower: f64) -> Option<(i64, i64)> {
+    let top = view.local_row(upper).max(0);
+    let bottom = view.local_row(lower).min(i64::from(view.plot.height) - 1);
+    (top <= bottom).then_some((top, bottom))
+}
+
+/// Rechtecke aller gezeichneten Spalten: je Spalte erst der Docht, dann der Körper.
+pub fn rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
+    if view.plot.is_empty() {
+        return Vec::new();
+    }
+    let w = view.body_width();
+    let half = i64::from((w - 1) / 2);
+    let (x0, y0) = (i64::from(view.plot.x0), i64::from(view.plot.y0));
+    let width = i64::from(view.plot.width);
+    let mut out = Vec::new();
+    for col in columns(bars, view) {
+        let dir = col.direction();
+        let c = col.x - x0; // Spalte relativ zur Fläche
+        if (0..width).contains(&c)
+            && let Some((top, bottom)) = rows(view, col.high, col.low)
+        {
+            out.push(Rect {
+                x: (x0 + c) as i32,
+                y: (y0 + top) as i32,
+                w: 1,
+                h: (bottom - top + 1) as u32,
+                direction: dir,
+                part: Part::Wick,
+            });
+        }
+        let left = (c - half).max(0);
+        let right = (c + half).min(width - 1);
+        if left <= right
+            && let Some((top, bottom)) =
+                rows(view, col.open.max(col.close), col.open.min(col.close))
+        {
+            out.push(Rect {
+                x: (x0 + left) as i32,
+                y: (y0 + top) as i32,
+                w: (right - left + 1) as u32,
+                h: (bottom - top + 1) as u32,
+                direction: dir,
+                part: Part::Body,
+            });
+        }
+    }
+    out
+}
+
+/// Hinweistext für eine Reihe ohne Kerzen.
+pub const EMPTY_HINT: &str = "Keine Kerzen";
+
+/// Text, der mittig um einen Punkt in physischen Pixeln steht.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hint {
+    pub text: &'static str,
+    pub center_x: f64,
+    pub center_y: f64,
+}
+
+/// Alles, was in einer Plotfläche zu zeichnen ist.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scene {
+    pub rects: Vec<Rect>,
+    pub hint: Option<Hint>,
+}
+
+/// Bild der Plotfläche: Rechtecke der sichtbaren Kerzen; ohne Kerzen eine
+/// leere Fläche mit [`EMPTY_HINT`] in der Mitte.
+pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
+    let hint = (bars.is_empty() && !view.plot.is_empty()).then(|| Hint {
+        text: EMPTY_HINT,
+        center_x: f64::from(view.plot.x0) + f64::from(view.plot.width) / 2.0,
+        center_y: f64::from(view.plot.y0) + f64::from(view.plot.height) / 2.0,
+    });
+    Scene {
+        rects: rects(bars, view),
+        hint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::PlotRect;
+
+    fn b(open: f64, high: f64, low: f64, close: f64) -> Bar {
+        Bar {
+            time: 0,
+            open,
+            high,
+            low,
+            close,
+        }
+    }
+
+    /// Ansicht mit Preis 0 unten und 100 oben auf 100 Zeilen: Preis p liegt
+    /// bei y = 100 − p, also r(p) = ⌊100 − p⌋.
+    fn view(first: f64, spacing: f64, width: u32, scale: f64) -> Viewport {
+        let plot = PlotRect {
+            x0: 0,
+            y0: 0,
+            width,
+            height: 100,
+        };
+        Viewport::with_left_edge(first, spacing, 0.0, 100.0, plot, scale)
+    }
+
+    fn r(x: i32, y: i32, w: u32, h: u32, direction: Direction, part: Part) -> Rect {
+        Rect {
+            x,
+            y,
+            w,
+            h,
+            direction,
+            part,
+        }
+    }
+
+    #[test]
+    fn body_width_rule() {
+        // s → 0,8·s → größte ungerade ganze Zahl ≤ 0,8·s
+        let cases = [
+            (1.0, 1),
+            (2.0, 1),
+            (3.75, 1),
+            (4.0, 3),   // 3,2 → 3
+            (4.99, 3),  // 3,99 → 3
+            (5.0, 3),   // 4,0 → 4 → 3
+            (6.0, 3),   // 4,8 → 3
+            (6.25, 5),  // 5,0 → 5
+            (8.0, 5),   // 6,4 → 5
+            (8.75, 7),  // 7,0 → 7
+            (12.0, 9),  // 9,6 → 9
+            (16.0, 11), // 12,8 → 11
+            (24.0, 19), // 19,2 → 19
+        ];
+        for (s, w) in cases {
+            assert_eq!(body_width(crate::view::spacing_from_px(s)), w, "s = {s}");
+        }
+    }
+
+    #[test]
+    fn scale_1_s_8() {
+        // Skalierung 1, s = 8 (Start: 8 logische px), first = 0, Plot 32 px breit.
+        // Kerze 0: Mitte x = 4 → Spalte 4. Körper w = 5 (6,4 → 5): Spalten 2..7.
+        // O 60 C 70 H 80 L 50 → Docht Zeilen ⌊100−80⌋=20 ..= ⌊100−50⌋=50 → y 20, h 31.
+        // Körper Zeilen ⌊100−70⌋=30 ..= ⌊100−60⌋=40 → y 30, h 11. Steigend.
+        // Kerze 1: Mitte x = 12. O 70 C 65 H 72.5 L 64.5 → Docht ⌊27,5⌋=27 ..= ⌊35,5⌋=35,
+        // Körper ⌊30⌋=30 ..= ⌊35⌋=35. Fallend. Lücke zwischen Körpern: 10 − 7 = 3 px.
+        let bars = [b(60.0, 80.0, 50.0, 70.0), b(70.0, 72.5, 64.5, 65.0)];
+        assert_eq!(
+            rects(&bars, &view(0.0, 8.0, 32, 1.0)),
+            [
+                r(4, 20, 1, 31, Direction::Up, Part::Wick),
+                r(2, 30, 5, 11, Direction::Up, Part::Body),
+                r(12, 27, 1, 9, Direction::Down, Part::Wick),
+                r(10, 30, 5, 6, Direction::Down, Part::Body),
+            ]
+        );
+    }
+
+    #[test]
+    fn scale_1_5_s_12_fractional_first() {
+        // Skalierung 1,5, s = 12 (8 logische px · 1,5), first = 0,25.
+        // Kerze 0: Mitte x = (0,5 − 0,25)·12 = 3 → Spalte 3; w = 9 (9,6 → 9), halbe Breite 4:
+        // Körper Spalten −1..8 → auf die Plotfläche geschnitten 0..8 (w = 8).
+        // Kerze 1: Mitte x = 1,25·12 = 15 → Körper 11..20.
+        // Flache Kerze 1 (O = C = 40, H = L = 40): Docht und Körper je eine Zeile ⌊60⌋ = 60.
+        let bars = [b(10.0, 20.0, 10.0, 20.0), b(40.0, 40.0, 40.0, 40.0)];
+        assert_eq!(
+            rects(&bars, &view(0.25, 12.0, 30, 1.5)),
+            [
+                r(3, 80, 1, 11, Direction::Up, Part::Wick),
+                r(0, 80, 8, 11, Direction::Up, Part::Body),
+                r(15, 60, 1, 1, Direction::Flat, Part::Wick),
+                r(11, 60, 9, 1, Direction::Flat, Part::Body),
+            ]
+        );
+    }
+
+    #[test]
+    fn scale_2_s_16() {
+        // Skalierung 2, s = 16, w = 11 (12,8 → 11). Mitte Kerze 0 bei x = 8: Körper 3..14.
+        // Preise mit Bruchteilen: H 90,4 → y 9,6 → Zeile 9; L 10,6 → y 89,4 → Zeile 89.
+        // O 30,2 → y 69,8 → 69; C 70,9 → y 29,1 → 29.
+        let bars = [b(30.2, 90.4, 10.6, 70.9)];
+        assert_eq!(
+            rects(&bars, &view(0.0, 16.0, 16, 2.0)),
+            [
+                r(8, 9, 1, 81, Direction::Up, Part::Wick),
+                r(3, 29, 11, 41, Direction::Up, Part::Body)
+            ]
+        );
+    }
+
+    #[test]
+    fn boundary_s_4() {
+        // s = 4: w = 3. Mitten bei 2, 6, 10 → Körper 1..4, 5..8, 9..12: Lücke genau 1 px.
+        let bars = [b(50.0, 60.0, 40.0, 55.0); 3];
+        let got = rects(&bars, &view(0.0, 4.0, 12, 1.0));
+        let bodies: Vec<(i32, u32)> = got
+            .iter()
+            .filter(|r| r.part == Part::Body)
+            .map(|r| (r.x, r.w))
+            .collect();
+        assert_eq!(bodies, [(1, 3), (5, 3), (9, 3)]);
+        let wicks: Vec<i32> = got
+            .iter()
+            .filter(|r| r.part == Part::Wick)
+            .map(|r| r.x)
+            .collect();
+        assert_eq!(wicks, [2, 6, 10]);
+    }
+
+    #[test]
+    fn boundary_s_3_75() {
+        // s = 3,75: Körper 1 px. Mitten bei ⌊1,875⌋=1, ⌊5,625⌋=5, ⌊9,375⌋=9, ⌊13,125⌋=13.
+        let bars = [b(50.0, 60.0, 40.0, 55.0); 4];
+        let got = rects(&bars, &view(0.0, 3.75, 15, 1.0));
+        let bodies: Vec<(i32, u32)> = got
+            .iter()
+            .filter(|r| r.part == Part::Body)
+            .map(|r| (r.x, r.w))
+            .collect();
+        assert_eq!(bodies, [(1, 1), (5, 1), (9, 1), (13, 1)]);
+    }
+
+    #[test]
+    fn boundary_s_2() {
+        // s = 2: Mitten bei 1, 3, 5 → Lücke 1 px.
+        let bars = [b(50.0, 60.0, 40.0, 55.0); 3];
+        let xs: Vec<i32> = rects(&bars, &view(0.0, 2.0, 6, 1.0))
+            .iter()
+            .filter(|r| r.part == Part::Body)
+            .map(|r| r.x)
+            .collect();
+        assert_eq!(xs, [1, 3, 5]);
+    }
+
+    #[test]
+    fn boundary_s_1() {
+        // s = 1: jede Spalte genau eine Kerze, keine Lücke. Mitten bei ⌊i + 0,5⌋ = i.
+        let bars: Vec<Bar> = (0..5)
+            .map(|i| b(50.0, 60.0 + f64::from(i), 40.0, 55.0))
+            .collect();
+        let cols = columns(&bars, &view(0.0, 1.0, 5, 1.0));
+        assert_eq!(
+            cols.iter()
+                .map(|c| (c.x, c.first, c.last))
+                .collect::<Vec<_>>(),
+            [(0, 0, 0), (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)]
+        );
+    }
+
+    #[test]
+    fn below_1_aggregates_per_column() {
+        // s = 0,5: zwei Kerzen je Spalte. Mitten bei ⌊(i + 0,5)·0,5⌋: 0,0,1,1.
+        let bars = [
+            b(50.0, 55.0, 45.0, 52.0),
+            b(52.0, 70.0, 48.0, 49.0),
+            b(49.0, 51.0, 20.0, 30.0),
+            b(30.0, 35.0, 25.0, 33.0),
+        ];
+        let cols = columns(&bars, &view(0.0, 0.5, 2, 1.0));
+        assert_eq!(
+            cols,
+            [
+                Column {
+                    x: 0,
+                    first: 0,
+                    last: 1,
+                    open: 50.0,
+                    high: 70.0,
+                    low: 45.0,
+                    close: 49.0
+                },
+                Column {
+                    x: 1,
+                    first: 2,
+                    last: 3,
+                    open: 49.0,
+                    high: 51.0,
+                    low: 20.0,
+                    close: 33.0
+                },
+            ]
+        );
+        // Spalte 0: O 50 → C 49 fallend; Docht Zeilen 30 ..= 55, Körper ⌊50⌋ ..= ⌊51⌋.
+        let got = rects(&bars, &view(0.0, 0.5, 2, 1.0));
+        assert_eq!(got[0], r(0, 30, 1, 26, Direction::Down, Part::Wick));
+        assert_eq!(got[1], r(0, 50, 1, 2, Direction::Down, Part::Body));
+        assert_eq!(got.len(), 4);
+    }
+
+    #[test]
+    fn zero_bars_give_no_geometry() {
+        assert!(rects(&[], &view(0.0, 8.0, 100, 1.0)).is_empty());
+    }
+
+    #[test]
+    fn empty_scene_has_a_centred_hint_and_bars_have_none() {
+        // Plot 100 × 100 ab (0, 0): Mitte (50, 50).
+        let empty = scene(&[], &view(0.0, 8.0, 100, 1.0));
+        assert!(empty.rects.is_empty());
+        assert_eq!(
+            empty.hint,
+            Some(Hint {
+                text: EMPTY_HINT,
+                center_x: 50.0,
+                center_y: 50.0
+            })
+        );
+        let one = scene(&[b(50.0, 60.0, 40.0, 55.0)], &view(0.0, 8.0, 8, 1.0));
+        assert_eq!(one.rects.len(), 2);
+        assert_eq!(one.hint, None);
+    }
+
+    #[test]
+    fn body_above_the_view_is_dropped_not_clamped() {
+        // Codex S2-R1 Nr. 5: Preis 0..100, O 110 C 115 H 120 L 80.
+        // Docht r(120) = −20 bis r(80) = 20 → geschnitten Zeilen 0..=20.
+        // Körper r(115) = −15 bis r(110) = −10 → ganz oberhalb, fällt weg.
+        let got = rects(&[b(110.0, 120.0, 80.0, 115.0)], &view(0.0, 8.0, 8, 1.0));
+        assert_eq!(got, [r(4, 0, 1, 21, Direction::Up, Part::Wick)]);
+        // Kerze ganz oberhalb: nichts.
+        assert!(rects(&[b(110.0, 130.0, 105.0, 120.0)], &view(0.0, 8.0, 8, 1.0)).is_empty());
+        // Kerze ganz unterhalb: nichts. Preis 0 liegt bei y = 100, also schon außerhalb.
+        assert!(rects(&[b(-5.0, 0.0, -9.0, -1.0)], &view(0.0, 8.0, 8, 1.0)).is_empty());
+    }
+
+    #[test]
+    fn body_overlapping_the_left_and_right_edges_is_clipped() {
+        // s = 8, Körper 5. first = 0,75: Mitte von Kerze 0 bei (0,5 − 0,75) · 8 = −2,
+        // Körper −4..0 → Spalte 0 bleibt, Docht (Spalte −2) fehlt.
+        // Kerze 1: Mitte 6, Körper 4..8 → bei Breite 8 bleiben 4..7, Docht in 6.
+        let bars = [b(50.0, 60.0, 40.0, 55.0), b(50.0, 60.0, 40.0, 45.0)];
+        let got = rects(&bars, &view(0.75, 8.0, 8, 1.0));
+        assert_eq!(
+            got,
+            [
+                r(0, 45, 1, 6, Direction::Up, Part::Body),
+                r(6, 40, 1, 21, Direction::Down, Part::Wick),
+                r(4, 50, 4, 6, Direction::Down, Part::Body),
+            ]
+        );
+    }
+
+    #[test]
+    fn prices_outside_are_clamped_to_plot() {
+        // High 150 liegt über der Fläche: Zeile auf 0 begrenzt; Low −10 auf 99.
+        let got = rects(&[b(50.0, 150.0, -10.0, 60.0)], &view(0.0, 8.0, 8, 1.0));
+        assert_eq!(got[0], r(4, 0, 1, 100, Direction::Up, Part::Wick));
+    }
+
+    #[test]
+    fn at_most_two_rects_per_column() {
+        let bars: Vec<Bar> = (0..10_000)
+            .map(|i| b(50.0, 60.0, 40.0, 50.0 + f64::from(i % 7)))
+            .collect();
+        let v = view(0.0, 0.037, 300, 1.0);
+        let got = rects(&bars, &v);
+        assert!(got.len() <= 2 * 300, "{}", got.len());
+    }
+}

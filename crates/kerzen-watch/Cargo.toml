@@ -1,0 +1,20 @@
+[package]
+name = "kerzen-watch"
+description = "Chart-Fenster von kerzen-watch: winit 0.30 und wgpu 30."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kw-core.workspace = true
+kw-render.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+clap.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

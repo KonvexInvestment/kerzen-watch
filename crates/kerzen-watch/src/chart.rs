@@ -1,0 +1,107 @@
+//! Daten eines Charts aus einer Testdatei (Plan S2, Startbefehl
+//! `kerzen-watch --file fixtures/real/<datei>.json`).
+
+use std::path::Path;
+
+use kw_core::{Bar, Fixture};
+
+/// Was das Fenster zeigt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart {
+    pub title: String,
+    pub bars: Vec<Bar>,
+    pub min_tick: f64,
+}
+
+impl Chart {
+    /// Aus dem Text einer Testdatei; Version, Instrument und Kerzen werden geprüft.
+    pub fn from_json(text: &str) -> Result<Chart, String> {
+        let fixture = Fixture::from_json(text).map_err(|e| format!("Testdatei ungültig: {e}"))?;
+        Ok(Chart {
+            title: format!(
+                "kerzen-watch – {} {}",
+                fixture.instrument.local_symbol,
+                fixture.bar_size.as_str()
+            ),
+            bars: fixture.bars,
+            min_tick: fixture.instrument.min_tick,
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Chart, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
+        Chart::from_json(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kw_core::{BarSize, Instrument, InstrumentKind, SCHEMA_VERSION};
+
+    fn fixture(bars: Vec<Bar>) -> Fixture {
+        Fixture {
+            schema_version: SCHEMA_VERSION,
+            instrument: Instrument {
+                con_id: 1,
+                kind: InstrumentKind::Future,
+                symbol: "TEST".into(),
+                local_symbol: "TESTZ6".into(),
+                exchange: "XCHG".into(),
+                primary_exchange: None,
+                trading_class: "TEST".into(),
+                currency: "USD".into(),
+                multiplier: Some(50.0),
+                min_tick: 0.25,
+                time_zone: "US/Central".into(),
+                contract_month: Some("202612".into()),
+                last_trade_date: None,
+            },
+            bar_size: BarSize::M5,
+            what_to_show: "TRADES".into(),
+            use_rth: false,
+            requested_end: None,
+            duration: "10 D".into(),
+            fetched_at: 1_800_000_000,
+            rejected_bars: 0,
+            bars,
+            schedule: None,
+        }
+    }
+
+    fn bar(time: i64, close: f64) -> Bar {
+        Bar {
+            time,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close,
+        }
+    }
+
+    #[test]
+    fn chart_takes_title_bars_and_tick_from_the_file() {
+        let text = fixture(vec![bar(300, 10.5), bar(600, 9.5)]).to_json_pretty();
+        let chart = Chart::from_json(&text).unwrap();
+        assert_eq!(chart.title, "kerzen-watch – TESTZ6 5m");
+        assert_eq!(chart.bars.len(), 2);
+        assert_eq!(chart.min_tick, 0.25);
+    }
+
+    #[test]
+    fn empty_file_is_a_chart_without_bars() {
+        let text = fixture(Vec::new()).to_json_pretty();
+        assert!(Chart::from_json(&text).unwrap().bars.is_empty());
+    }
+
+    #[test]
+    fn broken_series_is_refused_with_a_reason() {
+        let text = fixture(vec![bar(600, 10.0), bar(300, 10.0)]).to_json_pretty();
+        let e = Chart::from_json(&text).unwrap_err();
+        assert!(
+            e.starts_with("Testdatei ungültig: Kerzen ungültig: Kerze 1"),
+            "{e}"
+        );
+        assert!(Chart::from_json("{").is_err());
+    }
+}

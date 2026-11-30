@@ -1,0 +1,342 @@
+//! Lebenszyklus nach winit 0.30 und wgpu 30 (Plan S2.3).
+//!
+//! - Fenster und Oberfläche entstehen bei `Resumed`; danach wird das erste
+//!   Bild angefordert.
+//! - Gezeichnet wird nur bei `RedrawRequested`, auch nach Invalidierung
+//!   durch das System. Ein neues Bild verlangen Start, Größenänderung,
+//!   Skalierungswechsel, Sichtbarkeit und jede Wiederherstellung der
+//!   Oberfläche; andere Ereignisse fordern nur an, solange ein Bild
+//!   aussteht ([`crate::frame`]). Sonst bleibt die Schleife still
+//!   (`ControlFlow::Wait`).
+//! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
+//! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
+//!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
+//! - Fehler des Geräts landen im Log statt im Abbruch
+//!   (`on_uncaptured_error`, vor dem ersten Bild gesetzt). Ein verlorenes
+//!   Gerät beendet das Programm mit klarer Meldung.
+
+use std::sync::Arc;
+
+use kw_core::{PlotRect, Viewport, geometry};
+use kw_render::gpu::{self, Configured};
+use kw_render::{Palette, Renderer, TARGET_FORMAT};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+use crate::chart::Chart;
+use crate::frame::{Acquire, FramePolicy};
+
+/// Ereignisse von außerhalb der Schleife.
+#[derive(Debug)]
+pub enum UserEvent {
+    DeviceLost(String),
+}
+
+/// Alles, was zum Fenster und zur GPU gehört.
+struct Gfx {
+    window: Arc<Window>,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    configured: bool,
+    renderer: Renderer,
+    policy: FramePolicy,
+}
+
+impl Gfx {
+    /// Geprüfte Konfiguration mit der aktuellen Größe; merkt sich das Ergebnis.
+    fn configure(&mut self) -> bool {
+        match gpu::configure_surface(&self.device, &self.surface, &self.config) {
+            Configured::Done => self.configured = true,
+            Configured::Empty => self.configured = false,
+            Configured::Failed(e) => {
+                log::warn!("Oberfläche nicht konfiguriert, Bild ausgelassen: {e}");
+                self.configured = false;
+            }
+        }
+        self.configured
+    }
+
+    /// Ein neues Bild ist nötig: merken und anfordern.
+    fn want_frame(&mut self) {
+        self.policy.want_frame();
+        self.window.request_redraw();
+    }
+}
+
+pub struct App {
+    chart: Chart,
+    proxy: EventLoopProxy<UserEvent>,
+    gfx: Option<Gfx>,
+    failure: Option<String>,
+    frames: u64,
+}
+
+impl App {
+    pub fn new(chart: Chart, proxy: EventLoopProxy<UserEvent>) -> App {
+        App {
+            chart,
+            proxy,
+            gfx: None,
+            failure: None,
+            frames: 0,
+        }
+    }
+
+    /// Meldung, falls das Programm wegen eines Fehlers endete.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
+        log::error!("{message}");
+        self.failure.get_or_insert(message);
+        self.gfx = None;
+        event_loop.exit();
+    }
+
+    fn start(&self, event_loop: &ActiveEventLoop) -> Result<Gfx, String> {
+        let attrs = Window::default_attributes()
+            .with_title(self.chart.title.clone())
+            .with_inner_size(LogicalSize::new(1200.0, 700.0));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("Fenster nicht erzeugt: {e}"))?,
+        );
+        let instance = gpu::instance();
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("Oberfläche nicht erzeugt: {e}"))?;
+        let adapter = gpu::adapter(&instance, Some(&surface)).map_err(|e| e.to_string())?;
+        let info = adapter.get_info();
+        log::info!("{}", gpu::describe(&info));
+        if info.device_type == wgpu::DeviceType::Cpu {
+            log::warn!("Software-Adapter: Bild und Tempo entsprechen nicht der Grafikkarte");
+        }
+        let (device, queue) = gpu::device(&adapter).map_err(|e| e.to_string())?;
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+            log::error!("Grafikfehler, Bild ausgelassen: {e}");
+        }));
+        let proxy = self.proxy.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = proxy.send_event(UserEvent::DeviceLost(format!("{reason:?} {message}")));
+        });
+        let config = surface_config(&surface, &adapter, window.inner_size())?;
+        log::info!(
+            "Oberfläche {:?}, {:?}, {:?}, Skalierung {}, Innenfläche {}×{} px bei {:?}",
+            config.format,
+            config.present_mode,
+            config.alpha_mode,
+            window.scale_factor(),
+            config.width,
+            config.height,
+            window.inner_position().ok()
+        );
+        let renderer = Renderer::new(&device, &queue, config.format, Palette::default());
+        let mut g = Gfx {
+            window,
+            instance,
+            surface,
+            device,
+            queue,
+            config,
+            configured: false,
+            renderer,
+            policy: FramePolicy::default(),
+        };
+        g.configure();
+        Ok(g)
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(g) = self.gfx.as_mut() else { return };
+        // Größe aus dem Fenster selbst: nach einem Skalierungswechsel ist
+        // so nicht entscheidend, ob und wann `Resized` folgt.
+        let size = g.window.inner_size();
+        if (size.width, size.height) != (g.config.width, g.config.height) {
+            g.config.width = size.width;
+            g.config.height = size.height;
+            g.configured = false;
+        }
+        if !g.configured && !g.configure() {
+            // Größe 0 oder Konfiguration gescheitert: kein Bild, keine
+            // Selbstanforderung. Das nächste Ereignis versucht es erneut.
+            return;
+        }
+        let current = g.surface.get_current_texture();
+        let reaction = g.policy.on_acquire(Acquire::of(&current));
+        if let Some(message) = reaction.log {
+            log::warn!("{message}");
+        }
+        let frame = match current {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+            _ => None,
+        };
+        if let (true, Some(frame)) = (reaction.draw, frame) {
+            let scale = g.window.scale_factor();
+            let plot = PlotRect {
+                x0: 0,
+                y0: 0,
+                width: g.config.width,
+                height: g.config.height,
+            };
+            let view = Viewport::start(&self.chart.bars, plot, scale, self.chart.min_tick);
+            let scene = geometry::scene(&self.chart.bars, &view);
+            if let Err(e) = g.renderer.prepare(
+                &g.device,
+                &g.queue,
+                g.config.width,
+                g.config.height,
+                scale,
+                &scene,
+            ) {
+                log::error!("{e}");
+            }
+            let target = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = g
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bild"),
+                });
+            if let Err(e) = g.renderer.render(&mut encoder, &target) {
+                log::error!("{e}");
+            }
+            g.queue.submit(Some(encoder.finish()));
+            g.window.pre_present_notify();
+            g.queue.present(frame);
+            g.renderer.after_frame();
+            g.policy.presented();
+            self.frames += 1;
+            log::debug!("Bild {} gezeigt", self.frames);
+        }
+        // Die Textur ist gezeigt oder verworfen; erst jetzt neu erzeugen und konfigurieren.
+        if reaction.recreate {
+            match g.instance.create_surface(g.window.clone()) {
+                Ok(s) => {
+                    g.surface = s;
+                    g.configured = false;
+                }
+                Err(e) => {
+                    let message = format!("Oberfläche nicht wiederherstellbar: {e}");
+                    self.fail(event_loop, message);
+                    return;
+                }
+            }
+        }
+        if reaction.reconfigure {
+            g.configure();
+        }
+        if reaction.request_redraw && g.configured {
+            g.window.request_redraw();
+        }
+    }
+}
+
+/// sRGB-Format (bevorzugt [`TARGET_FORMAT`]), Vsync über `Fifo`, deckend.
+fn surface_config(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, String> {
+    let caps = surface.get_capabilities(adapter);
+    let format = if caps.formats.contains(&TARGET_FORMAT) {
+        TARGET_FORMAT
+    } else {
+        caps.formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .ok_or_else(|| format!("kein sRGB-Format für die Oberfläche: {:?}", caps.formats))?
+    };
+    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        caps.alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+    };
+    Ok(wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: size.width,
+        height: size.height,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode,
+        view_formats: vec![],
+    })
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() || self.failure.is_some() {
+            return;
+        }
+        match self.start(event_loop) {
+            Ok(mut g) => {
+                g.want_frame();
+                self.gfx = Some(g);
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::DeviceLost(reason) => {
+                if self.gfx.is_some() {
+                    self.fail(
+                        event_loop,
+                        format!("Grafikgerät verloren ({reason}), Programm endet"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                self.gfx = None;
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::Resized(size) => {
+                let Some(g) = self.gfx.as_mut() else { return };
+                g.config.width = size.width;
+                g.config.height = size.height;
+                g.configure();
+                g.policy.want_frame();
+                if g.configured {
+                    g.window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let Some(g) = self.gfx.as_mut() else { return };
+                log::info!("Skalierung {scale_factor}");
+                g.want_frame();
+            }
+            WindowEvent::Occluded(false) => {
+                let Some(g) = self.gfx.as_mut() else { return };
+                g.want_frame();
+            }
+            _ => {
+                let Some(g) = self.gfx.as_mut() else { return };
+                if g.policy.external_event() {
+                    g.window.request_redraw();
+                }
+            }
+        }
+    }
+}

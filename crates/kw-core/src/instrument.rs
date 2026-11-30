@@ -43,13 +43,20 @@ impl Instrument {
         crate::tz::exchange_zone(&self.time_zone)
     }
 
-    /// Prüft die Angaben, die eine Abfrage festlegen: conId im IB-Bereich
-    /// `1..=i32::MAX` und eine bekannte Zeitzone.
+    /// Prüft die Angaben, die eine Abfrage und die Anzeige festlegen: conId
+    /// im IB-Bereich `1..=i32::MAX`, ein endlicher, positiver minTick und
+    /// eine bekannte Zeitzone.
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=i64::from(i32::MAX)).contains(&self.con_id) {
             return Err(format!(
                 "conId {} außerhalb von 1..=2147483647",
                 self.con_id
+            ));
+        }
+        if !(self.min_tick.is_finite() && self.min_tick > 0.0) {
+            return Err(format!(
+                "minTick {} ist nicht endlich und positiv",
+                self.min_tick
             ));
         }
         if self.exchange_time_zone().is_none() {
@@ -127,5 +134,10 @@ mod tests {
                 .is_err()
         );
         assert!(spy("Mars/Olympus", 756_733).validate().is_err());
+        for tick in [0.0, -0.01, f64::NAN, f64::INFINITY] {
+            let mut i = spy("US/Eastern", 756_733);
+            i.min_tick = tick;
+            assert!(i.validate().is_err(), "{tick}");
+        }
     }
 }
