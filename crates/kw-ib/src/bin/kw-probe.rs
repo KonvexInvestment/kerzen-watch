@@ -1385,6 +1385,33 @@ mod tests {
         assert!(check_output_dirs(&root).is_err());
     }
 
+    /// Unter Windows ist der übliche Link eine Verzeichnis-Verbindung
+    /// (Junction); `mklink /J` braucht keine Adminrechte.
+    #[cfg(windows)]
+    #[test]
+    fn junction_output_dirs_are_refused() {
+        let junction = |target: &Path, link: &Path| {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J");
+        };
+        let elsewhere = tempfile::tempdir().unwrap();
+        let repo = fake_repo(FULL_IGNORE);
+        let root = plain_path(repo.path().canonicalize().unwrap());
+        junction(elsewhere.path(), &root.join("recordings"));
+        assert!(check_output_dirs(&root).is_err());
+        let repo = fake_repo(FULL_IGNORE);
+        let root = plain_path(repo.path().canonicalize().unwrap());
+        junction(elsewhere.path(), &root.join("fixtures"));
+        assert!(check_output_dirs(&root).is_err());
+    }
+
     #[test]
     fn verbatim_windows_paths_lose_their_prefix() {
         assert_eq!(
