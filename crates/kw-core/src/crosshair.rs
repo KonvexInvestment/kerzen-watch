@@ -3,17 +3,20 @@
 //! - **Treffer:** die gezeichnete Spalte. Ab einem Pixel je Kerze ist es
 //!   die Kerze, die in der Pixelspalte unter der Maus gezeichnet ist (Docht
 //!   oder Körper); nur in einer Lücke zwischen zwei Kerzen die, in deren
-//!   Platz die Maus steht (Codex S4 R1). Das Kreuz sitzt auf ihrer Spalte.
-//!   Liegt die Mitte dieser Kerze außerhalb der Fläche (angeschnittener
-//!   Körper am Rand), trifft nichts. Unter einem Pixel je Kerze ist es die
-//!   Pixelspalte unter der Maus mit allen Kerzen, deren Mitte dort liegt,
-//!   zusammengefasst wie beim Zeichnen ([`crate::geometry::columns`]).
+//!   Platz die Maus steht, wenn sie in der Fläche zu sehen ist (Codex S4 R1).
+//!   Das Kreuz sitzt auf ihrer Spalte; ist ihr Körper am Rand
+//!   angeschnitten, auf der nächsten sichtbaren Spalte (Codex S4 R2). Unter
+//!   einem Pixel je Kerze ist es die Pixelspalte unter der Maus mit allen
+//!   Kerzen, deren Mitte dort liegt, zusammengefasst wie beim Zeichnen
+//!   ([`crate::geometry::columns`]). Der Zoom hält die getroffene Kerze
+//!   unter der Maus ([`crate::nav`]).
 //! - **Werte:** O H L C der Spalte mit max(Stellen von minTick,
 //!   tatsächliche Stellen der vier Werte), höchstens [`MAX_DECIMALS`]; die
 //!   tatsächlichen Stellen sind die der kürzesten Darstellung, also des
 //!   Rohwerts.
 //! - **Preis an der Maus:** Preis in der Mitte der Zeile unter der Maus mit
-//!   den Stellen der Preisachse.
+//!   den Stellen der Preisachse, als Dezimaltext wie die Achse
+//!   ([`format_fixed`]): derselbe `f64` ergibt dieselben Ziffern.
 
 use crate::bar::Bar;
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed, shortest_decimals};
@@ -45,11 +48,14 @@ fn first_true(len: usize, pred: impl Fn(usize) -> bool) -> usize {
     lo
 }
 
-/// Fasst `bars[first..=last]` zu einer Spalte zusammen.
+/// Fasst `bars[first..=last]` zu einer Spalte zusammen. Die Spalte des
+/// Kreuzes liegt in der Fläche, bei einem angeschnittenen Körper am Rand.
 fn column(bars: &[Bar], view: &Viewport, first: usize, last: usize) -> Column {
     let slice = &bars[first..=last];
+    let x0 = i64::from(view.plot.x0);
+    let x1 = x0 + i64::from(view.plot.width).max(1) - 1;
     Column {
-        x: view.column_of(first),
+        x: view.column_of(first).clamp(x0, x1),
         first,
         last,
         open: slice[0].open,
@@ -75,25 +81,35 @@ pub fn hit_range(bars: &[Bar], view: &Viewport, x: f64) -> Option<(usize, usize)
         return None;
     }
     if view.spacing >= SUBPIXEL {
-        // Höchstens eine Kerze je Spalte, Körper überlappen nicht
-        // (Breite ≤ 0,8 · Abstand). Zuerst die in dieser Spalte gezeichnete.
-        let half = view.body_half();
-        let i = first_true(len, |i| view.local_column(i) + half >= px);
-        if i < len && view.local_column(i) - half <= px {
-            return (0..width).contains(&view.local_column(i)).then_some((i, i));
+        // Zuerst die in dieser Spalte gezeichnete Kerze, auch angeschnitten.
+        if let Some(i) = drawn_at(view, len, px) {
+            return Some((i, i));
         }
-        // In einer Lücke: die Kerze, in deren Platz die Maus steht.
+        // In einer Lücke: die Kerze, in deren Platz die Maus steht, wenn
+        // sie in der Fläche zu sehen ist.
         let i = view.x_to_index(x).floor();
         if !(i >= 0.0 && i < len as f64) {
             return None;
         }
         let i = i as usize;
-        let c = view.local_column(i);
-        return (0..width).contains(&c).then_some((i, i));
+        return view.drawn_range(len).contains(&i).then_some((i, i));
     }
     let first = first_true(len, |i| view.local_column(i) >= px);
     let end = first_true(len, |i| view.local_column(i) > px);
     (first < end).then(|| (first, end - 1))
+}
+
+/// Ab einem Pixel je Kerze die Kerze, deren Docht oder Körper die Spalte
+/// `px` (relativ zur Fläche) bedeckt. Höchstens eine: Mitten liegen
+/// mindestens eine Spalte auseinander, Körper sind höchstens 0,8 · Abstand
+/// breit und überlappen nicht. Unter einem Pixel `None`.
+pub fn drawn_at(view: &Viewport, len: usize, px: i128) -> Option<usize> {
+    if view.spacing < SUBPIXEL {
+        return None;
+    }
+    let half = view.body_half();
+    let i = first_true(len, |i| view.local_column(i) + half >= px);
+    (i < len && view.local_column(i) - half <= px).then_some(i)
 }
 
 /// Getroffene Spalte an der physischen x-Position, wenn sie in der Fläche
@@ -200,13 +216,10 @@ pub fn legend_part_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
     2 + int + if d > 0 { 1 + d } else { 0 } + 1
 }
 
-/// Preis an der Maus mit den Stellen der Preisachse; nie `-0.00`.
+/// Preis an der Maus mit den Stellen der Preisachse; nie `-0.00`. Derselbe
+/// `f64` wie eine Beschriftung ergibt dieselben Ziffern (Codex S4 R2).
 pub fn price_text(price: f64, decimals: u32) -> String {
-    let text = format!("{price:.prec$}", prec = decimals as usize);
-    match text.strip_prefix('-') {
-        Some(rest) if rest.bytes().all(|b| b == b'0' || b == b'.') => rest.to_string(),
-        _ => text,
-    }
+    format_fixed(price, decimals)
 }
 
 #[cfg(test)]
@@ -308,6 +321,9 @@ mod tests {
         assert_eq!(price_text(-0.001, 2), "0.00");
         assert_eq!(price_text(-1.5, 1), "-1.5");
         assert_eq!(price_text(12.0, 0), "12");
+        // Codex S4 R2: Tick 1e-16, dieselben Ziffern wie die Beschriftung.
+        assert_eq!(price_text(100.1, 16), "100.1000000000000000");
+        assert_eq!(price_text(-0.0, 2), "0.00");
     }
 
     #[test]
@@ -339,23 +355,51 @@ mod tests {
                     let on = drawn.iter().find(|c| (c.x - px).abs() <= half);
                     for dx in [0.0, 0.3, 0.7, 0.999] {
                         let got = hit(&bars, &v, px as f64 + dx);
-                        match on {
-                            // Angeschnittener Körper mit der Mitte außerhalb: nichts.
-                            Some(c) if !(0..120).contains(&c.x) => assert_eq!(got, None),
-                            Some(c) => assert_eq!(
-                                got.as_ref(),
-                                Some(c),
+                        // Auch ein angeschnittener Körper trifft; das Kreuz
+                        // steht dann am Rand der Fläche (Codex S4 R2).
+                        let at_edge = |c: &Column| Column {
+                            x: c.x.clamp(0, 119),
+                            ..*c
+                        };
+                        if let Some(c) = on {
+                            assert_eq!(
+                                got,
+                                Some(at_edge(c)),
                                 "s {spacing}, Kante {first}, x {px}+{dx}"
-                            ),
-                            None => {}
+                            );
                         }
                         if let Some(g) = &got {
-                            assert!(drawn.contains(g), "s {spacing}, x {px}+{dx}: {g:?}");
+                            assert!(
+                                drawn.iter().any(|c| at_edge(c) == *g),
+                                "s {spacing}, x {px}+{dx}: {g:?}"
+                            );
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_clipped_candle_is_hit_on_its_visible_part() {
+        // Codex S4 R2: 8 px je Kerze, linke Kante 0,625: Kerze 0 hat die
+        // Mitte in Spalte −1, ihr Körper reicht in die Spalten 0 und 1.
+        let bars: Vec<Bar> = (0..40).map(|_| b(10.0, 11.0, 9.0, 10.5)).collect();
+        let v = view(0.625, 8.0, 100);
+        assert_eq!(v.local_column(0), -1);
+        let half = v.body_half() as i64;
+        assert!(half >= 2, "{half}");
+        for px in 0..half {
+            let c = hit(&bars, &v, px as f64 + 0.5).unwrap();
+            assert_eq!((c.first, c.x), (0, 0), "x {px}");
+        }
+        // Rechter Rand: Fläche endet eine Spalte hinter dem Anfang des
+        // Körpers von Kerze 13; Kreuz in der letzten Spalte.
+        let c13 = v.local_column(13) as i64;
+        let width = (c13 - half + 1) as u32;
+        let v = view(0.625, 8.0, width);
+        let c = hit(&bars, &v, f64::from(width) - 0.5).unwrap();
+        assert_eq!((c.first, c.x), (13, i64::from(width) - 1));
     }
 
     #[test]
@@ -436,10 +480,7 @@ mod tests {
                 let on = (0..n).find(|&i| (v.local_column(i) - i128::from(px)).abs() <= half);
                 match on {
                     _ if !(0..i64::from(width)).contains(&px) => prop_assert_eq!(got, None),
-                    Some(i) if (0..i128::from(width)).contains(&v.local_column(i)) => {
-                        prop_assert_eq!(got.map(|c| c.first), Some(i));
-                    }
-                    Some(_) => prop_assert_eq!(got, None),
+                    Some(i) => prop_assert_eq!(got.map(|c| c.first), Some(i)),
                     None => {
                         if let Some(c) = got {
                             prop_assert!(v.index_to_x(c.first as f64) <= x + 1e-9);

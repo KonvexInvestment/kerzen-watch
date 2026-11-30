@@ -187,21 +187,37 @@ pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis 
         return empty(None);
     };
     // Vom kleinsten passenden Schritt an der erste, dessen Werte und Zeilen
-    // getrennt sind.
+    // getrennt sind. Hat ein Schritt keinen Wert, dessen Kasten ganz in der
+    // Fläche liegt, kann nur noch der nächste einen haben: Die Vielfachen
+    // jedes späteren Schritts sind Vielfache dieses (Schritte 1, 2, 5 je
+    // Dekade). Er wird noch versucht, dann bleibt die Achse leer (Codex S4 R2).
+    let mut none_inside: Option<(Step, u32)> = None;
     for step in candidates(tick).skip_while(|c| *c != first) {
         if !step.value().is_finite() {
             break;
         }
         let decimals = axis_decimals(Some(tick), Some(step));
-        if let Some(labels) = labels_for(view, step, decimals, h) {
-            return PriceAxis {
-                step: Some(step),
-                decimals,
-                labels,
-            };
+        match labels_for(view, step, decimals, h) {
+            Some(labels) if !labels.is_empty() => {
+                return PriceAxis {
+                    step: Some(step),
+                    decimals,
+                    labels,
+                };
+            }
+            _ if none_inside.is_some() => break,
+            Some(_) => none_inside = Some((step, decimals)),
+            None => {}
         }
     }
-    empty(None)
+    match none_inside {
+        Some((step, decimals)) => PriceAxis {
+            step: Some(step),
+            decimals,
+            labels: Vec::new(),
+        },
+        None => empty(None),
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +350,27 @@ mod tests {
         let v = view(1e15, 1e15 + 64.0, 1000);
         let axis = price_axis(&v, Some(tick), 16);
         assert!(!axis.labels.is_empty());
+        check_axis(&axis, &v, tick, 16);
+    }
+
+    #[test]
+    fn an_empty_step_tries_the_next_one() {
+        // Codex S4 R2: flache Kerze bei 10¹⁵ + 0,5. Die Vielfachen von 0,2
+        // liegen nur auf den Randzeilen, 0,5 trifft den Preis in der Mitte.
+        let price = 1_000_000_000_000_000.5;
+        let bar = crate::bar::Bar {
+            time: 0,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+        };
+        let mut v = view(0.0, 1.0, 600);
+        v.fit_prices(&[bar], 0.01);
+        let tick = Tick::of(0.01).unwrap();
+        let axis = price_axis(&v, Some(tick), 16);
+        assert_eq!(axis.step, Some(Step { n: 5, exp: -1 }));
+        assert_eq!(texts(&axis), ["1000000000000000.50"]);
         check_axis(&axis, &v, tick, 16);
     }
 

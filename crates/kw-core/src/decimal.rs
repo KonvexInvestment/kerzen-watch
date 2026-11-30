@@ -35,24 +35,52 @@ pub fn shortest_decimals(x: f64) -> u32 {
 }
 
 /// `x` mit genau `decimals` Nachkommastellen. Reicht die kürzeste
-/// Darstellung, wird sie nur mit Nullen aufgefüllt, der Rohwert bleibt also
-/// Ziffer für Ziffer erhalten; sonst wird korrekt gerundet.
+/// Darstellung (der Rohwert), wird sie nur mit Nullen aufgefüllt und bleibt
+/// Ziffer für Ziffer erhalten. Hat sie mehr Stellen, wird diese
+/// Dezimaldarstellung kaufmännisch gerundet (ab 5 weg von null), nicht die
+/// Binärzahl dahinter (Codex S4 R2): `10.000000085` ergibt mit 8 Stellen
+/// `10.00000009`, gleich welcher `f64` dem Text am nächsten liegt.
 pub fn format_fixed(x: f64, decimals: u32) -> String {
     if !x.is_finite() {
         return x.to_string();
     }
-    let have = shortest_decimals(x);
-    if have > decimals {
-        return format!("{x:.prec$}", prec = decimals as usize);
-    }
-    let mut s = x.to_string();
-    if decimals > 0 {
-        if have == 0 {
-            s.push('.');
+    let s = x.to_string();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let d = decimals as usize;
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes().take(d)).collect();
+    digits.extend(std::iter::repeat_n(b'0', d.saturating_sub(frac.len())));
+    if frac.as_bytes().get(d).is_some_and(|&b| b >= b'5') {
+        // Aufrunden mit Übertrag, notfalls eine Stelle mehr vorn.
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
         }
-        s.extend(std::iter::repeat_n('0', (decimals - have) as usize));
     }
-    s
+    let int_len = digits.len() - d;
+    let mut out = String::with_capacity(digits.len() + 2);
+    if neg && digits.iter().any(|&b| b != b'0') {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&digits[..int_len]).unwrap_or("0"));
+    if d > 0 {
+        out.push('.');
+        out.push_str(std::str::from_utf8(&digits[int_len..]).unwrap_or(""));
+    }
+    out
 }
 
 /// Ein Tick als `units · 10^−decimals`, exakt aus seiner kürzesten
@@ -195,7 +223,16 @@ mod tests {
         assert_eq!(format_fixed(100.0, 2), "100.00");
         assert_eq!(format_fixed(17.05, 2), "17.05");
         assert_eq!(format_fixed(0.1 + 0.2, 8), "0.30000000");
-        assert_eq!(format_fixed(0.125, 2), "0.12");
+        // Gerundet wird der Dezimaltext, ab 5 weg von null.
+        assert_eq!(format_fixed(0.125, 2), "0.13");
+        assert_eq!(format_fixed(-0.125, 2), "-0.13");
+        assert_eq!(format_fixed(10.000000085, 8), "10.00000009");
+        assert_eq!(format_fixed(20000000.000000264, 8), "20000000.00000026");
+        assert_eq!(format_fixed(9.996, 2), "10.00");
+        assert_eq!(format_fixed(-0.004, 2), "0.00");
+        assert_eq!(format_fixed(-0.006, 2), "-0.01");
+        assert_eq!(format_fixed(99.5, 0), "100");
+        assert_eq!(format_fixed(-1.5, 1), "-1.5");
         assert_eq!(format_fixed(1e-7, 8), "0.00000010");
         // Jeder Text mit ausreichend Stellen ergibt beim Lesen den Wert.
         for x in [

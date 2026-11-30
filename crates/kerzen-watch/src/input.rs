@@ -10,14 +10,26 @@
 //! - Mausbewegung, Verlassen des Fensters und die linke Taste steuern das
 //!   Ziehen; es geht über den Fensterrand hinaus. Verliert das Fenster den
 //!   Fokus, endet das Ziehen.
-//! - Der Eintritt ins Fenster wird `CursorEntered`: Der Navigator nimmt
-//!   dann die zuletzt bekannte Position wieder auf (Plan S4).
+//! - Der Eintritt ins Fenster wird `CursorEntered`. Was er bedeutet, hängt
+//!   davon ab, wie winit die Maus meldet ([`pointer`], Plan S4).
 //! - Rohe Geräteereignisse der Tasten werden nicht genutzt: Sie kennen
 //!   weder vertauschte Tasten noch die Maus, die das Ziehen begann, und am
 //!   Mac kommen sie vor der letzten Bewegung an (Codex S3 R3).
 
-use kw_core::Input;
+use kw_core::{Input, Pointer};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+
+/// Wie winit 0.30.13 auf dieser Plattform die Maus meldet: Unter Windows
+/// gilt die letzte physische Position weiter, bis eine andere gemeldet
+/// wird; sonst bleibt die logische Lage, und der Eintritt kommt ohne
+/// Position ([`kw_core::nav`]).
+pub fn pointer() -> Pointer {
+    if cfg!(windows) {
+        Pointer::Physical
+    } else {
+        Pointer::Logical
+    }
+}
 
 /// Eingabe zu einem Fensterereignis, sonst `None`.
 pub fn translate(event: &WindowEvent) -> Option<Input> {

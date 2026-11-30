@@ -94,10 +94,11 @@ impl ChartLayout {
 }
 
 /// Zeichen des längsten Preises, der in dieser Reihe an der Achse stehen
-/// kann: Beträge bis zum größten Preis plus Spanne und Rand, mit den
-/// Stellen des Ticks, dazu ein Minus, wenn die Achse unter 0 reichen kann.
-/// Nicht begrenzt; mehr als [`MAX_PRICE_CHARS`] weist die Prüfung beim
-/// Laden ab.
+/// kann, mit den Stellen des Ticks. Die Ansicht reicht nach
+/// [`Viewport::fit_prices`] höchstens um den Rand der ganzen Spanne und
+/// zwei Ticks über die Kerzen hinaus; ein Minus zählt nur, wenn sie so
+/// unter 0 reichen kann (Codex S4 R2). Nicht begrenzt; mehr als
+/// [`MAX_PRICE_CHARS`] weist die Prüfung beim Laden ab.
 pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
     let decimals = tick.map_or(MAX_DECIMALS, |t| t.decimals());
     let (lo, hi) = bars
@@ -107,11 +108,14 @@ pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
         });
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (0.0, 1.0) };
     let tick_f = tick.map_or(0.0, |t| t.value());
-    // Weiteste Ausdehnung einer Ansicht: Spanne mit Rand oder 4 Ticks.
-    let reach = (hi - lo) * (1.0 + 2.0 * PRICE_PADDING) + 4.0 * tick_f + 1.0;
-    let top = (hi.abs().max(lo.abs()) + reach).min(f64::MAX);
+    // Rand wie in `fit_prices`; dazu 4 statt 2 Ticks und ein relativer
+    // Spielraum weit über jedem Rundungsfehler.
+    let pad = (hi / 2.0 - lo / 2.0) * (2.0 * PRICE_PADDING);
+    let slack = 4.0 * tick_f + hi.abs().max(lo.abs()) * 1e-12;
+    let (lowest, highest) = (lo - pad - slack, hi + pad + slack);
+    let top = highest.abs().max(lowest.abs()).min(f64::MAX);
     let mut chars = format_fixed(top.trunc(), decimals).len();
-    if lo - reach < 0.0 {
+    if lowest < 0.0 {
         chars += 1;
     }
     chars
@@ -244,23 +248,6 @@ pub fn chart_scene(
             .overlays
             .extend(overlay(0, c.row, pw, 1, Ink::Crosshair));
 
-        // Preis an der Maus im Kasten auf der Preisachse, nie unter die
-        // Fläche hinaus.
-        let top = (c.row - (box_h - 1) / 2).clamp(0, (ph - box_h).max(0));
-        scene.overlays.extend(overlay(
-            pw + 1,
-            top,
-            w - pw - 1,
-            box_h.min(ph - top),
-            Ink::LabelBack,
-        ));
-        let text = price_text(c.price, axis.decimals);
-        scene
-            .labels
-            .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
-        // Achsenbeschriftungen weichen dem Kasten samt Rand.
-        prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
-
         // Zeit der Spalte im Kasten auf der Zeitachse; passt sie nicht in
         // die Breite des Fensters, in zwei Zeilen nach oben über die Fläche.
         let (first, last) = (c.column.first, c.column.last);
@@ -285,6 +272,33 @@ pub fn chart_scene(
                 .extend(label(text, left + pad_x, top, TextStyle::Crosshair, clip));
         }
         times.retain(|(l, r, _)| *r + pad_x <= left || *l >= left + box_w + pad_x);
+        // Reicht ein zweizeiliger Kasten in die Preisachse, endet die Achse
+        // für Beschriftung und Preiskasten über ihm (Codex S4 R2).
+        let gutter_end = if left + box_w > pw + 1 {
+            box_top.min(ph)
+        } else {
+            ph
+        };
+        if gutter_end < ph {
+            prices.retain(|(t, _)| *t + box_h + pad_y <= gutter_end);
+        }
+
+        // Preis an der Maus im Kasten auf der Preisachse, nie unter die
+        // Fläche oder in den Zeitkasten hinein.
+        let top = (c.row - (box_h - 1) / 2).clamp(0, (gutter_end - box_h).max(0));
+        scene.overlays.extend(overlay(
+            pw + 1,
+            top,
+            w - pw - 1,
+            box_h.min(gutter_end - top),
+            Ink::LabelBack,
+        ));
+        let text = price_text(c.price, axis.decimals);
+        scene
+            .labels
+            .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
+        // Achsenbeschriftungen weichen dem Kasten samt Rand.
+        prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
 
         // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
         // eine, zwei oder vier.
@@ -384,8 +398,23 @@ mod tests {
         }];
         // Kann unter 0 reichen: Minus.
         assert_eq!(price_chars(&tiny, Tick::of(0.01)), 5);
-        // Ohne Kerzen 0 bis 1, mit Reserve nach unten: „-3.00“.
+        // Ohne Kerzen 0 bis 1, mit Rand nach unten: „-0.09“.
         assert_eq!(price_chars(&[], Tick::of(0.01)), 5);
+        // Codex S4 R2: 1 000 000 bis 2 000 000 mit Tick 1e-16 bleibt über 0
+        // und braucht 24 Zeichen („2050000.0000000000000000“), kein Minus.
+        let wide = [1_000_000.0, 2_000_000.0].map(|p| Bar {
+            time: 0,
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+        });
+        assert_eq!(price_chars(&wide, Tick::of(1e-16)), 24);
+        for part in [&wide[..], &wide[..1], &wide[1..]] {
+            let (lo, hi) = view_range(part, 1e-16);
+            assert!(lo > 0.0);
+            assert!(format_fixed(hi.trunc(), 16).len() <= 24);
+        }
         let huge = [Bar {
             time: 0,
             open: 1e300,
@@ -394,6 +423,52 @@ mod tests {
             close: 1e300,
         }];
         assert!(price_chars(&huge, Tick::of(0.01)) > MAX_PRICE_CHARS);
+    }
+
+    /// Preisbereich der Ansicht über genau diese Kerzen.
+    fn view_range(visible: &[Bar], tick: f64) -> (f64, f64) {
+        let plot = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut v = Viewport::with_left_edge(0.0, 8.0, 0.0, 1.0, plot, 1.0);
+        v.fit_prices(visible, tick);
+        (v.price_lo, v.price_hi)
+    }
+
+    proptest::proptest! {
+        /// Jede Ansicht über einen Teil der Reihe hat Endpunkte, deren Text
+        /// (mit Minus) in `price_chars` passt (Codex S4 R2).
+        #[test]
+        fn price_chars_covers_every_view(
+            lo in -1e7f64..1e9,
+            span_log in -3.0f64..8.0,
+            tick_i in 0usize..6,
+            n in 1usize..40,
+            from in 0usize..40,
+            len in 1usize..40,
+        ) {
+            let tick_f = [0.01, 0.25, 1e-8, 1e-16, 5.0, 0.03125][tick_i];
+            let span = 10f64.powf(span_log);
+            let data: Vec<Bar> = (0..n)
+                .map(|i| {
+                    let p = lo + span * ((i * 7919) % n) as f64 / n as f64;
+                    Bar { time: i as i64, open: p, high: p, low: p, close: p }
+                })
+                .collect();
+            let tick = Tick::of(tick_f).unwrap();
+            let chars = price_chars(&data, Some(tick));
+            let from = from.min(n - 1);
+            let part = &data[from..(from + len).min(n)];
+            let (vlo, vhi) = view_range(part, tick_f);
+            for x in [vlo, vhi] {
+                let text = format_fixed(x.trunc(), tick.decimals());
+                let need = text.trim_start_matches('-').len() + usize::from(x < 0.0);
+                proptest::prop_assert!(need <= chars, "{x}: {need} > {chars}");
+            }
+        }
     }
 
     /// Kerzen um 98 765 mit vier Stellen, Tick 0,0001.
@@ -419,6 +494,7 @@ mod tests {
     #[test]
     fn every_text_fits_its_clip_from_the_minimum_size() {
         let tz = TimeZone::get("America/Chicago").unwrap();
+        let mut two_lines = 0;
         for (data, tick_f) in [(bars(3000), 0.25), (long_prices(3000), 0.0001)] {
             let tick = Tick::of(tick_f);
             let index = TimeIndex::new(&data, tz.clone(), 300);
@@ -434,7 +510,7 @@ mod tests {
                 tick,
                 metrics: METRICS,
             };
-            for scale in [1.25, 1.5, 2.0] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
                 let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
                 for (w, h) in [(wmin, hmin), (wmin + 37, hmin + 11), (1800, 1050)] {
                     let layout = ChartLayout::new(w, h, scale, METRICS, pc);
@@ -475,12 +551,48 @@ mod tests {
                                         assert!(o.y + o.h as i32 <= layout.plot.height as i32);
                                     }
                                 }
+                                // Kein Text überdeckt einen anderen, auch über
+                                // verschiedene Ausschnitte (Codex S4 R2).
+                                let rects: Vec<(i64, i64, i64, i64, &str)> = scene
+                                    .labels
+                                    .iter()
+                                    .map(|l| {
+                                        let (x, y) = (i64::from(l.left), i64::from(l.top));
+                                        let wd = i64::from(METRICS.box_width(&l.text, scale));
+                                        (x, y, x + wd, y + box_h, l.text.as_str())
+                                    })
+                                    .collect();
+                                for (i, a) in rects.iter().enumerate() {
+                                    for b in &rects[i + 1..] {
+                                        let apart =
+                                            a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1;
+                                        assert!(
+                                            apart,
+                                            "{w}×{h} @{scale}, Maus {x},{y}: {a:?} {b:?}"
+                                        );
+                                    }
+                                }
+                                // Zeit in zwei Zeilen: Preis, Zeit 2, Werte ≥ 1.
+                                if cross >= 4 && y == ph - 0.5 && k == 23 {
+                                    let time_lines = scene
+                                        .labels
+                                        .iter()
+                                        .filter(|l| {
+                                            l.style == TextStyle::Crosshair
+                                                && f64::from(l.clip.y0) > ph / 2.0
+                                                && l.clip.x0 == 0
+                                        })
+                                        .count();
+                                    two_lines += usize::from(time_lines == 2);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        // Der zweizeilige Zeitkasten unten rechts kam vor.
+        assert!(two_lines > 0);
     }
 
     #[test]

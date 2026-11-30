@@ -220,22 +220,36 @@ pub fn script(width: u32, steps: usize) -> Vec<Step> {
         .collect()
 }
 
-/// Wendet einen Schritt an; `true`, wenn sich die Ansicht geändert hat.
-pub fn apply(nav: &mut Navigator, bars: &[Bar], step: &Step) -> bool {
-    // Alle Eingaben anwenden, auch nach der ersten Änderung.
-    let mut changed = false;
+/// Wendet einen Schritt an und entscheidet wie das Fenster nach jeder
+/// Eingabe, ob ein Bild nötig ist: Ansicht geändert oder Fadenkreuz anders
+/// als im zuletzt gezeichneten Bild (`App::window_event`). Ein Schritt ist
+/// ein Bild, wie mehrere Ereignisse vor einem Bild (Codex S4 R2).
+/// Ergebnis: (Ansicht geändert, Bild nötig).
+fn apply_like_window(
+    nav: &mut Navigator,
+    bars: &[Bar],
+    step: &Step,
+    drawn_cross: Option<CrossKey>,
+) -> (bool, bool) {
+    let (mut changed, mut want) = (false, false);
     for &input in &step.inputs {
-        changed |= nav.input(bars, input);
+        let c = nav.input(bars, input);
+        changed |= c;
+        want |= c || Some(cross_key(nav, bars)) != drawn_cross;
     }
-    changed
+    (changed, want)
 }
+
+/// Was das Fadenkreuz trifft; gleich bedeutet: kein neues Bild nötig.
+type CrossKey = Option<(usize, usize, i64)>;
 
 /// Was die gemessenen Bilder abdecken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Coverage {
     /// Bewegte, gemessene Bilder je Abschnitt.
     pub moved: [usize; PHASES],
-    /// Gemessene Bilder, in denen nur das Fadenkreuz wanderte.
+    /// Gemessene Bilder in [`CROSS_PHASE`] beim kleinsten Abstand, in denen
+    /// nur das Fadenkreuz wanderte.
     pub cross_only: usize,
     /// Davon ganz herausgezoomt verschoben (Abstand vorher und nachher am
     /// kleinsten Wert).
@@ -255,7 +269,7 @@ impl Coverage {
 }
 
 /// Fadenkreuz wie im Fenster: was es in der aktuellen Ansicht trifft.
-fn cross_key(nav: &Navigator, bars: &[Bar]) -> Option<(usize, usize, i64)> {
+fn cross_key(nav: &Navigator, bars: &[Bar]) -> CrossKey {
     nav.view()
         .and_then(|v| crosshair::cross_key(bars, v, nav.cursor()))
 }
@@ -274,13 +288,12 @@ pub fn simulate(config: BenchConfig) -> Coverage {
     let mut drawn_cross = None;
     for step in script(config.width, config.frames + WARMUP) {
         let before = nav.view().map(|v| v.spacing);
-        let changed = apply(&mut nav, &bars, &step);
-        let cross = cross_key(&nav, &bars);
-        if !changed && Some(cross) == drawn_cross {
+        let (changed, want) = apply_like_window(&mut nav, &bars, &step, drawn_cross);
+        if !want {
             coverage.skipped += 1;
             continue;
         }
-        drawn_cross = Some(cross);
+        drawn_cross = Some(cross_key(&nav, &bars));
         let view = nav.layout(&bars, plot, config.scale);
         drawn += 1;
         if drawn > WARMUP {
@@ -303,7 +316,8 @@ fn layout_for(config: &BenchConfig, axes: &Axes) -> ChartLayout {
     axes.layout(config.width, config.height, config.scale)
 }
 
-/// Zählt ein gemessenes Bild: Ansicht bewegt oder nur das Fadenkreuz.
+/// Zählt ein gemessenes Bild: Ansicht bewegt, oder in [`CROSS_PHASE`]
+/// beim kleinsten Abstand nur das Fadenkreuz (Codex S4 R2).
 fn count(
     c: &mut Coverage,
     step: &Step,
@@ -313,12 +327,14 @@ fn count(
     plot: PlotRect,
     scale: f64,
 ) {
+    let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
     if !changed {
-        c.cross_only += 1;
+        if step.phase == CROSS_PHASE && after == min {
+            c.cross_only += 1;
+        }
         return;
     }
     c.moved[step.phase] += 1;
-    let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
     if before == Some(min) && after == min {
         c.panned_at_min += 1;
     }
@@ -444,13 +460,12 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
         let before = nav.view().map(|v| v.spacing);
         let t0 = Instant::now();
         // Wie im Fenster: ohne Änderung von Ansicht oder Fadenkreuz kein Bild.
-        let changed = apply(&mut nav, &bars, &step);
-        let cross = cross_key(&nav, &bars);
-        if !changed && Some(cross) == drawn_cross {
+        let (changed, want) = apply_like_window(&mut nav, &bars, &step, drawn_cross);
+        if !want {
             coverage.skipped += 1;
             continue;
         }
-        drawn_cross = Some(cross);
+        drawn_cross = Some(cross_key(&nav, &bars));
         let view = nav.layout(&bars, plot, config.scale);
         let scene = chart_scene(&bars, &view, &layout, axes.decor(), nav.cursor());
         renderer
@@ -571,7 +586,7 @@ mod tests {
             nav.layout(&bars, plot, scale);
             let mut largest = 0;
             for step in script(width, 3030) {
-                apply(&mut nav, &bars, &step);
+                apply_like_window(&mut nav, &bars, &step, None);
                 largest = largest.max(nav.view().unwrap().spacing);
             }
             assert!(

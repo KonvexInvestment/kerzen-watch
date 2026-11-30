@@ -59,6 +59,9 @@ use crate::view::Viewport;
 /// Mindestens so viele Zeichenbreiten bleiben zwischen zwei Beschriftungen frei.
 pub const GAP_CHARS: f64 = 4.0;
 
+/// Längster Text einer Einheit: Uhrzeit `hh:mm`, Jahr bis `-9999`.
+const MAX_UNIT_CHARS: usize = 5;
+
 /// Einheit einer Beschriftung, aufsteigend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Unit {
@@ -175,6 +178,9 @@ pub struct TimeLabel {
     pub left: i64,
     pub width: u32,
     pub strong: bool,
+    /// Keine Grenze war zu setzen: die erste sichtbare Kerze, deren Text
+    /// Platz hat, mit dem Text der gewählten Einheit ([`TimeIndex::labels`]).
+    pub fallback: bool,
 }
 
 /// Grenzen einer Stufe.
@@ -206,11 +212,20 @@ impl TimeIndex {
         let stamps: Vec<Timestamp> = bars.iter().map(|b| timestamp(b.time)).collect();
         let civil: Vec<DateTime> = stamps.iter().map(|&t| tz.to_datetime(t)).collect();
         let offsets: Vec<i32> = stamps.iter().map(|&t| tz.to_offset(t).seconds()).collect();
-        let zone_chars = (0..stamps.len())
-            .filter(|&i| i == 0 || offsets[i] != offsets[i - 1])
-            .map(|i| tz.to_offset_info(stamps[i]).abbreviation().chars().count())
-            .max()
-            .unwrap_or(0);
+        // Längstes Kürzel zwischen erster und letzter Kerze, über alle
+        // Übergänge der Zone: Das Kürzel kann ohne Wechsel des Versatzes
+        // wechseln, etwa Lissabon 1996 von CET zu WEST (Codex S4 R2).
+        let zone_chars = match (stamps.first(), stamps.last()) {
+            (Some(&first), Some(&last)) => tz
+                .following(first)
+                .take_while(|t| t.timestamp() <= last)
+                .map(|t| t.abbreviation().chars().count())
+                .fold(
+                    tz.to_offset_info(first).abbreviation().chars().count(),
+                    usize::max,
+                ),
+            _ => 0,
+        };
         let rank = (0..civil.len())
             .map(|i| match i.checked_sub(1).map(|p| civil[p]) {
                 None => Unit::Time,
@@ -441,35 +456,52 @@ impl TimeIndex {
                 })
             }
         };
-        let chosen = self.levels.iter().find_map(|lm| {
-            let unit = lm.level.unit();
-            let higher = self.higher(unit);
-            (fits(&lm.same) && fits(higher)).then(|| {
-                let mut cands = visible(&lm.same);
-                cands.extend(visible(higher));
-                (unit, cands)
-            })
-        });
-        let (unit, cands) = chosen.unwrap_or_else(|| {
-            // Jahreswechsel dichter als Beschriftungen: Jahresstufe,
-            // gleichmäßig ausgedünnt auf höchstens `most` Kandidaten.
-            let same = self.levels.last().map_or(&[][..], |lm| lm.same.as_slice());
+        let inside = |c: f64, w: f64| {
+            let left = (c - w / 2.0).round() as i64;
+            left >= 0 && left + w.ceil() as i64 <= right
+        };
+        let has_room = |i: &usize| inside(center(*i), w_of(*i));
+        // Grenzen einer Stufe in der Fläche, gleichmäßig ausgedünnt auf
+        // höchstens `most`; das Setzen unten wahrt den Abstand.
+        let thinned = |lm: &LevelMarks| -> (Unit, Vec<usize>) {
+            let same = &lm.same;
             let (lo, hi) = (
                 same.partition_point(|&i| i < a),
                 same.partition_point(|&i| i < b),
             );
             let stride = (hi - lo).div_ceil(most).max(1);
             (
-                Unit::Year,
+                lm.level.unit(),
                 (lo..hi).step_by(stride).map(|k| same[k]).collect(),
             )
-        });
+        };
+        // Die feinste Stufe, deren Grenzen passen. Hat keine ihrer Grenzen
+        // in der Fläche Platz (etwa ein Tag Minutenkerzen auf der
+        // Tagesstufe, oder nur ein Monatswechsel am linken Rand), gilt die
+        // letzte feinere Stufe mit Grenzen in der Fläche, ausgedünnt
+        // (Codex S4 R2). Passt keine, die Jahresstufe ausgedünnt.
+        let mut last_seen: Option<&LevelMarks> = None;
+        let mut chosen = None;
+        for lm in &self.levels {
+            let unit = lm.level.unit();
+            let higher = self.higher(unit);
+            if fits(&lm.same) && fits(higher) {
+                let mut cands = visible(&lm.same);
+                cands.extend(visible(higher));
+                chosen = Some(match last_seen {
+                    Some(prev) if !cands.iter().any(has_room) => thinned(prev),
+                    _ => (unit, cands),
+                });
+                break;
+            }
+            if count(&lm.same) > 0 {
+                last_seen = Some(lm);
+            }
+        }
+        let (unit, cands) =
+            chosen.unwrap_or_else(|| self.levels.last().map_or((Unit::Year, Vec::new()), thinned));
         // Setzen nach Rang: größere Einheiten zuerst, dann von links; jede
         // Beschriftung nur, wenn sie neben den schon gesetzten Platz hat.
-        let inside = |c: f64, w: f64| {
-            let left = (c - w / 2.0).round() as i64;
-            left >= 0 && left + w.ceil() as i64 <= right
-        };
         let mut order: Vec<usize> = cands
             .into_iter()
             .filter(|&i| inside(center(i), w_of(i)))
@@ -492,17 +524,24 @@ impl TimeIndex {
             }
         }
         if placed.is_empty() {
-            // Keine Grenze zu sehen (etwa eine einzige Kerze): die erste
-            // sichtbare Kerze mit dem Text der Stufe.
-            let text = self.unit_text(a, unit);
-            let (c, w) = (center(a), text.chars().count() as f64 * adv);
+            // Keine Grenze zu setzen (etwa eine einzige Kerze): die erste
+            // sichtbare Kerze, deren Text links Platz hat, mit dem Text der
+            // Einheit. Kein Text ist länger als `MAX_UNIT_CHARS`.
+            let half = MAX_UNIT_CHARS as f64 * adv / 2.0;
+            let i = first_from(&|i| i >= a && center(i) - half >= 0.0);
+            if i >= b {
+                return Vec::new();
+            }
+            let text = self.unit_text(i, unit);
+            let (c, w) = (center(i), text.chars().count() as f64 * adv);
             return if inside(c, w) {
                 vec![TimeLabel {
-                    index: a,
+                    index: i,
                     text,
                     left: (c - w / 2.0).round() as i64,
                     width: w.ceil() as u32,
                     strong: false,
+                    fallback: true,
                 }]
             } else {
                 Vec::new()
@@ -516,6 +555,7 @@ impl TimeIndex {
                 left: (c - w / 2.0).round() as i64,
                 width: w.ceil() as u32,
                 strong: self.rank[i] > unit,
+                fallback: false,
             })
             .collect()
     }
@@ -811,6 +851,78 @@ mod tests {
         assert_eq!(labels.len(), 1);
         assert_eq!((labels[0].index, labels[0].text.as_str()), (0, "09:30"));
         assert!(!labels[0].strong);
+        assert!(labels[0].fallback);
+    }
+
+    #[test]
+    fn a_day_of_minutes_in_a_narrow_plot_keeps_its_hours() {
+        // Codex S4 R2: 1440 Minutenkerzen eines Kalendertags in 288 px. Die
+        // 4-Stunden-Grenzen liegen 48 px auseinander und passen nicht; die
+        // Tagesstufe hat keine Grenze. Die 4-Stunden-Stufe gilt ausgedünnt.
+        let tz = chicago();
+        let start = at(&tz, date(2026, 11, 30).at(0, 0, 0, 0));
+        let bars: Vec<Bar> = (0..1440).map(|k| bar(start + k * 60)).collect();
+        let idx = TimeIndex::new(&bars, tz, 60);
+        let v = Viewport::with_left_edge(0.0, 0.2, 0.0, 2.0, plot(288), 1.0);
+        let labels = idx.labels(&v, METRICS, 1.0, 288);
+        let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.len() >= 2, "{texts:?}");
+        for l in &labels {
+            assert!(!l.fallback);
+            assert!(l.text.ends_with(":00"), "{texts:?}");
+            assert_eq!(idx.civil(l.index).hour() % 4, 0, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_fallback_is_marked_even_on_a_finer_boundary() {
+        // Codex S4 R2: 30-min-Kerzen rund um die Uhr, 0,5 px je Kerze, bis
+        // zum 1. Oktober abends; nur die ersten 22 Spalten tragen Kerzen.
+        // Stunden- und Tagesstufen sind zu dicht, die Tagesstufe passt mit
+        // dem einzigen Wechsel (1. Oktober 00:00) ganz links. Keine Grenze
+        // hat Platz; der Rückfall trifft eine Kerze, die selbst Grenze der
+        // 30-min-Stufe ist, und ist als Rückfall gekennzeichnet.
+        let tz = ny();
+        let start = at(&tz, date(2026, 9, 29).at(0, 0, 0, 0));
+        let bars: Vec<Bar> = (0..136).map(|k| bar(start + k * 1800)).collect();
+        let idx = TimeIndex::new(&bars, tz, 1800);
+        let v = Viewport::with_left_edge(91.5, 0.5, 0.0, 2.0, plot(300), 1.0);
+        assert!(v.local_column(96) < 4);
+        let labels = idx.labels(&v, METRICS, 1.0, 300);
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        let l = &labels[0];
+        assert!(l.fallback);
+        assert_eq!((l.index, l.text.as_str()), (129, "16:30"));
+        assert!(idx.marks(Level::Minutes(30)).contains(&l.index));
+        // Mit Platz rechts davon gilt dagegen die 4-Stunden-Stufe.
+        let bars: Vec<Bar> = (0..288).map(|k| bar(start + k * 1800)).collect();
+        let idx = TimeIndex::new(&bars, ny(), 1800);
+        let v = Viewport::with_left_edge(91.5, 2.0, 0.0, 2.0, plot(300), 1.0);
+        let labels = idx.labels(&v, METRICS, 1.0, 300);
+        assert!(!labels.is_empty());
+        assert!(labels.iter().all(|l| !l.fallback), "{labels:?}");
+    }
+
+    #[test]
+    fn zone_names_count_without_an_offset_change() {
+        // Codex S4 R2: Lissabon wechselte im März 1996 von CET zu WEST,
+        // beides UTC+1.
+        let tz = TimeZone::get("Europe/Lisbon").unwrap();
+        let bars = vec![
+            bar(at(&tz, date(1996, 3, 29).at(12, 0, 0, 0))),
+            bar(at(&tz, date(1996, 4, 2).at(12, 0, 0, 0))),
+        ];
+        let infos: Vec<String> = bars
+            .iter()
+            .map(|b| {
+                tz.to_offset_info(Timestamp::from_second(b.time).unwrap())
+                    .abbreviation()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(infos, ["CET", "WEST"]);
+        let idx = TimeIndex::new(&bars, tz, 86_400);
+        assert_eq!(idx.zone_chars, 4);
     }
 
     #[test]
@@ -900,20 +1012,38 @@ mod tests {
             let labels = idx.labels(&v, METRICS, scale, right);
             let gap = METRICS.advance * scale * GAP_CHARS;
             let is_mark = |i: usize| idx.levels.iter().any(|lm| lm.marks.binary_search(&i).is_ok());
-            let first_visible = (0..bars.len()).find(|&i| v.local_column(i) >= 0);
+            let adv = METRICS.advance * scale;
+            let center = |i: usize| v.local_column(i) as f64 + 0.5;
+            let half = MAX_UNIT_CHARS as f64 * adv / 2.0;
+            // Erste sichtbare Kerze, deren längster Text links Platz hat.
+            let first_room = (0..bars.len())
+                .find(|&i| v.local_column(i) >= 0 && center(i) - half >= 0.0)
+                .filter(|&i| v.local_column(i) < i128::from(width));
             for l in &labels {
                 prop_assert!(l.left >= 0 && l.left + i64::from(l.width) <= right);
                 prop_assert!(l.index < bars.len());
                 let c = v.local_column(l.index);
                 prop_assert!(c >= 0 && c < i128::from(width));
-                if is_mark(l.index) {
-                    prop_assert_eq!(&l.text, &idx.label_text(l.index));
-                } else {
-                    // Rückfall: einzige Beschriftung, an der ersten sichtbaren Kerze.
+                if l.fallback {
+                    // Rückfall (Codex S4 R2): einzige Beschriftung, an der
+                    // ersten sichtbaren Kerze mit Platz, Text einer Einheit,
+                    // auch wenn die Kerze Grenze einer feineren Stufe ist.
                     prop_assert_eq!(labels.len(), 1);
-                    prop_assert_eq!(Some(l.index), first_visible);
+                    prop_assert_eq!(Some(l.index), first_room);
+                    let units = [Unit::Time, Unit::Day, Unit::Month, Unit::Year];
+                    prop_assert!(units.iter().any(|&u| idx.unit_text(l.index, u) == l.text));
+                } else {
+                    prop_assert!(is_mark(l.index));
+                    prop_assert_eq!(&l.text, &idx.label_text(l.index));
                 }
                 prop_assert_eq!(f64::from(l.width), METRICS.width(&l.text, scale).ceil());
+            }
+            // Eine Kerze, deren längster Text ganz Platz hat, bekommt die
+            // Achse nie leer (Codex S4 R2).
+            if let Some(i) = first_room
+                && center(i) + half <= right as f64 - 1.0
+            {
+                prop_assert!(!labels.is_empty(), "leer trotz Platz bei Kerze {i}");
             }
             for w in labels.windows(2) {
                 let (p, n) = (&w[0], &w[1]);

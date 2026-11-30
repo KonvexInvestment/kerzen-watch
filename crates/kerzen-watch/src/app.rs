@@ -129,7 +129,7 @@ impl App {
     pub fn new(chart: Chart, proxy: EventLoopProxy<UserEvent>) -> App {
         let axes = Axes::new(&chart, kw_render::metrics());
         App {
-            nav: Navigator::new(chart.min_tick),
+            nav: Navigator::with_pointer(chart.min_tick, input::pointer()),
             axes,
             drawn_cross: None,
             text_failures: 0,
