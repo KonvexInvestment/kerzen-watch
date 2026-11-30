@@ -30,6 +30,10 @@ pub const LIMIT_MS: f64 = 6.9;
 /// Bilder zum Aufwärmen, nicht gemessen.
 pub const WARMUP: usize = 30;
 
+/// Höchstens so viele Schritte je Lauf (ohne Aufwärmen); mehr wäre nur
+/// Speicher und Zeit ohne Aussage.
+pub const MAX_STEPS: usize = 1_000_000;
+
 /// Abschnitte des Skripts.
 pub const PHASES: usize = 4;
 
@@ -49,6 +53,18 @@ pub struct BenchConfig {
 }
 
 impl BenchConfig {
+    /// Prüft die Schrittzahl, bevor Skript und GPU angelegt werden.
+    pub fn check(&self) -> Result<(), String> {
+        if (1..=MAX_STEPS).contains(&self.frames) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} Schritte: erlaubt sind 1 bis {MAX_STEPS}",
+                self.frames
+            ))
+        }
+    }
+
     /// Zielgröße des Bildschirms dieses Systems (Plan S3.3).
     pub fn for_this_system(frames: usize) -> BenchConfig {
         if cfg!(windows) {
@@ -350,6 +366,7 @@ impl Report {
 
 /// Ein Lauf auf dem Hochleistungsadapter, offscreen.
 pub fn run(config: BenchConfig) -> Result<Report, String> {
+    config.check()?;
     let gpu = Headless::new().map_err(|e| format!("GPU: {e}"))?;
     let info = gpu.adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
@@ -507,6 +524,20 @@ mod tests {
                 "{width}x{height}"
             );
         }
+    }
+
+    /// Codex R2: unsinnige Schrittzahlen werden vor allem anderen abgelehnt.
+    #[test]
+    fn step_counts_are_bounded() {
+        let with = |frames| BenchConfig {
+            frames,
+            ..BenchConfig::for_this_system(1)
+        };
+        assert!(with(1).check().is_ok());
+        assert!(with(MAX_STEPS).check().is_ok());
+        assert!(with(0).check().is_err());
+        assert!(with(MAX_STEPS + 1).check().is_err());
+        assert!(with(usize::MAX).check().is_err());
     }
 
     /// Codex R1: Ein kurzer Lauf deckt nicht alles ab und besteht nicht.

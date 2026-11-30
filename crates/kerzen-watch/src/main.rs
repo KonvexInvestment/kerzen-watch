@@ -42,7 +42,8 @@ struct Cli {
     /// Bench (Beweis 7): 100 000 künstliche Kerzen offscreen, nur im Release-Build
     #[arg(long, conflicts_with_all = ["file", "lizenzen"])]
     bench: bool,
-    /// Gemessene Bilder im Bench
+    /// Schritte des Bench-Skripts (1 bis 1 000 000); gemessen werden die,
+    /// die die Ansicht ändern
     #[arg(long, default_value_t = 3000, requires = "bench")]
     bench_frames: usize,
     /// Zielgröße im Bench statt der des Systems, etwa 2880x5120

@@ -7,12 +7,16 @@
 //!   so kommt Pinch vom Touchpad an) wird `Lines`, mit `PixelDelta`
 //!   (Touchpad unter macOS, physische Pixel) wird `Pixels`.
 //! - `PinchGesture` (nur macOS) wird `Pinch`.
-//! - Mausbewegung, Verlassen und Betreten des Fensters und die linke Taste
-//!   steuern das Ziehen; verliert das Fenster den Fokus oder kommt die Maus
-//!   zurück ins Fenster, endet das Ziehen.
+//! - Mausbewegung, Verlassen des Fensters und die linke Taste steuern das
+//!   Ziehen; es geht über den Fensterrand hinaus. Verliert das Fenster den
+//!   Fokus, endet das Ziehen.
+//! - Das Loslassen der linken Taste als Geräteereignis ([`raw_release`])
+//!   beendet das Ziehen ebenfalls. Unter Windows kommt es auch dann, wenn
+//!   ein anderes Fenster die Maus übernommen hat und das Fensterereignis
+//!   fehlt (winit meldet `WM_CAPTURECHANGED` nicht).
 
 use kw_core::Input;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 
 /// Eingabe zu einem Fensterereignis, sonst `None`.
 pub fn translate(event: &WindowEvent) -> Option<Input> {
@@ -24,7 +28,6 @@ pub fn translate(event: &WindowEvent) -> Option<Input> {
             y: position.y,
         }),
         WindowEvent::CursorLeft { .. } => Some(Input::CursorLeft),
-        WindowEvent::CursorEntered { .. } => Some(Input::CursorEntered),
         WindowEvent::MouseInput {
             state,
             button: MouseButton::Left,
@@ -33,6 +36,23 @@ pub fn translate(event: &WindowEvent) -> Option<Input> {
         WindowEvent::Focused(false) => Some(Input::Release),
         _ => None,
     }
+}
+
+/// Nummer der linken Taste in `DeviceEvent::Button`: unter Windows
+/// `RI_MOUSE_BUTTON_1` (Index 0), unter macOS `buttonNumber` 0. Bei
+/// vertauschten Tasten unter Windows ist das die physische linke Taste;
+/// dann fehlt nur diese Absicherung, das normale Loslassen wirkt weiter.
+const RAW_LEFT: u32 = 0;
+
+/// Loslassen der linken Taste als Geräteereignis.
+pub fn raw_release(event: &DeviceEvent) -> bool {
+    matches!(
+        event,
+        DeviceEvent::Button {
+            button: RAW_LEFT,
+            state: ElementState::Released,
+        }
+    )
 }
 
 /// Mausrad oder Touchpad.
@@ -88,5 +108,13 @@ mod tests {
             Some(Input::Release)
         );
         assert_eq!(translate(&WindowEvent::Focused(true)), None);
+    }
+
+    #[test]
+    fn raw_left_release_is_recognised() {
+        let raw = |button, state| DeviceEvent::Button { button, state };
+        assert!(raw_release(&raw(0, ElementState::Released)));
+        assert!(!raw_release(&raw(0, ElementState::Pressed)));
+        assert!(!raw_release(&raw(1, ElementState::Released)));
     }
 }

@@ -59,8 +59,14 @@ pub fn describe(times: &[f64]) -> Option<Pace> {
         return None;
     }
     d.sort_by(f64::total_cmp);
-    let median = d[d.len() / 2];
-    let worst = d[d.len() - 1];
+    let n = d.len();
+    // Bei gerader Anzahl der Mittelwert der beiden mittleren Abstände.
+    let median = if n.is_multiple_of(2) {
+        (d[n / 2 - 1] + d[n / 2]) / 2.0
+    } else {
+        d[n / 2]
+    };
+    let worst = d[n - 1];
     Some(Pace {
         frames: times.len(),
         span_ms: (times[times.len() - 1] - times[0]) * 1000.0,
@@ -103,6 +109,11 @@ impl AutoPan {
             self.finished = true;
         }
         !self.finished
+    }
+
+    /// Die Dauer ist um.
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     pub fn direction(&self) -> f64 {
@@ -165,6 +176,14 @@ mod tests {
         assert!(pace.text().contains("externe Messung"));
     }
 
+    /// Codex R2: gerade Anzahl, Median aus den beiden mittleren Abständen.
+    #[test]
+    fn even_count_median_is_the_mean_of_the_middle_pair() {
+        let pace = describe(&[0.0, 0.008, 0.040]).unwrap();
+        assert!((pace.median_ms - 20.0).abs() < 1e-9);
+        assert_eq!(pace.long, 1);
+    }
+
     #[test]
     fn too_few_frames_give_nothing() {
         assert_eq!(describe(&[]), None);
@@ -177,7 +196,9 @@ mod tests {
         let t0 = Instant::now();
         assert!(a.presented(t0));
         assert!(a.presented(t0 + Duration::from_millis(10)));
+        assert!(!a.is_finished());
         assert!(!a.presented(t0 + Duration::from_millis(30)));
+        assert!(a.is_finished());
         // danach bleibt es still, auch bei weiteren Bildern
         assert!(!a.presented(t0 + Duration::from_millis(40)));
         let pace = a.describe().unwrap();

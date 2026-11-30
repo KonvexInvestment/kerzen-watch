@@ -30,7 +30,7 @@ use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
@@ -267,16 +267,27 @@ impl App {
             self.frames += 1;
             log::debug!("Bild {} gezeigt", self.frames);
             if let Some(auto) = self.auto_pan.as_mut() {
+                let mut stuck = false;
                 if auto.presented(Instant::now()) {
                     // Dauerndes Verschieben; an einer Grenze dreht die Richtung.
                     let step = pace::STEP_LOGICAL * scale * auto.direction();
                     let bars = &self.chart.bars;
-                    if !self.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) {
+                    let moved = self.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) || {
                         auto.turn();
-                        self.nav.input(bars, Input::Pixels { x: -step, y: 0.0 });
+                        self.nav.input(bars, Input::Pixels { x: -step, y: 0.0 })
+                    };
+                    if moved {
+                        g.want_frame();
+                    } else {
+                        // Weder vor noch zurück (eine Kerze, leere Reihe):
+                        // keine Messung eines stehenden Bildes.
+                        log::warn!("Ansicht lässt sich nicht verschieben, Messung abgebrochen");
+                        stuck = true;
                     }
-                    g.want_frame();
-                } else {
+                }
+                if stuck {
+                    self.auto_pan = None;
+                } else if let Some(auto) = self.auto_pan.as_ref().filter(|a| a.is_finished()) {
                     if let Some(mhz) = g
                         .window
                         .current_monitor()
@@ -396,16 +407,30 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// Loslassen der linken Taste als Geräteereignis (nur bei Fokus): beendet
+    /// ein Ziehen, dessen Fensterereignis fehlt. Ändert die Ansicht nicht.
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if input::raw_release(&event) {
+            self.nav.input(&self.chart.bars, Input::Release);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(input) = input::translate(&event) {
             // Erst die Ansicht auf die aktuelle Fenstergröße und Skalierung
             // bringen: Die Eingabe soll auf die Fläche wirken, die der
-            // Nutzer gerade sieht, nicht auf die des letzten Bildes.
-            if let Some(g) = self.gfx.as_ref()
-                && let Some(plot) = plot_of(&g.window)
-            {
-                self.nav
-                    .layout(&self.chart.bars, plot, g.window.scale_factor());
+            // Nutzer gerade sieht, nicht auf die des letzten Bildes. Bei
+            // Größe 0 (etwa minimiert) bleibt die Ansicht stehen; nur
+            // Loslassen und Verlassen wirken.
+            if let Some(g) = self.gfx.as_ref() {
+                match plot_of(&g.window) {
+                    Some(plot) => {
+                        self.nav
+                            .layout(&self.chart.bars, plot, g.window.scale_factor());
+                    }
+                    None if !matches!(input, Input::Release | Input::CursorLeft) => return,
+                    None => {}
+                }
             }
             let changed = self.nav.input(&self.chart.bars, input);
             let Some(g) = self.gfx.as_mut() else { return };

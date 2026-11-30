@@ -20,9 +20,10 @@
 //! Abstand bleibt zwischen zwei Eingaben erhalten; viele kleine Schritte
 //! (Rad mit Bruchteilen, Pinch) wirken also wie ein großer.
 //!
-//! **Ziehen** endet mit dem Loslassen, mit dem Verlust des Fokus und, falls
-//! das Loslassen außerhalb des Fensters verloren ging, beim Wiedereintritt
-//! der Maus ([`Input::CursorEntered`]).
+//! **Ziehen** geht auch über den Fensterrand hinaus und endet mit dem
+//! Loslassen ([`Input::Release`]). Die App meldet ein Loslassen auch dann,
+//! wenn es nur als Geräteereignis ankommt (das Fenster hatte die Maus nicht
+//! mehr), und wenn das Fenster den Fokus verliert.
 //!
 //! **Grenzen:** Die letzte Kerze kommt höchstens bis zur Mitte der Fläche
 //! nach links. Die erste kommt höchstens bis zur Mitte nach rechts; passen
@@ -87,9 +88,6 @@ pub enum Input {
         y: f64,
     },
     CursorLeft,
-    /// Maus wieder im Fenster: Ein noch laufendes Ziehen endet, denn sein
-    /// Loslassen kann außerhalb verloren gegangen sein.
-    CursorEntered,
     /// Linke Maustaste gedrückt.
     Press,
     /// Linke Maustaste losgelassen oder Fokus verloren.
@@ -307,12 +305,18 @@ impl Navigator {
         }
     }
 
-    /// [`relayout`], dann in die Grenzen und Preisbereich neu.
+    /// [`relayout`], dann in die Grenzen und Preisbereich neu. Der
+    /// ungerundete Abstand bleibt nur bei gleicher Skalierung und wird in
+    /// die neuen Grenzen gelegt; rundet er dann nicht mehr auf den Abstand,
+    /// verfällt er.
     fn refit(&mut self, bars: &[Bar], v: &Viewport, plot: PlotRect, scale: f64) -> Viewport {
         let mut n = relayout(v, plot, scale, bars.len());
-        if n.spacing != v.spacing {
-            self.exact = None;
-        }
+        let (lo, hi) = spacing_limits(n.plot, n.scale, bars.len());
+        self.exact = self
+            .exact
+            .filter(|_| n.scale == v.scale)
+            .map(|e| e.clamp(lo as f64, hi as f64))
+            .filter(|&e| to_spacing(e) == n.spacing);
         if !bars.is_empty() {
             keep_inside(&mut n, bars.len());
         }
@@ -354,10 +358,6 @@ impl Navigator {
             }
             Input::CursorLeft => {
                 self.cursor = None;
-                false
-            }
-            Input::CursorEntered => {
-                self.drag = None;
                 false
             }
             Input::Press => {
@@ -881,20 +881,62 @@ mod tests {
         assert_eq!(n.layout(&b, plot(1200, 600), f64::NAN).scale, 1.0);
     }
 
-    /// Codex R1: Ging das Loslassen außerhalb verloren, endet das Ziehen
-    /// beim Wiedereintritt.
+    /// Codex R2: Ziehen geht über den Fensterrand und zurück weiter und
+    /// endet erst mit dem Loslassen.
     #[test]
-    fn drag_ends_when_the_cursor_comes_back() {
+    fn drag_continues_outside_and_back_until_release() {
         let b = bars(1000);
         let (mut n, _) = nav(&b, 1200, 2.0);
         n.input(&b, Input::CursorMoved { x: 500.0, y: 1.0 });
         n.input(&b, Input::Press);
         assert!(n.input(&b, Input::CursorMoved { x: 400.0, y: 1.0 }));
-        // außerhalb weiter ziehen geht
         n.input(&b, Input::CursorLeft);
         assert!(n.input(&b, Input::CursorMoved { x: -50.0, y: 1.0 }));
-        n.input(&b, Input::CursorEntered);
-        assert!(!n.input(&b, Input::CursorMoved { x: 300.0, y: 1.0 }));
+        assert!(n.input(&b, Input::CursorMoved { x: 300.0, y: 1.0 }));
+        n.input(&b, Input::Release);
+        assert!(!n.input(&b, Input::CursorMoved { x: 500.0, y: 1.0 }));
+    }
+
+    /// Codex R2: Der ungerundete Abstand folgt einer neuen Untergrenze, beim
+    /// Breiterwerden wie bei einer kürzeren Reihe.
+    #[test]
+    fn the_residual_follows_a_raised_minimum() {
+        let b = bars(100_000);
+        let after_widening = |change: &dyn Fn(&mut Navigator)| {
+            let mut n = Navigator::new(0.01);
+            n.layout(&b, plot(2, 600), 1.0);
+            for _ in 0..200 {
+                n.input(&b, Input::Lines { x: 0.0, y: -1.0 });
+            }
+            assert_eq!(n.view().unwrap().spacing, 1);
+            for _ in 0..3 {
+                n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
+            }
+            assert_eq!(n.view().unwrap().spacing, 2);
+            change(&mut n);
+            assert_eq!(n.view().unwrap().spacing, 2);
+            // von der neuen Untergrenze 2 aus: zwei Rasten ergeben 2,88, also 3
+            n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
+            n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
+            n.view().unwrap().spacing
+        };
+        assert_eq!(
+            after_widening(&|n| {
+                n.layout(&b, plot(4, 600), 1.0);
+            }),
+            3
+        );
+        let shorter = bars(60_000);
+        let mut n = Navigator::new(0.01);
+        n.layout(&shorter, plot(2, 600), 1.0);
+        // Gleiche Prüfung über bars_changed: 2 px · 65536 / 60 000 = 2 Teilpixel.
+        assert_eq!(spacing_limits(plot(2, 600), 1.0, 60_000).0, 2);
+        assert_eq!(
+            after_widening(&|n| {
+                n.bars_changed(&shorter[..]);
+            }),
+            3
+        );
     }
 
     /// Codex R1: Nach einer neuen Reihe passen Abstand, Lage und Preise.
@@ -935,7 +977,6 @@ mod tests {
             (-2.0f64..2.0).prop_map(Input::Pinch),
             (-50.0f64..2500.0, 0.0f64..600.0).prop_map(|(x, y)| Input::CursorMoved { x, y }),
             Just(Input::CursorLeft),
-            Just(Input::CursorEntered),
             Just(Input::Press),
             Just(Input::Release),
         ]
