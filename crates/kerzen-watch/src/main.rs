@@ -79,8 +79,9 @@ fn run_bench(cli: &Cli) -> ExitCode {
         (config.width, config.height) = (w, h);
     }
     if let Some(scale) = cli.bench_scale {
-        if !(scale.is_finite() && scale > 0.0) {
-            eprintln!("kerzen-watch: Skalierung {scale} ungültig");
+        let (lo, hi) = kw_core::nav::SCALE_RANGE;
+        if !(lo..=hi).contains(&scale) {
+            eprintln!("kerzen-watch: Skalierung {scale} ungültig, erlaubt {lo} bis {hi}");
             return ExitCode::from(2);
         }
         config.scale = scale;

@@ -446,6 +446,12 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
             min_spacing = min_spacing.min(view.spacing_px());
         }
     }
+    // Ohne gemessenes Bild gäbe es nur NaN und Platzhalter (Codex S3 R3).
+    if total.is_empty() {
+        return Err(format!(
+            "zu wenige bewegte Bilder: {drawn} gezeichnet, {WARMUP} davon zum Aufwärmen nötig; mehr Schritte angeben"
+        ));
+    }
     Ok(Report {
         adapter: gpu::describe(&info),
         config,

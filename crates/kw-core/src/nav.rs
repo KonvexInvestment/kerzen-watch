@@ -21,9 +21,14 @@
 //! (Rad mit Bruchteilen, Pinch) wirken also wie ein großer.
 //!
 //! **Ziehen** geht auch über den Fensterrand hinaus und endet mit dem
-//! Loslassen ([`Input::Release`]). Die App meldet ein Loslassen auch dann,
-//! wenn es nur als Geräteereignis ankommt (das Fenster hatte die Maus nicht
-//! mehr), und wenn das Fenster den Fokus verliert.
+//! Loslassen ([`Input::Release`]); die App meldet auch den Verlust des
+//! Fokus als Loslassen. Ist beim Drücken keine Mausposition bekannt (etwa
+//! nach dem Wiedereintritt auf denselben Pixel, winit meldet dann keine
+//! Bewegung), legt die erste Bewegung den Ausgangspunkt fest.
+//!
+//! Grenze: Übernimmt ein anderes Fenster die Maus, ohne dass kerzen-watch
+//! den Fokus verliert, und wird die Taste dort losgelassen, meldet winit
+//! nichts; das Ziehen läuft dann bis zum nächsten Klick weiter.
 //!
 //! **Grenzen:** Die letzte Kerze kommt höchstens bis zur Mitte der Fläche
 //! nach links. Die erste kommt höchstens bis zur Mitte nach rechts; passen
@@ -99,7 +104,9 @@ pub enum Input {
 pub struct Navigator {
     view: Option<Viewport>,
     cursor: Option<(f64, f64)>,
-    /// Letzte x-Position beim Ziehen.
+    /// Linke Taste gedrückt (seit `Press`, bis `Release`).
+    held: bool,
+    /// Letzte x-Position beim Ziehen; `None`, solange sie unbekannt ist.
     drag: Option<f64>,
     /// Ungerundeter Abstand in Teilpixeln; gilt nur, solange er auf den
     /// gespeicherten Abstand rundet.
@@ -257,6 +264,7 @@ impl Navigator {
         Navigator {
             view: None,
             cursor: None,
+            held: false,
             drag: None,
             exact: None,
             min_tick,
@@ -348,11 +356,12 @@ impl Navigator {
                     return false;
                 }
                 self.cursor = Some((x, y));
-                match self.drag {
-                    Some(last) => {
-                        self.drag = Some(x);
-                        self.pan(bars, x - last)
-                    }
+                if !self.held {
+                    return false;
+                }
+                match self.drag.replace(x) {
+                    Some(last) => self.pan(bars, x - last),
+                    // Erste bekannte Position beim Ziehen: Ausgangspunkt.
                     None => false,
                 }
             }
@@ -361,10 +370,12 @@ impl Navigator {
                 false
             }
             Input::Press => {
+                self.held = true;
                 self.drag = self.cursor.map(|(x, _)| x);
                 false
             }
             Input::Release => {
+                self.held = false;
                 self.drag = None;
                 false
             }
@@ -902,7 +913,7 @@ mod tests {
     #[test]
     fn the_residual_follows_a_raised_minimum() {
         let b = bars(100_000);
-        let after_widening = |change: &dyn Fn(&mut Navigator)| {
+        let after_widening = |change: &dyn Fn(&mut Navigator), after: &[Bar]| {
             let mut n = Navigator::new(0.01);
             n.layout(&b, plot(2, 600), 1.0);
             for _ in 0..200 {
@@ -916,27 +927,52 @@ mod tests {
             change(&mut n);
             assert_eq!(n.view().unwrap().spacing, 2);
             // von der neuen Untergrenze 2 aus: zwei Rasten ergeben 2,88, also 3
-            n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
-            n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
+            n.input(after, Input::Lines { x: 0.0, y: 1.0 });
+            n.input(after, Input::Lines { x: 0.0, y: 1.0 });
             n.view().unwrap().spacing
         };
         assert_eq!(
-            after_widening(&|n| {
-                n.layout(&b, plot(4, 600), 1.0);
-            }),
+            after_widening(
+                &|n| {
+                    n.layout(&b, plot(4, 600), 1.0);
+                },
+                &b
+            ),
             3
         );
+        // Gleiche Prüfung über bars_changed: 2 px · 65536 / 60 000 = 2 Teilpixel;
+        // danach wirken die Eingaben auf die kürzere Reihe (Codex R3).
         let shorter = bars(60_000);
-        let mut n = Navigator::new(0.01);
-        n.layout(&shorter, plot(2, 600), 1.0);
-        // Gleiche Prüfung über bars_changed: 2 px · 65536 / 60 000 = 2 Teilpixel.
         assert_eq!(spacing_limits(plot(2, 600), 1.0, 60_000).0, 2);
         assert_eq!(
-            after_widening(&|n| {
-                n.bars_changed(&shorter[..]);
-            }),
+            after_widening(
+                &|n| {
+                    n.bars_changed(&shorter);
+                },
+                &shorter
+            ),
             3
         );
+    }
+
+    /// Codex R3: Drücken ohne bekannte Mausposition (Wiedereintritt auf
+    /// denselben Pixel) zieht trotzdem; die erste Bewegung ist der
+    /// Ausgangspunkt.
+    #[test]
+    fn press_without_known_cursor_starts_dragging_on_first_move() {
+        let b = bars(1000);
+        let (mut n, v0) = nav(&b, 1200, 2.0);
+        n.input(&b, Input::CursorMoved { x: 500.0, y: 1.0 });
+        n.input(&b, Input::CursorLeft);
+        assert!(!n.input(&b, Input::Press));
+        assert!(!n.input(&b, Input::CursorMoved { x: 500.0, y: 1.0 }));
+        assert!(n.input(&b, Input::CursorMoved { x: 520.0, y: 1.0 }));
+        assert_eq!(
+            center_of(n.view().unwrap(), 0),
+            center_of(&v0, 0) + 20 * SUB
+        );
+        n.input(&b, Input::Release);
+        assert!(!n.input(&b, Input::CursorMoved { x: 600.0, y: 1.0 }));
     }
 
     /// Codex R1: Nach einer neuen Reihe passen Abstand, Lage und Preise.

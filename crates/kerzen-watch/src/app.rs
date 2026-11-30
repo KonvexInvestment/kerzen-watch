@@ -30,7 +30,7 @@ use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
@@ -404,14 +404,6 @@ impl ApplicationHandler<UserEvent> for App {
                     );
                 }
             }
-        }
-    }
-
-    /// Loslassen der linken Taste als Geräteereignis (nur bei Fokus): beendet
-    /// ein Ziehen, dessen Fensterereignis fehlt. Ändert die Ansicht nicht.
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if input::raw_release(&event) {
-            self.nav.input(&self.chart.bars, Input::Release);
         }
     }
 
