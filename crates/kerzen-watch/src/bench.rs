@@ -88,7 +88,8 @@ pub fn synthetic_bars(n: usize) -> Vec<Bar> {
 }
 
 /// Eine Eingabe je Bild, in vier Abschnitten:
-/// 1. Verschieben beim Startabstand, Maus wandert mit.
+/// 1. Verschieben beim Startabstand zu den älteren Kerzen hin (dort ist
+///    die Reihe lang genug, keine Grenze), Maus wandert mit.
 /// 2. Zoom mit dem Touchpad heraus bis „alle Kerzen in der Fläche“ und
 ///    wieder hinein, im Wechsel.
 /// 3. Ganz herausgezoomt hin und her verschieben (größte Verdichtung).
@@ -103,7 +104,7 @@ pub fn script(width: u32, frames: usize) -> Vec<Input> {
             let x = w * (0.1 + 0.8 * ((j % 97) as f64 / 97.0));
             match phase {
                 0 if j.is_multiple_of(2) => Input::CursorMoved { x, y: 100.0 },
-                0 => Input::Pixels { x: -13.7, y: 0.0 },
+                0 => Input::Pixels { x: 13.7, y: 0.0 },
                 1 => {
                     let out = (j / 90).is_multiple_of(2);
                     Input::Pixels {
@@ -112,11 +113,12 @@ pub fn script(width: u32, frames: usize) -> Vec<Input> {
                     }
                 }
                 2 if j < 120 => Input::Pinch(-1.0),
+                // Hin und her, je Richtung höchstens 150 · 7 px.
                 2 => Input::Pixels {
                     x: if (j / 150).is_multiple_of(2) {
-                        29.0
+                        7.0
                     } else {
-                        -29.0
+                        -7.0
                     },
                     y: 0.0,
                 },
@@ -324,36 +326,49 @@ mod tests {
     }
 
     #[test]
+    /// Auf beiden Zielgrößen gleich geprüft, unabhängig vom System, auf dem
+    /// der Test läuft (die Schwellen hängen nicht an einer Größe).
     fn script_reaches_the_most_zoomed_out_view_and_pans_there() {
-        let cfg = BenchConfig::for_this_system(2000);
-        let bars = synthetic_bars(BARS);
-        let plot = PlotRect {
-            x0: 0,
-            y0: 0,
-            width: cfg.width,
-            height: cfg.height,
-        };
-        let mut nav = Navigator::new(0.25);
-        nav.layout(&bars, plot, cfg.scale);
-        let inputs = script(cfg.width, cfg.frames);
-        assert_eq!(inputs.len(), 2000);
-        let (min, max) = kw_core::nav::spacing_limits(plot, cfg.scale, BARS);
-        let (mut changed, mut at_min, mut largest) = (0, 0, 0);
-        for input in inputs {
-            if nav.input(&bars, input) {
-                changed += 1;
+        for (width, height, scale) in [(2880, 5120, 2.0), (2160, 3840, 1.5)] {
+            let frames = 2000;
+            let quarter = frames / 4;
+            let bars = synthetic_bars(BARS);
+            let plot = PlotRect {
+                x0: 0,
+                y0: 0,
+                width,
+                height,
+            };
+            let mut nav = Navigator::new(0.25);
+            nav.layout(&bars, plot, scale);
+            let inputs = script(width, frames);
+            assert_eq!(inputs.len(), frames);
+            let (min, max) = kw_core::nav::spacing_limits(plot, scale, BARS);
+            let mut changed = [0usize; 4];
+            let (mut at_min, mut panned_at_min, mut largest) = (0, 0, 0);
+            for (i, input) in inputs.into_iter().enumerate() {
+                let before = *nav.view().unwrap();
+                let moved = nav.input(&bars, input);
+                let v = *nav.view().unwrap();
+                changed[i / quarter] += usize::from(moved);
+                at_min += usize::from(v.spacing == min);
+                panned_at_min += usize::from(moved && before.spacing == min && v.spacing == min);
+                largest = largest.max(v.spacing);
             }
-            let s = nav.view().unwrap().spacing;
-            at_min += usize::from(s == min);
-            largest = largest.max(s);
+            let size = format!("{width}x{height}");
+            // Ganz heraus: weniger als ein Pixel je Kerze, viele Bilder lang,
+            // und dort wird wirklich verschoben (größte Verdichtung).
+            assert!(min < SUBPIXEL, "{size}");
+            assert!(at_min > 200, "{size}: {at_min}");
+            assert!(panned_at_min > 100, "{size}: {panned_at_min}");
+            // Hinein bis über den Startabstand.
+            let start = (8.0 * scale) as i64 * SUBPIXEL;
+            assert!(largest > start && largest <= max, "{size}");
+            // Jeder Abschnitt bewegt die Ansicht in vielen Bildern.
+            for (phase, n) in changed.iter().enumerate() {
+                assert!(*n > quarter / 5, "{size}, Abschnitt {phase}: {n}");
+            }
         }
-        // Ganz heraus: weniger als ein Pixel je Kerze, viele Bilder lang;
-        // hinein bis über den Startabstand.
-        assert!(min < SUBPIXEL);
-        assert!(at_min > 200, "{at_min}");
-        assert!(largest > (8.0 * cfg.scale) as i64 * SUBPIXEL && largest <= max);
-        // Etwa die Hälfte der Bilder bewegt die Ansicht (sonst Maus, Taste, Grenze).
-        assert!(changed > 900, "{changed}");
     }
 
     #[test]
