@@ -516,9 +516,25 @@ mod tests {
     /// Beweis 8 (Plan S3.2): keine verlorenen Ausreißer.
     mod beweis8 {
         use super::*;
-        use crate::view::{SUBPIXEL, body_width};
+        use crate::view::SUBPIXEL;
         use proptest::prelude::*;
         use std::collections::BTreeMap;
+
+        /// Halbe Körperbreite nach der Planregel, unabhängig von
+        /// `body_width` gerechnet: unter 4 px Abstand 1 px, sonst die größte
+        /// ungerade Breite `w` mit `w ≤ 0,8 · s`, gesucht in Zweierschritten
+        /// (`5 · w · SUBPIXEL ≤ 4 · spacing` exakt in ganzen Zahlen).
+        fn plan_half(spacing: i64) -> i128 {
+            let (sub, s) = (i128::from(SUBPIXEL), i128::from(spacing));
+            if s < 4 * sub {
+                return 0;
+            }
+            let mut w = 1;
+            while 5 * (w + 2) * sub <= 4 * s {
+                w += 2;
+            }
+            (w - 1) / 2
+        }
 
         /// Direkte Reduktion: jede Kerze, deren Körper die Fläche schneidet,
         /// in die Spalte ihrer Mitte (`⌊Mitte / SUBPIXEL⌋`, ohne Zerlegung
@@ -526,7 +542,7 @@ mod tests {
         /// größtes High, kleinstes Low.
         fn direct(bars: &[Bar], v: &Viewport) -> Vec<Column> {
             let sub = i128::from(SUBPIXEL);
-            let half = i128::from((body_width(v.spacing) - 1) / 2);
+            let half = plan_half(v.spacing);
             let width = i128::from(v.plot.width);
             let mut groups: BTreeMap<i128, Vec<usize>> = BTreeMap::new();
             for i in 0..bars.len() {
@@ -557,6 +573,61 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+
+        /// Codex R1: feste Fälle am Rand, beidseits des Übergangs zu 3 px
+        /// Körper bei 4 px Abstand. Eine Kerze mit Mitte in Spalte −1 bzw.
+        /// `Breite` liegt mit 3 px Körper noch in der Fläche, mit 1 px nicht.
+        #[test]
+        fn clipped_edges_follow_the_body_width() {
+            let sub = SUBPIXEL;
+            let bars: Vec<Bar> = (0..40)
+                .map(|i| {
+                    let p = 100.0 + f64::from(i);
+                    Bar {
+                        time: i64::from(i),
+                        open: p,
+                        high: p + 1.0,
+                        low: p - 1.0,
+                        close: p + 0.5,
+                    }
+                })
+                .collect();
+            let plot = PlotRect {
+                x0: 5,
+                y0: 0,
+                width: 20,
+                height: 100,
+            };
+            for (spacing, body) in [(4 * sub, 3), (4 * sub - 1, 1)] {
+                assert_eq!(plan_half(spacing), (body - 1) / 2);
+                // Kerze 10 mittig in Spalte −1: Mitte bei −SUB/2.
+                let mut v = Viewport {
+                    anchor: 10,
+                    anchor_center: -sub / 2,
+                    spacing,
+                    price_lo: 0.0,
+                    price_hi: 200.0,
+                    plot,
+                    scale: 1.0,
+                };
+                let xs: Vec<i64> = columns(&bars, &v).iter().map(|c| c.x).collect();
+                assert_eq!(
+                    xs.first() == Some(&(5 - 1)),
+                    body == 3,
+                    "links, s = {spacing}: {xs:?}"
+                );
+                assert_eq!(columns(&bars, &v), direct(&bars, &v));
+                // Kerze 10 mittig in Spalte 20 (eins rechts der Fläche).
+                v.anchor_center = 20 * sub + sub / 2;
+                let xs: Vec<i64> = columns(&bars, &v).iter().map(|c| c.x).collect();
+                assert_eq!(
+                    xs.last() == Some(&(5 + 20)),
+                    body == 3,
+                    "rechts, s = {spacing}: {xs:?}"
+                );
+                assert_eq!(columns(&bars, &v), direct(&bars, &v));
+            }
         }
 
         /// Kerze um `base`; mit `spike` ein Ausreißer bis 100 nach oben und unten.

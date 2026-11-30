@@ -7,8 +7,9 @@
 //!   so kommt Pinch vom Touchpad an) wird `Lines`, mit `PixelDelta`
 //!   (Touchpad unter macOS, physische Pixel) wird `Pixels`.
 //! - `PinchGesture` (nur macOS) wird `Pinch`.
-//! - Mausbewegung, Verlassen des Fensters und die linke Taste steuern das
-//!   Ziehen; verliert das Fenster den Fokus, endet das Ziehen.
+//! - Mausbewegung, Verlassen und Betreten des Fensters und die linke Taste
+//!   steuern das Ziehen; verliert das Fenster den Fokus oder kommt die Maus
+//!   zurück ins Fenster, endet das Ziehen.
 
 use kw_core::Input;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -23,6 +24,7 @@ pub fn translate(event: &WindowEvent) -> Option<Input> {
             y: position.y,
         }),
         WindowEvent::CursorLeft { .. } => Some(Input::CursorLeft),
+        WindowEvent::CursorEntered { .. } => Some(Input::CursorEntered),
         WindowEvent::MouseInput {
             state,
             button: MouseButton::Left,

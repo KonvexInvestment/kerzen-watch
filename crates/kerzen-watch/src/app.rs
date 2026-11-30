@@ -284,7 +284,7 @@ impl App {
                     {
                         log::info!("Bildschirm meldet {:.1} Hz", f64::from(mhz) / 1000.0);
                     }
-                    match auto.analyze() {
+                    match auto.describe() {
                         Some(p) => log::info!("{}", p.text()),
                         None => log::info!("Bildtakt: zu wenige Bilder"),
                     }
@@ -317,6 +317,19 @@ impl App {
             g.window.request_redraw();
         }
     }
+}
+
+/// Zeichenfläche in der aktuellen Größe des Fensters; `None` bei Größe 0
+/// (etwa minimiert), dann bleibt die Ansicht unverändert.
+fn plot_of(window: &Window) -> Option<PlotRect> {
+    let size = window.inner_size();
+    let plot = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: size.width,
+        height: size.height,
+    };
+    plot.is_drawable().then_some(plot)
 }
 
 /// sRGB-Format (bevorzugt [`TARGET_FORMAT`]), Vsync über `Fifo`, deckend.
@@ -385,6 +398,15 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(input) = input::translate(&event) {
+            // Erst die Ansicht auf die aktuelle Fenstergröße und Skalierung
+            // bringen: Die Eingabe soll auf die Fläche wirken, die der
+            // Nutzer gerade sieht, nicht auf die des letzten Bildes.
+            if let Some(g) = self.gfx.as_ref()
+                && let Some(plot) = plot_of(&g.window)
+            {
+                self.nav
+                    .layout(&self.chart.bars, plot, g.window.scale_factor());
+            }
             let changed = self.nav.input(&self.chart.bars, input);
             let Some(g) = self.gfx.as_mut() else { return };
             if changed {

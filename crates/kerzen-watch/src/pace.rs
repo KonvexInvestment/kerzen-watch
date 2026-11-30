@@ -6,85 +6,68 @@
 //! Fenster still. Die Auswertung hier ist nur eine Gegenprobe; maßgeblich
 //! ist die externe Messung (Instruments bzw. PresentMon).
 //!
-//! Verpasst heißt: Bei der Bildwiederholrate des Bildschirms hätte es mehr
-//! Bilder geben müssen. Erwartet sind `round(Dauer / Periode)` Abstände;
-//! jeder fehlende zählt als verpasstes Bild. Als Periode dient der Median
-//! der gemessenen Abstände: Die Rate, die das System für den Bildschirm
-//! meldet, stimmte am Mac nicht mit dem tatsächlichen Takt überein (100
-//! statt 120 Hz laut Instruments).
+//! Verpasste Bilder zählt nur die externe Messung: Sie kennt den Takt des
+//! Bildschirms. Das Programm kennt ihn nicht verlässlich (am Mac meldete
+//! das System 100 Hz, Instruments maß 120 Hz), und aus den eigenen
+//! Abständen allein ließe sich ein gleichmäßiger halber Takt nicht von
+//! einem vollen unterscheiden. Die Gegenprobe beschreibt deshalb nur den
+//! eigenen Takt: Median und längster Abstand und wie viele Abstände
+//! deutlich länger als der Median sind.
 
 use std::time::{Duration, Instant};
 
 /// Verschiebung je Bild in logischen Pixeln.
 pub const STEP_LOGICAL: f64 = 3.0;
 
-/// Höchstens dieser Anteil verpasster Bilder (Beweis 7).
-pub const MAX_MISSED: f64 = 0.01;
+/// Abstände über diesem Vielfachen des Medians zählen als lang.
+pub const LONG_FACTOR: f64 = 1.5;
 
-/// Ergebnis der Gegenprobe.
+/// Beschreibung des eigenen Takts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pace {
     /// Gezeigte Bilder.
     pub frames: usize,
-    /// Erwartete Abstände bei der Bildwiederholrate.
-    pub expected: u64,
-    /// Fehlende Abstände.
-    pub missed: u64,
-    pub period_ms: f64,
+    /// Zeit vom ersten bis zum letzten Bild.
+    pub span_ms: f64,
+    /// Median der Abstände.
+    pub median_ms: f64,
     /// Längster Abstand zweier Bilder.
     pub worst_ms: f64,
+    /// Abstände länger als [`LONG_FACTOR`] · Median.
+    pub long: usize,
 }
 
 impl Pace {
-    pub fn missed_share(&self) -> f64 {
-        if self.expected == 0 {
-            0.0
-        } else {
-            self.missed as f64 / self.expected as f64
-        }
-    }
-
     pub fn text(&self) -> String {
         format!(
-            "Bildtakt (Gegenprobe im Programm): {} Bilder, Periode {:.3} ms, erwartet {} Abstände, verpasst {} ({:.2} %, Grenze {} %), längster Abstand {:.3} ms",
+            "Bildtakt (Gegenprobe im Programm, nur Beschreibung): {} Bilder in {:.3} s, Median-Abstand {:.3} ms ({:.1} Hz), längster Abstand {:.3} ms, {} Abstände länger als {LONG_FACTOR} · Median; verpasste Bilder zählt die externe Messung",
             self.frames,
-            self.period_ms,
-            self.expected,
-            self.missed,
-            100.0 * self.missed_share(),
-            100.0 * MAX_MISSED,
-            self.worst_ms
+            self.span_ms / 1000.0,
+            self.median_ms,
+            1000.0 / self.median_ms,
+            self.worst_ms,
+            self.long
         )
     }
 }
 
-/// Auswertung der Zeitpunkte (Sekunden ab beliebigem Nullpunkt, aufsteigend)
-/// bei `period` Sekunden je Bild; `None` bei weniger als zwei Bildern.
-pub fn analyze(times: &[f64], period: f64) -> Option<Pace> {
-    if times.len() < 2 || !(period.is_finite() && period > 0.0) {
-        return None;
-    }
-    let span = times[times.len() - 1] - times[0];
-    let intervals = (times.len() - 1) as u64;
-    let expected = ((span / period).round() as u64).max(intervals);
-    let worst = times.windows(2).map(|w| w[1] - w[0]).fold(0.0f64, f64::max);
-    Some(Pace {
-        frames: times.len(),
-        expected,
-        missed: expected - intervals,
-        period_ms: period * 1000.0,
-        worst_ms: worst * 1000.0,
-    })
-}
-
-/// Median der Abstände aufeinanderfolgender Zeitpunkte.
-pub fn median_interval(times: &[f64]) -> Option<f64> {
+/// Beschreibung der Zeitpunkte (Sekunden ab beliebigem Nullpunkt,
+/// aufsteigend); `None` bei weniger als zwei Bildern.
+pub fn describe(times: &[f64]) -> Option<Pace> {
     let mut d: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
     if d.is_empty() {
         return None;
     }
     d.sort_by(f64::total_cmp);
-    Some(d[d.len() / 2])
+    let median = d[d.len() / 2];
+    let worst = d[d.len() - 1];
+    Some(Pace {
+        frames: times.len(),
+        span_ms: (times[times.len() - 1] - times[0]) * 1000.0,
+        median_ms: median * 1000.0,
+        worst_ms: worst * 1000.0,
+        long: d.iter().filter(|&&x| x > LONG_FACTOR * median).count(),
+    })
 }
 
 /// Zustand des automatischen Verschiebens.
@@ -130,15 +113,15 @@ impl AutoPan {
         self.direction = -self.direction;
     }
 
-    /// Gegenprobe mit dem Median der Abstände als Periode.
-    pub fn analyze(&self) -> Option<Pace> {
+    /// Beschreibung des eigenen Takts.
+    pub fn describe(&self) -> Option<Pace> {
         let first = *self.presents.first()?;
         let times: Vec<f64> = self
             .presents
             .iter()
             .map(|t| t.duration_since(first).as_secs_f64())
             .collect();
-        analyze(&times, median_interval(&times)?)
+        describe(&times)
     }
 }
 
@@ -147,33 +130,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steady_frames_miss_nothing() {
+    fn steady_frames_have_no_long_intervals() {
         let p = 1.0 / 144.0;
         let times: Vec<f64> = (0..1441).map(|i| f64::from(i) * p).collect();
-        let pace = analyze(&times, p).unwrap();
-        assert_eq!((pace.frames, pace.expected, pace.missed), (1441, 1440, 0));
+        let pace = describe(&times).unwrap();
+        assert_eq!((pace.frames, pace.long), (1441, 0));
+        assert!((pace.median_ms - 6.944).abs() < 0.01);
         assert!((pace.worst_ms - 6.944).abs() < 0.01);
+        assert!((pace.span_ms - 10_000.0).abs() < 1e-6);
     }
 
     #[test]
-    fn a_doubled_interval_is_one_missed_frame() {
+    fn a_doubled_interval_is_long() {
         let p = 0.01;
         let mut times: Vec<f64> = (0..100).map(|i| f64::from(i) * p).collect();
         // Bild 50 fehlt: ab dort alles eine Periode später.
         for t in &mut times[50..] {
             *t += p;
         }
-        let pace = analyze(&times, p).unwrap();
-        assert_eq!((pace.expected, pace.missed), (100, 1));
-        assert!((pace.missed_share() - 0.01).abs() < 1e-12);
+        let pace = describe(&times).unwrap();
+        assert_eq!(pace.long, 1);
         assert!((pace.worst_ms - 20.0).abs() < 1e-9);
+        assert!((pace.median_ms - 10.0).abs() < 1e-9);
+    }
+
+    /// Codex R1: Ein gleichmäßiger halber Takt sieht von innen gleichmäßig
+    /// aus; deshalb behauptet die Gegenprobe keine verpassten Bilder.
+    #[test]
+    fn half_rate_is_described_not_judged() {
+        let times: Vec<f64> = (0..61).map(|i| f64::from(i) / 60.0).collect();
+        let pace = describe(&times).unwrap();
+        assert_eq!(pace.long, 0);
+        assert!(pace.text().contains("60.0 Hz"));
+        assert!(pace.text().contains("externe Messung"));
     }
 
     #[test]
-    fn too_few_frames_or_bad_period_give_nothing() {
-        assert_eq!(analyze(&[0.0], 0.01), None);
-        assert_eq!(analyze(&[0.0, 0.01], 0.0), None);
-        assert_eq!(analyze(&[0.0, 0.01], f64::NAN), None);
+    fn too_few_frames_give_nothing() {
+        assert_eq!(describe(&[]), None);
+        assert_eq!(describe(&[0.0]), None);
     }
 
     #[test]
@@ -185,12 +180,8 @@ mod tests {
         assert!(!a.presented(t0 + Duration::from_millis(30)));
         // danach bleibt es still, auch bei weiteren Bildern
         assert!(!a.presented(t0 + Duration::from_millis(40)));
-        let pace = a.analyze().unwrap();
+        let pace = a.describe().unwrap();
         assert_eq!(pace.frames, 3);
-        // Abstände 10 und 20 ms: Median 20 ms, erwartet 2 Abstände, keiner fehlt.
-        assert_eq!((pace.expected, pace.missed), (2, 0));
-        assert_eq!(median_interval(&[0.0, 0.01, 0.02, 0.05]), Some(0.01));
-        assert_eq!(median_interval(&[1.0]), None);
         a.turn();
         assert_eq!(a.direction(), -1.0);
     }

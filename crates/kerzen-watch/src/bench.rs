@@ -1,20 +1,25 @@
 //! Bench-Modus (Plan S3.3, Beweis 7): `cargo run --release -p kerzen-watch -- --bench`.
 //!
 //! - 100 000 künstliche Kerzen, fester Startwert, also bei jedem Lauf gleich.
-//! - Skript mit einer Eingabe je Bild: Verschieben und Zoomen über den
-//!   ganzen Bereich bis „alle Kerzen in der Fläche“, durch denselben
-//!   [`Navigator`] wie im Fenster.
+//! - Skript mit einem Schritt je Bild (eine oder mehrere Eingaben):
+//!   Verschieben und Zoomen über den ganzen Bereich bis „alle Kerzen in der
+//!   Fläche“, durch denselben [`Navigator`] wie im Fenster.
+//! - Gezeichnet und gemessen werden wie im Fenster nur Schritte, die die
+//!   Ansicht ändern; Schritte an einem Anschlag zählen als übersprungen.
+//!   Bestanden heißt auch: jeder Abschnitt hat genug bewegte Bilder, und
+//!   ganz herausgezoomt wurde verschoben ([`Coverage`]).
 //! - Offscreen ohne Vsync, Zielgröße wie die echten Bildschirme: 2880 × 5120
 //!   bei Skalierung 2,0 (Mac), 2160 × 3840 bei 1,5 (Windows).
 //! - Gemessen wird Bild für Bild: CPU vom Bildanfang (Eingabe) bis zum
 //!   Absenden, dann `device.poll` mit Warten bis zum Abschluss. Die
 //!   Arbeitszeit ist beides zusammen; bestanden heißt p99 ≤ 6,9 ms.
-//! - Die ersten [`WARMUP`] Bilder zählen nicht (Pipelines, Puffer, Schrift).
+//! - Die ersten [`WARMUP`] gezeichneten Bilder zählen nicht (Pipelines,
+//!   Puffer, Schrift).
 
 use std::time::{Duration, Instant};
 
 use kw_core::{Bar, Input, Navigator, PlotRect, geometry};
-use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT, gpu};
+use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT, gpu, offscreen};
 
 /// Anzahl der künstlichen Kerzen.
 pub const BARS: usize = 100_000;
@@ -24,6 +29,15 @@ pub const LIMIT_MS: f64 = 6.9;
 
 /// Bilder zum Aufwärmen, nicht gemessen.
 pub const WARMUP: usize = 30;
+
+/// Abschnitte des Skripts.
+pub const PHASES: usize = 4;
+
+/// Mindestens so viele bewegte, gemessene Bilder je Abschnitt.
+pub const MIN_MOVED_PER_PHASE: usize = 150;
+
+/// Mindestens so viele gemessene Bilder, die ganz herausgezoomt verschieben.
+pub const MIN_PANNED_AT_MIN: usize = 150;
 
 /// Größe und Länge eines Laufs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,43 +101,55 @@ pub fn synthetic_bars(n: usize) -> Vec<Bar> {
         .collect()
 }
 
-/// Eine Eingabe je Bild, in vier Abschnitten:
+/// Was vor einem Bild geschieht.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// Abschnitt `0..PHASES`.
+    pub phase: usize,
+    pub inputs: Vec<Input>,
+}
+
+/// Ein Schritt je Bild, in vier Abschnitten:
 /// 1. Verschieben beim Startabstand zu den älteren Kerzen hin (dort ist
 ///    die Reihe lang genug, keine Grenze), Maus wandert mit.
 /// 2. Zoom mit dem Touchpad heraus bis „alle Kerzen in der Fläche“ und
 ///    wieder hinein, im Wechsel.
 /// 3. Ganz herausgezoomt hin und her verschieben (größte Verdichtung).
-/// 4. Mausrad-Zoom und Ziehen im Wechsel.
-pub fn script(width: u32, frames: usize) -> Vec<Input> {
+/// 4. Mausrad-Zoom und Ziehen im Wechsel; ein Ziehschritt ist Drücken,
+///    Bewegen und Loslassen vor demselben Bild.
+pub fn script(width: u32, steps: usize) -> Vec<Step> {
     let w = f64::from(width);
-    let quarter = frames.div_ceil(4).max(1);
-    (0..frames)
+    let quarter = steps.div_ceil(PHASES).max(1);
+    (0..steps)
         .map(|i| {
             let phase = i / quarter;
             let j = i % quarter;
             let x = w * (0.1 + 0.8 * ((j % 97) as f64 / 97.0));
-            match phase {
-                0 if j.is_multiple_of(2) => Input::CursorMoved { x, y: 100.0 },
-                0 => Input::Pixels { x: 13.7, y: 0.0 },
+            let inputs = match phase {
+                0 => vec![
+                    Input::CursorMoved { x, y: 100.0 },
+                    Input::Pixels { x: 13.7, y: 0.0 },
+                ],
                 1 => {
                     let out = (j / 90).is_multiple_of(2);
-                    Input::Pixels {
+                    vec![Input::Pixels {
                         x: 0.0,
                         y: if out { -60.0 } else { 60.0 },
-                    }
+                    }]
                 }
-                2 if j < 120 => Input::Pinch(-1.0),
+                2 if j < 120 => vec![Input::Pinch(-1.0)],
                 // Hin und her, je Richtung höchstens 150 · 7 px.
-                2 => Input::Pixels {
+                2 => vec![Input::Pixels {
                     x: if (j / 150).is_multiple_of(2) {
                         7.0
                     } else {
                         -7.0
                     },
                     y: 0.0,
-                },
-                _ => match j % 4 {
-                    0 => Input::Lines {
+                }],
+                _ if j.is_multiple_of(2) => vec![
+                    Input::CursorMoved { x, y: 200.0 },
+                    Input::Lines {
                         x: 0.0,
                         y: if (j / 60).is_multiple_of(2) {
                             1.0
@@ -131,13 +157,108 @@ pub fn script(width: u32, frames: usize) -> Vec<Input> {
                             -1.0
                         },
                     },
-                    1 => Input::Press,
-                    2 => Input::CursorMoved { x, y: 200.0 },
-                    _ => Input::Release,
-                },
+                ],
+                _ => {
+                    let d = if (j / 2).is_multiple_of(2) {
+                        23.0
+                    } else {
+                        -23.0
+                    };
+                    vec![
+                        Input::CursorMoved { x, y: 200.0 },
+                        Input::Press,
+                        Input::CursorMoved { x: x + d, y: 200.0 },
+                        Input::Release,
+                    ]
+                }
+            };
+            Step {
+                phase: phase.min(PHASES - 1),
+                inputs,
             }
         })
         .collect()
+}
+
+/// Wendet einen Schritt an; `true`, wenn sich die Ansicht geändert hat.
+pub fn apply(nav: &mut Navigator, bars: &[Bar], step: &Step) -> bool {
+    // Alle Eingaben anwenden, auch nach der ersten Änderung.
+    let mut changed = false;
+    for &input in &step.inputs {
+        changed |= nav.input(bars, input);
+    }
+    changed
+}
+
+/// Was die gemessenen Bilder abdecken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Coverage {
+    /// Bewegte, gemessene Bilder je Abschnitt.
+    pub moved: [usize; PHASES],
+    /// Davon ganz herausgezoomt verschoben (Abstand vorher und nachher am
+    /// kleinsten Wert).
+    pub panned_at_min: usize,
+    /// Schritte ohne Änderung der Ansicht (nicht gezeichnet).
+    pub skipped: usize,
+}
+
+impl Coverage {
+    pub fn ok(&self) -> bool {
+        self.moved.iter().all(|&n| n >= MIN_MOVED_PER_PHASE)
+            && self.panned_at_min >= MIN_PANNED_AT_MIN
+    }
+}
+
+/// Spielt das Skript ohne GPU durch: Abdeckung wie in [`run`].
+#[cfg(test)]
+pub fn simulate(config: BenchConfig) -> Coverage {
+    let bars = synthetic_bars(BARS);
+    let plot = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: config.width,
+        height: config.height,
+    };
+    let mut nav = Navigator::new(0.25);
+    nav.layout(&bars, plot, config.scale);
+    let mut coverage = Coverage::default();
+    let mut drawn = 0;
+    for step in script(config.width, config.frames + WARMUP) {
+        let before = nav.view().map(|v| v.spacing);
+        if !apply(&mut nav, &bars, &step) {
+            coverage.skipped += 1;
+            continue;
+        }
+        let view = nav.layout(&bars, plot, config.scale);
+        drawn += 1;
+        if drawn > WARMUP {
+            count(
+                &mut coverage,
+                &step,
+                before,
+                view.spacing,
+                plot,
+                config.scale,
+            );
+        }
+    }
+    coverage
+}
+
+/// Zählt ein bewegtes, gemessenes Bild.
+fn count(
+    c: &mut Coverage,
+    step: &Step,
+    before: Option<i64>,
+    after: i64,
+    plot: PlotRect,
+    scale: f64,
+) {
+    c.moved[step.phase] += 1;
+    let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
+    if before == Some(min) && after == min {
+        c.panned_at_min += 1;
+    }
 }
 
 /// Perzentil nach dem Rang der sortierten Werte (`p` in 0..=100).
@@ -177,6 +298,7 @@ pub struct Report {
     pub adapter: String,
     pub config: BenchConfig,
     pub measured: usize,
+    pub coverage: Coverage,
     pub cpu: Stats,
     pub total: Stats,
     pub rects: (usize, usize),
@@ -184,8 +306,9 @@ pub struct Report {
 }
 
 impl Report {
+    /// p99 in der Grenze und das Skript hat alle Abschnitte abgedeckt.
     pub fn passed(&self) -> bool {
-        self.total.p99 <= LIMIT_MS
+        self.total.p99 <= LIMIT_MS && self.coverage.ok()
     }
 
     pub fn text(&self) -> String {
@@ -196,26 +319,31 @@ impl Report {
                 s.p50, s.p90, s.p99, s.max
             )
         };
+        let cov = self.coverage;
+        let verdict = match (self.total.p99 <= LIMIT_MS, cov.ok()) {
+            (true, true) => "bestanden",
+            (false, _) => "nicht bestanden",
+            (true, false) => "nicht bestanden, Skript deckt nicht alles ab (mehr Bilder nötig)",
+        };
         format!(
-            "kerzen-watch Bench (Beweis 7)\n{}\nZiel {} × {} px, Skalierung {}, {} Kerzen, {} Bilder gemessen (+{} zum Aufwärmen)\nRechtecke je Bild {} bis {}, kleinster Abstand {:.4} px je Kerze\n{}\n{}\np99 der Arbeitszeit {:.3} ms, Grenze {LIMIT_MS} ms: {}",
+            "kerzen-watch Bench (Beweis 7)\n{}\nZiel {} × {} px, Skalierung {}, {} Kerzen, {} Schritte: {} bewegte Bilder gemessen (+{} zum Aufwärmen), {} ohne Änderung übersprungen\nBewegte Bilder je Abschnitt {:?} (mindestens {MIN_MOVED_PER_PHASE}), ganz herausgezoomt verschoben {} (mindestens {MIN_PANNED_AT_MIN})\nRechtecke je Bild {} bis {}, kleinster Abstand {:.4} px je Kerze\n{}\n{}\np99 der Arbeitszeit {:.3} ms, Grenze {LIMIT_MS} ms: {verdict}",
             self.adapter,
             c.width,
             c.height,
             c.scale,
             BARS,
+            c.frames + WARMUP,
             self.measured,
             WARMUP,
+            cov.skipped,
+            cov.moved,
+            cov.panned_at_min,
             self.rects.0,
             self.rects.1,
             self.min_spacing_px,
             line("CPU bis Absenden", self.cpu),
             line("Arbeitszeit (CPU + Warten auf die GPU)", self.total),
             self.total.p99,
-            if self.passed() {
-                "bestanden"
-            } else {
-                "nicht bestanden"
-            }
         )
     }
 }
@@ -231,6 +359,7 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
         ));
     }
     let (device, queue) = (&gpu.device, &gpu.queue);
+    offscreen::check_size(&device.limits(), config.width, config.height)?;
     let target = Offscreen::new(device, config.width, config.height, TARGET_FORMAT);
     let mut renderer = Renderer::new(device, queue, TARGET_FORMAT, Palette::default());
     let bars = synthetic_bars(BARS);
@@ -242,13 +371,19 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
     };
     let mut nav = Navigator::new(0.25);
     nav.layout(&bars, plot, config.scale);
-    let inputs = script(config.width, config.frames + WARMUP);
     let (mut cpu, mut total) = (Vec::new(), Vec::new());
     let (mut fewest, mut most) = (usize::MAX, 0usize);
     let mut min_spacing = f64::INFINITY;
-    for (i, input) in inputs.into_iter().enumerate() {
+    let mut coverage = Coverage::default();
+    let mut drawn = 0;
+    for step in script(config.width, config.frames + WARMUP) {
+        let before = nav.view().map(|v| v.spacing);
         let t0 = Instant::now();
-        nav.input(&bars, input);
+        // Wie im Fenster: ohne Änderung kein Bild.
+        if !apply(&mut nav, &bars, &step) {
+            coverage.skipped += 1;
+            continue;
+        }
         let view = nav.layout(&bars, plot, config.scale);
         let scene = geometry::scene(&bars, &view);
         renderer
@@ -277,7 +412,16 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
             .map_err(|e| format!("Warten auf die GPU: {e}"))?;
         let t2 = Instant::now();
         renderer.after_frame();
-        if i >= WARMUP {
+        drawn += 1;
+        if drawn > WARMUP {
+            count(
+                &mut coverage,
+                &step,
+                before,
+                view.spacing,
+                plot,
+                config.scale,
+            );
             cpu.push(t1 - t0);
             total.push(t2 - t0);
             fewest = fewest.min(scene.rects.len());
@@ -289,6 +433,7 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
         adapter: gpu::describe(&info),
         config,
         measured: total.len(),
+        coverage,
         cpu: Stats::of(&cpu),
         total: Stats::of(&total),
         rects: (fewest, most),
@@ -327,52 +472,69 @@ mod tests {
 
     #[test]
     /// Auf beiden Zielgrößen gleich geprüft, unabhängig vom System, auf dem
-    /// der Test läuft (die Schwellen hängen nicht an einer Größe).
-    fn script_reaches_the_most_zoomed_out_view_and_pans_there() {
+    /// der Test läuft: Jeder Abschnitt bewegt genug Bilder, ganz
+    /// herausgezoomt wird verschoben, und es wird bis über den Startabstand
+    /// hineingezoomt.
+    fn script_covers_every_phase_on_both_targets() {
         for (width, height, scale) in [(2880, 5120, 2.0), (2160, 3840, 1.5)] {
-            let frames = 2000;
-            let quarter = frames / 4;
-            let bars = synthetic_bars(BARS);
+            let config = BenchConfig {
+                width,
+                height,
+                scale,
+                frames: 3000,
+            };
+            let cov = simulate(config);
+            assert!(cov.ok(), "{width}x{height}: {cov:?}");
             let plot = PlotRect {
                 x0: 0,
                 y0: 0,
                 width,
                 height,
             };
+            let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
+            assert!(min < SUBPIXEL);
+            // Größter Abstand im Skript über dem Startabstand.
+            let bars = synthetic_bars(BARS);
             let mut nav = Navigator::new(0.25);
             nav.layout(&bars, plot, scale);
-            let inputs = script(width, frames);
-            assert_eq!(inputs.len(), frames);
-            let (min, max) = kw_core::nav::spacing_limits(plot, scale, BARS);
-            let mut changed = [0usize; 4];
-            let (mut at_min, mut panned_at_min, mut largest) = (0, 0, 0);
-            for (i, input) in inputs.into_iter().enumerate() {
-                let before = *nav.view().unwrap();
-                let moved = nav.input(&bars, input);
-                let v = *nav.view().unwrap();
-                changed[i / quarter] += usize::from(moved);
-                at_min += usize::from(v.spacing == min);
-                panned_at_min += usize::from(moved && before.spacing == min && v.spacing == min);
-                largest = largest.max(v.spacing);
+            let mut largest = 0;
+            for step in script(width, 3030) {
+                apply(&mut nav, &bars, &step);
+                largest = largest.max(nav.view().unwrap().spacing);
             }
-            let size = format!("{width}x{height}");
-            // Ganz heraus: weniger als ein Pixel je Kerze, viele Bilder lang,
-            // und dort wird wirklich verschoben (größte Verdichtung).
-            assert!(min < SUBPIXEL, "{size}");
-            assert!(at_min > 200, "{size}: {at_min}");
-            assert!(panned_at_min > 100, "{size}: {panned_at_min}");
-            // Hinein bis über den Startabstand.
-            let start = (8.0 * scale) as i64 * SUBPIXEL;
-            assert!(largest > start && largest <= max, "{size}");
-            // Jeder Abschnitt bewegt die Ansicht in vielen Bildern.
-            for (phase, n) in changed.iter().enumerate() {
-                assert!(*n > quarter / 5, "{size}, Abschnitt {phase}: {n}");
-            }
+            assert!(
+                largest > (8.0 * scale) as i64 * SUBPIXEL,
+                "{width}x{height}"
+            );
         }
     }
 
+    /// Codex R1: Ein kurzer Lauf deckt nicht alles ab und besteht nicht.
     #[test]
-    fn report_passes_only_below_the_limit() {
+    fn a_short_run_does_not_cover_the_script() {
+        let config = BenchConfig {
+            width: 2880,
+            height: 5120,
+            scale: 2.0,
+            frames: 100,
+        };
+        assert!(!simulate(config).ok());
+    }
+
+    /// Ziehschritte sind ein Bild: Drücken, Bewegen, Loslassen.
+    #[test]
+    fn a_drag_step_moves_and_leaves_no_drag_behind() {
+        let steps = script(2880, 4000);
+        let drag = steps
+            .iter()
+            .find(|s| s.inputs.contains(&Input::Press))
+            .unwrap();
+        assert_eq!(drag.phase, 3);
+        assert_eq!(drag.inputs.last(), Some(&Input::Release));
+    }
+
+    #[test]
+    fn report_passes_only_below_the_limit_and_with_coverage() {
         let stats = |p99| Stats {
             p50: 1.0,
             p90: 2.0,
@@ -387,11 +549,20 @@ mod tests {
             total: stats(6.9),
             rects: (1, 2),
             min_spacing_px: 0.03,
+            coverage: Coverage {
+                moved: [MIN_MOVED_PER_PHASE; PHASES],
+                panned_at_min: MIN_PANNED_AT_MIN,
+                skipped: 0,
+            },
         };
         assert!(r.passed());
-        assert!(r.text().contains("bestanden"));
+        assert!(r.text().contains(": bestanden"));
         r.total = stats(6.91);
         assert!(!r.passed());
         assert!(r.text().contains("nicht bestanden"));
+        r.total = stats(1.0);
+        r.coverage.moved[2] -= 1;
+        assert!(!r.passed());
+        assert!(r.text().contains("deckt nicht alles ab"));
     }
 }

@@ -16,7 +16,13 @@
 //!
 //! **Zoomanker** ist die Kerze unter der Maus: Sie bleibt unter der Maus,
 //! und ihr Abstand zur Maus wächst mit dem Abstand je Kerze. Ohne bekannte
-//! Mausposition ist der Anker die letzte Spalte der Fläche.
+//! Mausposition ist der Anker die letzte Spalte der Fläche. Der ungerundete
+//! Abstand bleibt zwischen zwei Eingaben erhalten; viele kleine Schritte
+//! (Rad mit Bruchteilen, Pinch) wirken also wie ein großer.
+//!
+//! **Ziehen** endet mit dem Loslassen, mit dem Verlust des Fokus und, falls
+//! das Loslassen außerhalb des Fensters verloren ging, beim Wiedereintritt
+//! der Maus ([`Input::CursorEntered`]).
 //!
 //! **Grenzen:** Die letzte Kerze kommt höchstens bis zur Mitte der Fläche
 //! nach links. Die erste kommt höchstens bis zur Mitte nach rechts; passen
@@ -28,8 +34,12 @@
 //! nie in die falsche Richtung.
 //!
 //! Nach jeder Änderung passt sich der Preisbereich den gezeichneten Kerzen
-//! an. Größen- und Skalierungswechsel halten den rechten Rand fest
-//! ([`Navigator::layout`]).
+//! an. Größen- und Skalierungswechsel halten die Kerze am rechten Rand fest
+//! ([`Navigator::layout`]); ändert sich die Reihe, ruft der Aufrufer
+//! [`Navigator::bars_changed`].
+//!
+//! Ungültige Eingaben (nicht endlich) bewirken nichts; sehr große endliche
+//! werden begrenzt und wirken bis zum Anschlag.
 //!
 //! Gerechnet wird wie in [`crate::view`] ganzzahlig in `1/SUBPIXEL` px; nur
 //! die Eingabewerte selbst werden einmal gerundet.
@@ -48,6 +58,14 @@ pub const ZOOM_DOUBLING_PX_LOGICAL: f64 = 200.0;
 
 /// Größter Abstand je Kerze in logischen Pixeln.
 pub const MAX_SPACING_LOGICAL: f64 = 64.0;
+
+/// Bereich der Skalierung, mit dem gerechnet wird; außerhalb wird begrenzt,
+/// nicht endlich oder nicht positiv gilt als 1.
+pub const SCALE_RANGE: (f64, f64) = (0.125, 32.0);
+
+/// Größter Zoom je Eingabe als natürlicher Logarithmus (e⁶⁴ ist weit
+/// jenseits jeder Abstandsgrenze).
+const MAX_LN_ZOOM: f64 = 64.0;
 
 /// Eingabe, unabhängig von winit. Positionen in physischen Pixeln im Fenster.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +87,9 @@ pub enum Input {
         y: f64,
     },
     CursorLeft,
+    /// Maus wieder im Fenster: Ein noch laufendes Ziehen endet, denn sein
+    /// Loslassen kann außerhalb verloren gegangen sein.
+    CursorEntered,
     /// Linke Maustaste gedrückt.
     Press,
     /// Linke Maustaste losgelassen oder Fokus verloren.
@@ -82,6 +103,9 @@ pub struct Navigator {
     cursor: Option<(f64, f64)>,
     /// Letzte x-Position beim Ziehen.
     drag: Option<f64>,
+    /// Ungerundeter Abstand in Teilpixeln; gilt nur, solange er auf den
+    /// gespeicherten Abstand rundet.
+    exact: Option<f64>,
     min_tick: f64,
 }
 
@@ -102,14 +126,49 @@ fn floor_div(a: i128, b: i128) -> i128 {
     }
 }
 
-/// `f64` auf eine ganze Zahl gerundet, begrenzt auf `±2¹⁰⁰`; nicht endlich ergibt 0.
+/// `f64` auf eine ganze Zahl gerundet und auf `±2¹⁰⁰` begrenzt, auch
+/// `±∞`; NaN ergibt 0.
 fn round_to_i128(x: f64) -> i128 {
     const LIMIT: f64 = 1_267_650_600_228_229_401_496_703_205_376.0; // 2¹⁰⁰
-    if x.is_finite() {
-        x.round().clamp(-LIMIT, LIMIT) as i128
-    } else {
+    if x.is_nan() {
         0
+    } else {
+        x.round().clamp(-LIMIT, LIMIT) as i128
     }
+}
+
+/// Skalierung, mit der gerechnet wird, siehe [`SCALE_RANGE`].
+pub fn normalize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+    } else {
+        1.0
+    }
+}
+
+/// Abstand aus einem ungerundeten Wert in Teilpixeln, mindestens 1.
+fn to_spacing(target: f64) -> i64 {
+    if target >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        (target.round() as i64).max(1)
+    }
+}
+
+/// Kerze, in deren Platz der Teilpixel `m` liegt, und `m` minus ihre Mitte
+/// (in `[−⌊s/2⌋, s − ⌊s/2⌋)`).
+fn slot_at(v: &Viewport, m: i128) -> (i128, i128) {
+    let s = i128::from(v.spacing);
+    let k = i128::from(v.anchor) + floor_div(m - i128::from(v.anchor_center) + s / 2, s);
+    (k, m - center_of(v, k))
+}
+
+/// Abstand zur Mitte bei Abstand `s`, umgerechnet auf `s2` und im Platz
+/// der Kerze gehalten.
+fn scale_offset(offset: i128, s: i64, s2: i64) -> i128 {
+    let (s, s2) = (i128::from(s), i128::from(s2));
+    let h2 = s2 / 2;
+    floor_div(offset * s2, s).clamp(-h2, s2 - h2 - 1)
 }
 
 /// Mitte von Kerze `index` in Teilpixeln ab dem linken Rand der Fläche.
@@ -136,15 +195,25 @@ fn place(v: &mut Viewport, anchor: i128, center: i128) {
     v.anchor_center = c as i64;
 }
 
+/// Mitte der letzten Kerze in der Startlage beim Abstand `s`, wie in
+/// [`Viewport::start`]: eine einzelne Kerze und eine Fläche schmaler als
+/// ein Platz mittig, sonst mittig im letzten Platz.
+fn start_last(width: i128, s: i128, len: usize) -> i128 {
+    if len <= 1 || width < s {
+        width / 2
+    } else {
+        width - s / 2
+    }
+}
+
 /// Grenzen für die Mitten `(höchstens erste, mindestens letzte)`: die
 /// letzte nicht links der Mitte, die erste nicht rechts von
-/// `max(Mitte, Startlage)`. Startlage heißt: die letzte Kerze mittig im
-/// letzten Platz, `Breite − ⌊s/2⌋`, wie in [`Viewport::start`].
+/// `max(Mitte, Startlage)` beim aktuellen Abstand.
 pub fn bounds(v: &Viewport, len: usize) -> (i128, i128) {
     let s = i128::from(v.spacing);
     let width = sub_width(v.plot);
     let mid = width / 2;
-    let start_first = width - s / 2 - (len as i128 - 1).saturating_mul(s);
+    let start_first = start_last(width, s, len) - (len as i128 - 1).saturating_mul(s);
     (mid.max(start_first), mid)
 }
 
@@ -171,11 +240,7 @@ fn keep_inside(v: &mut Viewport, len: usize) {
 
 /// Erlaubter Abstand `[min, max]` in Teilpixeln.
 pub fn spacing_limits(plot: PlotRect, scale: f64, len: usize) -> (i64, i64) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
+    let scale = normalize_scale(scale);
     let start = spacing_from_px(START_SPACING_LOGICAL * scale);
     let max = spacing_from_px(MAX_SPACING_LOGICAL * scale);
     let fit = if len == 0 {
@@ -195,6 +260,7 @@ impl Navigator {
             view: None,
             cursor: None,
             drag: None,
+            exact: None,
             min_tick,
         }
     }
@@ -206,8 +272,11 @@ impl Navigator {
 
     /// Ansicht für diese Fläche und Skalierung. Beim ersten Aufruf die
     /// Startansicht; danach bleibt die Kerze am rechten Rand stehen, und der
-    /// Abstand wächst mit der Skalierung. Der Preisbereich passt sich an.
+    /// Abstand wächst mit der Skalierung, in den Grenzen der neuen Fläche.
+    /// Der Preisbereich passt sich an. Die Skalierung wird mit
+    /// [`normalize_scale`] begrenzt.
     pub fn layout(&mut self, bars: &[Bar], plot: PlotRect, scale: f64) -> Viewport {
+        let scale = normalize_scale(scale);
         let next = match self.view {
             None => {
                 let mut v = Viewport::start(bars, plot, scale, self.min_tick);
@@ -221,38 +290,59 @@ impl Navigator {
                 v
             }
             Some(v) if v.plot == plot && v.scale == scale => return v,
-            Some(v) => {
-                let mut n = relayout(&v, plot, scale);
-                if !bars.is_empty() {
-                    keep_inside(&mut n, bars.len());
-                }
-                n.fit_prices(bars, self.min_tick);
-                n
-            }
+            Some(v) => self.refit(bars, &v, plot, scale),
         };
         self.view = Some(next);
         next
     }
 
+    /// Die Reihe hat sich geändert (Kerzen dazu, weg oder mit neuen
+    /// Preisen): Abstand in die Grenzen der neuen Länge, Lage in die
+    /// Grenzen, Preisbereich neu. Ohne diesen Aufruf hielte [`Self::layout`]
+    /// bei gleicher Fläche die alte Ansicht.
+    pub fn bars_changed(&mut self, bars: &[Bar]) {
+        if let Some(v) = self.view {
+            let next = self.refit(bars, &v, v.plot, v.scale);
+            self.view = Some(next);
+        }
+    }
+
+    /// [`relayout`], dann in die Grenzen und Preisbereich neu.
+    fn refit(&mut self, bars: &[Bar], v: &Viewport, plot: PlotRect, scale: f64) -> Viewport {
+        let mut n = relayout(v, plot, scale, bars.len());
+        if n.spacing != v.spacing {
+            self.exact = None;
+        }
+        if !bars.is_empty() {
+            keep_inside(&mut n, bars.len());
+        }
+        n.fit_prices(bars, self.min_tick);
+        n
+    }
+
     /// Wendet eine Eingabe an; `true`, wenn sich die Ansicht geändert hat.
     pub fn input(&mut self, bars: &[Bar], input: Input) -> bool {
-        let scale = match self.view {
-            Some(v) if v.scale.is_finite() && v.scale > 0.0 => v.scale,
-            _ => 1.0,
-        };
+        let scale = normalize_scale(self.view.map_or(1.0, |v| v.scale));
+        // Nicht endliche Eingaben bewirken nichts; endliche Ergebnisse, die
+        // erst durch die Umrechnung unendlich werden, begrenzen `pan` und `zoom`.
+        let ok = |a: f64| a.is_finite();
         match input {
             Input::Lines { x, y } => {
-                let panned = self.pan(bars, x * LINE_PX_LOGICAL * scale);
-                let zoomed = self.zoom(bars, ZOOM_PER_LINE.powf(y));
+                let panned = ok(x) && self.pan(bars, x * LINE_PX_LOGICAL * scale);
+                let zoomed = ok(y) && self.zoom(bars, y * ZOOM_PER_LINE.ln());
                 panned || zoomed
             }
             Input::Pixels { x, y } => {
-                let panned = self.pan(bars, x);
-                let zoomed = self.zoom(bars, (y / (ZOOM_DOUBLING_PX_LOGICAL * scale)).exp2());
+                let panned = ok(x) && self.pan(bars, x);
+                let per = ZOOM_DOUBLING_PX_LOGICAL * scale;
+                let zoomed = ok(y) && self.zoom(bars, y / per * std::f64::consts::LN_2);
                 panned || zoomed
             }
-            Input::Pinch(d) => self.zoom(bars, d.exp()),
+            Input::Pinch(d) => ok(d) && self.zoom(bars, d),
             Input::CursorMoved { x, y } => {
+                if !(ok(x) && ok(y)) {
+                    return false;
+                }
                 self.cursor = Some((x, y));
                 match self.drag {
                     Some(last) => {
@@ -266,6 +356,10 @@ impl Navigator {
                 self.cursor = None;
                 false
             }
+            Input::CursorEntered => {
+                self.drag = None;
+                false
+            }
             Input::Press => {
                 self.drag = self.cursor.map(|(x, _)| x);
                 false
@@ -277,100 +371,104 @@ impl Navigator {
         }
     }
 
-    /// Ansicht, auf die eine Eingabe wirken kann.
-    fn active(&mut self, bars: &[Bar]) -> Option<&mut Viewport> {
+    /// Ansicht, auf die eine Eingabe wirken kann (als Kopie).
+    fn active(&self, bars: &[Bar]) -> Option<Viewport> {
         self.view
-            .as_mut()
             .filter(|v| !bars.is_empty() && v.plot.is_drawable())
     }
 
-    /// Verschiebt den Inhalt um `dx` physische Pixel nach rechts.
+    /// Verschiebt den Inhalt um `dx` physische Pixel nach rechts; `±∞`
+    /// verschiebt bis zum Anschlag.
     fn pan(&mut self, bars: &[Bar], dx: f64) -> bool {
-        let min_tick = self.min_tick;
-        let Some(v) = self.active(bars) else {
+        let Some(mut v) = self.active(bars) else {
             return false;
         };
         let shift = round_to_i128(dx * SUBPIXEL as f64);
         if shift == 0 {
             return false;
         }
-        let before = ends(v, bars.len());
+        let before = ends(&v, bars.len());
         let (anchor, center) = (i128::from(v.anchor), i128::from(v.anchor_center));
-        place(v, anchor, center + shift);
-        keep_inside(v, bars.len());
-        let changed = ends(v, bars.len()) != before;
+        place(&mut v, anchor, center + shift);
+        keep_inside(&mut v, bars.len());
+        let changed = ends(&v, bars.len()) != before;
         if changed {
-            v.fit_prices(bars, min_tick);
+            v.fit_prices(bars, self.min_tick);
+            self.view = Some(v);
         }
         changed
     }
 
-    /// Zoomt um `factor` (> 1 hinein) um die Kerze unter der Maus.
-    fn zoom(&mut self, bars: &[Bar], factor: f64) -> bool {
-        let (min_tick, cursor) = (self.min_tick, self.cursor);
-        let Some(v) = self.active(bars) else {
+    /// Zoomt um den Faktor `e^ln_factor` (> 0 hinein) um die Kerze unter
+    /// der Maus. `ln_factor` ist endlich und wird auf `±MAX_LN_ZOOM` begrenzt.
+    fn zoom(&mut self, bars: &[Bar], ln_factor: f64) -> bool {
+        let Some(mut v) = self.active(bars) else {
             return false;
         };
-        if !(factor.is_finite() && factor > 0.0) || factor == 1.0 {
+        if ln_factor == 0.0 || ln_factor.is_nan() {
             return false;
         }
+        let ln = ln_factor.clamp(-MAX_LN_ZOOM, MAX_LN_ZOOM);
         let old = v.spacing;
         let (lo, hi) = spacing_limits(v.plot, v.scale, bars.len());
-        let target = old as f64 * factor;
-        let mut new = if target >= i64::MAX as f64 {
-            i64::MAX
-        } else {
-            (target.round() as i64).max(1)
+        // Weiter mit dem ungerundeten Abstand der letzten Eingaben, wenn er
+        // noch zur Ansicht passt.
+        let base = match self.exact {
+            Some(e) if to_spacing(e) == old => e,
+            _ => old as f64,
         };
-        new = if factor > 1.0 {
-            new.min(hi.max(old))
+        // Nie in die falsche Richtung; am Anschlag verfällt der Rest.
+        let target = base * ln.exp();
+        let target = if ln > 0.0 {
+            target.min(hi.max(old) as f64)
         } else {
-            new.max(lo.min(old))
+            target.max(lo.min(old) as f64)
         };
+        self.exact = Some(target);
+        let new = to_spacing(target);
         if new == old {
             return false;
         }
         let width = sub_width(v.plot);
         // Maus in Teilpixeln, auf die Fläche begrenzt; ohne Maus die letzte Spalte.
-        let m = match cursor {
+        let m = match self.cursor {
             Some((x, _)) => round_to_i128((x - f64::from(v.plot.x0)) * SUBPIXEL as f64),
             None => width - 1,
         }
         .clamp(0, width - 1);
-        let (s, s2) = (i128::from(old), i128::from(new));
-        let (h, h2) = (s / 2, s2 / 2);
-        // Kerze k unter der Maus: m − c(k) ∈ [−h, s − h).
-        let k = i128::from(v.anchor) + floor_div(m - i128::from(v.anchor_center) + h, s);
-        let offset = m - center_of(v, k);
-        // Abstand zur Maus wächst mit dem Abstand je Kerze und bleibt im Platz von k.
-        let offset2 = floor_div(offset * s2, s).clamp(-h2, s2 - h2 - 1);
+        // Kerze k unter der Maus; ihr Abstand zur Maus wächst mit dem
+        // Abstand je Kerze und bleibt in ihrem Platz.
+        let (k, offset) = slot_at(&v, m);
+        let offset2 = scale_offset(offset, old, new);
         v.spacing = new;
-        place(v, k, m - offset2);
-        keep_inside(v, bars.len());
-        v.fit_prices(bars, min_tick);
+        place(&mut v, k, m - offset2);
+        keep_inside(&mut v, bars.len());
+        v.fit_prices(bars, self.min_tick);
+        self.view = Some(v);
         true
     }
 }
 
-/// Neue Fläche oder Skalierung: Der Abstand der Ankermitte zum rechten Rand
-/// und der Abstand je Kerze wachsen mit dem Verhältnis der Skalierungen.
-fn relayout(v: &Viewport, plot: PlotRect, scale: f64) -> Viewport {
-    let ratio = if v.scale.is_finite() && v.scale > 0.0 && scale.is_finite() && scale > 0.0 {
-        scale / v.scale
+/// Neue Fläche oder Skalierung: Die Kerze am rechten Rand bleibt dort, ihr
+/// Abstand zum Rand wächst mit dem Abstand je Kerze. Der Abstand wächst mit
+/// dem Verhältnis der Skalierungen und bleibt in den Grenzen der neuen
+/// Fläche. Beide Skalierungen sind schon begrenzt ([`normalize_scale`]).
+fn relayout(v: &Viewport, plot: PlotRect, scale: f64, len: usize) -> Viewport {
+    let ratio = scale / normalize_scale(v.scale);
+    let (lo, hi) = spacing_limits(plot, scale, len);
+    let spacing = if ratio == 1.0 {
+        v.spacing
     } else {
-        1.0
+        spacing_from_px(v.spacing_px() * ratio)
     };
     let mut n = *v;
     n.plot = plot;
     n.scale = scale;
-    let rel = i128::from(v.anchor_center) - sub_width(v.plot);
-    let rel = if ratio == 1.0 {
-        rel
-    } else {
-        n.spacing = spacing_from_px(v.spacing_px() * ratio);
-        round_to_i128(rel as f64 * ratio)
-    };
-    place(&mut n, i128::from(v.anchor), sub_width(plot) + rel);
+    n.spacing = spacing.clamp(lo, hi);
+    // Letzter Teilpixel der alten Fläche und die Kerze in seinem Platz.
+    let (k, offset) = slot_at(v, sub_width(v.plot) - 1);
+    let offset2 = scale_offset(offset, v.spacing, n.spacing);
+    place(&mut n, k, sub_width(plot) - 1 - offset2);
     n
 }
 
@@ -629,6 +727,207 @@ mod tests {
         assert_eq!(center_of(&v, 999), (1800 - 6 - 120) * SUB);
     }
 
+    /// Codex R1: Breiter werden hebt den kleinsten Abstand; der bleibt
+    /// eingehalten, auch beim weiteren Herauszoomen.
+    #[test]
+    fn widening_raises_the_spacing_to_the_new_minimum() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 400, 1.0);
+        for _ in 0..40 {
+            n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
+        }
+        assert_eq!(i128::from(n.view().unwrap().spacing), 400 * SUB / 1000);
+        let right = slot_at(n.view().unwrap(), 400 * SUB - 1).0;
+        let v = n.layout(&b, plot(1200, 600), 1.0);
+        let (lo, _) = spacing_limits(v.plot, 1.0, 1000);
+        assert_eq!(i128::from(lo), 1200 * SUB / 1000);
+        assert_eq!(v.spacing, lo);
+        assert_eq!(slot_at(&v, 1200 * SUB - 1).0, right);
+        assert!(!n.input(&b, Input::Lines { x: 0.0, y: -1.0 }));
+        assert_eq!(n.view().unwrap().spacing, lo);
+    }
+
+    /// Codex R1: Beim Wechsel der Skalierung bleibt genau die Kerze am
+    /// rechten Rand, auch ganz herausgezoomt mit 100 000 Kerzen.
+    #[test]
+    fn scale_change_keeps_the_bar_at_the_right_edge() {
+        let b = bars(100_000);
+        let (mut n, _) = nav(&b, 2880, 2.0);
+        for _ in 0..60 {
+            n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
+        }
+        let v0 = *n.view().unwrap();
+        assert_eq!(v0.spacing, spacing_limits(v0.plot, 2.0, 100_000).0);
+        assert_eq!(slot_at(&v0, 2880 * SUB - 1).0, 99_999);
+        let v1 = n.layout(&b, plot(2160, 600), 1.5);
+        assert_eq!(slot_at(&v1, 2160 * SUB - 1).0, 99_999);
+        let v2 = n.layout(&b, plot(2880, 600), 2.0);
+        assert_eq!(slot_at(&v2, 2880 * SUB - 1).0, 99_999);
+    }
+
+    /// Codex R1: Eine einzelne Kerze steht wie in der Startansicht in der
+    /// Mitte, beide Grenzen sind die Mitte.
+    #[test]
+    fn a_single_bar_stays_in_the_middle() {
+        let b = bars(1);
+        let (mut n, v0) = nav(&b, 800, 1.0);
+        assert_eq!(center_of(&v0, 0), 400 * SUB);
+        assert_eq!(bounds(&v0, 1), (400 * SUB, 400 * SUB));
+        assert!(!n.input(&b, Input::Pixels { x: 100.0, y: 0.0 }));
+        assert!(!n.input(&b, Input::Pixels { x: -100.0, y: 0.0 }));
+        n.input(&b, Input::CursorMoved { x: 700.0, y: 1.0 });
+        assert!(n.input(&b, Input::Lines { x: 0.0, y: 2.0 }));
+        assert_eq!(center_of(n.view().unwrap(), 0), 400 * SUB);
+        let v = n.layout(&b, plot(1000, 600), 1.5);
+        assert_eq!(center_of(&v, 0), 500 * SUB);
+    }
+
+    /// Codex R1: Viele kleine Zoomschritte wirken wie ein großer, auch wenn
+    /// jeder einzelne auf den alten Abstand zurückrundet.
+    #[test]
+    fn small_zoom_steps_add_up() {
+        let b = bars(100_000);
+        let (mut n, _) = nav(&b, 300, 1.0);
+        for _ in 0..40 {
+            n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
+        }
+        let min = n.view().unwrap().spacing;
+        assert_eq!(i128::from(min), 300 * SUB / 100_000);
+        let mut one = n.clone();
+        assert!(one.input(&b, Input::Lines { x: 0.0, y: 1.0 }));
+        for _ in 0..120 {
+            n.input(
+                &b,
+                Input::Lines {
+                    x: 0.0,
+                    y: 1.0 / 120.0,
+                },
+            );
+        }
+        let (a, c) = (n.view().unwrap().spacing, one.view().unwrap().spacing);
+        assert!((a - c).abs() <= 1, "{a} gegen {c}");
+        assert!(a > min);
+
+        // Abstand 1 Teilpixel: drei ganze Rasten ergeben 1,728, also 2.
+        let mut n = Navigator::new(0.01);
+        n.layout(&b, plot(1, 600), 1.0);
+        for _ in 0..200 {
+            n.input(&b, Input::Lines { x: 0.0, y: -1.0 });
+        }
+        assert_eq!(n.view().unwrap().spacing, 1);
+        assert!(!n.input(&b, Input::Lines { x: 0.0, y: 1.0 }));
+        assert!(!n.input(&b, Input::Lines { x: 0.0, y: 1.0 }));
+        assert!(n.input(&b, Input::Lines { x: 0.0, y: 1.0 }));
+        assert_eq!(n.view().unwrap().spacing, 2);
+    }
+
+    /// Codex R1: Sehr große endliche Eingaben wirken bis zum Anschlag,
+    /// eine extreme Skalierung wird begrenzt.
+    #[test]
+    fn huge_finite_inputs_reach_the_limits() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 1200, 2.0);
+        let (lo, hi) = spacing_limits(plot(1200, 600), 2.0, 1000);
+        assert!(n.input(&b, Input::Pinch(1000.0)));
+        assert_eq!(n.view().unwrap().spacing, hi);
+        assert!(n.input(&b, Input::Pinch(-1000.0)));
+        assert_eq!(n.view().unwrap().spacing, lo);
+        assert!(n.input(
+            &b,
+            Input::Lines {
+                x: 0.0,
+                y: f64::MAX
+            }
+        ));
+        assert_eq!(n.view().unwrap().spacing, hi);
+        assert!(n.input(
+            &b,
+            Input::Pixels {
+                x: f64::MAX,
+                y: 0.0
+            }
+        ));
+        let v = *n.view().unwrap();
+        assert_eq!(ends(&v, 1000).0, bounds(&v, 1000).0);
+        assert!(n.input(
+            &b,
+            Input::Lines {
+                x: -f64::MAX,
+                y: 0.0
+            }
+        ));
+        assert_eq!(ends(n.view().unwrap(), 1000).1, 600 * SUB);
+        // nicht endlich: nichts
+        assert!(!n.input(
+            &b,
+            Input::Lines {
+                x: f64::INFINITY,
+                y: f64::NAN
+            }
+        ));
+        assert!(!n.input(
+            &b,
+            Input::CursorMoved {
+                x: f64::NAN,
+                y: 1.0
+            }
+        ));
+
+        let mut n = Navigator::new(0.01);
+        let v = n.layout(&b, plot(1200, 600), f64::MAX);
+        assert_eq!(v.scale, SCALE_RANGE.1);
+        let (lo, hi) = spacing_limits(v.plot, v.scale, 1000);
+        assert!(lo <= v.spacing && v.spacing <= hi);
+        assert_eq!(n.layout(&b, plot(1200, 600), f64::NAN).scale, 1.0);
+    }
+
+    /// Codex R1: Ging das Loslassen außerhalb verloren, endet das Ziehen
+    /// beim Wiedereintritt.
+    #[test]
+    fn drag_ends_when_the_cursor_comes_back() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 1200, 2.0);
+        n.input(&b, Input::CursorMoved { x: 500.0, y: 1.0 });
+        n.input(&b, Input::Press);
+        assert!(n.input(&b, Input::CursorMoved { x: 400.0, y: 1.0 }));
+        // außerhalb weiter ziehen geht
+        n.input(&b, Input::CursorLeft);
+        assert!(n.input(&b, Input::CursorMoved { x: -50.0, y: 1.0 }));
+        n.input(&b, Input::CursorEntered);
+        assert!(!n.input(&b, Input::CursorMoved { x: 300.0, y: 1.0 }));
+    }
+
+    /// Codex R1: Nach einer neuen Reihe passen Abstand, Lage und Preise.
+    #[test]
+    fn bars_changed_refits_limits_position_and_prices() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 1200, 2.0);
+        n.input(&b, Input::Pinch(-10.0));
+        let fewer: Vec<Bar> = bars(10)
+            .into_iter()
+            .map(|mut x| {
+                x.open += 500.0;
+                x.high += 500.0;
+                x.low += 500.0;
+                x.close += 500.0;
+                x
+            })
+            .collect();
+        // Ohne Meldung bleibt die Ansicht stehen.
+        assert_eq!(
+            n.layout(&fewer, plot(1200, 600), 2.0).price_hi,
+            n.view().unwrap().price_hi
+        );
+        n.bars_changed(&fewer);
+        let v = *n.view().unwrap();
+        let (lo, hi) = spacing_limits(v.plot, 2.0, 10);
+        assert!(lo <= v.spacing && v.spacing <= hi);
+        let (first, last) = ends(&v, 10);
+        let (max_first, min_last) = bounds(&v, 10);
+        assert!(first <= max_first && last >= min_last);
+        assert!(v.price_lo > 500.0 && v.price_hi > 600.0);
+    }
+
     fn input_strategy() -> impl Strategy<Value = Input> {
         prop_oneof![
             (-5.0f64..5.0, -3.0f64..3.0).prop_map(|(x, y)| Input::Lines { x, y }),
@@ -636,8 +935,24 @@ mod tests {
             (-2.0f64..2.0).prop_map(Input::Pinch),
             (-50.0f64..2500.0, 0.0f64..600.0).prop_map(|(x, y)| Input::CursorMoved { x, y }),
             Just(Input::CursorLeft),
+            Just(Input::CursorEntered),
             Just(Input::Press),
             Just(Input::Release),
+        ]
+    }
+
+    /// Eingabe oder neue Fläche und Skalierung.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Input(Input),
+        Layout(u32, f64),
+    }
+
+    fn step_strategy() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            6 => input_strategy().prop_map(Step::Input),
+            1 => (1u32..2600, prop_oneof![Just(1.0), Just(1.25), Just(1.5), Just(2.0)])
+                .prop_map(|(w, s)| Step::Layout(w, s)),
         ]
     }
 
@@ -722,28 +1037,67 @@ mod tests {
             prop_assert_eq!(under(&v2, m).0, under(&v0, m).0);
         }
 
-        /// Nach jeder Eingabefolge: Grenzen eingehalten, Abstand in den
-        /// Grenzen, Preisbereich endlich und echt positiv, Anker kanonisch.
+        /// Nach jeder Folge aus Eingaben, Größen- und Skalierungswechseln:
+        /// Grenzen eingehalten, Abstand in den Grenzen der aktuellen Fläche,
+        /// Preisbereich endlich und echt positiv, Anker kanonisch.
         #[test]
         fn any_input_sequence_stays_inside(
             len in 1usize..3000,
             w in 1u32..2600,
             scale in prop_oneof![Just(1.0), Just(1.5), Just(2.0)],
-            inputs in proptest::collection::vec(input_strategy(), 0..40),
+            steps in proptest::collection::vec(step_strategy(), 0..40),
         ) {
             let b = bars(len);
-            let (mut n, v0) = nav(&b, w, scale);
-            let (lo, hi) = spacing_limits(v0.plot, scale, len);
-            for input in std::iter::once(Input::Release).chain(inputs) {
-                n.input(&b, input);
+            let (mut n, _) = nav(&b, w, scale);
+            for step in std::iter::once(Step::Input(Input::Release)).chain(steps) {
+                match step {
+                    Step::Input(input) => {
+                        n.input(&b, input);
+                    }
+                    Step::Layout(w, scale) => {
+                        n.layout(&b, plot(w, 600), scale);
+                    }
+                }
                 let v = *n.view().unwrap();
+                let (lo, hi) = spacing_limits(v.plot, v.scale, len);
                 let (first, last) = ends(&v, len);
                 let (max_first, min_last) = bounds(&v, len);
                 prop_assert!(first <= max_first, "erste {first} > {max_first}");
                 prop_assert!(last >= min_last, "letzte {last} < {min_last}");
-                prop_assert!(v.spacing >= lo.min(v0.spacing) && v.spacing <= hi.max(v0.spacing));
+                prop_assert!(lo <= v.spacing && v.spacing <= hi, "{lo} ≤ {} ≤ {hi}", v.spacing);
                 prop_assert!(v.price_lo.is_finite() && v.price_hi.is_finite() && v.price_lo < v.price_hi);
                 prop_assert!((0..i128::from(v.spacing)).contains(&i128::from(v.anchor_center)));
+            }
+        }
+
+        /// Größen- und Skalierungswechsel halten die Kerze am rechten Rand,
+        /// solange weder Abstands- noch Lagegrenze eingreift.
+        #[test]
+        fn relayout_keeps_the_bar_at_the_right_edge(
+            len in 2usize..200_000,
+            w in 50u32..3000,
+            w2 in 50u32..3000,
+            scales in prop_oneof![
+                Just((2.0, 1.5)), Just((1.5, 2.0)), Just((1.0, 1.25)), Just((2.0, 2.0)), Just((1.25, 1.0))
+            ],
+            pan in -3000.0f64..3000.0,
+            zoom in -8.0f64..3.0,
+        ) {
+            let b = bars(len);
+            let (mut n, _) = nav(&b, w, scales.0);
+            n.input(&b, Input::Pinch(zoom));
+            n.input(&b, Input::Pixels { x: pan, y: 0.0 });
+            let v0 = *n.view().unwrap();
+            let (k, _) = slot_at(&v0, i128::from(w) * SUB - 1);
+            let v1 = n.layout(&b, plot(w2, 600), scales.1);
+            let (lo, hi) = spacing_limits(v1.plot, scales.1, len);
+            let wanted = spacing_from_px(v0.spacing_px() * scales.1 / scales.0);
+            let clamped = !(lo..=hi).contains(&wanted);
+            let (first, last) = ends(&v1, len);
+            let (max_first, min_last) = bounds(&v1, len);
+            let pushed = first == max_first || last == min_last;
+            if !clamped && !pushed {
+                prop_assert_eq!(slot_at(&v1, i128::from(w2) * SUB - 1).0, k);
             }
         }
     }

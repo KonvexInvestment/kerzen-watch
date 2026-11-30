@@ -16,6 +16,30 @@ impl Image {
     }
 }
 
+/// Prüft vor dem Anlegen, ob ein Ziel dieser Größe auf dem Gerät möglich
+/// ist: Seitenlänge der Textur und Größe des Rücklesepuffers. Sonst bräche
+/// wgpu mit einem Gerätefehler ab (Codex S3 R1).
+pub fn check_size(limits: &wgpu::Limits, width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("{width} × {height} px: keine Fläche"));
+    }
+    let max = limits.max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(format!(
+            "{width} × {height} px: größer, als das Gerät erlaubt (höchstens {max} px je Seite)"
+        ));
+    }
+    let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let bytes = (u64::from(width) * 4).div_ceil(align) * align * u64::from(height);
+    if bytes > limits.max_buffer_size {
+        return Err(format!(
+            "{width} × {height} px: Rücklesepuffer {bytes} Byte, das Gerät erlaubt höchstens {}",
+            limits.max_buffer_size
+        ));
+    }
+    Ok(())
+}
+
 /// Textur als Zeichenziel und Puffer zum Rücklesen.
 pub struct Offscreen {
     texture: wgpu::Texture,
@@ -137,5 +161,27 @@ impl Offscreen {
             height: self.height,
             pixels,
         })
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::check_size;
+
+    #[test]
+    fn sizes_beyond_the_limits_are_refused() {
+        let limits = wgpu::Limits::default();
+        assert!(check_size(&limits, 2880, 5120).is_ok());
+        assert!(check_size(&limits, 4_294_967_295, 1).is_err());
+        assert!(check_size(&limits, 0, 10).is_err());
+        let max = limits.max_texture_dimension_2d;
+        assert!(check_size(&limits, max, 1).is_ok());
+        assert!(check_size(&limits, max + 1, 1).is_err());
+        // Puffer zu groß bei erlaubter Seitenlänge
+        let small = wgpu::Limits {
+            max_buffer_size: 1 << 20,
+            ..limits
+        };
+        assert!(check_size(&small, 1024, 1024).is_err());
     }
 }
