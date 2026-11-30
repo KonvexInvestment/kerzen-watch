@@ -1,0 +1,1036 @@
+//! Adapter zu `ibapi` 5.8 (sync), nur lesend.
+//!
+//! Alle Aufrufe an die TWS laufen über [`Session`]: sie setzt die Bremse
+//! ([`crate::throttle`]) und die Fristen aus dem Plan (S1.5) durch. Der
+//! `ibapi`-Client ist privat, damit außerhalb dieses Moduls niemand eine
+//! andere Methode aufrufen kann; der Quelltexttest `tests/read_only.rs`
+//! prüft die erlaubten Aufrufe hier.
+
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ibapi::client::blocking::{Client, NoticeStream};
+use ibapi::contracts::{Contract, ContractDetails, Currency, Exchange, SecurityType, Symbol};
+use ibapi::market_data::TradingHours;
+use ibapi::market_data::historical::{
+    Bar as IbBar, BarSize as IbBarSize, BarTimestamp, Duration as IbDuration, HistoricalBarUpdate,
+    Schedule, WhatToShow,
+};
+use ibapi::subscriptions::Subscription;
+use ibapi::{Error, Notice};
+use jiff::Timestamp;
+use kw_core::{
+    Bar, BarSize, Instrument, InstrumentKind, MarketHours, Series, Session as KwSession,
+    TradingSchedule,
+};
+
+use crate::classify::{ErrorClass, classify};
+use crate::select::{
+    Candidate, ContractQuery, InstrumentSpec, SelectError, select_future, select_stock,
+};
+use crate::throttle::Throttle;
+use kw_core::tz::{exchange_zone, normalize_time_zone};
+
+/// Frist für den Verbindungsaufbau.
+pub const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// Frist für die Kontraktsuche.
+pub const CONTRACT_DEADLINE: Duration = Duration::from_secs(10);
+/// Frist für einen Snapshot bis `End`.
+pub const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(30);
+/// Frist für Einmalabfragen (`fetch()`, `historical_schedules`).
+pub const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fehler aus der IB-Anbindung.
+#[derive(Debug)]
+pub enum IbError {
+    /// Kein Verbindungsaufbau innerhalb der Frist.
+    ConnectTimeout(Duration),
+    /// Client-ID belegt.
+    ClientIdInUse(i32),
+    /// Die TWS meldet einen Fehler mit Kennung.
+    Tws {
+        code: i32,
+        message: String,
+        class: ErrorClass,
+    },
+    /// Frist einer Abfrage abgelaufen.
+    Timeout(&'static str),
+    /// conId fehlt oder passt nicht in den IB-Wertebereich.
+    InvalidConId(i64),
+    /// Die Antwort verletzt eine Regel (etwa doppelte Zeitstempel).
+    Data(String),
+    /// Alles andere aus `ibapi`.
+    Api(String),
+}
+
+impl std::fmt::Display for IbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IbError::ConnectTimeout(d) => write!(f, "keine Verbindung binnen {} s", d.as_secs()),
+            IbError::ClientIdInUse(id) => write!(f, "Client-ID {id} ist belegt"),
+            IbError::Tws {
+                code,
+                message,
+                class,
+            } => write!(f, "TWS {code} ({class:?}): {message}"),
+            IbError::Timeout(what) => write!(f, "Frist abgelaufen: {what}"),
+            IbError::InvalidConId(id) => write!(f, "ungültige conId {id}"),
+            IbError::Data(e) => write!(f, "Daten: {e}"),
+            IbError::Api(e) => write!(f, "ibapi: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for IbError {}
+
+impl IbError {
+    pub fn class(&self) -> Option<ErrorClass> {
+        match self {
+            IbError::ClientIdInUse(_) => Some(ErrorClass::ClientIdInUse),
+            IbError::Tws { class, .. } => Some(*class),
+            _ => None,
+        }
+    }
+
+    /// Wandelt einen `ibapi`-Fehler; TWS-Meldungen behalten Kennung und Klasse.
+    pub fn from_api(e: Error, what: &'static str) -> IbError {
+        match e {
+            Error::Notice(n) => IbError::Tws {
+                class: classify(n.code, &n.message),
+                code: n.code,
+                message: n.message,
+            },
+            Error::ClientIdInUse { client_id } => IbError::ClientIdInUse(client_id),
+            Error::Timeout => IbError::Timeout(what),
+            other => IbError::Api(format!("{what}: {}", api_error_text(&other))),
+        }
+    }
+}
+
+/// Text zu einem `ibapi`-Fehler. Varianten, die rohe Nachrichtenteile
+/// tragen (`errors.rs:49, 118, 131`), werden nur mit ihrer Art genannt, damit
+/// keine Felder einer Antwort in Ausgaben oder Berichte gelangen.
+fn api_error_text(e: &Error) -> String {
+    match e {
+        Error::Parse(field, _, _) => format!("Antwort nicht lesbar (Feld {field})"),
+        Error::UnexpectedResponse(_) => "unerwartete Antwort".into(),
+        Error::UnexpectedWireFormat(_) => "unerwartetes Nachrichtenformat".into(),
+        Error::Simple(_) => "Fehler in ibapi".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Fehler bei der Auflösung eines Instruments.
+#[derive(Debug)]
+pub enum ResolveError {
+    Ib(IbError),
+    Select(SelectError),
+    /// IB meldet eine Zeitzone, die die mitgelieferte Datenbank nicht kennt.
+    TimeZone(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolveError::Ib(e) => e.fmt(f),
+            ResolveError::Select(e) => e.fmt(f),
+            ResolveError::TimeZone(z) => write!(f, "unbekannte Zeitzone {z:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Verbindungsangaben.
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub client_id: i32,
+}
+
+/// Verbindet ohne automatische Wiederverbindung mit [`CONNECT_DEADLINE`].
+/// Privat: außerhalb dieses Moduls gibt es den Client nur hinter [`Session`].
+fn connect(endpoint: &Endpoint) -> Result<(Client, NoticeStream), IbError> {
+    connect_within(endpoint, CONNECT_DEADLINE)
+}
+
+/// Verbindet ohne automatische Wiederverbindung. Der Versuch läuft in einem
+/// Hilfsthread, weil der TCP-Aufbau in `ibapi` keine eigene Frist hat
+/// (`transport/sync.rs:1313`). Kommt die Verbindung nach Ablauf der Frist
+/// doch noch zustande, trennt der Hilfsthread sie sofort.
+fn connect_within(
+    endpoint: &Endpoint,
+    deadline: Duration,
+) -> Result<(Client, NoticeStream), IbError> {
+    let (tx, rx) = mpsc::channel();
+    let address = format!("{}:{}", endpoint.host, endpoint.port);
+    let client_id = endpoint.client_id;
+    thread::Builder::new()
+        .name("kw-ib-connect".into())
+        .spawn(move || {
+            let sent = tx.send(
+                Client::builder()
+                    .address(address)
+                    .client_id(client_id)
+                    .max_reconnect_attempts(0)
+                    .one_shot_timeout(ONE_SHOT_TIMEOUT)
+                    .connect_with_notice_stream(),
+            );
+            // Niemand wartet mehr (Frist abgelaufen): späte Verbindung trennen.
+            if let Err(mpsc::SendError(Ok((client, _notices)))) = sent {
+                client.disconnect();
+            }
+        })
+        .map_err(|e| IbError::Api(format!("Hilfsthread: {e}")))?;
+    match rx.recv_timeout(deadline) {
+        Ok(result) => result.map_err(|e| IbError::from_api(e, "Verbinden")),
+        Err(_) => Err(IbError::ConnectTimeout(deadline)),
+    }
+}
+
+/// Ergebnis einer Historienabfrage: geprüfte Reihe und Zahl der abgewiesenen Kerzen.
+#[derive(Debug, Clone)]
+pub struct History {
+    pub series: Series,
+    pub rejected: u32,
+}
+
+/// Zahl der gesendeten Anfragen je Art, zum Abgleich mit dem Mitschnitt
+/// (Beweis 12). Abbrüche schickt `ibapi` selbst; sie sind nicht gezählt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SentRequests {
+    /// Kennung 9 (`RequestContractData`).
+    pub contract_details: u32,
+    /// Kennung 20 (`RequestHistoricalData`): Historie, Handelszeitplan, Stream.
+    pub historical: u32,
+}
+
+/// Eine Verbindung mit Bremse.
+pub struct Session {
+    client: Client,
+    notices: NoticeStream,
+    throttle: Throttle,
+    sent: SentRequests,
+}
+
+impl Session {
+    pub fn open(endpoint: &Endpoint) -> Result<Session, IbError> {
+        let (client, notices) = connect(endpoint)?;
+        Ok(Session {
+            client,
+            notices,
+            throttle: Throttle::new(),
+            sent: SentRequests::default(),
+        })
+    }
+
+    /// Bisher gesendete Anfragen.
+    pub fn sent(&self) -> SentRequests {
+        self.sent
+    }
+
+    pub fn server_version(&self) -> i32 {
+        self.client.server_version()
+    }
+
+    /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
+    pub fn wait_before(&self, key: &str) -> Duration {
+        self.throttle.wait_before(Instant::now(), key)
+    }
+
+    /// Wartet, bis die Bremse die Abfrage `key` erlaubt, und hält sie fest.
+    fn pace(&mut self, key: &str) {
+        let wait = self.throttle.wait_before(Instant::now(), key);
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        self.throttle.record(Instant::now(), key);
+    }
+
+    /// Kontraktsuche per `contract_details_stream` mit Frist. Verwerfen des
+    /// Abos vor dem Ende schickt den Abbruch (ab Server 215). Futures werden
+    /// mit `include_expired` gesucht, damit eine datierte Abfrage auch einen
+    /// inzwischen abgelaufenen Kontrakt findet (IB: bis zwei Jahre zurück);
+    /// die Wahl filtert abgelaufene Kontrakte über die Bezugszeit.
+    pub fn contract_details(
+        &mut self,
+        spec: &InstrumentSpec,
+    ) -> Result<Vec<ContractDetails>, IbError> {
+        let (symbol, query) = spec.query();
+        let contract = query_contract(&symbol, &query);
+        self.pace(&contract_key(spec));
+        self.sent.contract_details += 1;
+        let subscription = self
+            .client
+            .contract_details_stream(&contract)
+            .subscribe()
+            .map_err(|e| IbError::from_api(e, "Kontraktsuche"))?;
+        subscription
+            .collect_to_end_within(CONTRACT_DEADLINE)
+            .map_err(|e| IbError::from_api(e, "Kontraktsuche"))
+    }
+
+    /// Löst ein Instrument auf: Kontraktsuche, Filter, Wahl.
+    ///
+    /// `reference` ist der Zeitpunkt, zu dem ein Futures-Kontrakt noch nicht
+    /// abgelaufen sein darf. Ohne Angabe gilt „jetzt“, gelesen erst nach dem
+    /// Eingang der Kandidaten, damit eine Suche über die Schlusszeit hinweg
+    /// nicht den gerade abgelaufenen Kontrakt wählt.
+    pub fn resolve(
+        &mut self,
+        spec: &InstrumentSpec,
+        month: Option<&str>,
+        reference: Option<Timestamp>,
+    ) -> Result<Instrument, ResolveError> {
+        let details = self.contract_details(spec).map_err(ResolveError::Ib)?;
+        let candidates: Vec<Candidate> = details.iter().map(candidate_from_details).collect();
+        let now = reference.unwrap_or_else(Timestamp::now);
+        resolve_candidates(spec, &candidates, month, now)
+    }
+
+    /// Einmalige Historie (TRADES) für eine feste conId. Die Antwort wird
+    /// geprüft: ungültige Kerzen werden gezählt und fehlen, doppelte oder
+    /// fallende Zeitstempel ergeben einen Fehler.
+    pub fn history(&mut self, request: &HistoryRequest) -> Result<History, IbError> {
+        let contract = con_id_contract(&request.instrument, request.end.is_some())?;
+        self.pace(&request.key());
+        self.sent.historical += 1;
+        let mut builder = self
+            .client
+            .historical_data(&contract, ib_bar_size(request.bar_size))
+            .what_to_show(WhatToShow::Trades)
+            .trading_hours(TradingHours::from_use_rth(request.use_rth))
+            .duration(request.duration);
+        if let Some(end) = request.end {
+            builder = builder.ending(end);
+        }
+        let data = builder
+            .fetch()
+            .map_err(|e| IbError::from_api(e, "Historie"))?;
+        to_history(request.bar_size, &data.bars)
+    }
+
+    /// Handelszeitplan über `historical_schedules`.
+    pub fn schedule(
+        &mut self,
+        instrument: &Instrument,
+        use_rth: bool,
+        duration: IbDuration,
+        end: Option<time::OffsetDateTime>,
+    ) -> Result<TradingSchedule, IbError> {
+        let contract = con_id_contract(instrument, end.is_some())?;
+        let end_key = end.map(|e| e.unix_timestamp());
+        self.pace(&format!(
+            "schedule:{}:{use_rth}:{duration}:{end_key:?}",
+            instrument.con_id
+        ));
+        self.sent.historical += 1;
+        let mut builder = self
+            .client
+            .historical_schedules(&contract, duration)
+            .trading_hours(TradingHours::from_use_rth(use_rth));
+        if let Some(end) = end {
+            builder = builder.ending(end);
+        }
+        let schedule = builder
+            .fetch()
+            .map_err(|e| IbError::from_api(e, "Handelszeitplan"))?;
+        Ok(map_schedule(&schedule))
+    }
+
+    /// Aktuelle Handelszeiten aus den Kontraktdetails der conId:
+    /// `liquidHours` für die reguläre Zeit, sonst `tradingHours`. Sie
+    /// reichen über die nächsten Tage, anders als `historical_schedules`, das
+    /// nur bis „jetzt“ geht; so ist der Status auch vor der Eröffnung bekannt.
+    pub fn hours(
+        &mut self,
+        instrument: &Instrument,
+        use_rth: bool,
+    ) -> Result<MarketHours, IbError> {
+        let contract = con_id_contract(instrument, false)?;
+        self.pace(&format!("hours:{}", instrument.con_id));
+        self.sent.contract_details += 1;
+        let details = self
+            .client
+            .contract_details_stream(&contract)
+            .subscribe()
+            .map_err(|e| IbError::from_api(e, "Handelszeiten"))?
+            .collect_to_end_within(CONTRACT_DEADLINE)
+            .map_err(|e| IbError::from_api(e, "Handelszeiten"))?;
+        market_hours(instrument, &details, use_rth)
+    }
+
+    /// Schlüssel, unter dem [`Session::stream`] gebremst wird.
+    pub fn stream_key(
+        instrument: &Instrument,
+        bar_size: BarSize,
+        use_rth: bool,
+        duration: IbDuration,
+    ) -> String {
+        format!(
+            "stream:{}:{bar_size}:{use_rth}:{duration}",
+            instrument.con_id
+        )
+    }
+
+    /// Startet `stream()` (keepUpToDate) für eine feste conId.
+    pub fn stream(
+        &mut self,
+        instrument: &Instrument,
+        bar_size: BarSize,
+        use_rth: bool,
+        duration: IbDuration,
+    ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
+        let contract = con_id_contract(instrument, false)?;
+        self.pace(&Self::stream_key(instrument, bar_size, use_rth, duration));
+        self.sent.historical += 1;
+        self.client
+            .historical_data(&contract, ib_bar_size(bar_size))
+            .what_to_show(WhatToShow::Trades)
+            .trading_hours(TradingHours::from_use_rth(use_rth))
+            .duration(duration)
+            .stream()
+            .map_err(|e| IbError::from_api(e, "Stream"))
+    }
+
+    /// Alle bisher eingegangenen globalen Meldungen, ohne zu warten.
+    pub fn drain_notices(&self) -> Vec<Notice> {
+        std::iter::from_fn(|| self.notices.try_next()).collect()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.client.disconnect();
+    }
+}
+
+fn contract_key(spec: &InstrumentSpec) -> String {
+    let (symbol, query) = spec.query();
+    format!("contract:{symbol}:{}:{}", query.sec_type, query.exchange)
+}
+
+/// Wahl aus fertigen Kandidaten mit Zeitpunkt `now`; prüft danach conId
+/// und Zeitzone des gewählten Kontrakts.
+pub fn resolve_candidates(
+    spec: &InstrumentSpec,
+    candidates: &[Candidate],
+    month: Option<&str>,
+    now: Timestamp,
+) -> Result<Instrument, ResolveError> {
+    let (chosen, kind) = match spec {
+        InstrumentSpec::Stock { exchange, .. } => (
+            select_stock(candidates, exchange.as_deref()),
+            InstrumentKind::Stock,
+        ),
+        InstrumentSpec::Future(root) => (
+            select_future(*root, candidates, month, now),
+            InstrumentKind::Future,
+        ),
+    };
+    let mut instrument = chosen.map_err(ResolveError::Select)?.to_instrument(kind);
+    instrument.time_zone = normalize_time_zone(&instrument.time_zone)
+        .ok_or_else(|| ResolveError::TimeZone(instrument.time_zone.clone()))?
+        .to_owned();
+    con_id_contract(&instrument, false).map_err(ResolveError::Ib)?;
+    Ok(instrument)
+}
+
+/// Eine Historienabfrage.
+#[derive(Debug, Clone)]
+pub struct HistoryRequest {
+    pub instrument: Instrument,
+    pub bar_size: BarSize,
+    pub use_rth: bool,
+    pub duration: IbDuration,
+    pub end: Option<time::OffsetDateTime>,
+}
+
+impl HistoryRequest {
+    /// Schlüssel für die Bremse: identisch heißt gleiche Angaben.
+    pub fn key(&self) -> String {
+        format!(
+            "history:{}:{}:{}:{}:{:?}",
+            self.instrument.con_id,
+            self.bar_size,
+            self.use_rth,
+            self.duration,
+            self.end.map(|e| e.unix_timestamp())
+        )
+    }
+}
+
+/// Feste Historienlänge je Kerzengröße (Plan, Annahmen).
+pub fn default_duration(bar_size: BarSize) -> IbDuration {
+    match bar_size {
+        BarSize::M1 => IbDuration::days(2),
+        BarSize::M5 => IbDuration::days(10),
+        BarSize::M15 => IbDuration::days(20),
+        BarSize::H1 => IbDuration::months(3),
+    }
+}
+
+/// Kerzengröße der Kommandozeile → IB-Kerzengröße.
+pub fn ib_bar_size(bar_size: BarSize) -> IbBarSize {
+    match bar_size {
+        BarSize::M1 => IbBarSize::Min,
+        BarSize::M5 => IbBarSize::Min5,
+        BarSize::M15 => IbBarSize::Min15,
+        BarSize::H1 => IbBarSize::Hour,
+    }
+}
+
+fn query_contract(symbol: &str, q: &ContractQuery) -> Contract {
+    Contract {
+        symbol: Symbol::from(symbol),
+        security_type: match q.sec_type {
+            "FUT" => SecurityType::Future,
+            _ => SecurityType::Stock,
+        },
+        exchange: Exchange::from(q.exchange),
+        currency: Currency::from(q.currency),
+        include_expired: q.sec_type == "FUT",
+        ..Default::default()
+    }
+}
+
+/// Nach der Auflösung wird nur noch über die feste conId abgefragt. Art,
+/// Börse und Währung gehen mit, damit sie der conId nicht widersprechen.
+/// Eine conId ≤ 0 oder außerhalb von `i32` wird abgewiesen, bevor etwas
+/// gesendet wird: `ibapi` ließe eine conId 0 sonst still weg
+/// (`proto/encoders.rs:85`) und die Abfrage wäre nicht mehr festgelegt.
+/// `dated` (Abfrage mit festem Ende) setzt bei Futures `include_expired`
+/// (`proto/encoders.rs:101`), damit die Historie eines inzwischen
+/// abgelaufenen Kontrakts abrufbar bleibt.
+pub fn con_id_contract(instrument: &Instrument, dated: bool) -> Result<Contract, IbError> {
+    let contract_id = i32::try_from(instrument.con_id)
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or(IbError::InvalidConId(instrument.con_id))?;
+    Ok(Contract {
+        contract_id,
+        security_type: match instrument.kind {
+            InstrumentKind::Stock => SecurityType::Stock,
+            InstrumentKind::Future => SecurityType::Future,
+        },
+        exchange: Exchange::from(instrument.exchange.as_str()),
+        currency: Currency::from(instrument.currency.as_str()),
+        include_expired: dated && instrument.kind == InstrumentKind::Future,
+        ..Default::default()
+    })
+}
+
+fn to_jiff_date(d: time::Date) -> Option<jiff::civil::Date> {
+    jiff::civil::Date::new(
+        d.year().try_into().ok()?,
+        u8::from(d.month()) as i8,
+        d.day() as i8,
+    )
+    .ok()
+}
+
+/// Letzter Handelstag aus `last_trade_date` oder, falls leer, aus
+/// `last_trade_date_or_contract_month` im Format `JJJJMMTT`.
+fn last_trade_date(contract: &Contract) -> Option<jiff::civil::Date> {
+    if let Some(d) = contract.last_trade_date {
+        return to_jiff_date(d);
+    }
+    let raw = contract.last_trade_date_or_contract_month.get(..8)?;
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d) = (
+        raw[..4].parse().ok()?,
+        raw[4..6].parse().ok()?,
+        raw[6..8].parse().ok()?,
+    );
+    jiff::civil::Date::new(y, m, d).ok()
+}
+
+/// `ContractDetails` → [`Candidate`].
+pub fn candidate_from_details(d: &ContractDetails) -> Candidate {
+    let c = &d.contract;
+    Candidate {
+        con_id: i64::from(c.contract_id),
+        sec_type: c.security_type.as_str().to_owned(),
+        symbol: c.symbol.0.clone(),
+        local_symbol: c.local_symbol.clone(),
+        exchange: c.exchange.0.clone(),
+        primary_exchange: c.primary_exchange.0.clone(),
+        currency: c.currency.0.clone(),
+        trading_class: c.trading_class.clone(),
+        multiplier: c.multiplier.clone(),
+        contract_month: d.contract_month.clone(),
+        last_trade_date: last_trade_date(c),
+        min_tick: d.min_tick,
+        time_zone: d.time_zone_id.clone(),
+    }
+}
+
+/// Ergebnis der Abbildung von IB-Kerzen.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MappedBars {
+    pub bars: Vec<Bar>,
+    /// Kerzen, die eine Prüfregel verletzen oder keinen Zeitpunkt haben.
+    pub rejected: u32,
+}
+
+/// Bildet IB-Kerzen auf `kw-core` ab. Fehlende OHLC-Felder kommen von
+/// `ibapi` als 0 (`market_data/historical/common/decoders.rs:121–131`) und
+/// fallen durch die Prüfregel „> 0“. Tageskerzen (nur Datum) gibt es in M1
+/// nicht; sie werden ebenfalls abgewiesen.
+pub fn map_bars(bars: &[IbBar]) -> MappedBars {
+    let mut out = MappedBars::default();
+    for b in bars {
+        let BarTimestamp::DateTime(t) = b.date else {
+            out.rejected += 1;
+            continue;
+        };
+        let bar = Bar {
+            time: t.unix_timestamp(),
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+        };
+        if bar.validate().is_ok() {
+            out.bars.push(bar);
+        } else {
+            out.rejected += 1;
+        }
+    }
+    out
+}
+
+/// Abbildung plus Prüfung der Reihe (streng steigende Zeiten). Eine leere
+/// Antwort ist eine gültige, leere Reihe; ob sie reicht, entscheidet der Aufrufer.
+pub fn to_history(bar_size: BarSize, bars: &[IbBar]) -> Result<History, IbError> {
+    let mapped = map_bars(bars);
+    let series = Series::new(bar_size, mapped.bars).map_err(|e| IbError::Data(e.to_string()))?;
+    Ok(History {
+        series,
+        rejected: mapped.rejected,
+    })
+}
+
+/// Handelszeiten des Instruments aus seinen Kontraktdetails.
+pub fn market_hours(
+    instrument: &Instrument,
+    details: &[ContractDetails],
+    use_rth: bool,
+) -> Result<MarketHours, IbError> {
+    let d = details
+        .iter()
+        .find(|d| i64::from(d.contract.contract_id) == instrument.con_id)
+        .ok_or_else(|| IbError::Data("Kontraktdetails ohne diese conId".into()))?;
+    let zone = exchange_zone(&d.time_zone_id)
+        .ok_or_else(|| IbError::Data(format!("Zeitzone {:?} unbekannt", d.time_zone_id)))?;
+    let entries = if use_rth {
+        &d.liquid_hours
+    } else {
+        &d.trading_hours
+    };
+    MarketHours::parse(entries, &zone).map_err(|e| IbError::Data(format!("Handelszeiten: {e}")))
+}
+
+/// IB-Handelszeitplan → `kw-core`.
+pub fn map_schedule(s: &Schedule) -> TradingSchedule {
+    TradingSchedule {
+        time_zone: s.time_zone.clone(),
+        sessions: s
+            .sessions
+            .iter()
+            .filter_map(|x| {
+                Some(KwSession {
+                    ref_date: to_jiff_date(x.reference)?,
+                    start: x.start.unix_timestamp(),
+                    end: x.end.unix_timestamp(),
+                })
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::OffsetDateTime;
+
+    fn ib_bar(t: i64, o: f64, h: f64, l: f64, c: f64) -> IbBar {
+        IbBar {
+            date: BarTimestamp::DateTime(OffsetDateTime::from_unix_timestamp(t).unwrap()),
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: 0.0,
+            wap: 0.0,
+            count: -1,
+        }
+    }
+
+    #[test]
+    fn bar_size_maps_to_ib_wire_strings() {
+        let expected = [
+            (BarSize::M1, "1 min"),
+            (BarSize::M5, "5 mins"),
+            (BarSize::M15, "15 mins"),
+            (BarSize::H1, "1 hour"),
+        ];
+        for (size, wire) in expected {
+            assert_eq!(ib_bar_size(size).to_string(), wire, "{size}");
+        }
+        // Vom Text der Kommandozeile bis zum Draht
+        for (cli, wire) in [
+            ("1m", "1 min"),
+            ("5m", "5 mins"),
+            ("15m", "15 mins"),
+            ("1h", "1 hour"),
+        ] {
+            assert_eq!(ib_bar_size(cli.parse().unwrap()).to_string(), wire, "{cli}");
+        }
+    }
+
+    #[test]
+    fn default_durations_match_plan() {
+        let got: Vec<String> = BarSize::ALL
+            .iter()
+            .map(|&s| default_duration(s).to_string())
+            .collect();
+        assert_eq!(got, ["2 D", "10 D", "20 D", "3 M"]);
+    }
+
+    #[test]
+    fn mapping_keeps_valid_bars() {
+        let m = map_bars(&[
+            ib_bar(1_800_000_000, 10.0, 11.0, 9.5, 10.5),
+            ib_bar(1_800_000_300, 10.5, 10.5, 10.5, 10.5),
+        ]);
+        assert_eq!(m.rejected, 0);
+        assert_eq!(
+            m.bars,
+            [
+                Bar {
+                    time: 1_800_000_000,
+                    open: 10.0,
+                    high: 11.0,
+                    low: 9.5,
+                    close: 10.5
+                },
+                Bar {
+                    time: 1_800_000_300,
+                    open: 10.5,
+                    high: 10.5,
+                    low: 10.5,
+                    close: 10.5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_fields_as_zero_are_rejected_and_counted() {
+        // So kommt eine Kerze an, wenn TWS OHLC-Felder weglässt.
+        let m = map_bars(&[
+            ib_bar(1, 0.0, 0.0, 0.0, 0.0),
+            ib_bar(2, 10.0, 11.0, 0.0, 10.5),
+            ib_bar(3, 10.0, 11.0, 9.0, 10.5),
+            ib_bar(4, f64::NAN, 11.0, 9.0, 10.5),
+        ]);
+        assert_eq!(m.rejected, 3);
+        assert_eq!(m.bars.len(), 1);
+        assert_eq!(m.bars[0].time, 3);
+    }
+
+    #[test]
+    fn empty_answer_maps_to_empty() {
+        assert_eq!(map_bars(&[]), MappedBars::default());
+    }
+
+    #[test]
+    fn date_only_bars_are_rejected() {
+        let mut b = ib_bar(0, 10.0, 11.0, 9.0, 10.0);
+        b.date = BarTimestamp::Date(
+            time::Date::from_calendar_date(2026, time::Month::November, 27).unwrap(),
+        );
+        assert_eq!(
+            map_bars(&[b]),
+            MappedBars {
+                bars: vec![],
+                rejected: 1
+            }
+        );
+    }
+
+    #[test]
+    fn last_trade_date_from_both_fields() {
+        let mut c = Contract {
+            last_trade_date: Some(
+                time::Date::from_calendar_date(2026, time::Month::December, 16).unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(last_trade_date(&c), Some(jiff::civil::date(2026, 12, 16)));
+        c.last_trade_date = None;
+        c.last_trade_date_or_contract_month = "20261218".into();
+        assert_eq!(last_trade_date(&c), Some(jiff::civil::date(2026, 12, 18)));
+        c.last_trade_date_or_contract_month = "202612".into();
+        assert_eq!(last_trade_date(&c), None);
+    }
+
+    #[test]
+    fn details_map_to_candidate() {
+        let mut d = ContractDetails::default();
+        d.contract.contract_id = 42;
+        d.contract.security_type = SecurityType::Future;
+        d.contract.symbol = Symbol::from("VIX");
+        d.contract.local_symbol = "VXZ6".into();
+        d.contract.exchange = Exchange::from("CFE");
+        d.contract.trading_class = "VX".into();
+        d.contract.multiplier = "1000".into();
+        d.contract.last_trade_date_or_contract_month = "20261216".into();
+        d.contract_month = "202612".into();
+        d.min_tick = 0.05;
+        d.time_zone_id = "US/Central".into();
+        let c = candidate_from_details(&d);
+        assert_eq!(c.con_id, 42);
+        assert_eq!(c.sec_type, "FUT");
+        assert_eq!(c.symbol, "VIX");
+        assert_eq!(c.last_trade_date, Some(jiff::civil::date(2026, 12, 16)));
+        assert_eq!(c.contract_month, "202612");
+    }
+
+    #[test]
+    fn market_hours_come_from_the_details_of_this_con_id() {
+        let inst = Candidate {
+            con_id: 756733,
+            sec_type: "STK".into(),
+            symbol: "SPY".into(),
+            local_symbol: "SPY".into(),
+            exchange: "SMART".into(),
+            primary_exchange: "ARCA".into(),
+            currency: "USD".into(),
+            trading_class: "SPY".into(),
+            multiplier: String::new(),
+            contract_month: String::new(),
+            last_trade_date: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+        }
+        .to_instrument(InstrumentKind::Stock);
+        let mut other = ContractDetails::default();
+        other.contract.contract_id = 1;
+        let mut d = ContractDetails::default();
+        d.contract.contract_id = 756733;
+        d.time_zone_id = "US/Eastern".into();
+        d.liquid_hours = vec!["20261130:0930-20261130:1600".into()];
+        d.trading_hours = vec!["20261130:0400-20261130:2000".into()];
+        let details = [other, d];
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let rth = market_hours(&inst, &details, true).unwrap();
+        let full = market_hours(&inst, &details, false).unwrap();
+        // 09:00 New York = 14:00 UTC: regulär zu, mit Vor- und Nachbörse offen.
+        assert_eq!(
+            rth.status(at("2026-11-30T14:00:00Z")),
+            kw_core::MarketStatus::Closed
+        );
+        assert_eq!(
+            full.status(at("2026-11-30T14:00:00Z")),
+            kw_core::MarketStatus::Open
+        );
+        let mut missing = inst.clone();
+        missing.con_id = 2;
+        assert!(market_hours(&missing, &details, true).is_err());
+    }
+
+    #[test]
+    fn history_key_distinguishes_requests() {
+        let candidate = Candidate {
+            con_id: 1,
+            sec_type: "STK".into(),
+            symbol: "XYZ".into(),
+            local_symbol: "XYZ".into(),
+            exchange: "SMART".into(),
+            primary_exchange: "ARCA".into(),
+            currency: "USD".into(),
+            trading_class: "XYZ".into(),
+            multiplier: String::new(),
+            contract_month: String::new(),
+            last_trade_date: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+        };
+        let a = HistoryRequest {
+            instrument: candidate.to_instrument(InstrumentKind::Stock),
+            bar_size: BarSize::M5,
+            use_rth: true,
+            duration: IbDuration::days(10),
+            end: None,
+        };
+        let b = HistoryRequest {
+            bar_size: BarSize::M15,
+            ..a.clone()
+        };
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.key(), a.clone().key());
+    }
+
+    fn vx(local: &str, class: &str, month: &str, last: jiff::civil::Date, id: i64) -> Candidate {
+        Candidate {
+            con_id: id,
+            sec_type: "FUT".into(),
+            symbol: "VIX".into(),
+            local_symbol: local.into(),
+            exchange: "CFE".into(),
+            primary_exchange: String::new(),
+            currency: "USD".into(),
+            trading_class: class.into(),
+            multiplier: "1000".into(),
+            contract_month: month.into(),
+            last_trade_date: Some(last),
+            min_tick: 0.05,
+            time_zone: "US/Central".into(),
+        }
+    }
+
+    #[test]
+    fn resolve_normalizes_time_zone_and_checks_con_id() {
+        use jiff::civil::date;
+        let spec = InstrumentSpec::parse("VX", None);
+        let list = [
+            vx("VXZ6", "VX", "202612", date(2026, 12, 16), 866_999_753),
+            vx("VXF7", "VX", "202701", date(2027, 1, 20), 875_284_917),
+        ];
+        let now: Timestamp = "2026-11-30T07:00:00Z".parse().unwrap();
+        let inst = resolve_candidates(&spec, &list, None, now).unwrap();
+        assert_eq!(inst.local_symbol, "VXZ6");
+        assert_eq!(inst.time_zone, "America/Chicago");
+
+        let mut bad = list.clone();
+        bad[0].time_zone = "Mars/Olympus".into();
+        assert!(matches!(
+            resolve_candidates(&spec, &bad, None, now),
+            Err(ResolveError::TimeZone(_))
+        ));
+        let mut bad = list.clone();
+        bad[0].con_id = 0;
+        assert!(matches!(
+            resolve_candidates(&spec, &bad, None, now),
+            Err(ResolveError::Ib(IbError::InvalidConId(0)))
+        ));
+        let mut bad = list;
+        bad[0].con_id = i64::from(i32::MAX) + 1;
+        assert!(resolve_candidates(&spec, &bad, None, now).is_err());
+    }
+
+    #[test]
+    fn lookup_crossing_the_cutoff_uses_the_time_after_the_answer() {
+        // Die Suche beginnt 07:59:59 Chicago, die Antwort kommt 08:00:01: die Wahl
+        // nutzt den Zeitpunkt nach der Antwort und nimmt VXF7.
+        use jiff::civil::date;
+        let spec = InstrumentSpec::parse("VX", None);
+        let list = [
+            vx("VXZ6", "VX", "202612", date(2026, 12, 16), 1),
+            vx("VXF7", "VX", "202701", date(2027, 1, 20), 2),
+        ];
+        let answered: Timestamp = "2026-12-16T14:00:01Z".parse().unwrap();
+        assert_eq!(
+            resolve_candidates(&spec, &list, None, answered)
+                .unwrap()
+                .local_symbol,
+            "VXF7"
+        );
+    }
+
+    #[test]
+    fn con_id_contract_carries_kind_exchange_currency() {
+        let inst = vx(
+            "VXZ6",
+            "VX",
+            "202612",
+            jiff::civil::date(2026, 12, 16),
+            866_999_753,
+        )
+        .to_instrument(InstrumentKind::Future);
+        let c = con_id_contract(&inst, false).unwrap();
+        assert_eq!(c.contract_id, 866_999_753);
+        assert!(!c.include_expired);
+        assert!(con_id_contract(&inst, true).unwrap().include_expired);
+        assert_eq!(c.security_type, SecurityType::Future);
+        assert_eq!(c.exchange.0, "CFE");
+        assert_eq!(c.currency.0, "USD");
+    }
+
+    #[test]
+    fn history_rejects_duplicate_times_and_allows_empty() {
+        let dup = [
+            ib_bar(600, 10.0, 11.0, 9.0, 10.0),
+            ib_bar(600, 10.0, 11.0, 9.0, 10.0),
+        ];
+        assert!(matches!(
+            to_history(BarSize::M5, &dup),
+            Err(IbError::Data(_))
+        ));
+        let h = to_history(
+            BarSize::M5,
+            &[
+                ib_bar(600, 0.0, 0.0, 0.0, 0.0),
+                ib_bar(900, 10.0, 11.0, 9.0, 10.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!((h.series.len(), h.rejected), (1, 1));
+        assert!(to_history(BarSize::M5, &[]).unwrap().series.is_empty());
+    }
+
+    #[test]
+    fn raw_payloads_never_reach_error_texts() {
+        let secret = "PAYLOAD-WITH-FIELDS";
+        for e in [
+            Error::UnexpectedResponse(secret.into()),
+            Error::UnexpectedWireFormat(secret.into()),
+            Error::Parse(3, secret.into(), secret.into()),
+            Error::Simple(secret.into()),
+        ] {
+            let text = IbError::from_api(e, "Historie").to_string();
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    #[test]
+    fn futures_lookups_include_expired_contracts() {
+        let (symbol, query) = InstrumentSpec::parse("VX", None).query();
+        assert!(query_contract(&symbol, &query).include_expired);
+        let (symbol, query) = InstrumentSpec::parse("SPY", None).query();
+        assert!(!query_contract(&symbol, &query).include_expired);
+    }
+
+    #[test]
+    fn connect_gives_up_at_the_deadline_on_a_silent_server() {
+        // Ein Server, der annimmt, aber nie antwortet (hängender Handshake).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holder = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(3));
+            drop(socket);
+        });
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            client_id: 81,
+        };
+        let started = Instant::now();
+        let result = connect_within(&endpoint, Duration::from_millis(300));
+        let took = started.elapsed();
+        assert!(
+            matches!(result, Err(IbError::ConnectTimeout(_))),
+            "{:?}",
+            result.err()
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        holder.join().unwrap();
+    }
+}

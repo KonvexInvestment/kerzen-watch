@@ -1,4 +1,14 @@
+# Build
+target/
+
+# Marktdaten, Mitschnitte und Berichte bleiben auf dem Rechner, der sie erzeugt
+captures/
+recordings/
+**/fixtures/real/
+reports/
+
 # Rohdaten fürs KI-Lab, nie ins öffentliche Repo
 .ki-lab-rohdaten/
-# Private lokale Angaben (IPs, andere Programme, Hardware)
+
+# Private lokale Angaben und Konfiguration (IPs, andere Programme, Hardware)
 lokal/

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/KonvexInvestment/kerzen-watch"
+publish = false
+
+[workspace.dependencies]
+kw-core = { path = "crates/kw-core" }
+check-public = { path = "crates/check-public" }
+ibapi = { version = "=5.8.0", default-features = false, features = ["sync"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "serde", "tz-fat", "tzdb-bundle-always", "perf-inline"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+clap = { version = "4.6", features = ["derive"] }
+log = "0.4"
+proptest = "1.12"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

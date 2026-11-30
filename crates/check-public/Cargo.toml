@@ -1,0 +1,18 @@
+[package]
+name = "check-public"
+description = "Prüft vor jedem Push, dass nichts Privates ins öffentliche Repo kommt."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

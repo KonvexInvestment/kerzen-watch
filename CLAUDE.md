@@ -1,0 +1,34 @@
+# kerzen-watch: Regeln für Claude-Sitzungen
+
+Native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Plan: `docs/plans/2026-11-29-kerzen-watch-m1-plan.md`.
+
+## Invarianten
+
+- **IB nur lesend.** Keine Order-Funktionen, keine Einstellungen über die API. Der Test `crates/kw-ib/tests/read_only.rs` sucht nach den verbotenen Namen. An der Live-TWS ist „Read-Only API“ gesetzt.
+- **Nichts Privates im Repo.** Marktdaten, Mitschnitte, Berichte, Kontonummern, IPs, IDs anderer Programme und Hardwaremarken kommen nie ins Repo. Sie liegen nur in den ignorierten Ordnern `fixtures/real/`, `recordings/`, `captures/`, `reports/`, `.ki-lab-rohdaten/` und `lokal/`. Neue Texte nennen solche Angaben nur als Platzhalter (`<Mac-IP>`, `<Windows-IP>`).
+- **`check-public` vor jedem Push:** `cargo run -p check-public` muss grün sein. Es prüft den Stand und jeden Commit, der noch auf keinem Remote liegt.
+- **Kern ohne GPU und TWS.** `kw-core` hat keine Abhängigkeit zu `ibapi`, `wgpu` oder `winit` und ist vollständig mit `cargo test` prüfbar.
+- **Client-IDs:** 81 am Mac, 82 unter Windows. Andere IDs sind von anderen Programmen belegt.
+- **Mitschnitte bleiben auf dem Rechner, der sie erzeugt hat.** Die Antwortdateien enthalten die Kontonummer.
+
+## Commits und Pushes
+
+- Commits nur auf Wunsch. Am Ende steht `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, ohne Claude-Session-Link. Autor ist die GitHub-noreply-Adresse aus der lokalen Git-Konfiguration.
+- Pushes und PRs nur nach Freigabe in der eigenen Sitzung. PR-Beschreibungen enden mit „🤖 Generated with [Claude Code](https://claude.com/claude-code)“, ohne Session-Link.
+
+## Bauen und prüfen
+
+Die Toolchain steht in `rust-toolchain.toml` (1.98.1). Ist `cargo` kein rustup-Proxy (etwa ein Symlink auf eine feste Toolchain), wird die Datei übergangen. Dann vorher den Toolchain-Ordner in den `PATH` setzen, zum Beispiel am Mac `export PATH="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin:$PATH"`.
+
+Je Scheibe auf Mac und Windows:
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run -p check-public
+```
+
+## Startbefehle
+
+- S1: `cargo run -p kw-ib --bin kw-probe -- check [--host H --port 7496 --client-id 81] [--record]` und `… -- fetch SYMBOL BARSIZE [--month JJJJ-MM] [--exchange X] [--end ZEIT] [--duration "10 D"] [--schedule]`
