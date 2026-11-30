@@ -512,4 +512,121 @@ mod tests {
         let got = rects(&bars, &v);
         assert!(got.len() <= 2 * 300, "{}", got.len());
     }
+
+    /// Beweis 8 (Plan S3.2): keine verlorenen Ausreißer.
+    mod beweis8 {
+        use super::*;
+        use crate::view::{SUBPIXEL, body_width};
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        /// Direkte Reduktion: jede Kerze, deren Körper die Fläche schneidet,
+        /// in die Spalte ihrer Mitte (`⌊Mitte / SUBPIXEL⌋`, ohne Zerlegung
+        /// und ohne Suche gerechnet); je Spalte erstes Open, letztes Close,
+        /// größtes High, kleinstes Low.
+        fn direct(bars: &[Bar], v: &Viewport) -> Vec<Column> {
+            let sub = i128::from(SUBPIXEL);
+            let half = i128::from((body_width(v.spacing) - 1) / 2);
+            let width = i128::from(v.plot.width);
+            let mut groups: BTreeMap<i128, Vec<usize>> = BTreeMap::new();
+            for i in 0..bars.len() {
+                let center = i128::from(v.anchor_center)
+                    + (i as i128 - i128::from(v.anchor)) * i128::from(v.spacing);
+                let c = center.div_euclid(sub);
+                if c + half >= 0 && c - half < width {
+                    groups.entry(c).or_default().push(i);
+                }
+            }
+            groups
+                .into_iter()
+                .map(|(c, idx)| {
+                    let (first, last) = (idx[0], idx[idx.len() - 1]);
+                    // Die Kerzen einer Spalte folgen lückenlos aufeinander.
+                    assert_eq!(last - first + 1, idx.len());
+                    let fold = |f: fn(f64, f64) -> f64, g: fn(&Bar) -> f64, init: f64| {
+                        idx.iter().map(|&i| g(&bars[i])).fold(init, f)
+                    };
+                    Column {
+                        x: (c + i128::from(v.plot.x0)) as i64,
+                        first,
+                        last,
+                        open: bars[first].open,
+                        high: fold(f64::max, |b| b.high, f64::NEG_INFINITY),
+                        low: fold(f64::min, |b| b.low, f64::INFINITY),
+                        close: bars[last].close,
+                    }
+                })
+                .collect()
+        }
+
+        /// Kerze um `base`; mit `spike` ein Ausreißer bis 100 nach oben und unten.
+        fn bar_strategy() -> impl Strategy<Value = Bar> {
+            (
+                50.0f64..150.0,
+                0.0f64..1.0,
+                0.0f64..1.0,
+                0.0f64..1.0,
+                0.0f64..1.0,
+                prop::bool::weighted(0.05),
+            )
+                .prop_map(|(base, a, c, up, down, spike)| {
+                    let open = base + a * 5.0 - 2.5;
+                    let close = base + c * 5.0 - 2.5;
+                    let reach = if spike { 100.0 } else { 1.0 };
+                    Bar {
+                        time: 0,
+                        open,
+                        high: open.max(close) + up * reach,
+                        low: open.min(close) - down * reach,
+                        close,
+                    }
+                })
+        }
+
+        proptest! {
+            /// Für jede Spalte sind O H L C gleich der direkten Reduktion,
+            /// mit verschobener Ansicht, abgeschnittenen Rändern und
+            /// Übergängen bei s ≈ 1, 2, 4. Im Bild reicht der Docht jeder
+            /// Spalte genau von der Zeile ihres Highs bis zu der ihres Lows.
+            #[test]
+            fn columns_equal_the_direct_reduction(
+                bars in proptest::collection::vec(bar_strategy(), 1..1500),
+                base in prop_oneof![Just(0.07), Just(0.5), Just(1.0), Just(2.0), Just(4.0), Just(7.3)],
+                jitter in prop_oneof![Just(0.0), -0.01f64..0.01],
+                first_frac in -0.1f64..1.1,
+                width in 1u32..700,
+                x0 in 0i32..20,
+                scale in prop_oneof![Just(1.0), Just(1.5), Just(2.0)],
+            ) {
+                let len = bars.len();
+                let first = first_frac * len as f64 - 10.0;
+                let plot = PlotRect { x0, y0: 0, width, height: 300 };
+                let mut v = Viewport::with_left_edge(first, base * (1.0 + jitter), 0.0, 1.0, plot, scale);
+                v.fit_prices(&bars, 0.01);
+                let got = columns(&bars, &v);
+                let want = direct(&bars, &v);
+                prop_assert_eq!(&got, &want);
+                if let (Some(f), Some(l)) = (want.first(), want.last()) {
+                    let drawn = &bars[f.first..=l.last];
+                    let high = drawn.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
+                    let low = drawn.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+                    prop_assert_eq!(got.iter().map(|c| c.high).fold(f64::NEG_INFINITY, f64::max), high);
+                    prop_assert_eq!(got.iter().map(|c| c.low).fold(f64::INFINITY, f64::min), low);
+                }
+                let rs = rects(&bars, &v);
+                for col in &got {
+                    if !(0..i64::from(width)).contains(&(col.x - i64::from(x0))) {
+                        continue;
+                    }
+                    let wick = rs
+                        .iter()
+                        .find(|r| r.part == Part::Wick && i64::from(r.x) == col.x)
+                        .expect("Docht in jeder Spalte der Fläche");
+                    // Der Preisbereich umfasst alle gezeichneten Kerzen: nichts abgeschnitten.
+                    prop_assert_eq!(i64::from(wick.y), v.local_row(col.high));
+                    prop_assert_eq!(i64::from(wick.y) + i64::from(wick.h) - 1, v.local_row(col.low));
+                }
+            }
+        }
+    }
 }

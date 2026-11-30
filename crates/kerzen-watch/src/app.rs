@@ -4,10 +4,13 @@
 //!   Bild angefordert.
 //! - Gezeichnet wird nur bei `RedrawRequested`, auch nach Invalidierung
 //!   durch das System. Ein neues Bild verlangen Start, Größenänderung,
-//!   Skalierungswechsel, Sichtbarkeit und jede Wiederherstellung der
-//!   Oberfläche; andere Ereignisse fordern nur an, solange ein Bild
-//!   aussteht ([`crate::frame`]). Sonst bleibt die Schleife still
+//!   Skalierungswechsel, Sichtbarkeit, jede Wiederherstellung der
+//!   Oberfläche und jede Eingabe, die die Ansicht ändert (Plan S3); andere
+//!   Ereignisse fordern nur an, solange ein Bild aussteht
+//!   ([`crate::frame`]). Sonst bleibt die Schleife still
 //!   (`ControlFlow::Wait`).
+//! - Die Ansicht lebt im [`Navigator`], unabhängig von Fenster und
+//!   Oberfläche; jedes Bild holt sie mit der aktuellen Größe und Skalierung.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
 //! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
 //!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
@@ -20,8 +23,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use kw_core::{PlotRect, Viewport, geometry};
+use kw_core::{Input, Navigator, PlotRect, geometry};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
@@ -32,6 +36,8 @@ use winit::window::{Window, WindowId};
 
 use crate::chart::Chart;
 use crate::frame::{Acquire, FramePolicy};
+use crate::input;
+use crate::pace::{self, AutoPan};
 
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
@@ -88,21 +94,32 @@ impl Gfx {
 
 pub struct App {
     chart: Chart,
+    nav: Navigator,
     proxy: EventLoopProxy<UserEvent>,
     gfx: Option<Gfx>,
     failure: Option<String>,
     frames: u64,
+    /// `--auto-pan`: Verschieben in jedem Bild für die Messung des Bildtakts.
+    auto_pan: Option<AutoPan>,
 }
 
 impl App {
     pub fn new(chart: Chart, proxy: EventLoopProxy<UserEvent>) -> App {
         App {
+            nav: Navigator::new(chart.min_tick),
             chart,
             proxy,
             gfx: None,
             failure: None,
             frames: 0,
+            auto_pan: None,
         }
+    }
+
+    /// Verschiebt nach dem ersten Bild `duration` lang in jedem Bild (Beweis 7).
+    pub fn with_auto_pan(mut self, duration: Duration) -> App {
+        self.auto_pan = Some(AutoPan::new(duration));
+        self
     }
 
     /// Meldung, falls das Programm wegen eines Fehlers endete.
@@ -219,7 +236,7 @@ impl App {
                 width: g.config.width,
                 height: g.config.height,
             };
-            let view = Viewport::start(&self.chart.bars, plot, scale, self.chart.min_tick);
+            let view = self.nav.layout(&self.chart.bars, plot, scale);
             let scene = geometry::scene(&self.chart.bars, &view);
             if let Err(e) = g.renderer.prepare(
                 &g.device,
@@ -249,6 +266,32 @@ impl App {
             g.policy.presented(reaction.request_redraw);
             self.frames += 1;
             log::debug!("Bild {} gezeigt", self.frames);
+            if let Some(auto) = self.auto_pan.as_mut() {
+                if auto.presented(Instant::now()) {
+                    // Dauerndes Verschieben; an einer Grenze dreht die Richtung.
+                    let step = pace::STEP_LOGICAL * scale * auto.direction();
+                    let bars = &self.chart.bars;
+                    if !self.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) {
+                        auto.turn();
+                        self.nav.input(bars, Input::Pixels { x: -step, y: 0.0 });
+                    }
+                    g.want_frame();
+                } else {
+                    if let Some(mhz) = g
+                        .window
+                        .current_monitor()
+                        .and_then(|m| m.refresh_rate_millihertz())
+                    {
+                        log::info!("Bildschirm meldet {:.1} Hz", f64::from(mhz) / 1000.0);
+                    }
+                    match auto.analyze() {
+                        Some(p) => log::info!("{}", p.text()),
+                        None => log::info!("Bildtakt: zu wenige Bilder"),
+                    }
+                    log::info!("Verschieben beendet, ab jetzt Leerlauf");
+                    self.auto_pan = None;
+                }
+            }
         }
         // Die Textur ist gezeigt oder verworfen; erst jetzt neu erzeugen und konfigurieren.
         if reaction.recreate {
@@ -341,6 +384,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let Some(input) = input::translate(&event) {
+            let changed = self.nav.input(&self.chart.bars, input);
+            let Some(g) = self.gfx.as_mut() else { return };
+            if changed {
+                g.want_frame();
+            } else if g.policy.external_event() {
+                g.window.request_redraw();
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 self.gfx = None;
