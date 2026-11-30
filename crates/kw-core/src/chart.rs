@@ -113,12 +113,12 @@ pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
     let pad = (hi / 2.0 - lo / 2.0) * (2.0 * PRICE_PADDING);
     let slack = 4.0 * tick_f + hi.abs().max(lo.abs()) * 1e-12;
     let (lowest, highest) = (lo - pad - slack, hi + pad + slack);
-    let top = highest.abs().max(lowest.abs()).min(f64::MAX);
-    let mut chars = format_fixed(top.trunc(), decimals).len();
-    if lowest < 0.0 {
-        chars += 1;
-    }
-    chars
+    // Jeder Wert der Ansicht liegt zwischen beiden Enden; sein Text ist
+    // höchstens so lang wie der längere der beiden, je mit Vorzeichen
+    // (Codex S4 R3).
+    let chars =
+        |x: f64| format_fixed(x.abs().min(f64::MAX).trunc(), decimals).len() + usize::from(x < 0.0);
+    chars(lowest).max(chars(highest))
 }
 
 /// Kleinste Fenstergröße in logischen Pixeln, bei der jeder Text des
@@ -410,11 +410,21 @@ mod tests {
             close: p,
         });
         assert_eq!(price_chars(&wide, Tick::of(1e-16)), 24);
+        // Codex S4 R3: 1 bis 2 000 000 reicht unter 0 („-99999.…“, 23
+        // Zeichen), das obere Ende braucht 24; nicht 25.
         for part in [&wide[..], &wide[..1], &wide[1..]] {
             let (lo, hi) = view_range(part, 1e-16);
             assert!(lo > 0.0);
             assert!(format_fixed(hi.trunc(), 16).len() <= 24);
         }
+        let wider = [1.0, 2_000_000.0].map(|p| Bar {
+            time: 0,
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+        });
+        assert_eq!(price_chars(&wider, Tick::of(1e-16)), 24);
         let huge = [Bar {
             time: 0,
             open: 1e300,

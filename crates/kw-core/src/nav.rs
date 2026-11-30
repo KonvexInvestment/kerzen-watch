@@ -41,6 +41,10 @@
 //!   Eintritt kommt ohne Position (`view.rs:645`); bis zur nächsten
 //!   Bewegung gibt es kein Fadenkreuz statt eines womöglich alten.
 //!
+//! Nach `CursorLeft` gibt es kein Fadenkreuz, bis die Maus zurück ist
+//! (`CursorEntered` oder Bewegung ohne gedrückte Taste). Positionen, die
+//! beim Ziehen von außerhalb kommen, verschieben nur (Codex S4 R3).
+//!
 //! Grenze: Übernimmt ein anderes Fenster die Maus, ohne dass kerzen-watch
 //! den Fokus verliert, und wird die Taste dort losgelassen, meldet winit
 //! nichts; das Ziehen läuft dann bis zum nächsten Klick weiter.
@@ -128,14 +132,36 @@ pub enum Pointer {
     Logical,
 }
 
+/// Anker einer ununterbrochenen Folge von Zoomschritten: Lage zu Beginn,
+/// damit hin und zurück genau die Ausgangsansicht ergibt (Codex S4 R3).
+#[derive(Debug, Clone, Copy)]
+struct ZoomAnchor {
+    /// Maus in Teilpixeln.
+    m: i128,
+    /// Kerze im Platz unter der Maus und Abstand der Maus zu ihrer Mitte,
+    /// beim Abstand `spacing`.
+    k: i128,
+    offset: i128,
+    spacing: i64,
+    /// Kerze, die das Fadenkreuz zu Beginn zeigt, und die x-Position der Maus.
+    shown: Option<(usize, f64)>,
+    /// Ansicht nach dem letzten Schritt; jede andere Änderung beendet die Folge.
+    after: Viewport,
+}
+
 /// Ansicht samt Maus- und Ziehzustand.
 #[derive(Debug, Clone)]
 pub struct Navigator {
     view: Option<Viewport>,
-    cursor: Option<(f64, f64)>,
-    /// Letzte Position vor dem Verlassen des Fensters ([`Pointer::Physical`]).
-    parked: Option<(f64, f64)>,
+    /// Zuletzt gemeldete Mausposition, auch beim Ziehen außerhalb; unter
+    /// Windows zugleich die Position, die winit sich merkt.
+    pos: Option<(f64, f64)>,
+    /// Die Maus hat das Fenster verlassen (`CursorLeft`) und ist nicht
+    /// zurück. Dann gibt es kein Fadenkreuz, auch wenn beim Ziehen weitere
+    /// Positionen von außerhalb kommen (Codex S4 R3).
+    outside: bool,
     pointer: Pointer,
+    zoom_anchor: Option<ZoomAnchor>,
     /// Linke Taste gedrückt (seit `Press`, bis `Release`).
     held: bool,
     /// Letzte x-Position beim Ziehen; `None`, solange sie unbekannt ist.
@@ -300,8 +326,9 @@ impl Navigator {
     pub fn with_pointer(min_tick: f64, pointer: Pointer) -> Navigator {
         Navigator {
             view: None,
-            cursor: None,
-            parked: None,
+            pos: None,
+            outside: false,
+            zoom_anchor: None,
             pointer,
             held: false,
             drag: None,
@@ -317,7 +344,7 @@ impl Navigator {
 
     /// Letzte bekannte Mausposition in physischen Pixeln im Fenster.
     pub fn cursor(&self) -> Option<(f64, f64)> {
-        self.cursor
+        if self.outside { None } else { self.pos }
     }
 
     /// Ansicht für diese Fläche und Skalierung. Beim ersten Aufruf die
@@ -345,8 +372,7 @@ impl Navigator {
                     // Die Maus bleibt an ihrer logischen Stelle.
                     let r = scale / v.scale;
                     let grow = |(x, y): (f64, f64)| (x * r, y * r);
-                    self.cursor = self.cursor.map(grow);
-                    self.parked = self.parked.map(grow);
+                    self.pos = self.pos.map(grow);
                     self.drag = self.drag.map(|d| d * r);
                 }
                 self.refit(bars, &v, plot, scale)
@@ -409,8 +435,10 @@ impl Navigator {
                 if !(ok(x) && ok(y)) {
                     return false;
                 }
-                self.cursor = Some((x, y));
+                self.pos = Some((x, y));
                 if !self.held {
+                    // Ohne gedrückte Taste meldet winit nur Bewegung im Fenster.
+                    self.outside = false;
                     return false;
                 }
                 match self.drag.replace(x) {
@@ -420,18 +448,22 @@ impl Navigator {
                 }
             }
             Input::CursorEntered => {
-                if self.cursor.is_none() && self.pointer == Pointer::Physical {
-                    self.cursor = self.parked;
+                self.outside = false;
+                // macOS: Der Eintritt kommt ohne Position; erst die nächste
+                // Bewegung zeigt, wo die Maus ist. Windows: Die gemerkte
+                // Position gilt, bis winit eine andere meldet.
+                if self.pointer == Pointer::Logical {
+                    self.pos = None;
                 }
                 false
             }
             Input::CursorLeft => {
-                self.parked = self.cursor.take();
+                self.outside = true;
                 false
             }
             Input::Press => {
                 self.held = true;
-                self.drag = self.cursor.map(|(x, _)| x);
+                self.drag = self.cursor().map(|(x, _)| x);
                 false
             }
             Input::Release => {
@@ -501,28 +533,45 @@ impl Navigator {
             return false;
         }
         let width = sub_width(v.plot);
+        let cursor = self.cursor();
         // Maus in Teilpixeln, auf die Fläche begrenzt; ohne Maus die letzte Spalte.
-        let m = match self.cursor {
+        let m = match cursor {
             Some((x, _)) => round_to_i128((x - f64::from(v.plot.x0)) * SUBPIXEL as f64),
             None => width - 1,
         }
         .clamp(0, width - 1);
-        // Die eine Kerze, die das Fadenkreuz zeigt ([`crosshair::hit_range`]).
-        let shown = self.cursor.and_then(|(x, _)| {
-            let (i, j) = crosshair::hit_range(bars, &v, x)?;
-            (i == j).then_some((i, x))
-        });
-        // Kerze k unter der Maus; ihr Abstand zur Maus wächst mit dem
-        // Abstand je Kerze und bleibt in ihrem Platz.
-        let (k, offset) = slot_at(&v, m);
-        let offset2 = scale_offset(offset, old, new);
+        // Lage zu Beginn der Folge: Kerze k im Platz unter der Maus, ihr
+        // Abstand zur Maus, und die eine Kerze, die das Fadenkreuz zeigt
+        // ([`crosshair::hit_range`]). Die Folge gilt, solange nur gezoomt
+        // wird und die Maus stillsteht.
+        let anchor = match self.zoom_anchor {
+            Some(a) if a.after == v && a.m == m => a,
+            _ => {
+                let (k, offset) = slot_at(&v, m);
+                ZoomAnchor {
+                    m,
+                    k,
+                    offset,
+                    spacing: old,
+                    shown: cursor.and_then(|(x, _)| {
+                        let (i, j) = crosshair::hit_range(bars, &v, x)?;
+                        (i == j).then_some((i, x))
+                    }),
+                    after: v,
+                }
+            }
+        };
+        // Der Abstand der Maus zur Mitte von k wächst mit dem Abstand je
+        // Kerze, gerechnet vom Beginn der Folge, und bleibt in ihrem Platz.
+        let offset2 = scale_offset(anchor.offset, anchor.spacing, new);
         v.spacing = new;
-        place(&mut v, k, m - offset2);
+        place(&mut v, anchor.k, m - offset2);
         // Zeigte das Fadenkreuz danach eine andere Kerze, rückt die Ansicht
         // um so wenige ganze Pixel, dass die gezeigte Kerze die Spalte der
         // Maus bedeckt (Codex S4 R2). Unter einem Pixel je Kerze ist der
         // Körper eine Spalte breit; die Mitte kommt dann in diese Spalte.
-        if let Some((i, x)) = shown
+        // Der Anker bleibt; zurück beim Ausgangsabstand gilt die Ausgangslage.
+        if let Some((i, x)) = anchor.shown
             && !crosshair::hit_range(bars, &v, x).is_some_and(|(a, z)| a <= i && i <= z)
         {
             let px = x.floor() as i128 - i128::from(v.plot.x0);
@@ -532,8 +581,12 @@ impl Navigator {
             let center = center_of(&v, i as i128) + shift * sub();
             place(&mut v, i as i128, center);
         }
+        let free = v;
         keep_inside(&mut v, bars.len());
         v.fit_prices(bars, self.min_tick);
+        // Hat eine Grenze geschoben, beginnt der nächste Schritt neu.
+        self.zoom_anchor = (ends(&free, bars.len()) == ends(&v, bars.len()))
+            .then_some(ZoomAnchor { after: v, ..anchor });
         self.view = Some(v);
         true
     }
@@ -886,6 +939,9 @@ mod tests {
     fn at(bars: &[Bar], first: f64, spacing_px: f64, w: u32) -> Navigator {
         let mut n = Navigator::new(0.01);
         let mut v = Viewport::with_left_edge(first, spacing_px, 0.0, 100.0, plot(w, 600), 1.0);
+        // Kanonisch wie jede Ansicht des Navigators.
+        let (anchor, center) = (i128::from(v.anchor), i128::from(v.anchor_center));
+        place(&mut v, anchor, center);
         v.fit_prices(bars, 0.01);
         n.view = Some(v);
         n
@@ -908,6 +964,60 @@ mod tests {
         assert!(n.input(&b, Input::Pinch(4f64.ln())));
         assert_eq!(n.view().unwrap().spacing_px(), 4.0);
         assert_eq!(shown(&n, &b, 101.5), Some((102, 102)));
+    }
+
+    /// Codex S4 R3: Ziehen aus dem Fenster, weiter bis x = 420, Loslassen
+    /// draußen, Fenster breiter: kein Fadenkreuz an der alten Stelle.
+    #[test]
+    fn a_drag_released_outside_leaves_no_crosshair() {
+        let b = bars(1000);
+        for pointer in [Pointer::Logical, Pointer::Physical] {
+            let mut n = Navigator::with_pointer(0.25, pointer);
+            n.layout(&b, plot(360, 600), 1.0);
+            n.input(&b, Input::CursorMoved { x: 300.0, y: 100.0 });
+            n.input(&b, Input::Press);
+            n.input(&b, Input::CursorMoved { x: 350.0, y: 100.0 });
+            n.input(&b, Input::CursorLeft);
+            let before = *n.view().unwrap();
+            // Bewegung draußen beim Ziehen verschiebt weiter, ohne Fadenkreuz.
+            assert!(n.input(&b, Input::CursorMoved { x: 420.0, y: 100.0 }));
+            assert_ne!(*n.view().unwrap(), before);
+            assert_eq!(n.cursor(), None);
+            n.input(&b, Input::Release);
+            n.layout(&b, plot(700, 600), 1.0);
+            assert_eq!(n.cursor(), None, "{pointer:?}");
+            // Zurück auf denselben Pixel: Windows meldet nur den Eintritt.
+            n.input(&b, Input::CursorEntered);
+            let want = (pointer == Pointer::Physical).then_some((420.0, 100.0));
+            assert_eq!(n.cursor(), want, "{pointer:?}");
+            n.input(&b, Input::CursorMoved { x: 500.0, y: 50.0 });
+            assert_eq!(n.cursor(), Some((500.0, 50.0)));
+        }
+    }
+
+    /// Codex S4 R3: Mitte einer Kerze bei 100,9375 px, Maus bei x = 101,
+    /// 1,125 px je Kerze. Eine Rastung hinaus auf 0,9375 px fasst zwei
+    /// Kerzen zusammen; eine zurück ergibt genau die Ausgangsansicht.
+    #[test]
+    fn zooming_out_and_back_restores_the_view() {
+        let b = bars(100_000);
+        let s = 1.125;
+        // Mitte von Kerze 50 000 bei (50 000 − first + 0,5) · s = 100,9375.
+        let first = 50_000.5 - 100.9375 / s;
+        let mut n = at(&b, first, s, 600);
+        n.input(&b, Input::CursorMoved { x: 101.0, y: 10.0 });
+        let v0 = *n.view().unwrap();
+        let shown0 = shown(&n, &b, 101.0);
+        for steps in [1, 2, 5] {
+            for _ in 0..steps {
+                n.input(&b, Input::Lines { x: 0.0, y: -1.0 });
+            }
+            for _ in 0..steps {
+                n.input(&b, Input::Lines { x: 0.0, y: 1.0 });
+            }
+            assert_eq!(*n.view().unwrap(), v0, "{steps} Rastungen");
+            assert_eq!(shown(&n, &b, 101.0), shown0);
+        }
     }
 
     /// Codex S4 R2: Unter Windows gilt die letzte physische Position weiter,

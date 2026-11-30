@@ -490,7 +490,17 @@ mod tests {
                 }
                 if let Some(c) = got {
                     prop_assert_eq!(c.first, c.last);
-                    prop_assert!(drawn.contains(&c), "{:?} nicht gezeichnet", c);
+                    // Gezeichnet mit denselben Werten; das Kreuz steht in der
+                    // Fläche, bei einer angeschnittenen Kerze am Rand
+                    // (Codex S4 R3).
+                    let d = drawn.iter().find(|d| d.first == c.first);
+                    prop_assert!(d.is_some(), "{:?} nicht gezeichnet", c);
+                    let d = d.unwrap();
+                    prop_assert_eq!(
+                        (d.open, d.high, d.low, d.close),
+                        (c.open, c.high, c.low, c.close)
+                    );
+                    prop_assert_eq!(c.x, d.x.clamp(0, i64::from(width) - 1));
                 }
             }
         }

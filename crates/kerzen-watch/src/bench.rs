@@ -235,7 +235,10 @@ fn apply_like_window(
     for &input in &step.inputs {
         let c = nav.input(bars, input);
         changed |= c;
-        want |= c || Some(cross_key(nav, bars)) != drawn_cross;
+        // Wie im Fenster nach jeder Eingabe nachgeschlagen, auch wenn sich
+        // die Ansicht schon geändert hat (gleiche Arbeit, Codex S4 R3).
+        let cross_moved = Some(cross_key(nav, bars)) != drawn_cross;
+        want |= c || cross_moved;
     }
     (changed, want)
 }

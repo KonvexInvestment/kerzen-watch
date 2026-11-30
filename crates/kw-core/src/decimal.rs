@@ -23,6 +23,47 @@ pub const MAX_TICK_DECIMALS: u32 = 16;
 /// leer; so passt jede Rechnung mit einem Rest modulo `units` in `u128`.
 const MAX_TICK_UNITS: u128 = 1 << 120;
 
+/// Eine Zahl in Dezimalschreibweise (auch mit Exponent, wie JSON sie
+/// erlaubt) als (negativ, Ziffern ohne führende Nullen, Nachkommastellen
+/// ohne Endnullen): `2687.80` → (false, „26878“, 1), `1e-7` → (false, „1“,
+/// 7). Null ist nie negativ. `None` für alles andere.
+pub fn normalized(text: &str) -> Option<(bool, String, u32)> {
+    let (neg, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exp) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (body, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut digits = format!("{int}{frac}");
+    let mut scale = i64::try_from(frac.len()).ok()? - i64::from(exp);
+    if scale < 0 {
+        digits.extend(std::iter::repeat_n('0', usize::try_from(-scale).ok()?));
+        scale = 0;
+    }
+    while scale > 0 && digits.ends_with('0') {
+        digits.pop();
+        scale -= 1;
+    }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, "0".into(), 0));
+    }
+    Some((neg, digits.to_string(), u32::try_from(scale).ok()?))
+}
+
+/// `text` ist genau der Wert von `x`, so wie seine kürzeste Darstellung
+/// ihn schreibt: Der Text hat nicht mehr Stellen, als der `f64` trägt.
+/// Nur dann zeigt die Anzeige des `f64` den Text der Datei.
+pub fn is_exact(text: &str, x: f64) -> bool {
+    x.is_finite() && normalized(text).is_some_and(|n| Some(n) == normalized(&x.to_string()))
+}
+
 /// Nachkommastellen der kürzesten Darstellung von `x`; 0 für ganze Zahlen.
 /// Für nicht endliche Werte 0.
 pub fn shortest_decimals(x: f64) -> u32 {
@@ -233,6 +274,16 @@ mod tests {
         assert_eq!(format_fixed(-0.006, 2), "-0.01");
         assert_eq!(format_fixed(99.5, 0), "100");
         assert_eq!(format_fixed(-1.5, 1), "-1.5");
+        // Zahlentexte, die genau ihr f64 sind (Codex S4 R3).
+        assert!(is_exact("2687.80", 2687.8));
+        assert!(is_exact("1e-7", 1e-7));
+        assert!(is_exact("-0", 0.0));
+        assert!(is_exact("10.000000085", 10.000000085));
+        assert!(!is_exact("10.0000000849999999", 10.000000085));
+        assert!(!is_exact("1.00000000000000001", 1.0));
+        assert!(!is_exact("abc", 1.0));
+        assert_eq!(normalized("0.0500"), Some((false, "5".into(), 2)));
+        assert_eq!(normalized("-1.5E2"), Some((true, "150".into(), 0)));
         assert_eq!(format_fixed(1e-7, 8), "0.00000010");
         // Jeder Text mit ausreichend Stellen ergibt beim Lesen den Wert.
         for x in [

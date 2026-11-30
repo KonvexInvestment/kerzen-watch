@@ -1079,6 +1079,8 @@ dependencies = [
  "kw-core",
  "kw-render",
  "log",
+ "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]

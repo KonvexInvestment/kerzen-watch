@@ -485,6 +485,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             let changed = self.nav.input(&self.chart.bars, input);
+            // Endet ein Ziehen außerhalb des Fensters, gilt die Maus als
+            // draußen, auch wenn das System beim Ziehen kein Verlassen
+            // gemeldet hat; sonst stünde das Fadenkreuz nach einem
+            // Vergrößern an der alten Stelle (Codex S4 R3).
+            if matches!(input, Input::Release)
+                && let (Some((x, y)), Some(g)) = (self.nav.cursor(), self.gfx.as_ref())
+            {
+                let size = g.window.inner_size();
+                let inside = (0.0..f64::from(size.width)).contains(&x)
+                    && (0.0..f64::from(size.height)).contains(&y);
+                if !inside {
+                    self.nav.input(&self.chart.bars, Input::CursorLeft);
+                }
+            }
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
             let cross_moved = Some(self.cross_key()) != self.drawn_cross;
             let Some(g) = self.gfx.as_mut() else { return };

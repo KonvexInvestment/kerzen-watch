@@ -9,6 +9,8 @@
 
 mod app;
 mod bench;
+#[cfg(test)]
+mod beweis9;
 mod chart;
 mod frame;
 mod input;

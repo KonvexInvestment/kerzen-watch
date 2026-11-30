@@ -56,6 +56,14 @@ pub enum FixtureError {
     PriceTooLong {
         chars: usize,
     },
+    /// Ein Preis hat mehr Stellen, als ein `f64` trägt; die Anzeige könnte
+    /// ihn nicht wie in der Datei zeigen (Codex S4 R3). IB liefert Preise
+    /// als `f64`, kw-probe schreibt ihre kürzeste Darstellung.
+    PriceNotExact {
+        index: usize,
+        field: &'static str,
+        text: String,
+    },
 }
 
 impl fmt::Display for FixtureError {
@@ -71,6 +79,10 @@ impl fmt::Display for FixtureError {
                 f,
                 "Preise mit {chars} Zeichen passen nicht auf die Preisachse (höchstens {})",
                 crate::chart::MAX_PRICE_CHARS
+            ),
+            FixtureError::PriceNotExact { index, field, text } => write!(
+                f,
+                "Kerze {index}: {field} {text} hat mehr Stellen, als ein f64 trägt"
             ),
         }
     }
@@ -105,6 +117,7 @@ impl Fixture {
         if chars > crate::chart::MAX_PRICE_CHARS {
             return Err(FixtureError::PriceTooLong { chars });
         }
+        check_exact(text, &fixture.bars)?;
         Ok(fixture)
     }
 
@@ -119,6 +132,43 @@ impl Fixture {
     pub fn series(&self) -> Result<Series, SeriesError> {
         Series::new(self.bar_size, self.bars.clone())
     }
+}
+
+/// Jeder Preistext der Datei ist genau der gelesene `f64`. Gelesen wird der
+/// Text je Feld über serde (`RawValue`), also auch mit Leerraum oder
+/// Escapes in den Schlüsseln.
+fn check_exact(text: &str, bars: &[Bar]) -> Result<(), FixtureError> {
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct RawBar {
+        open: Box<RawValue>,
+        high: Box<RawValue>,
+        low: Box<RawValue>,
+        close: Box<RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct RawBars {
+        bars: Vec<RawBar>,
+    }
+    let raw: RawBars = serde_json::from_str(text).map_err(FixtureError::Json)?;
+    for (index, (r, b)) in raw.bars.iter().zip(bars).enumerate() {
+        let fields = [
+            ("open", &r.open, b.open),
+            ("high", &r.high, b.high),
+            ("low", &r.low, b.low),
+            ("close", &r.close, b.close),
+        ];
+        for (field, t, x) in fields {
+            if !crate::decimal::is_exact(t.get(), x) {
+                return Err(FixtureError::PriceNotExact {
+                    index,
+                    field,
+                    text: t.get().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -262,6 +312,34 @@ mod tests {
             Fixture::from_json(&f.to_json_pretty()),
             Err(FixtureError::Instrument(_))
         ));
+    }
+
+    #[test]
+    fn prices_with_more_digits_than_f64_are_rejected() {
+        // Codex S4 R3: 10.0000000849999999 würde als 10.000000085 gelesen und
+        // auf 8 Stellen zu …09 statt …08 gerundet.
+        let text = sample().to_json_pretty();
+        let open = serde_json::to_string(&sample().bars[0].open).unwrap();
+        let first_open = format!("\"open\": {open},");
+        assert!(text.contains(&first_open), "{text}");
+        let long = text.replacen(&first_open, "\"open\": 10.0000000849999999,", 1);
+        match Fixture::from_json(&long) {
+            Err(FixtureError::PriceNotExact {
+                index: 0,
+                field: "open",
+                text,
+            }) => {
+                assert_eq!(text, "10.0000000849999999");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Escapes im Schlüssel und andere Schreibweisen desselben Werts gehen.
+        let escaped = text.replacen(
+            &first_open,
+            &format!("\"op\\u0065n\" : {:e},", sample().bars[0].open),
+            1,
+        );
+        assert!(Fixture::from_json(&escaped).is_ok(), "{escaped}");
     }
 
     #[test]

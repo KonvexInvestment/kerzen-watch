@@ -181,6 +181,8 @@ pub struct TimeLabel {
     /// Keine Grenze war zu setzen: die erste sichtbare Kerze, deren Text
     /// Platz hat, mit dem Text der gewählten Einheit ([`TimeIndex::labels`]).
     pub fallback: bool,
+    /// Einheit der gewählten Stufe; betont ist, was größer wechselt.
+    pub unit: Unit,
 }
 
 /// Grenzen einer Stufe.
@@ -445,22 +447,25 @@ impl TimeIndex {
         };
         let count =
             |list: &[usize]| list.partition_point(|&i| i < b) - list.partition_point(|&i| i < a);
-        // Benachbarte Beschriftungen haben den Abstand; bei mehr als `most`
-        // ist das unmöglich und wird gar nicht erst geprüft.
-        let fits = |list: &[usize]| {
-            count(list) <= most && {
-                let vis = visible(list);
-                vis.windows(2).all(|p| {
-                    let (c0, w0, c1, w1) = (center(p[0]), w_of(p[0]), center(p[1]), w_of(p[1]));
-                    c1 - c0 >= (w0 + w1) / 2.0 + gap
-                })
-            }
-        };
         let inside = |c: f64, w: f64| {
             let left = (c - w / 2.0).round() as i64;
             left >= 0 && left + w.ceil() as i64 <= right
         };
         let has_room = |i: &usize| inside(center(*i), w_of(*i));
+        // Benachbarte Beschriftungen mit Platz haben den Abstand; eine am
+        // Rand ohne Platz zählt nicht (Codex S4 R3). Bei mehr als `most`
+        // (und je einer am Rand) ist das unmöglich und wird nicht geprüft.
+        let fits = |list: &[usize]| {
+            count(list) <= most + 2 && {
+                let vis: Vec<usize> = visible(list).into_iter().filter(has_room).collect();
+                vis.len() <= most
+                    && vis.windows(2).all(|p| {
+                        let (c0, w0) = (center(p[0]), w_of(p[0]));
+                        let (c1, w1) = (center(p[1]), w_of(p[1]));
+                        c1 - c0 >= (w0 + w1) / 2.0 + gap
+                    })
+            }
+        };
         // Grenzen einer Stufe in der Fläche, gleichmäßig ausgedünnt auf
         // höchstens `most`; das Setzen unten wahrt den Abstand.
         let thinned = |lm: &LevelMarks| -> (Unit, Vec<usize>) {
@@ -542,6 +547,7 @@ impl TimeIndex {
                     width: w.ceil() as u32,
                     strong: false,
                     fallback: true,
+                    unit,
                 }]
             } else {
                 Vec::new()
@@ -556,6 +562,7 @@ impl TimeIndex {
                 width: w.ceil() as u32,
                 strong: self.rank[i] > unit,
                 fallback: false,
+                unit,
             })
             .collect()
     }
@@ -875,13 +882,13 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_is_marked_even_on_a_finer_boundary() {
+    fn a_month_change_at_the_edge_leaves_a_boundary() {
         // Codex S4 R2: 30-min-Kerzen rund um die Uhr, 0,5 px je Kerze, bis
         // zum 1. Oktober abends; nur die ersten 22 Spalten tragen Kerzen.
-        // Stunden- und Tagesstufen sind zu dicht, die Tagesstufe passt mit
-        // dem einzigen Wechsel (1. Oktober 00:00) ganz links. Keine Grenze
-        // hat Platz; der Rückfall trifft eine Kerze, die selbst Grenze der
-        // 30-min-Stufe ist, und ist als Rückfall gekennzeichnet.
+        // Der einzige Tageswechsel (1. Oktober 00:00) steht ganz links ohne
+        // Platz. Früher stand dann ein Rückfall „Okt“ an einer vollen
+        // Stunde; seit R3 zählen Grenzen ohne Platz nicht, und die
+        // 2-Stunden-Grenze ganz rechts bekommt ihren Text.
         let tz = ny();
         let start = at(&tz, date(2026, 9, 29).at(0, 0, 0, 0));
         let bars: Vec<Bar> = (0..136).map(|k| bar(start + k * 1800)).collect();
@@ -891,9 +898,9 @@ mod tests {
         let labels = idx.labels(&v, METRICS, 1.0, 300);
         assert_eq!(labels.len(), 1, "{labels:?}");
         let l = &labels[0];
-        assert!(l.fallback);
-        assert_eq!((l.index, l.text.as_str()), (129, "16:30"));
-        assert!(idx.marks(Level::Minutes(30)).contains(&l.index));
+        assert!(!l.fallback);
+        assert_eq!((l.index, l.text.as_str()), (132, "18:00"));
+        assert!(idx.marks(Level::Minutes(120)).contains(&l.index));
         // Mit Platz rechts davon gilt dagegen die 4-Stunden-Stufe.
         let bars: Vec<Bar> = (0..288).map(|k| bar(start + k * 1800)).collect();
         let idx = TimeIndex::new(&bars, ny(), 1800);
@@ -901,6 +908,26 @@ mod tests {
         let labels = idx.labels(&v, METRICS, 1.0, 300);
         assert!(!labels.is_empty());
         assert!(labels.iter().all(|l| !l.fallback), "{labels:?}");
+    }
+
+    #[test]
+    fn a_clipped_edge_label_does_not_block_the_level() {
+        // Codex S4 R3: 16 px je Minutenkerze, 10:00 in Spalte 0 ohne Platz,
+        // 10:03 fehlt. 10:00 und 10:05 liegen 64 px auseinander; zählte die
+        // angeschnittene 10:00 mit, fiele die 5-min-Stufe weg.
+        let tz = ny();
+        let start = at(&tz, date(2026, 11, 30).at(10, 0, 0, 0));
+        let bars: Vec<Bar> = (0..21)
+            .filter(|&k| k != 3)
+            .map(|k| bar(start + k * 60))
+            .collect();
+        let idx = TimeIndex::new(&bars, tz, 60);
+        let v = Viewport::with_left_edge(0.5, 16.0, 0.0, 2.0, plot(300), 1.0);
+        assert_eq!(v.local_column(0), 0);
+        let labels = idx.labels(&v, METRICS, 1.0, 300);
+        let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["10:05", "10:10", "10:15"]);
+        assert!(labels.iter().all(|l| l.unit == Unit::Time && !l.fallback));
     }
 
     #[test]
@@ -1024,17 +1051,21 @@ mod tests {
                 prop_assert!(l.index < bars.len());
                 let c = v.local_column(l.index);
                 prop_assert!(c >= 0 && c < i128::from(width));
+                // Alle Beschriftungen gehören zu einer Stufe (Codex S4 R3).
+                prop_assert_eq!(l.unit, labels[0].unit);
                 if l.fallback {
                     // Rückfall (Codex S4 R2): einzige Beschriftung, an der
-                    // ersten sichtbaren Kerze mit Platz, Text einer Einheit,
-                    // auch wenn die Kerze Grenze einer feineren Stufe ist.
+                    // ersten sichtbaren Kerze mit Platz, genau mit dem Text
+                    // der gewählten Einheit, auch wenn die Kerze Grenze
+                    // einer feineren Stufe ist.
                     prop_assert_eq!(labels.len(), 1);
                     prop_assert_eq!(Some(l.index), first_room);
-                    let units = [Unit::Time, Unit::Day, Unit::Month, Unit::Year];
-                    prop_assert!(units.iter().any(|&u| idx.unit_text(l.index, u) == l.text));
+                    prop_assert_eq!(&idx.unit_text(l.index, l.unit), &l.text);
+                    prop_assert!(!l.strong);
                 } else {
                     prop_assert!(is_mark(l.index));
                     prop_assert_eq!(&l.text, &idx.label_text(l.index));
+                    prop_assert_eq!(l.strong, idx.rank(l.index) > l.unit);
                 }
                 prop_assert_eq!(f64::from(l.width), METRICS.width(&l.text, scale).ceil());
             }

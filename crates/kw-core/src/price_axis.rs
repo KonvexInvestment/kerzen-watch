@@ -17,7 +17,7 @@
 //!   Text als `f64` gelesen und liegt in `price_lo ..= price_hi`. Gezeigt
 //!   wird nur, was ganz in die Fläche passt, mittig auf der Zeile des Werts.
 
-use crate::decimal::{MAX_DECIMALS, Tick, scaled};
+use crate::decimal::{MAX_DECIMALS, Tick, format_fixed, scaled};
 use crate::view::Viewport;
 
 /// Mindestabstand zweier Beschriftungen in Zeilenhöhen.
@@ -152,6 +152,13 @@ fn labels_for(view: &Viewport, step: Step, decimals: u32, h: i64) -> Option<Vec<
         let Ok(value) = text.parse::<f64>() else {
             continue;
         };
+        // Der Text muss der Text seines f64 sein, wie ihn das Fadenkreuz in
+        // dieser Zeile zeigt; sonst stünden zwei Preise für einen Wert da,
+        // etwa „…000.04“ für den f64 mit der Darstellung „…000.05“ (Codex
+        // S4 R3). Dann taugt der Schritt nicht.
+        if format_fixed(value, decimals) != text {
+            return None;
+        }
         if !(lo <= value && value <= hi) {
             continue;
         }
@@ -330,6 +337,8 @@ mod tests {
                 l.text
             );
             assert_eq!(l.text.parse::<f64>().unwrap(), l.value);
+            // Derselbe Text wie das Fadenkreuz in dieser Zeile (Codex S4 R3).
+            assert_eq!(format_fixed(l.value, d), l.text);
         }
         for p in axis.labels.windows(2) {
             assert!(p[0].value < p[1].value, "{} / {}", p[0].text, p[1].text);
@@ -371,6 +380,30 @@ mod tests {
         let axis = price_axis(&v, Some(tick), 16);
         assert_eq!(axis.step, Some(Step { n: 5, exp: -1 }));
         assert_eq!(texts(&axis), ["1000000000000000.50"]);
+        check_axis(&axis, &v, tick, 16);
+    }
+
+    #[test]
+    fn a_label_is_the_text_of_its_value() {
+        // Codex S4 R3: Bei 10¹⁴ liegen f64 1/64 auseinander. „…000.04“ ergäbe
+        // den f64, dessen Text „…000.05“ ist; das Fadenkreuz zeigte in
+        // derselben Zeile einen Cent mehr.
+        let price = 100_000_000_000_000.05;
+        let bar = crate::bar::Bar {
+            time: 0,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+        };
+        let mut v = view(0.0, 1.0, 600);
+        v.fit_prices(&[bar], 0.01);
+        let tick = Tick::of(0.01).unwrap();
+        let axis = price_axis(&v, Some(tick), 16);
+        assert!(!axis.labels.is_empty());
+        for l in &axis.labels {
+            assert_eq!(format_fixed(l.value, axis.decimals), l.text);
+        }
         check_axis(&axis, &v, tick, 16);
     }
 
@@ -449,10 +482,21 @@ mod tests {
             if let Some(step) = axis.step {
                 let pitch = f64::from(PITCH_LINES * h);
                 prop_assert!(step_px(step.value(), &v) >= pitch);
-                // Der nächstkleinere Kandidat wäre zu eng.
-                let before = candidates(tick).take_while(|c| *c != step).last();
+                // Der kleinste Kandidat mit genug Abstand ist gewählt, oder
+                // jeder kleinere mit genug Abstand taugt nicht: Werte oder
+                // Zeilen nicht getrennt, oder kein Wert mit Platz (Codex S4 R3).
+                let first = choose_step(tick, &v, pitch).unwrap();
+                let before = candidates(tick).take_while(|c| *c != first).last();
                 if let Some(b) = before {
                     prop_assert!(step_px(b.value(), &v) < pitch);
+                }
+                for c in candidates(tick)
+                    .skip_while(|c| *c != first)
+                    .take_while(|c| *c != step)
+                {
+                    let d = axis_decimals(Some(tick), Some(c));
+                    let labels = labels_for(&v, c, d, i64::from(h));
+                    prop_assert!(labels.is_none_or(|l| l.is_empty()), "{c:?} vor {step:?}");
                 }
                 prop_assert!(axis.labels.len() as f64 <= f64::from(height) / pitch + 1.0);
             }
