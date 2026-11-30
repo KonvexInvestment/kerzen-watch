@@ -13,9 +13,13 @@
 //!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
 //! - Fehler des Geräts landen im Log statt im Abbruch
 //!   (`on_uncaptured_error`, vor dem ersten Bild gesetzt). Ein verlorenes
-//!   Gerät beendet das Programm mit klarer Meldung.
+//!   Gerät beendet das Programm mit klarer Meldung. wgpu meldet den Verlust
+//!   nur über den Rückruf, nicht über die Fehlerbereiche der Konfiguration;
+//!   der Rückruf setzt deshalb sofort eine Marke, die vor jedem Holen einer
+//!   Textur geprüft wird.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kw_core::{PlotRect, Viewport, geometry};
 use kw_render::gpu::{self, Configured};
@@ -46,12 +50,25 @@ struct Gfx {
     configured: bool,
     renderer: Renderer,
     policy: FramePolicy,
+    /// Vom Rückruf des Geräts gesetzt, sobald es verloren ist.
+    lost: Arc<AtomicBool>,
 }
 
 impl Gfx {
+    fn device_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+
     /// Geprüfte Konfiguration mit der aktuellen Größe; merkt sich das Ergebnis.
     fn configure(&mut self) -> bool {
-        match gpu::configure_surface(&self.device, &self.surface, &self.config) {
+        let result = gpu::configure_surface(&self.device, &self.surface, &self.config);
+        if self.device_lost() {
+            // Die Fehlerbereiche melden dann nichts; die Oberfläche gilt als
+            // nicht konfiguriert, `redraw` beendet das Programm.
+            self.configured = false;
+            return false;
+        }
+        match result {
             Configured::Done => self.configured = true,
             Configured::Empty => self.configured = false,
             Configured::Failed(e) => {
@@ -124,7 +141,10 @@ impl App {
             log::error!("Grafikfehler, Bild ausgelassen: {e}");
         }));
         let proxy = self.proxy.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mark = lost.clone();
         device.set_device_lost_callback(move |reason, message| {
+            mark.store(true, Ordering::SeqCst);
             let _ = proxy.send_event(UserEvent::DeviceLost(format!("{reason:?} {message}")));
         });
         let config = surface_config(&surface, &adapter, window.inner_size())?;
@@ -149,6 +169,7 @@ impl App {
             configured: false,
             renderer,
             policy: FramePolicy::default(),
+            lost,
         };
         g.configure();
         Ok(g)
@@ -156,6 +177,7 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(g) = self.gfx.as_mut() else { return };
+        g.policy.redraw_started();
         // Größe aus dem Fenster selbst: nach einem Skalierungswechsel ist
         // so nicht entscheidend, ob und wann `Resized` folgt.
         let size = g.window.inner_size();
@@ -164,7 +186,17 @@ impl App {
             g.config.height = size.height;
             g.configured = false;
         }
-        if !g.configured && !g.configure() {
+        let ready = g.configured || g.configure();
+        if g.device_lost() {
+            // Vor jedem Holen einer Textur: eine nie konfigurierte Oberfläche
+            // führte in wgpu sonst in den Abbruch.
+            self.fail(
+                event_loop,
+                "Grafikgerät verloren, Programm endet".to_string(),
+            );
+            return;
+        }
+        if !ready {
             // Größe 0 oder Konfiguration gescheitert: kein Bild, keine
             // Selbstanforderung. Das nächste Ereignis versucht es erneut.
             return;
@@ -214,7 +246,7 @@ impl App {
             g.window.pre_present_notify();
             g.queue.present(frame);
             g.renderer.after_frame();
-            g.policy.presented();
+            g.policy.presented(reaction.request_redraw);
             self.frames += 1;
             log::debug!("Bild {} gezeigt", self.frames);
         }
@@ -234,6 +266,9 @@ impl App {
         }
         if reaction.reconfigure {
             g.configure();
+        }
+        if !g.configured {
+            g.policy.surface_not_ready();
         }
         if reaction.request_redraw && g.configured {
             g.window.request_redraw();

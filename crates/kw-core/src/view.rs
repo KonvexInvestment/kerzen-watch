@@ -14,17 +14,18 @@
 //! Abrunden addiert.
 //!
 //! **Senkrecht** gilt `y(p) = (hi − p) · Höhe / (hi − lo)`, der Zähler wird
-//! zuerst gebildet. Für ganzzahlige oder binär exakte Preise und
-//! `|hi − p| · Höhe < 2⁵³` ist `y` damit exakt, eine Zeilengrenze wird also
-//! genau getroffen. Andere Preise (etwa Vielfache von 0,01) liegen schon als
-//! Eingabe nur auf etwa 10⁻¹⁶ relativ genau; ihre Zeile kann an einer
-//! Grenze um eine Zeile von der reellen Rechnung abweichen, aber nie
-//! zwischen zwei Aufrufen schwanken. Auch hier wird der Ursprung erst nach
+//! zuerst gebildet. Die Zeile `⌊y⌋` ist exakt über den reellen Zahlen, die
+//! die `f64`-Werte darstellen: Liegt die Kommarechnung nahe an einer ganzen
+//! Zahl, prüft eine Ganzzahlrechnung nach (Modul `exact`). Preise wie 0,01
+//! sind schon als Eingabe nur binär genähert; gerechnet wird mit genau
+//! diesem Wert, also immer gleich. Auch hier wird der Ursprung erst nach
 //! dem Abrunden addiert.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::bar::Bar;
+use crate::exact;
 
 /// Teilpixel je physischem Pixel für die waagrechte Rechnung.
 pub const SUBPIXEL: i64 = 1 << 16;
@@ -48,6 +49,15 @@ impl PlotRect {
     pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
+
+    /// Nicht leer, und die letzte Spalte und Zeile liegen im Bereich von
+    /// `i32` (Koordinaten der Rechtecke). Nur dann wird gezeichnet.
+    pub fn is_drawable(&self) -> bool {
+        let last = |origin: i32, len: u32| i64::from(origin) + i64::from(len) - 1;
+        !self.is_empty()
+            && last(self.x0, self.width) <= i64::from(i32::MAX)
+            && last(self.y0, self.height) <= i64::from(i32::MAX)
+    }
 }
 
 /// Sichtbarer Ausschnitt.
@@ -70,13 +80,15 @@ pub struct Viewport {
 
 /// Größte ungerade Körperbreite `w ≤ 0,8 · s` für `s ≥ 4`, sonst 1; `spacing`
 /// in `1/SUBPIXEL` px. Exakt: `w ≤ 0,8 · s` ⇔ `5 · w · SUBPIXEL ≤ 4 · spacing`.
-pub fn body_width(spacing: i64) -> u32 {
+/// Die logische Breite kann größer als die Fläche sein; beschnitten wird erst
+/// beim Zeichnen.
+pub fn body_width(spacing: i64) -> u64 {
     if spacing < 4 * SUBPIXEL {
         return 1;
     }
     // Größte ganze Zahl m mit 5 · m · SUBPIXEL ≤ 4 · spacing, dann ungerade abrunden.
-    let max = (i128::from(spacing) * 4 / (5 * i128::from(SUBPIXEL))).min(i128::from(u32::MAX));
-    let max = max as u32;
+    // spacing < 2⁶³, also m < 2⁶¹/5: passt in u64.
+    let max = (i128::from(spacing) * 4 / (5 * i128::from(SUBPIXEL))) as u64;
     if max % 2 == 1 { max } else { max - 1 }
 }
 
@@ -114,12 +126,6 @@ fn floor_div(a: i128, b: i128) -> i128 {
     }
 }
 
-/// `f64` nach `i64` mit Abrunden; außerhalb des Bereichs gesättigt.
-fn floor_i64(v: f64) -> i64 {
-    // `as` sättigt und macht NaN zu 0; NaN entsteht nur bei ungültiger Ansicht.
-    v.floor() as i64
-}
-
 impl Viewport {
     /// Physische Pixel je Kerze als Kommazahl.
     pub fn spacing_px(&self) -> f64 {
@@ -127,19 +133,33 @@ impl Viewport {
     }
 
     /// Körperbreite bei diesem Abstand.
-    pub fn body_width(&self) -> u32 {
+    pub fn body_width(&self) -> u64 {
         body_width(self.spacing)
     }
 
-    /// Mitte von Kerze `index` in `1/SUBPIXEL` px ab dem linken Rand.
-    fn center_sub(&self, index: usize) -> i128 {
-        let d = index as i128 - i128::from(self.anchor);
-        i128::from(self.anchor_center) + d * i128::from(self.spacing)
+    /// Halbe Körperbreite in ganzen Pixeln (Körper `c − half ..= c + half`).
+    pub fn body_half(&self) -> i128 {
+        i128::from((self.body_width() - 1) / 2)
     }
 
-    /// Spalte der Mitte von Kerze `index`, relativ zum linken Rand der Fläche.
+    /// Spalte der Mitte von Kerze `index`, relativ zum linken Rand der Fläche:
+    /// `⌊(anchor_center + d · spacing) / SUBPIXEL⌋` mit `d = index − anchor`.
+    /// Gerechnet wird zerlegt, `anchor_center = a₁ · SUBPIXEL + a₀` und
+    /// `spacing = q · SUBPIXEL + r`, damit auch `d ≈ 2⁶⁵` und
+    /// `spacing ≈ 2⁶³` in `i128` nicht überlaufen:
+    /// Spalte = `a₁ + d · q + ⌊(a₀ + d · r) / SUBPIXEL⌋`.
     pub fn local_column(&self, index: usize) -> i128 {
-        floor_div(self.center_sub(index), i128::from(SUBPIXEL))
+        let sub = i128::from(SUBPIXEL);
+        let d = index as i128 - i128::from(self.anchor);
+        let (a1, a0) = (
+            floor_div(i128::from(self.anchor_center), sub),
+            i128::from(self.anchor_center).rem_euclid(sub),
+        );
+        let (q, r) = (
+            i128::from(self.spacing) / sub,
+            i128::from(self.spacing) % sub,
+        );
+        a1 + d * q + floor_div(a0 + d * r, sub)
     }
 
     /// Spalte der Mitte von Kerze `index` (absolut, gesättigt).
@@ -152,10 +172,10 @@ impl Viewport {
     /// Körperbreite schneidet `[0, Breite)`. Gesucht wird mit derselben
     /// Spaltenrechnung, mit der gezeichnet wird.
     pub fn drawn_range(&self, len: usize) -> Range<usize> {
-        if len == 0 || self.plot.is_empty() {
+        if len == 0 || !self.plot.is_drawable() {
             return 0..0;
         }
-        let half = i128::from((self.body_width() - 1) / 2);
+        let half = self.body_half();
         let width = i128::from(self.plot.width);
         let lo = first_true(len, |i| self.local_column(i) + half >= 0);
         let hi = first_true(len, |i| self.local_column(i) - half >= width);
@@ -194,15 +214,38 @@ impl Viewport {
         f64::from(self.plot.y0) + self.local_y(price)
     }
 
-    /// Preis an der physischen y-Position.
+    /// Preis an der physischen y-Position: Anteil `t` der Höhe zuerst, dann
+    /// vom näheren Rand aus; `t = 0` und `t = 1` ergeben genau die Ränder,
+    /// bei überlaufender Spanne eine gewichtete Summe. Innerhalb der Fläche
+    /// (`0 ≤ t ≤ 1`) ist das Ergebnis endlich und liegt in `lo..=hi`.
     pub fn y_to_price(&self, y: f64) -> f64 {
-        let span = self.price_hi - self.price_lo;
-        self.price_hi - (y - f64::from(self.plot.y0)) * span / f64::from(self.plot.height)
+        let (lo, hi) = (self.price_lo, self.price_hi);
+        let t = (y - f64::from(self.plot.y0)) / f64::from(self.plot.height);
+        let span = hi - lo;
+        if t == 0.0 {
+            hi
+        } else if t == 1.0 {
+            lo
+        } else if !span.is_finite() {
+            hi * (1.0 - t) + lo * t
+        } else if t <= 0.5 {
+            hi - t * span
+        } else {
+            lo + (1.0 - t) * span
+        }
     }
 
-    /// Zeile eines Preises relativ zum oberen Rand, nicht begrenzt.
+    /// Zeile eines Preises relativ zum oberen Rand, nicht begrenzt:
+    /// `⌊(hi − p) · Höhe / (hi − lo)⌋`, exakt, solange die Zeile betragsmäßig
+    /// unter 2⁵⁰ liegt; weiter draußen stimmt die Seite.
     pub fn local_row(&self, price: f64) -> i64 {
-        floor_i64(self.local_y(price))
+        exact::floor_row(
+            self.price_hi,
+            self.price_lo,
+            price,
+            self.plot.height,
+            self.local_y(price),
+        )
     }
 
     /// Startansicht: die letzte Kerze steht ganz rechts (ihre Mitte eine
@@ -214,6 +257,11 @@ impl Viewport {
         let width = i64::from(plot.width) * SUBPIXEL;
         let (anchor, anchor_center) = match bars.len() {
             0 | 1 => (0, width / 2),
+            // Fläche schmaler als ein Kerzenplatz: die letzte Kerze mittig,
+            // sonst läge nur ihre Lücke in der Fläche.
+            n if width < spacing => (n as i64 - 1, width / 2),
+            // Mitte < Breite, weil spacing / 2 ≥ SUBPIXEL / 2 > 0; Mitte ≥ 0,
+            // weil Breite ≥ spacing.
             n => (n as i64 - 1, width - spacing / 2),
         };
         let mut v = Viewport {
@@ -232,32 +280,47 @@ impl Viewport {
     /// Passt den Preisbereich an die gezeichneten Kerzen an: kleinstes Low
     /// bis größtes High plus Rand, Spanne mindestens `4 · min_tick` und
     /// immer echt positiv.
+    ///
+    /// Danach gilt für die gezeichneten Kerzen (geprüft, also endlich und
+    /// positiv): `price_lo` liegt echt unter dem kleinsten Low und
+    /// `price_hi` nicht unter dem größten High. Damit liegt jeder ihrer
+    /// Preise in einer Zeile `0..Höhe`; ein Low genau auf `price_lo` läge
+    /// eine Zeile unter der Fläche.
     pub fn fit_prices(&mut self, bars: &[Bar], min_tick: f64) {
         let visible = &bars[self.drawn_range(bars.len())];
-        let (lo, hi) = if visible.is_empty() {
-            (0.0, 1.0)
-        } else {
+        let data = (!visible.is_empty()).then(|| {
             visible
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| {
                     (lo.min(b.low), hi.max(b.high))
                 })
-        };
+        });
+        let (lo, hi) = data.unwrap_or((0.0, 1.0));
         // Rand aus der halben Spanne, damit hi − lo nicht überläuft.
         let pad = (hi / 2.0 - lo / 2.0) * (2.0 * PRICE_PADDING);
         let lo = (lo - pad).max(f64::MIN);
         let hi = (hi + pad).min(f64::MAX);
-        let min_span = if min_tick.is_finite() && min_tick > 0.0 {
-            4.0 * min_tick
+        let tick = if min_tick.is_finite() && min_tick > 0.0 {
+            min_tick
         } else {
             0.0
         };
-        (self.price_lo, self.price_hi) = ensure_span(lo, hi, min_span);
+        let (mut lo, mut hi) = ensure_span(lo, hi, tick);
+        // Ein Rand, den die Rundung verschluckt hat, wird nach außen
+        // nachgeholt; das vergrößert die Spanne nur.
+        if let Some((data_lo, data_hi)) = data {
+            lo = lo.min(data_lo.next_down());
+            hi = hi.max(data_hi);
+        }
+        (self.price_lo, self.price_hi) = (lo, hi);
     }
 
     /// Ansicht mit dem linken Rand bei Kerzen-Index `first` (gebrochen) und
-    /// `spacing_px` physischen Pixeln je Kerze. Für Tests und Werkzeuge mit
-    /// exakt darstellbaren Werten; gerundet wird auf `1/SUBPIXEL` px.
+    /// `spacing_px` physischen Pixeln je Kerze. Der Abstand wird einmal auf
+    /// `1/SUBPIXEL` px gerundet; der Anker ist die Kerze `⌊first⌋`, ihre
+    /// Mitte liegt bei `⌊(0,5 − Bruchteil) · spacing⌋` Teilpixeln, gerechnet
+    /// mit dem gerundeten Abstand. Ein halbes Teilpixel wird also immer
+    /// abgerundet, und der Fehler wächst nicht mit dem Index.
     pub fn with_left_edge(
         first: f64,
         spacing_px: f64,
@@ -266,10 +329,22 @@ impl Viewport {
         plot: PlotRect,
         scale: f64,
     ) -> Viewport {
+        let spacing = spacing_from_px(spacing_px);
+        let first = if first.is_finite() { first } else { 0.0 };
+        let anchor = first.floor();
+        // Der Bruchteil einer endlichen Zahl ist exakt darstellbar.
+        let frac = first - anchor;
+        // ⌊(0,5 − frac) · spacing⌋ = ⌊(spacing − W) / 2⌋ mit W = 2 · frac ·
+        // spacing, exakt: N = spacing − ⌊W⌋; ist W nicht ganz und N gerade,
+        // liegt das Ergebnis eins unter ⌊N / 2⌋.
+        let (w, whole) = exact::floor_times(2.0 * frac, spacing);
+        let n = i128::from(spacing) - w;
+        let center = floor_div(n, 2) - i128::from(!whole && n % 2 == 0);
         Viewport {
-            anchor: 0,
-            anchor_center: ((0.5 - first) * spacing_px * SUBPIXEL as f64).round() as i64,
-            spacing: spacing_from_px(spacing_px),
+            anchor: anchor as i64,
+            // |center| ≤ spacing: passt in i64.
+            anchor_center: center as i64,
+            spacing,
             price_lo,
             price_hi,
             plot,
@@ -278,24 +353,49 @@ impl Viewport {
     }
 }
 
-/// Weitet `lo..hi` um die Mitte auf mindestens `min_span` und auf eine echt
-/// positive, darstellbare Spanne.
-fn ensure_span(lo: f64, hi: f64, min_span: f64) -> (f64, f64) {
-    let (mut lo, mut hi) = (lo, hi);
-    if (hi - lo).is_nan() || hi - lo < min_span {
-        let mid = lo / 2.0 + hi / 2.0;
-        lo = (mid - min_span / 2.0).max(f64::MIN);
-        hi = (mid + min_span / 2.0).min(f64::MAX);
+/// Weitet `lo..hi`, bis `hi > lo` und `hi − lo ≥ 4 · tick` gilt, exakt
+/// verglichen; die Grenzen bleiben endlich. Erst um die Mitte; stößt eine
+/// Seite an `±f64::MAX`, geht der Rest auf die andere Seite. Verschluckt die
+/// Rundung die Weitung, rückt der Rand mit wachsender Schrittweite nach
+/// außen. Die Grenzen werden dabei nie enger als die Eingabe. Ist
+/// `4 · tick` größer als jeder endliche Bereich, ist es `f64::MIN..f64::MAX`.
+fn ensure_span(lo: f64, hi: f64, tick: f64) -> (f64, f64) {
+    let enough = |lo: f64, hi: f64| {
+        hi > lo && exact::sign_of_sum([(hi, 1), (lo, -1), (tick, -4)]) != Ordering::Less
+    };
+    if enough(lo, hi) {
+        return (lo, hi);
     }
-    // Bei großen Preisen verschluckt die Rundung eine kleine Spanne: nach
-    // außen weiterrücken, bis sie stimmt. Jeder Schritt verdoppelt
-    // mindestens den Abstand, nach wenigen Schritten ist Schluss.
-    for _ in 0..64 {
-        if hi > lo && hi - lo >= min_span {
-            break;
-        }
-        lo = lo.next_down().max(f64::MIN);
-        hi = hi.next_up().min(f64::MAX);
+    if exact::sign_of_sum([(f64::MAX, 2), (tick, -4), (0.0, 0)]) == Ordering::Less {
+        return (f64::MIN, f64::MAX);
+    }
+    // tick ≤ f64::MAX / 2, also ist half endlich.
+    let half = 2.0 * tick;
+    let mid = lo / 2.0 + hi / 2.0;
+    let (new_lo, new_hi) = (mid - half, mid + half);
+    let (mut lo, mut hi) = if new_hi > f64::MAX {
+        // (MAX − 2·tick) − 2·tick ≥ MAX − 4 · MAX/2 = −MAX: endlich.
+        (lo.min((f64::MAX - half) - half), f64::MAX)
+    } else if new_lo < f64::MIN {
+        (f64::MIN, hi.max((f64::MIN + half) + half))
+    } else {
+        (lo.min(new_lo), hi.max(new_hi))
+    };
+    // Terminiert: f64::MIN..f64::MAX erfüllt die Bedingung, weil 4 · tick ≤ 2 · MAX.
+    let mut step = f64::MIN_POSITIVE * f64::EPSILON; // kleinstes Subnormal
+    while !enough(lo, hi) {
+        let (next_lo, next_hi) = ((lo - step).max(f64::MIN), (hi + step).min(f64::MAX));
+        lo = if next_lo < lo {
+            next_lo
+        } else {
+            lo.next_down().max(f64::MIN)
+        };
+        hi = if next_hi > hi {
+            next_hi
+        } else {
+            hi.next_up().min(f64::MAX)
+        };
+        step *= 2.0;
     }
     (lo, hi)
 }
@@ -441,12 +541,17 @@ mod tests {
 
     #[test]
     fn narrow_plot_still_shows_the_clipped_last_body() {
-        // Codex S2-R1 Nr. 6: zwei Kerzen, s = 8, Breite 3: letzte Mitte bei 3 − 4 = −1,
-        // Körper (5 px) −3..1 schneidet die Spalten 0 und 1.
+        // Codex S2-R1 Nr. 6: zwei Kerzen, s = 8, Breite 3. Schmaler als ein
+        // Kerzenplatz: die letzte Kerze steht mittig (Spalte 1), ihr Körper
+        // (5 px) −1..3 wird auf 0..2 beschnitten; die vorige liegt bei −7.
         let bars = [bar(0, 10.0, 11.0), bar(1, 10.0, 11.0)];
         let v = Viewport::start(&bars, plot(3, 10), 1.0, 0.01);
-        assert_eq!(v.column_of(1), -1);
+        assert_eq!(v.column_of(1), 1);
+        assert_eq!(v.column_of(0), -7);
         assert_eq!(v.drawn_range(2), 1..2);
+        // Ab einem ganzen Platz steht sie wieder eine halbe Kerze vor dem Rand.
+        let v = Viewport::start(&bars, plot(8, 10), 1.0, 0.01);
+        assert_eq!(v.column_of(1), 4);
     }
 
     #[test]
@@ -505,7 +610,299 @@ mod tests {
         assert_eq!(v.drawn_range(0), 0..0);
     }
 
+    fn flat(p: f64) -> Bar {
+        Bar {
+            time: 0,
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+        }
+    }
+
+    fn prices(lo: f64, hi: f64, height: u32) -> Viewport {
+        Viewport {
+            anchor: 0,
+            anchor_center: 0,
+            spacing: 8 * SUBPIXEL,
+            price_lo: lo,
+            price_hi: hi,
+            plot: plot(100, height),
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn scaled_exact_boundary_is_exact() {
+        // Codex S2-R2 Nr. 3: alle Preise mal k = 1 + 3/2⁴⁰, alle exakt
+        // darstellbar; die Kommarechnung ergibt 489,99999999999994.
+        let k = 1.0 + 3.0 / (1u64 << 40) as f64;
+        let v = prices(15.0 * k, 125.0 * k, 700);
+        assert!(v.local_y(48.0 * k) < 490.0);
+        assert_eq!(v.local_row(48.0 * k), 490);
+        assert_eq!(v.local_row((48.0 * k).next_up()), 489);
+        assert_eq!(v.local_row((48.0 * k).next_down()), 490);
+    }
+
+    #[test]
+    fn rows_near_f64_max_are_exact() {
+        let v = prices(-f64::MAX, f64::MAX, 700);
+        assert_eq!(v.local_row(0.0), 350);
+        assert_eq!(v.local_row(5e-324), 349);
+        assert_eq!(v.local_row(f64::MAX), 0);
+        assert_eq!(v.local_row(-f64::MAX), 700);
+    }
+
+    #[test]
+    fn y_to_price_does_not_overflow_inside_the_plot() {
+        // Codex S2-R2 Nr. 7.
+        assert_eq!(prices(0.0, 1e308, 700).y_to_price(350.0), 5e307);
+        assert_eq!(prices(-f64::MAX, f64::MAX, 700).y_to_price(350.0), 0.0);
+        assert_eq!(prices(-f64::MAX, f64::MAX, 700).y_to_price(0.0), f64::MAX);
+    }
+
+    #[test]
+    fn swallowed_padding_still_keeps_the_lowest_bar_inside() {
+        // Codex S2-R2 Nr. 4: 1e16 und 1e16 + 2, minTick 0,01; der Rand von
+        // 0,1 geht in der Rundung unter.
+        let bars = [flat(1e16), flat(1e16 + 2.0)];
+        let v = Viewport::start(&bars, plot(800, 400), 1.0, 0.01);
+        assert!(v.price_lo < 1e16 && v.price_hi >= 1e16 + 2.0, "{v:?}");
+        for b in &bars {
+            assert!((0..400).contains(&v.local_row(b.low)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn min_span_at_the_top_of_the_range_moves_to_the_other_side() {
+        // Codex S2-R2 Nr. 4: flach bei f64::MAX, minTick f64::MAX / 4.
+        let v = Viewport::start(&[flat(f64::MAX)], plot(800, 400), 1.0, f64::MAX / 4.0);
+        assert!(v.price_hi - v.price_lo >= f64::MAX, "{v:?}");
+        assert!(v.price_lo.is_finite() && v.price_hi.is_finite());
+        assert_eq!(v.local_row(f64::MAX), 0);
+        // minTick so groß, dass 4 · minTick überläuft: ganzer Bereich, endlich.
+        let v = Viewport::start(&[flat(1.0)], plot(800, 400), 1.0, f64::MAX);
+        assert_eq!((v.price_lo, v.price_hi), (f64::MIN, f64::MAX));
+        assert!((0..400).contains(&v.local_row(1.0)));
+        // Am unteren Ende: flach beim kleinsten Subnormal.
+        let v = Viewport::start(&[flat(5e-324)], plot(800, 400), 1.0, 1e-300);
+        assert!(
+            v.price_hi - v.price_lo >= 4e-300 && v.price_lo < 5e-324,
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn left_edge_does_not_drift_with_the_index() {
+        // Codex S2-R2 Nr. 5: first 1 000 000, s = 1,1: Mitte 0,55 px in Spalte 0.
+        let v = Viewport::with_left_edge(1_000_000.0, 1.1, 0.0, 1.0, plot(100, 10), 1.0);
+        assert_eq!(v.local_column(1_000_000), 0);
+        assert_eq!(v.local_column(1_000_001), 1);
+        // Ein Teilpixel je Kerze: genau 65 536 Kerzen je Spalte.
+        let v = Viewport::with_left_edge(0.0, 1.0 / SUBPIXEL as f64, 0.0, 1.0, plot(100, 10), 1.0);
+        assert_eq!(v.local_column(65_535), 0);
+        assert_eq!(v.local_column(65_536), 1);
+    }
+
+    #[test]
+    fn left_edge_keeps_the_side_of_a_tiny_fraction() {
+        // Codex S2-R3 Nr. 1: first = 2⁻⁵⁵, s = 8, Breite 10: Mitte von
+        // Kerze 0 bei 4 − 2⁻⁵² px, also Spalte 3; Kerze 1 in Spalte 11, ihr
+        // Körper 9..13 trifft die letzte Spalte.
+        let v = Viewport::with_left_edge(2f64.powi(-55), 8.0, 0.0, 1.0, plot(10, 10), 1.0);
+        assert_eq!(v.local_column(0), 3);
+        assert_eq!(v.local_column(1), 11);
+        assert_eq!(v.drawn_range(2), 0..2);
+    }
+
+    #[test]
+    fn four_ticks_are_compared_exactly() {
+        // Codex S2-R3 Nr. 2: Low 1, High f64::MAX, minTick 3 · 2¹⁰²¹.
+        let tick = 3.0 * 2f64.powi(1021);
+        let wide = [bar(0, 1.0, f64::MAX)];
+        let narrow = [flat(0.01)];
+        for (bars, tick) in [(&wide[..], tick), (&narrow[..], 0.01), (&narrow[..], 0.1)] {
+            let v = Viewport::start(bars, plot(800, 400), 1.0, tick);
+            assert!(v.price_lo.is_finite() && v.price_hi.is_finite(), "{v:?}");
+            assert_ne!(
+                exact::sign_of_sum([(v.price_hi, 1), (v.price_lo, -1), (tick, -4)]),
+                Ordering::Less,
+                "{v:?}"
+            );
+            for b in bars {
+                assert!((0..400).contains(&v.local_row(b.low)), "{v:?}");
+                assert!((0..400).contains(&v.local_row(b.high)), "{v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn y_to_price_stays_inside_at_rounded_fractions() {
+        // Codex S2-R3 Nr. 3.
+        let v = Viewport {
+            plot: PlotRect {
+                x0: 0,
+                y0: -1,
+                width: 10,
+                height: 1,
+            },
+            ..prices(-f64::MAX, -3.0 * 2f64.powi(970), 1)
+        };
+        assert_eq!(v.y_to_price(-(2f64.powi(-55))), -f64::MAX);
+        let v = prices(1.0, 2f64.powi(54), 700);
+        assert_eq!(v.y_to_price(700.0), 1.0);
+        assert_eq!(v.y_to_price(0.0), 2f64.powi(54));
+    }
+
+    #[test]
+    fn start_view_narrower_than_one_slot_shows_the_last_bar() {
+        // Codex S2-R2 Nr. 6: zwei Kerzen, Breite 1 bei s = 8; Breite 2 bei Skalierung 2.
+        let bars = [bar(0, 1.0, 2.0), bar(1, 1.0, 2.0)];
+        for (width, scale) in [(1, 1.0), (2, 2.0), (7, 1.0)] {
+            let v = Viewport::start(&bars, plot(width, 10), scale, 0.01);
+            assert!(v.drawn_range(2).contains(&1), "Breite {width}: {v:?}");
+            assert!((0..i128::from(width)).contains(&v.local_column(1)));
+        }
+    }
+
+    #[test]
+    fn extreme_lookups_do_not_overflow() {
+        // Codex S2-R2 Nr. 8.
+        let v = Viewport {
+            anchor: i64::MIN,
+            anchor_center: 0,
+            spacing: i64::MAX,
+            price_lo: 0.0,
+            price_hi: 1.0,
+            plot: plot(100, 10),
+            scale: 1.0,
+        };
+        let s = i128::from(i64::MAX / SUBPIXEL);
+        let gap = v.local_column(usize::MAX) - v.local_column(usize::MAX - 1);
+        assert!(gap == s || gap == s + 1, "{gap}");
+        assert!(v.local_column(usize::MAX) > 0);
+    }
+
+    #[test]
+    fn body_wider_than_u32_still_reaches_the_plot() {
+        // Codex S2-R2 Nr. 10: s = 2³³ px, Körper 6 871 947 673 px, Mitte in
+        // Spalte 3 000 000 000; die Fläche (Breite 10) liegt im Körper.
+        let spacing = (1i64 << 33) * SUBPIXEL;
+        assert_eq!(body_width(spacing), 6_871_947_673);
+        let v = Viewport {
+            anchor: 0,
+            anchor_center: 3_000_000_000 * SUBPIXEL,
+            spacing,
+            price_lo: 0.0,
+            price_hi: 1.0,
+            plot: plot(10, 10),
+            scale: 1.0,
+        };
+        assert_eq!(v.drawn_range(1), 0..1);
+    }
+
+    #[test]
+    fn plot_whose_last_pixel_leaves_i32_is_not_drawable() {
+        // Codex S2-R2 Nr. 9.
+        let at = |x0: i32, y0: i32, w: u32, h: u32| PlotRect {
+            x0,
+            y0,
+            width: w,
+            height: h,
+        };
+        assert!(!at(i32::MAX, 0, 2, 10).is_drawable());
+        assert!(at(i32::MAX - 1, 0, 2, 10).is_drawable());
+        assert!(!at(0, i32::MAX, 10, 2).is_drawable());
+        assert!(at(i32::MIN, i32::MIN, u32::MAX, u32::MAX).is_drawable());
+        assert!(!at(0, 0, 0, 10).is_drawable());
+    }
+
     proptest! {
+        #[test]
+        fn rows_match_exact_integer_arithmetic(
+            hi_i in -(1i64 << 50)..(1i64 << 50),
+            m in 1i64..(1i64 << 40),
+            height in 1u32..4096,
+            j_frac in 0.0f64..=1.0,
+            delta in -2i64..=2,
+            shift in -60i32..=60,
+        ) {
+            // Grenzen auf ganzen Vielfachen: lo = hi − Höhe · m, Preis auf
+            // Zeile j plus δ. Alles unter 2⁵³, mal 2^shift exakt.
+            let span = i64::from(height) * m;
+            prop_assume!(span < (1i64 << 52));
+            let lo_i = hi_i - span;
+            let j = (j_frac * f64::from(height)).floor() as i64;
+            let p_i = hi_i - j * m + delta;
+            let k = 2f64.powi(shift);
+            let v = prices(lo_i as f64 * k, hi_i as f64 * k, height);
+            let num = i128::from(hi_i - p_i) * i128::from(height);
+            let want = num.div_euclid(i128::from(span));
+            prop_assert_eq!(i128::from(v.local_row(p_i as f64 * k)), want);
+        }
+
+        #[test]
+        fn left_edge_centre_is_exact(
+            first_num in -(1i64 << 40)..(1i64 << 40),
+            spacing in 1i64..(1i64 << 40),
+        ) {
+            // first = first_num / 2²⁰ exakt; Mitte von Kerze ⌊first⌋ ist
+            // ⌊(0,5 − frac) · spacing⌋ = ⌊(2¹⁹ − r) · spacing / 2²⁰⌋.
+            let first = first_num as f64 / f64::from(1u32 << 20);
+            let v = Viewport::with_left_edge(first, spacing as f64 / SUBPIXEL as f64,
+                0.0, 1.0, plot(10, 10), 1.0);
+            prop_assert_eq!(v.spacing, spacing);
+            let r = i128::from(first_num.rem_euclid(1 << 20));
+            let want = ((i128::from(1i64 << 19) - r) * i128::from(spacing)).div_euclid(1 << 20);
+            prop_assert_eq!(v.anchor, first_num.div_euclid(1 << 20));
+            prop_assert_eq!(i128::from(v.anchor_center), want);
+        }
+
+        #[test]
+        fn span_is_at_least_four_ticks_and_finite(
+            p_exp in -300i32..300,
+            p_man in 1.0f64..2.0,
+            t_exp in -300i32..1022,
+            t_man in 1.0f64..2.0,
+        ) {
+            let p = p_man * 2f64.powi(p_exp);
+            let tick = t_man * 2f64.powi(t_exp);
+            let v = Viewport::start(&[flat(p)], plot(800, 400), 1.0, tick);
+            prop_assert!(v.price_lo.is_finite() && v.price_hi.is_finite() && v.price_hi > v.price_lo);
+            prop_assert_ne!(
+                exact::sign_of_sum([(v.price_hi, 1), (v.price_lo, -1), (tick, -4)]),
+                Ordering::Less
+            );
+            prop_assert!((0..400).contains(&v.local_row(p)), "{:?}", v);
+        }
+
+        #[test]
+        fn y_to_price_inside_the_plot_is_finite_and_between_the_bounds(
+            a in -1.0f64..1.0,
+            a_exp in -1074i32..1024,
+            b in -1.0f64..1.0,
+            b_exp in -1074i32..1024,
+            y in 0.0f64..=700.0,
+        ) {
+            let x1 = a * 2f64.powi(a_exp.min(1023));
+            let x2 = b * 2f64.powi(b_exp.min(1023));
+            prop_assume!(x1.is_finite() && x2.is_finite() && x1 != x2);
+            let (lo, hi) = (x1.min(x2), x1.max(x2));
+            let price = prices(lo, hi, 700).y_to_price(y);
+            prop_assert!(price.is_finite() && lo <= price && price <= hi, "{lo} {hi} {y}: {price}");
+        }
+
+        #[test]
+        fn start_view_always_shows_the_last_bar(
+            n in 1usize..50,
+            width in 1u32..400,
+            scale in prop::sample::select(vec![1.0, 1.25, 1.5, 1.75, 2.0, 3.0]),
+        ) {
+            let bars: Vec<Bar> = (0..n as i64).map(|t| bar(t, 1.0, 2.0)).collect();
+            let v = Viewport::start(&bars, plot(width, 10), scale, 0.01);
+            prop_assert!(v.drawn_range(n).contains(&(n - 1)), "{:?}", v);
+        }
+
         #[test]
         fn neighbours_are_at_least_floor_s_columns_apart(
             anchor in -1_000_000i64..1_000_000,

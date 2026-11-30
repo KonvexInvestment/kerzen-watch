@@ -19,6 +19,11 @@
 //! Bewegen, Sichtbarkeit) gibt genau eine neue Anforderung frei, aber nur,
 //! solange ein Bild aussteht; im Leerlauf ohne ausstehendes Bild fordert
 //! keine Eingabe ein Bild an.
+//!
+//! Ausstehend ist ein Bild ab jedem Beginn des Zeichnens, also auch, wenn
+//! das System das Fenster ungültig macht, und bis es gezeigt ist. Verlangt
+//! die Reaktion auf ein gezeigtes Bild ein weiteres (nicht optimal), bleibt
+//! es ausstehend; ebenso, wenn die Oberfläche danach nicht konfiguriert ist.
 
 /// Ergebnis von `get_current_texture()` ohne die Textur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,9 +84,23 @@ impl FramePolicy {
         self.pending
     }
 
-    /// Ein Bild wurde gezeigt.
-    pub fn presented(&mut self) {
-        self.pending = false;
+    /// Zeichnen beginnt (`RedrawRequested`, auch vom System): ab jetzt
+    /// steht ein Bild aus. `retried` bleibt, damit kein Kreislauf entsteht.
+    pub fn redraw_started(&mut self) {
+        self.pending = true;
+    }
+
+    /// Die Oberfläche ist am Ende des Zeichnens nicht konfiguriert (etwa
+    /// gescheiterte Neukonfiguration): das nächste Bild steht aus, auch wenn
+    /// die Selbstanforderung schon verbraucht ist.
+    pub fn surface_not_ready(&mut self) {
+        self.pending = true;
+    }
+
+    /// Ein Bild wurde gezeigt. `follow_up`: die Reaktion verlangt danach ein
+    /// weiteres Bild; dann bleibt es ausstehend.
+    pub fn presented(&mut self, follow_up: bool) {
+        self.pending = follow_up;
     }
 
     #[cfg(test)]
@@ -200,7 +219,7 @@ mod tests {
         assert_eq!(p.on_acquire(Acquire::Occluded), Reaction::default());
         assert!(p.external_event());
         assert!(p.on_acquire(Acquire::Success).draw);
-        p.presented();
+        p.presented(false);
         assert!(!p.pending());
     }
 
@@ -209,7 +228,7 @@ mod tests {
         let mut p = FramePolicy::default();
         p.want_frame();
         assert!(p.on_acquire(Acquire::Success).draw);
-        p.presented();
+        p.presented(false);
         for _ in 0..100 {
             assert!(!p.external_event());
         }
@@ -221,7 +240,7 @@ mod tests {
         p.want_frame();
         assert!(p.on_acquire(Acquire::Outdated).request_redraw);
         assert!(p.on_acquire(Acquire::Success).draw);
-        p.presented();
+        p.presented(false);
         p.want_frame();
         assert!(p.on_acquire(Acquire::Lost).request_redraw);
     }
@@ -230,12 +249,73 @@ mod tests {
     fn steady_suboptimal_does_not_redraw_forever() {
         let mut p = FramePolicy::default();
         p.want_frame();
-        assert!(p.on_acquire(Acquire::Suboptimal).request_redraw);
-        p.presented();
+        p.redraw_started();
+        let r = p.on_acquire(Acquire::Suboptimal);
+        assert!(r.request_redraw);
+        p.presented(r.request_redraw);
+        assert!(p.pending(), "das Bild nach dem Neukonfigurieren steht aus");
         for _ in 0..5 {
+            p.redraw_started();
             let r = p.on_acquire(Acquire::Suboptimal);
             assert!(r.draw && r.reconfigure && !r.request_redraw);
-            p.presented();
+            p.presented(r.request_redraw);
         }
+        assert!(!p.pending());
+        assert!(!p.external_event(), "im Leerlauf fordert Eingabe nichts an");
+    }
+
+    #[test]
+    fn system_redraw_after_idle_recovers_on_input() {
+        // Codex S2-R2 Nr. 2: gezeigt → Systemanforderung → Timeout → Timeout → Fokus.
+        let mut p = FramePolicy::default();
+        p.want_frame();
+        p.redraw_started();
+        assert!(p.on_acquire(Acquire::Success).draw);
+        p.presented(false);
+        assert!(!p.pending());
+        p.redraw_started(); // vom System, ohne want_frame
+        assert!(p.on_acquire(Acquire::Timeout).request_redraw);
+        p.redraw_started();
+        assert!(!p.on_acquire(Acquire::Timeout).request_redraw);
+        assert!(p.external_event(), "Fokus fordert das ausstehende Bild an");
+        p.redraw_started();
+        assert!(p.on_acquire(Acquire::Success).draw);
+        p.presented(false);
+        assert!(!p.external_event());
+    }
+
+    #[test]
+    fn system_redraw_into_occluded_recovers_on_input() {
+        let mut p = FramePolicy::default();
+        p.redraw_started();
+        assert_eq!(p.on_acquire(Acquire::Occluded), Reaction::default());
+        assert!(p.external_event());
+    }
+
+    #[test]
+    fn failed_reconfigure_after_a_spent_retry_keeps_the_frame_pending() {
+        // Codex S2-R3 Nr. 4: Timeout → nicht optimal → Neukonfiguration scheitert.
+        let mut p = FramePolicy::default();
+        p.want_frame();
+        p.redraw_started();
+        assert!(p.on_acquire(Acquire::Timeout).request_redraw);
+        p.redraw_started();
+        let r = p.on_acquire(Acquire::Suboptimal);
+        assert!(r.draw && r.reconfigure && !r.request_redraw);
+        p.presented(r.request_redraw);
+        p.surface_not_ready();
+        assert!(p.external_event(), "Fokus holt das Bild nach");
+    }
+
+    #[test]
+    fn suboptimal_follow_up_stays_pending_when_its_request_is_not_sent() {
+        // Nicht optimal, gezeigt, Neukonfiguration scheitert: die App sendet
+        // die Anforderung nicht; das nächste Ereignis holt das Bild nach.
+        let mut p = FramePolicy::default();
+        p.want_frame();
+        p.redraw_started();
+        let r = p.on_acquire(Acquire::Suboptimal);
+        p.presented(r.request_redraw);
+        assert!(p.external_event());
     }
 }

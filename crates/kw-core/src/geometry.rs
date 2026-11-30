@@ -122,29 +122,35 @@ fn rows(view: &Viewport, upper: f64, lower: f64) -> Option<(i64, i64)> {
 }
 
 /// Rechtecke aller gezeichneten Spalten: je Spalte erst der Docht, dann der Körper.
+///
+/// Gerechnet wird relativ zur Fläche in `i128`, die halbe Körperbreite
+/// ungekürzt; erst der Schnitt mit der Fläche wird zur Koordinate. Weil
+/// [`crate::view::PlotRect::is_drawable`] gilt, passt jede Koordinate in `i32`.
 pub fn rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
-    if view.plot.is_empty() {
+    if !view.plot.is_drawable() {
         return Vec::new();
     }
-    let w = view.body_width();
-    let half = i64::from((w - 1) / 2);
-    let (x0, y0) = (i64::from(view.plot.x0), i64::from(view.plot.y0));
-    let width = i64::from(view.plot.width);
+    let half = view.body_half();
+    let (x0, y0) = (i128::from(view.plot.x0), i128::from(view.plot.y0));
+    let width = i128::from(view.plot.width);
+    let rect = |left: i128, right: i128, top: i64, bottom: i64, direction, part| {
+        Some(Rect {
+            x: i32::try_from(x0 + left).ok()?,
+            y: i32::try_from(y0 + i128::from(top)).ok()?,
+            w: u32::try_from(right - left + 1).ok()?,
+            h: u32::try_from(bottom - top + 1).ok()?,
+            direction,
+            part,
+        })
+    };
     let mut out = Vec::new();
     for col in columns(bars, view) {
         let dir = col.direction();
-        let c = col.x - x0; // Spalte relativ zur Fläche
+        let c = i128::from(col.x) - x0; // Spalte relativ zur Fläche
         if (0..width).contains(&c)
             && let Some((top, bottom)) = rows(view, col.high, col.low)
         {
-            out.push(Rect {
-                x: (x0 + c) as i32,
-                y: (y0 + top) as i32,
-                w: 1,
-                h: (bottom - top + 1) as u32,
-                direction: dir,
-                part: Part::Wick,
-            });
+            out.extend(rect(c, c, top, bottom, dir, Part::Wick));
         }
         let left = (c - half).max(0);
         let right = (c + half).min(width - 1);
@@ -152,14 +158,7 @@ pub fn rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
             && let Some((top, bottom)) =
                 rows(view, col.open.max(col.close), col.open.min(col.close))
         {
-            out.push(Rect {
-                x: (x0 + left) as i32,
-                y: (y0 + top) as i32,
-                w: (right - left + 1) as u32,
-                h: (bottom - top + 1) as u32,
-                direction: dir,
-                part: Part::Body,
-            });
+            out.extend(rect(left, right, top, bottom, dir, Part::Body));
         }
     }
     out
@@ -186,7 +185,7 @@ pub struct Scene {
 /// Bild der Plotfläche: Rechtecke der sichtbaren Kerzen; ohne Kerzen eine
 /// leere Fläche mit [`EMPTY_HINT`] in der Mitte.
 pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
-    let hint = (bars.is_empty() && !view.plot.is_empty()).then(|| Hint {
+    let hint = (bars.is_empty() && view.plot.is_drawable()).then(|| Hint {
         text: EMPTY_HINT,
         center_x: f64::from(view.plot.x0) + f64::from(view.plot.width) / 2.0,
         center_y: f64::from(view.plot.y0) + f64::from(view.plot.height) / 2.0,
@@ -432,6 +431,39 @@ mod tests {
         let one = scene(&[b(50.0, 60.0, 40.0, 55.0)], &view(0.0, 8.0, 8, 1.0));
         assert_eq!(one.rects.len(), 2);
         assert_eq!(one.hint, None);
+    }
+
+    #[test]
+    fn undrawable_plot_has_no_hint() {
+        // Codex S2-R3 Nr. 6.
+        let plot = PlotRect {
+            x0: i32::MAX,
+            y0: 0,
+            width: 2,
+            height: 100,
+        };
+        let v = Viewport::with_left_edge(0.0, 8.0, 0.0, 100.0, plot, 1.0);
+        assert_eq!(scene(&[], &v), Scene::default());
+    }
+
+    #[test]
+    fn rect_coordinates_stay_inside_i32() {
+        // Codex S2-R2 Nr. 9: x0 = i32::MAX − 1, Breite 2: Kerze in Spalte 1.
+        let plot = PlotRect {
+            x0: i32::MAX - 1,
+            y0: 0,
+            width: 2,
+            height: 100,
+        };
+        let v = Viewport::with_left_edge(-1.0, 1.0, 0.0, 100.0, plot, 1.0);
+        let out = rects(&[b(10.0, 90.0, 5.0, 80.0)], &v);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.iter().all(|r| r.x == i32::MAX && r.w == 1));
+        let plot = PlotRect {
+            x0: i32::MAX,
+            ..plot
+        };
+        assert!(rects(&[b(10.0, 90.0, 5.0, 80.0)], &Viewport { plot, ..v }).is_empty());
     }
 
     #[test]

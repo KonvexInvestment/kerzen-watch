@@ -8,6 +8,7 @@
 //! Schreibhilfen für Testdateien in [`fixture`].
 
 pub mod bar;
+mod exact;
 pub mod fixture;
 pub mod geometry;
 pub mod hours;
