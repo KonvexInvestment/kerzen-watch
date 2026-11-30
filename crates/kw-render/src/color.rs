@@ -4,7 +4,7 @@
 //! (`wgpu-30.0.2/src/lib.rs:161-166`). Die Umrechnung nach linear rechnet die
 //! CPU in `f64`, damit der Rückweg genau das Ausgangsbyte trifft.
 
-use kw_core::Direction;
+use kw_core::{Direction, Ink, TextStyle};
 
 /// Farbe in sRGB, 8 Bit je Kanal, deckend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +52,14 @@ pub struct Palette {
     pub down: Srgb8,
     pub flat: Srgb8,
     pub text: Srgb8,
+    /// Betonte Beschriftung und Text des Fadenkreuzes.
+    pub text_strong: Srgb8,
+    /// Trennlinien der Achsen.
+    pub axis: Srgb8,
+    /// Linien des Fadenkreuzes.
+    pub crosshair: Srgb8,
+    /// Hintergrund der Kästen des Fadenkreuzes.
+    pub label_back: Srgb8,
 }
 
 impl Default for Palette {
@@ -62,6 +70,10 @@ impl Default for Palette {
             down: Srgb8::new(0xef, 0x53, 0x50),
             flat: Srgb8::new(0xb2, 0xb5, 0xbe),
             text: Srgb8::new(0x9a, 0x9e, 0xa8),
+            text_strong: Srgb8::new(0xd1, 0xd4, 0xdc),
+            axis: Srgb8::new(0x2a, 0x2e, 0x39),
+            crosshair: Srgb8::new(0x75, 0x86, 0x96),
+            label_back: Srgb8::new(0x36, 0x3a, 0x45),
         }
     }
 }
@@ -73,6 +85,23 @@ impl Palette {
             Direction::Up => self.up,
             Direction::Down => self.down,
             Direction::Flat => self.flat,
+        }
+    }
+
+    /// Farbe eines Zusatzrechtecks.
+    pub fn ink(&self, ink: Ink) -> Srgb8 {
+        match ink {
+            Ink::Axis => self.axis,
+            Ink::Crosshair => self.crosshair,
+            Ink::LabelBack => self.label_back,
+        }
+    }
+
+    /// Farbe einer Textzeile.
+    pub fn text_of(&self, style: TextStyle) -> Srgb8 {
+        match style {
+            TextStyle::Normal => self.text,
+            TextStyle::Strong | TextStyle::Crosshair => self.text_strong,
         }
     }
 }
@@ -103,5 +132,19 @@ mod tests {
         assert_eq!(p.of(Direction::Up), p.up);
         assert_eq!(p.of(Direction::Down), p.down);
         assert_eq!(p.of(Direction::Flat), p.flat);
+    }
+
+    #[test]
+    fn decorations_never_share_a_colour_with_candles() {
+        // Beweis 6 zählt die Farben der Fläche; Achsen und Fadenkreuz
+        // müssen davon unterscheidbar bleiben.
+        let p = Palette::default();
+        let candles = [p.background, p.up, p.down, p.flat];
+        for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack] {
+            assert!(!candles.contains(&p.ink(ink)), "{ink:?}");
+        }
+        for style in [TextStyle::Normal, TextStyle::Strong, TextStyle::Crosshair] {
+            assert!(!candles.contains(&p.text_of(style)), "{style:?}");
+        }
     }
 }

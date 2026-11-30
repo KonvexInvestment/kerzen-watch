@@ -15,11 +15,17 @@
 //!   Arbeitszeit ist beides zusammen; bestanden heißt p99 ≤ 6,9 ms.
 //! - Die ersten [`WARMUP`] gezeichneten Bilder zählen nicht (Pipelines,
 //!   Puffer, Schrift).
+//! - Seit S4 enthält jedes Bild Preisachse und Zeitachse, im vierten
+//!   Abschnitt (Maus über der Fläche) auch das Fadenkreuz; die Fläche der
+//!   Kerzen ist entsprechend kleiner. Zeitachse und Breite der Preisachse
+//!   werden wie im Fenster einmal vor dem Lauf berechnet.
 
 use std::time::{Duration, Instant};
 
-use kw_core::{Bar, Input, Navigator, PlotRect, geometry};
+use kw_core::{Bar, ChartLayout, Input, Navigator, PlotRect, chart_scene};
 use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT, gpu, offscreen};
+
+use crate::chart::{Axes, Chart};
 
 /// Anzahl der künstlichen Kerzen.
 pub const BARS: usize = 100_000;
@@ -228,13 +234,10 @@ impl Coverage {
 /// Spielt das Skript ohne GPU durch: Abdeckung wie in [`run`].
 #[cfg(test)]
 pub fn simulate(config: BenchConfig) -> Coverage {
-    let bars = synthetic_bars(BARS);
-    let plot = PlotRect {
-        x0: 0,
-        y0: 0,
-        width: config.width,
-        height: config.height,
-    };
+    let chart = Chart::synthetic();
+    let axes = Axes::new(&chart, kw_render::metrics());
+    let plot = layout_for(&config, &axes).plot;
+    let bars = chart.bars;
     let mut nav = Navigator::new(0.25);
     nav.layout(&bars, plot, config.scale);
     let mut coverage = Coverage::default();
@@ -259,6 +262,11 @@ pub fn simulate(config: BenchConfig) -> Coverage {
         }
     }
     coverage
+}
+
+/// Aufteilung des Ziels wie im Fenster.
+fn layout_for(config: &BenchConfig, axes: &Axes) -> ChartLayout {
+    axes.layout(config.width, config.height, config.scale)
 }
 
 /// Zählt ein bewegtes, gemessenes Bild.
@@ -379,13 +387,11 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
     offscreen::check_size(&device.limits(), config.width, config.height)?;
     let target = Offscreen::new(device, config.width, config.height, TARGET_FORMAT);
     let mut renderer = Renderer::new(device, queue, TARGET_FORMAT, Palette::default());
-    let bars = synthetic_bars(BARS);
-    let plot = PlotRect {
-        x0: 0,
-        y0: 0,
-        width: config.width,
-        height: config.height,
-    };
+    let chart = Chart::synthetic();
+    let axes = Axes::new(&chart, kw_render::metrics());
+    let bars = chart.bars;
+    let layout = layout_for(&config, &axes);
+    let plot = layout.plot;
     let mut nav = Navigator::new(0.25);
     nav.layout(&bars, plot, config.scale);
     let (mut cpu, mut total) = (Vec::new(), Vec::new());
@@ -402,7 +408,7 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
             continue;
         }
         let view = nav.layout(&bars, plot, config.scale);
-        let scene = geometry::scene(&bars, &view);
+        let scene = chart_scene(&bars, &view, &layout, axes.decor(), nav.cursor());
         renderer
             .prepare(
                 device,
@@ -508,12 +514,10 @@ mod tests {
             };
             let cov = simulate(config);
             assert!(cov.ok(), "{width}x{height}: {cov:?}");
-            let plot = PlotRect {
-                x0: 0,
-                y0: 0,
-                width,
-                height,
-            };
+            // Fläche wie im Lauf: Fenster ohne Achsen.
+            let axes = Axes::new(&Chart::synthetic(), kw_render::metrics());
+            let plot = layout_for(&config, &axes).plot;
+            assert!(plot.width < width && plot.height < height);
             let (min, _) = kw_core::nav::spacing_limits(plot, scale, BARS);
             assert!(min < SUBPIXEL);
             // Größter Abstand im Skript über dem Startabstand.

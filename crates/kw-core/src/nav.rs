@@ -276,6 +276,11 @@ impl Navigator {
         self.view.as_ref()
     }
 
+    /// Letzte bekannte Mausposition in physischen Pixeln im Fenster.
+    pub fn cursor(&self) -> Option<(f64, f64)> {
+        self.cursor
+    }
+
     /// Ansicht für diese Fläche und Skalierung. Beim ersten Aufruf die
     /// Startansicht; danach bleibt die Kerze am rechten Rand stehen, und der
     /// Abstand wächst mit der Skalierung, in den Grenzen der neuen Fläche.

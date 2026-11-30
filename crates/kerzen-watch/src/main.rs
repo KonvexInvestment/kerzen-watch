@@ -5,6 +5,7 @@
 //! - S3: Verschieben und Zoomen im Fenster; `kerzen-watch --bench` misst
 //!   offscreen (nur im Release-Build); `--synthetic --auto-pan 10` verschiebt
 //!   im echten Fenster für die Messung des Bildtakts.
+//! - S4: Preisachse, Zeitachse in Börsenzeit und Fadenkreuz im selben Fenster.
 
 mod app;
 mod bench;
@@ -13,6 +14,8 @@ mod frame;
 mod input;
 mod logger;
 mod pace;
+#[cfg(test)]
+mod snapshot;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -116,11 +119,7 @@ fn main() -> ExitCode {
         return run_bench(&cli);
     }
     let chart = if cli.synthetic {
-        Chart {
-            title: format!("kerzen-watch – {} künstliche Kerzen", bench::BARS),
-            bars: bench::synthetic_bars(bench::BARS),
-            min_tick: 0.25,
-        }
+        Chart::synthetic()
     } else {
         let Some(file) = cli.file else {
             return ExitCode::from(2);

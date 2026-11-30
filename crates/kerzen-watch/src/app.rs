@@ -11,6 +11,10 @@
 //!   (`ControlFlow::Wait`).
 //! - Die Ansicht lebt im [`Navigator`], unabhängig von Fenster und
 //!   Oberfläche; jedes Bild holt sie mit der aktuellen Größe und Skalierung.
+//! - Achsen und Fadenkreuz (Plan S4): Das Fenster teilt sich in Fläche,
+//!   Preisachse rechts und Zeitachse unten ([`kw_core::ChartLayout`]). Eine
+//!   Mausbewegung fordert nur dann ein Bild an, wenn das Fadenkreuz eine
+//!   andere Spalte oder Zeile trifft oder verschwindet.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
 //! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
 //!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
@@ -25,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kw_core::{Input, Navigator, PlotRect, geometry};
+use kw_core::{ChartLayout, Input, Navigator, PlotRect, chart_scene, crosshair};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
@@ -34,7 +38,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::chart::Chart;
+use crate::chart::{Axes, Chart};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::pace::{self, AutoPan};
@@ -92,9 +96,15 @@ impl Gfx {
     }
 }
 
+/// Was das Fadenkreuz trifft: erste und letzte Kerze der Spalte, Zeile.
+type CrossKey = Option<(usize, usize, i64)>;
+
 pub struct App {
     chart: Chart,
+    axes: Axes,
     nav: Navigator,
+    /// Fadenkreuz des zuletzt gezeigten Bildes.
+    drawn_cross: CrossKey,
     proxy: EventLoopProxy<UserEvent>,
     gfx: Option<Gfx>,
     failure: Option<String>,
@@ -105,8 +115,11 @@ pub struct App {
 
 impl App {
     pub fn new(chart: Chart, proxy: EventLoopProxy<UserEvent>) -> App {
+        let axes = Axes::new(&chart, kw_render::metrics());
         App {
             nav: Navigator::new(chart.min_tick),
+            axes,
+            drawn_cross: None,
             chart,
             proxy,
             gfx: None,
@@ -134,6 +147,13 @@ impl App {
         event_loop.exit();
     }
 
+    /// Fadenkreuz der aktuellen Ansicht an der aktuellen Mausposition.
+    fn cross_key(&self) -> CrossKey {
+        let view = self.nav.view()?;
+        crosshair::crosshair(&self.chart.bars, view, self.nav.cursor())
+            .map(|c| (c.column.first, c.column.last, c.row))
+    }
+
     fn start(&self, event_loop: &ActiveEventLoop) -> Result<Gfx, String> {
         let attrs = Window::default_attributes()
             .with_title(self.chart.title.clone())
@@ -143,6 +163,7 @@ impl App {
                 .create_window(attrs)
                 .map_err(|e| format!("Fenster nicht erzeugt: {e}"))?,
         );
+        window.set_cursor(winit::window::CursorIcon::Crosshair);
         let instance = gpu::instance();
         let surface = instance
             .create_surface(window.clone())
@@ -230,14 +251,17 @@ impl App {
         };
         if let (true, Some(frame)) = (reaction.draw, frame) {
             let scale = g.window.scale_factor();
-            let plot = PlotRect {
-                x0: 0,
-                y0: 0,
-                width: g.config.width,
-                height: g.config.height,
-            };
-            let view = self.nav.layout(&self.chart.bars, plot, scale);
-            let scene = geometry::scene(&self.chart.bars, &view);
+            let layout = self.axes.layout(g.config.width, g.config.height, scale);
+            let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
+            let scene = chart_scene(
+                &self.chart.bars,
+                &view,
+                &layout,
+                self.axes.decor(),
+                self.nav.cursor(),
+            );
+            self.drawn_cross = crosshair::crosshair(&self.chart.bars, &view, self.nav.cursor())
+                .map(|c| (c.column.first, c.column.last, c.row));
             if let Err(e) = g.renderer.prepare(
                 &g.device,
                 &g.queue,
@@ -330,16 +354,17 @@ impl App {
     }
 }
 
-/// Zeichenfläche in der aktuellen Größe des Fensters; `None` bei Größe 0
-/// (etwa minimiert), dann bleibt die Ansicht unverändert.
-fn plot_of(window: &Window) -> Option<PlotRect> {
+/// Aufteilung in der aktuellen Größe des Fensters.
+fn layout_of(axes: &Axes, window: &Window) -> ChartLayout {
     let size = window.inner_size();
-    let plot = PlotRect {
-        x0: 0,
-        y0: 0,
-        width: size.width,
-        height: size.height,
-    };
+    axes.layout(size.width, size.height, window.scale_factor())
+}
+
+/// Fläche der Kerzen in der aktuellen Größe des Fensters; `None`, wenn sie
+/// leer ist (etwa minimiert oder kleiner als die Achsen), dann bleibt die
+/// Ansicht unverändert.
+fn plot_of(axes: &Axes, window: &Window) -> Option<PlotRect> {
+    let plot = layout_of(axes, window).plot;
     plot.is_drawable().then_some(plot)
 }
 
@@ -415,7 +440,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Größe 0 (etwa minimiert) bleibt die Ansicht stehen; nur
             // Loslassen und Verlassen wirken.
             if let Some(g) = self.gfx.as_ref() {
-                match plot_of(&g.window) {
+                match plot_of(&self.axes, &g.window) {
                     Some(plot) => {
                         self.nav
                             .layout(&self.chart.bars, plot, g.window.scale_factor());
@@ -425,8 +450,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             let changed = self.nav.input(&self.chart.bars, input);
+            // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
+            let cross_moved = self.cross_key() != self.drawn_cross;
             let Some(g) = self.gfx.as_mut() else { return };
-            if changed {
+            if changed || cross_moved {
                 g.want_frame();
             } else if g.policy.external_event() {
                 g.window.request_redraw();

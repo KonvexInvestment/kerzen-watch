@@ -15,7 +15,7 @@ pub use color::{Palette, Srgb8};
 pub use gpu::{Configured, GpuError, Headless};
 pub use offscreen::{Image, Offscreen};
 pub use rects::{ColoredRect, RectRenderer};
-pub use text::{TextError, TextLayer};
+pub use text::{TextError, TextLayer, metrics};
 
 use kw_core::Scene;
 
@@ -63,20 +63,32 @@ impl Renderer {
         scale: f64,
         scene: &Scene,
     ) -> Result<(), TextError> {
+        let palette = &self.palette;
+        let rects: Vec<ColoredRect> = scene
+            .rects
+            .iter()
+            .map(|r| ColoredRect {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                color: palette.of(r.direction),
+            })
+            .chain(scene.overlays.iter().map(|o| ColoredRect {
+                x: o.x,
+                y: o.y,
+                w: o.w,
+                h: o.h,
+                color: palette.ink(o.ink),
+            }))
+            .collect();
         self.rects
-            .prepare(device, queue, width, height, &scene.rects, &self.palette);
-        self.text.prepare(
-            device,
-            queue,
-            width,
-            height,
-            scale,
-            scene.hint.as_ref(),
-            self.palette.text,
-        )
+            .prepare_colored(device, queue, width, height, &rects);
+        self.text
+            .prepare(device, queue, width, height, scale, scene, palette)
     }
 
-    /// Ein Pass: Hintergrund löschen, Rechtecke, dann Text.
+    /// Ein Pass: Hintergrund löschen, Kerzen und Zusatzrechtecke, dann Text.
     pub fn render(
         &self,
         encoder: &mut wgpu::CommandEncoder,

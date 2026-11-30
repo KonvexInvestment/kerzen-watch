@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 kw-core.workspace = true
 kw-render.workspace = true
+jiff.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 clap.workspace = true

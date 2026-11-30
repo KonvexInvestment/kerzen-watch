@@ -30,7 +30,7 @@
 //! wenn es keine Kerzen gibt, einen Hinweis mittig in der Fläche.
 
 use crate::bar::Bar;
-use crate::view::Viewport;
+use crate::view::{PlotRect, Viewport};
 
 /// Richtung einer Kerze oder Spalte, bestimmt die Farbe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,11 +175,55 @@ pub struct Hint {
     pub center_y: f64,
 }
 
-/// Alles, was in einer Plotfläche zu zeichnen ist.
+/// Farbe eines Zusatzrechtecks (Achsen und Fadenkreuz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ink {
+    /// Trennlinie zwischen Fläche und Achsen.
+    Axis,
+    /// Linien des Fadenkreuzes.
+    Crosshair,
+    /// Hintergrund eines Kastens mit Text des Fadenkreuzes.
+    LabelBack,
+}
+
+/// Zusatzrechteck in physischen Pixeln, über den Kerzen gezeichnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overlay {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub ink: Ink,
+}
+
+/// Textfarbe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextStyle {
+    Normal,
+    /// Betonte Beschriftung (Wechsel der nächstgrößeren Einheit).
+    Strong,
+    /// Text des Fadenkreuzes auf seinem Kasten.
+    Crosshair,
+}
+
+/// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in
+/// physischen Pixeln; gezeichnet wird nur innerhalb von `clip`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    pub text: String,
+    pub left: i32,
+    pub top: i32,
+    pub style: TextStyle,
+    pub clip: PlotRect,
+}
+
+/// Alles, was zu zeichnen ist: Kerzen, darüber Zusatzrechtecke, darüber Text.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scene {
     pub rects: Vec<Rect>,
     pub hint: Option<Hint>,
+    pub overlays: Vec<Overlay>,
+    pub labels: Vec<Label>,
 }
 
 /// Bild der Plotfläche: Rechtecke der sichtbaren Kerzen; ohne Kerzen eine
@@ -193,6 +237,7 @@ pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
     Scene {
         rects: rects(bars, view),
         hint,
+        ..Scene::default()
     }
 }
 

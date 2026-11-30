@@ -1,9 +1,12 @@
 //! Daten eines Charts aus einer Testdatei (Plan S2, Startbefehl
-//! `kerzen-watch --file fixtures/real/<datei>.json`).
+//! `kerzen-watch --file fixtures/real/<datei>.json`) und was zum Zeichnen
+//! von Achsen und Fadenkreuz einmal je Reihe berechnet wird (Plan S4).
 
 use std::path::Path;
 
-use kw_core::{Bar, Fixture};
+use jiff::tz::TimeZone;
+use kw_core::chart::price_chars;
+use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
 
 /// Was das Fenster zeigt.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,12 +14,21 @@ pub struct Chart {
     pub title: String,
     pub bars: Vec<Bar>,
     pub min_tick: f64,
+    /// Börsenzeitzone für Zeitachse und Fadenkreuz.
+    pub time_zone: TimeZone,
+    pub bar_size: BarSize,
 }
 
 impl Chart {
     /// Aus dem Text einer Testdatei; Version, Instrument und Kerzen werden geprüft.
     pub fn from_json(text: &str) -> Result<Chart, String> {
         let fixture = Fixture::from_json(text).map_err(|e| format!("Testdatei ungültig: {e}"))?;
+        let time_zone = fixture.instrument.exchange_time_zone().ok_or_else(|| {
+            format!(
+                "Testdatei ungültig: Zeitzone {:?} unbekannt",
+                fixture.instrument.time_zone
+            )
+        })?;
         Ok(Chart {
             title: format!(
                 "kerzen-watch – {} {}",
@@ -25,12 +37,64 @@ impl Chart {
             ),
             bars: fixture.bars,
             min_tick: fixture.instrument.min_tick,
+            time_zone,
+            bar_size: fixture.bar_size,
         })
     }
 
     pub fn load(path: &Path) -> Result<Chart, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("Datei nicht lesbar: {e}"))?;
         Chart::from_json(&text)
+    }
+
+    /// Die künstliche Reihe des Bench als Chart: Minutenkerzen, Tick 0,25,
+    /// Börsenzeit Chicago.
+    pub fn synthetic() -> Chart {
+        Chart {
+            title: format!("kerzen-watch – {} künstliche Kerzen", crate::bench::BARS),
+            bars: crate::bench::synthetic_bars(crate::bench::BARS),
+            min_tick: 0.25,
+            time_zone: kw_core::tz::exchange_zone("US/Central").unwrap_or(TimeZone::UTC),
+            bar_size: BarSize::M1,
+        }
+    }
+}
+
+/// Zeitachse, Tick, Breite der Preisachse und Textmaße eines Charts.
+#[derive(Debug, Clone)]
+pub struct Axes {
+    pub index: TimeIndex,
+    pub tick: Option<Tick>,
+    pub price_chars: usize,
+    pub metrics: TextMetrics,
+}
+
+impl Axes {
+    pub fn new(chart: &Chart, metrics: TextMetrics) -> Axes {
+        let tick = Tick::of(chart.min_tick);
+        Axes {
+            index: TimeIndex::new(
+                &chart.bars,
+                chart.time_zone.clone(),
+                chart.bar_size.seconds(),
+            ),
+            tick,
+            price_chars: price_chars(&chart.bars, tick),
+            metrics,
+        }
+    }
+
+    /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
+    pub fn layout(&self, width: u32, height: u32, scale: f64) -> ChartLayout {
+        ChartLayout::new(width, height, scale, self.metrics, self.price_chars)
+    }
+
+    pub fn decor(&self) -> Decor<'_> {
+        Decor {
+            index: &self.index,
+            tick: self.tick,
+            metrics: self.metrics,
+        }
     }
 }
 
@@ -86,6 +150,8 @@ mod tests {
         assert_eq!(chart.title, "kerzen-watch – TESTZ6 5m");
         assert_eq!(chart.bars.len(), 2);
         assert_eq!(chart.min_tick, 0.25);
+        assert_eq!(chart.bar_size, BarSize::M5);
+        assert_eq!(chart.time_zone, TimeZone::get("America/Chicago").unwrap());
     }
 
     #[test]

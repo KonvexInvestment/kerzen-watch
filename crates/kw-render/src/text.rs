@@ -1,18 +1,23 @@
 //! Text über glyphon mit der mitgelieferten Schrift Fira Mono (SIL Open Font
 //! License 1.1, `assets/FiraMono-LICENSE`). Fira Mono hat gleich breite
-//! Ziffern und sieht auf macOS und Windows gleich aus, weil keine
+//! Zeichen und sieht auf macOS und Windows gleich aus, weil keine
 //! Systemschrift geladen wird.
 //!
-//! In S2 zeigt die Schicht nur den Hinweis aus [`kw_core::Scene`]; S4 nutzt
-//! sie für Achsen und Fadenkreuz.
+//! Gezeichnet werden der Hinweis und alle Textzeilen einer
+//! [`kw_core::Scene`] (Achsen, Fadenkreuz). Geformte Zeilen bleiben über
+//! Bilder hinweg im Speicher; geformt wird nur ein Text, der neu ist.
+//! [`metrics`] misst Vorschub und Zeilenhöhe an der Schrift; der Kern
+//! rechnet damit die Kästen ohne Überlappung.
+
+use std::collections::HashMap;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
     TextArea, TextAtlas, TextBounds, TextRenderer,
 };
-use kw_core::Hint;
+use kw_core::{PlotRect, Scene, TextMetrics};
 
-use crate::color::Srgb8;
+use crate::color::{Palette, Srgb8};
 
 /// Schriftdatei, fest im Programm.
 pub const FONT: &[u8] = include_bytes!("../assets/FiraMono-Medium.ttf");
@@ -24,6 +29,9 @@ pub const FONT_FAMILY: &str = "Fira Mono";
 /// Schriftgröße und Zeilenhöhe in logischen Pixeln.
 pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_HEIGHT: f32 = 16.0;
+
+/// Über so vielen geformten Zeilen wird auf die des letzten Bildes gekürzt.
+const CACHE_LIMIT: usize = 2048;
 
 /// Fehler beim Vorbereiten oder Zeichnen von Text.
 #[derive(Debug)]
@@ -37,15 +45,14 @@ impl std::fmt::Display for TextError {
 
 impl std::error::Error for TextError {}
 
-/// Schriftsystem, Atlas und Renderer für einzelne Textzeilen.
+/// Schriftsystem, Atlas, Renderer und geformte Zeilen.
 pub struct TextLayer {
     font_system: FontSystem,
     swash: SwashCache,
     viewport: glyphon::Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
-    buffer: Buffer,
-    shown: Option<(&'static str, f32)>,
+    shaped: HashMap<String, Buffer>,
     active: bool,
 }
 
@@ -58,32 +65,78 @@ pub fn font_system() -> FontSystem {
     FontSystem::new_with_locale_and_db("de-DE".to_string(), db)
 }
 
+/// Eine Zeile, geformt in logischen Pixeln.
+fn shape(font_system: &mut FontSystem, text: &str) -> Buffer {
+    let mut b = Buffer::new(font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+    b.set_size(None, None);
+    b.set_text(
+        text,
+        &Attrs::new().family(Family::Name(FONT_FAMILY)),
+        Shaping::Advanced,
+        None,
+    );
+    b.shape_until_scroll(font_system, false);
+    b
+}
+
+/// Breite und Höhe einer geformten Zeile in logischen Pixeln.
+fn extent(b: &Buffer) -> (f32, f32) {
+    b.layout_runs().fold((0f32, 0f32), |(w, h), run| {
+        (w.max(run.line_w), h.max(run.line_top + run.line_height))
+    })
+}
+
+/// Vorschub und Zeilenhöhe der Schrift in logischen Pixeln, gemessen an
+/// zehn Ziffern.
+pub fn metrics() -> TextMetrics {
+    let mut fs = font_system();
+    let (w, _) = extent(&shape(&mut fs, "0000000000"));
+    TextMetrics {
+        advance: f64::from(w) / 10.0,
+        line_height: f64::from(LINE_HEIGHT),
+    }
+}
+
+fn color(c: Srgb8) -> Color {
+    Color::rgb(c.r, c.g, c.b)
+}
+
+fn bounds(clip: PlotRect) -> TextBounds {
+    let end = |origin: i32, len: u32| {
+        i32::try_from(i64::from(origin) + i64::from(len)).unwrap_or(i32::MAX)
+    };
+    TextBounds {
+        left: clip.x0,
+        top: clip.y0,
+        right: end(clip.x0, clip.width),
+        bottom: end(clip.y0, clip.height),
+    }
+}
+
 impl TextLayer {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> TextLayer {
-        let mut font_system = font_system();
+        let font_system = font_system();
         let cache = Cache::new(device);
         let viewport = glyphon::Viewport::new(device, &cache);
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
         let renderer =
             TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
-        let buffer = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
         TextLayer {
             font_system,
             swash: SwashCache::new(),
             viewport,
             atlas,
             renderer,
-            buffer,
-            shown: None,
+            shaped: HashMap::new(),
             active: false,
         }
     }
 
-    /// Bereitet den Hinweis vor (oder nichts, wenn `hint` fehlt).
+    /// Bereitet den Hinweis und die Textzeilen der Szene vor.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -92,48 +145,59 @@ impl TextLayer {
         width: u32,
         height: u32,
         scale: f64,
-        hint: Option<&Hint>,
-        color: Srgb8,
+        scene: &Scene,
+        palette: &Palette,
     ) -> Result<(), TextError> {
         // Erst nach einem erfolgreichen `prepare` wieder zeichnen: scheitert
         // es (etwa Atlas voll), kann glyphon schon Teile der neuen Lage
-        // gesammelt haben, während der Puffer noch die alte enthält.
+        // gesammelt haben, während die Zeilen noch die alten sind.
         self.active = false;
-        let Some(hint) = hint else {
-            return Ok(());
-        };
         let scale = scale as f32;
-        if self.shown != Some((hint.text, scale)) {
-            self.buffer.set_size(None, None);
-            self.buffer.set_text(
-                hint.text,
-                &Attrs::new().family(Family::Name(FONT_FAMILY)),
-                Shaping::Advanced,
-                None,
-            );
-            self.buffer.shape_until_scroll(&mut self.font_system, false);
-            self.shown = Some((hint.text, scale));
-        }
-        let (w, h) = self.buffer.layout_runs().fold((0f32, 0f32), |(w, h), run| {
-            (w.max(run.line_w), h.max(run.line_top + run.line_height))
-        });
-        let left = (hint.center_x as f32 - w * scale / 2.0).round();
-        let top = (hint.center_y as f32 - h * scale / 2.0).round();
-        self.viewport.update(queue, Resolution { width, height });
-        let area = TextArea {
-            buffer: &self.buffer,
-            left,
-            top,
-            scale,
-            bounds: TextBounds {
-                left: 0,
-                top: 0,
-                right: i32::try_from(width).unwrap_or(i32::MAX),
-                bottom: i32::try_from(height).unwrap_or(i32::MAX),
-            },
-            default_color: Color::rgb(color.r, color.g, color.b),
-            custom_glyphs: &[],
+        let whole = PlotRect {
+            x0: 0,
+            y0: 0,
+            width,
+            height,
         };
+        // (Text, links, oben, Farbe, Ausschnitt)
+        let mut lines: Vec<(&str, f32, f32, Srgb8, PlotRect)> = Vec::new();
+        if let Some(hint) = &scene.hint {
+            let b = self
+                .shaped
+                .entry(hint.text.to_string())
+                .or_insert_with(|| shape(&mut self.font_system, hint.text));
+            let (w, h) = extent(b);
+            let left = (hint.center_x as f32 - w * scale / 2.0).round();
+            let top = (hint.center_y as f32 - h * scale / 2.0).round();
+            lines.push((hint.text, left, top, palette.text, whole));
+        }
+        for l in &scene.labels {
+            if !self.shaped.contains_key(&l.text) {
+                let b = shape(&mut self.font_system, &l.text);
+                self.shaped.insert(l.text.clone(), b);
+            }
+            lines.push((
+                &l.text,
+                l.left as f32,
+                l.top as f32,
+                palette.text_of(l.style),
+                l.clip,
+            ));
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.viewport.update(queue, Resolution { width, height });
+        let shaped = &self.shaped;
+        let areas = lines.iter().map(|(text, left, top, c, clip)| TextArea {
+            buffer: &shaped[*text],
+            left: *left,
+            top: *top,
+            scale,
+            bounds: bounds(*clip),
+            default_color: color(*c),
+            custom_glyphs: &[],
+        });
         self.renderer
             .prepare(
                 device,
@@ -141,10 +205,19 @@ impl TextLayer {
                 &mut self.font_system,
                 &mut self.atlas,
                 &self.viewport,
-                [area],
+                areas,
                 &mut self.swash,
             )
             .map_err(|e| TextError(e.to_string()))?;
+        if self.shaped.len() > CACHE_LIMIT {
+            let used: std::collections::HashSet<&str> = lines.iter().map(|l| l.0).collect();
+            let keep: HashMap<String, Buffer> = self
+                .shaped
+                .drain()
+                .filter(|(k, _)| used.contains(k.as_str()))
+                .collect();
+            self.shaped = keep;
+        }
         self.active = true;
         Ok(())
     }
@@ -169,6 +242,12 @@ impl TextLayer {
 mod tests {
     use super::*;
 
+    /// Jedes Zeichen, das Achsen, Fadenkreuz und Hinweis schreiben können:
+    /// Ziffern, Zeichen der Zahlen und Zeiten, Wochentage, Monate, O H L C,
+    /// Zonenkürzel (Großbuchstaben, `+`), Gedankenstrich und Hinweistext.
+    const ALPHABET: &str = "0123456789.-:+– ABCDEFGHIJKLMNOPQRSTUVWXYZ\
+        MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen";
+
     #[test]
     fn bundled_font_is_the_only_font_and_has_equal_digit_widths() {
         let mut fs = font_system();
@@ -183,18 +262,41 @@ mod tests {
         // Ziffern gleich breit: jede Zeile aus zehn gleichen Ziffern ist gleich lang.
         let mut widths = Vec::new();
         for d in '0'..='9' {
-            let mut b = Buffer::new(&mut fs, Metrics::new(FONT_SIZE, LINE_HEIGHT));
-            b.set_size(None, None);
-            b.set_text(
-                &d.to_string().repeat(10),
-                &Attrs::new().family(Family::Name(FONT_FAMILY)),
-                Shaping::Advanced,
-                None,
-            );
-            b.shape_until_scroll(&mut fs, false);
-            widths.push(b.layout_runs().map(|r| r.line_w).fold(0f32, f32::max));
+            let (w, _) = extent(&shape(&mut fs, &d.to_string().repeat(10)));
+            widths.push(w);
         }
         assert!(widths[0] > 0.0);
         assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+    }
+
+    #[test]
+    fn every_axis_character_has_the_measured_advance() {
+        // Der Kern rechnet Breiten als Zeichenzahl mal Vorschub; das gilt
+        // nur, wenn jedes vorkommende Zeichen genau so breit ist.
+        let m = metrics();
+        assert!((7.0..9.0).contains(&m.advance), "{m:?}");
+        let mut fs = font_system();
+        for c in ALPHABET.chars().filter(|c| *c != ' ') {
+            let (w, _) = extent(&shape(&mut fs, &c.to_string()));
+            assert!(
+                (f64::from(w) - m.advance).abs() < 1e-3,
+                "{c:?}: {w} statt {}",
+                m.advance
+            );
+        }
+        for text in [
+            "O 4500.25  H 4501.00  L 4499.75  C 4500.50",
+            "Mo 30.11.26 14:35 – 15:20 CST",
+            "Mär",
+            "2027",
+        ] {
+            let (w, h) = extent(&shape(&mut fs, text));
+            let want = m.width(text, 1.0);
+            assert!(
+                (f64::from(w) - want).abs() < 1e-2,
+                "{text}: {w} statt {want}"
+            );
+            assert_eq!(f64::from(h), m.line_height);
+        }
     }
 }
