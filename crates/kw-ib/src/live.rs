@@ -24,8 +24,11 @@
 //! wieder bei 2 s. Auslöser während der Wartezeit und Meldungen einer
 //! beendeten Sitzung fließen in diesen einen Neustart ein.
 //!
-//! **Lebenszeichen** erst ab `End` (vorher wacht die Snapshot-Frist), dann
-//! alle [`HEARTBEAT_EVERY`], gemessen ab dem Senden.
+//! **Lebenszeichen** alle [`HEARTBEAT_EVERY`], gemessen ab dem Senden, das
+//! erste ein Intervall nach der Stream-Abfrage. Ein stiller Abriss fällt so
+//! auch während des Snapshots binnen 13 s auf; ein schneller Snapshot wird
+//! nicht verzögert (Codex S5 R1 und R2). Die Snapshot-Frist von 30 s gilt
+//! zusätzlich für eine TWS, die antwortet, aber nicht liefert.
 //!
 //! Nur Hinweis: 2157 und 2158 (Sec-Def-Farm, die conId steht fest);
 //! 2103 und 2105 setzen „veraltet“, bis die Farm zurück ist, 1100 bis 1101
@@ -35,10 +38,11 @@
 //!
 //! Kein automatischer Neustart: keine Berechtigung, Kontrakt unbekannt
 //! und „keine Daten“; hier muss der Nutzer handeln. „Client-ID belegt“ ist
-//! nur beim ersten Verbindungsversuch endgültig. Danach kann die eigene
-//! frühere Verbindung die ID noch halten (nach stillem Abriss oder einem
-//! aufgegebenen Versuch), deshalb gibt es dann neue Versuche mit der
-//! Wartefolge (Codex und Gemini S5 R1). Bei 10197 (andere Sitzung aktiv)
+//! endgültig, solange keine eigene frühere Verbindung die ID halten kann.
+//! Das kann sie nach einer zustande gekommenen Verbindung (stiller Abriss)
+//! oder einem Versuch ohne Antwort (Frist abgelaufen); dann gibt es neue
+//! Versuche mit der Wartefolge (Codex und Gemini S5 R1, Codex R2). Ein
+//! abgewiesener Versuch (TWS aus) zählt nicht. Bei 10197 (andere Sitzung aktiv)
 //! gibt es alle 60 s einen neuen Versuch.
 
 use std::collections::BTreeSet;
@@ -146,6 +150,9 @@ pub enum Fault {
     CompetingSession,
     /// Abfrage abgebrochen (162 „abgebrochen“), ohne dass wir es wollten.
     Cancelled,
+    /// Verbindungsversuch ohne Antwort binnen Frist: Die TWS kann die
+    /// Client-ID schon eingetragen haben.
+    Timeout,
     /// Alles andere: Verbindung, Fristen, Pacing, unbekannte Fehler.
     Other,
 }
@@ -166,6 +173,17 @@ impl Fault {
     }
 }
 
+/// Farm aus dem Text von 2103 bis 2108. Die TWS schreibt sie hinter einen
+/// Doppelpunkt („is OK:usfarm.nj“) oder bei 2107/2108 hinter „demand.“
+/// („available upon demand.ushmds“); Punkte im Namen bleiben (Codex S5 R2).
+fn farm_of(text: &str) -> &str {
+    let last = text.split_whitespace().next_back().unwrap_or("");
+    match last.rsplit_once(':') {
+        Some((_, farm)) => farm,
+        None => last.split_once('.').map_or(last, |(_, farm)| farm),
+    }
+}
+
 /// Meldung der TWS, global oder auf dem Abo, die es nicht beendet.
 ///
 /// Globale Fehler wie 162 oder 354 ohne Bezug zu einer Abfrage bleiben ein
@@ -175,14 +193,14 @@ impl Fault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub code: i32,
-    /// Farm bei 2103 bis 2108 (Text nach dem letzten Doppelpunkt), sonst leer.
+    /// Farm bei 2103 bis 2108 (siehe [`farm_of`]), sonst leer.
     pub farm: String,
 }
 
 impl Notice {
     pub fn new(code: i32, text: &str) -> Notice {
         let farm = if (2103..=2108).contains(&code) {
-            text.rsplit_once(':').map_or("", |(_, f)| f.trim())
+            farm_of(text)
         } else {
             ""
         };
@@ -277,6 +295,8 @@ pub struct Supervisor {
     broken_farms: BTreeSet<String>,
     lost: bool,
     delayed: bool,
+    /// Eine eigene frühere Verbindung kann die Client-ID noch halten.
+    id_maybe_held: bool,
     /// Die Sitzung muss abgebaut werden (Abo abbrechen, trennen).
     teardown: bool,
     restarts: u64,
@@ -295,6 +315,7 @@ impl Supervisor {
             broken_farms: BTreeSet::new(),
             lost: false,
             delayed: false,
+            id_maybe_held: false,
             teardown: false,
             restarts: 0,
         }
@@ -399,6 +420,7 @@ impl Supervisor {
         }
         match input {
             Input::Connected => {
+                self.id_maybe_held = true;
                 self.phase = if self.resolved {
                     Phase::Stream
                 } else {
@@ -411,6 +433,7 @@ impl Supervisor {
             }
             Input::StreamStarted => {
                 self.last_stream = Some(now);
+                self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
                 self.phase = Phase::Streaming {
                     started: now,
                     end: false,
@@ -421,9 +444,13 @@ impl Supervisor {
                 self.last_stream = Some(now);
                 self.fault(f, now);
             }
-            Input::ConnectFailed(f) | Input::ResolveFailed(f) | Input::StreamError(f) => {
+            Input::ConnectFailed(f) => {
+                if f == Fault::Timeout {
+                    self.id_maybe_held = true;
+                }
                 self.fault(f, now)
             }
+            Input::ResolveFailed(f) | Input::StreamError(f) => self.fault(f, now),
             Input::Historical | Input::Update | Input::HeartbeatOk => {}
             Input::End => {
                 if let Phase::Streaming {
@@ -476,12 +503,14 @@ impl Supervisor {
             Fault::NoData => Status::NoData,
             Fault::NoPermission => Status::NoPermission,
             Fault::UnknownContract => Status::UnknownContract,
-            Fault::ClientIdInUse if self.session > 1 => {
+            Fault::ClientIdInUse if self.id_maybe_held => {
                 return self.restart(now, Why::ClientId);
             }
             Fault::ClientIdInUse => Status::ClientIdInUse,
             Fault::CompetingSession => return self.restart(now, Why::Competing),
-            Fault::Cancelled | Fault::Other => return self.restart(now, Why::Backoff),
+            Fault::Cancelled | Fault::Timeout | Fault::Other => {
+                return self.restart(now, Why::Backoff);
+            }
         };
         self.teardown = true;
         self.phase = Phase::Final(final_status);
@@ -609,21 +638,39 @@ mod tests {
     }
 
     #[test]
-    fn no_heartbeat_before_end() {
-        // Vor `End` wacht nur die Snapshot-Frist (Codex S5 R1: ein langsames
-        // Lebenszeichen darf ein pünktliches `End` nicht verdrängen).
+    fn the_first_heartbeat_comes_one_interval_after_the_stream_request() {
+        // Codex S5 R1: Ein Lebenszeichen darf ein schnelles `End` nicht
+        // verdrängen. Codex R2: Ein stiller Abriss während des Snapshots
+        // muss trotzdem binnen 15 s auffallen.
         let t0 = Instant::now();
         let mut s = Supervisor::new();
         s.step(t0);
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
         s.on(1, Input::StreamStarted, t0 + secs(1.0));
-        for t in [5.0, 9.0, 12.0, 20.0, 30.5] {
-            assert!(
-                matches!(s.step(t0 + secs(t)), Step::Read { .. }),
-                "bei {t} s"
-            );
-        }
+        assert!(matches!(s.step(t0 + secs(5.0)), Step::Read { .. }));
+        assert_eq!(
+            s.step(t0 + secs(8.0)),
+            Step::Read {
+                until: t0 + secs(8.25)
+            }
+        );
+        assert_eq!(s.step(t0 + secs(9.0)), Step::Heartbeat);
+        // Ohne Antwort: nach höchstens 5 s getrennt, also bei 14 s.
+        s.on(1, Input::HeartbeatFailed(Fault::Timeout), t0 + secs(14.0));
+        assert_eq!(
+            s.status(t0 + secs(14.0)),
+            Status::Disconnected { retry_in: 2 }
+        );
+        // Mit `End` beginnt das Intervall neu.
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamStarted, t0);
+        s.on(1, Input::End, t0 + secs(3.0));
+        assert!(matches!(s.step(t0 + secs(8.5)), Step::Read { .. }));
+        assert_eq!(s.step(t0 + secs(11.0)), Step::Heartbeat);
     }
 
     #[test]
@@ -634,6 +681,11 @@ mod tests {
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
         s.on(1, Input::StreamStarted, t0 + secs(25.0));
+        // Beantwortete Lebenszeichen bei 33, 41 und 49 s.
+        for t in [33.0, 41.0, 49.0] {
+            assert_eq!(s.step(t0 + secs(t)), Step::Heartbeat, "{t}");
+            s.on(1, Input::HeartbeatOk, t0 + secs(t));
+        }
         assert_eq!(
             s.step(t0 + secs(54.9)),
             Step::Read {
@@ -686,6 +738,11 @@ mod tests {
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
         s.on(1, Input::StreamStarted, t0);
+        // Die TWS antwortet auf die Lebenszeichen, liefert aber kein `End`.
+        for t in [8.0, 16.0, 24.0] {
+            assert_eq!(s.step(t0 + secs(t)), Step::Heartbeat, "{t}");
+            s.on(1, Input::HeartbeatOk, t0 + secs(t));
+        }
         assert!(matches!(s.step(t0 + secs(29.9)), Step::Read { .. }));
         // Frist 30 s: Neustart, wegen der Stream-Abfrage bei t0 bis 30 + 2 s.
         assert_eq!(
@@ -740,6 +797,31 @@ mod tests {
                 assert_eq!(s.status(at + secs(4.0)), Status::Live);
             }
         }
+    }
+
+    #[test]
+    fn an_inactive_farm_after_an_outage_restarts() {
+        // 2105 mit Doppelpunkt, 2107 mit „demand.“: dieselbe Farm.
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(
+            1,
+            Input::Notice(Notice::new(
+                2105,
+                "HMDS data farm connection is broken:ushmds",
+            )),
+            t0 + secs(20.0),
+        );
+        assert_eq!(s.status(t0 + secs(20.0)), Status::Stale);
+        s.on(
+            1,
+            Input::Notice(Notice::new(
+                2107,
+                "HMDS data farm connection is inactive but should be available upon demand.ushmds",
+            )),
+            t0 + secs(25.0),
+        );
+        assert_restart(&mut s, t0 + secs(25.0), 2.0, 1);
     }
 
     #[test]
@@ -825,7 +907,33 @@ mod tests {
             Notice::new(2105, "HMDS data farm connection is broken: euhmds ").farm,
             "euhmds"
         );
-        assert_eq!(Notice::new(2103, "ohne Farm").farm, "");
+        // Wortlaut aus echten Mitschnitten und, für 2107/2108, aus Protokollen
+        // der TWS (Codex S5 R2).
+        assert_eq!(
+            Notice::new(2104, "Market data farm connection is OK:usfarm.nj").farm,
+            "usfarm.nj"
+        );
+        assert_eq!(
+            Notice::new(
+                2107,
+                "HMDS data farm connection is inactive but should be available upon demand.ushmds"
+            )
+            .farm,
+            "ushmds"
+        );
+        assert_eq!(
+            Notice::new(
+                2108,
+                "Market data farm connection is inactive but should be available upon demand.usfarm.nj"
+            )
+            .farm,
+            "usfarm.nj"
+        );
+        assert_eq!(
+            Notice::new(2103, "Market data farm connection is broken:usfarm").farm,
+            "usfarm"
+        );
+        assert_eq!(Notice::new(2103, "").farm, "");
         assert_eq!(Notice::new(1100, "a:b").farm, "");
     }
 
@@ -982,6 +1090,37 @@ mod tests {
         assert_eq!(s.step(t0 + secs(27.0)), Step::Connect);
         s.on(3, Input::Connected, t0 + secs(27.0));
         assert_eq!(s.step(t0 + secs(27.0)), Step::Stream);
+    }
+
+    #[test]
+    fn a_refused_attempt_does_not_hold_the_client_id() {
+        // Codex S5 R2: TWS aus, dann TWS an und ein anderes Programm hat
+        // die ID. Der abgewiesene Versuch kam nie bis zur Anmeldung.
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::ConnectFailed(Fault::Other), t0);
+        assert_eq!(s.step(t0 + secs(2.0)), Step::Connect);
+        s.on(
+            2,
+            Input::ConnectFailed(Fault::ClientIdInUse),
+            t0 + secs(2.0),
+        );
+        assert_eq!(s.status(t0 + secs(2.0)), Status::ClientIdInUse);
+        // Nach einem Versuch ohne Antwort kann die TWS die ID haben.
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::ConnectFailed(Fault::Timeout), t0);
+        assert_eq!(s.step(t0 + secs(2.0)), Step::Connect);
+        s.on(
+            2,
+            Input::ConnectFailed(Fault::ClientIdInUse),
+            t0 + secs(2.0),
+        );
+        assert_eq!(
+            s.status(t0 + secs(2.0)),
+            Status::ClientIdWait { retry_in: 5 }
+        );
     }
 
     #[test]

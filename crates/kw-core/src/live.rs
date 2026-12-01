@@ -75,6 +75,10 @@ pub struct LiveSeries {
     /// Offene Lücken als halboffene Intervalle `[von, bis)`, aufsteigend
     /// und ohne Überlappung.
     holes: Vec<(i64, i64)>,
+    /// Ende (exklusiv) des Zeitraums, den Snapshots und Updates belegen,
+    /// auch ohne Kerze darin (Codex S5 R2: ruhige Zeit nach dem letzten
+    /// Handel ist keine Lücke).
+    covered: Option<i64>,
     /// Sitzung des letzten Snapshots; 0 = noch keiner.
     session: u64,
     rejected: u64,
@@ -104,6 +108,7 @@ impl LiveSeries {
             bar_size,
             bars: Vec::new(),
             holes: Vec::new(),
+            covered: None,
             session: 0,
             rejected: 0,
         }
@@ -175,7 +180,12 @@ impl LiveSeries {
             .and_then(|b| b.time.checked_add(step))
             .map_or(to.saturating_add(1), |e| e.max(to.saturating_add(1)));
         let mut holes = self.holes.clone();
-        if let Some(old_end) = self.bars.last().and_then(|b| b.time.checked_add(step))
+        let old_end = self
+            .bars
+            .last()
+            .and_then(|b| b.time.checked_add(step))
+            .max(self.covered);
+        if let Some(old_end) = old_end
             && old_end < from
         {
             let at = holes.partition_point(|&(a, _)| a < old_end);
@@ -187,6 +197,7 @@ impl LiveSeries {
         let changed = self.bars[start..end] != *snap || holes != self.holes;
         self.bars.splice(start..end, snap.iter().copied());
         self.holes = holes;
+        self.covered = self.covered.max(Some(covered_end));
         Ok(changed)
     }
 
@@ -210,6 +221,9 @@ impl LiveSeries {
             self.rejected += 1;
             return Err(Refused::TimeOutOfRange(bar.time));
         }
+        self.covered = self
+            .covered
+            .max(bar.time.checked_add(self.bar_size.seconds()));
         match self.bars.binary_search_by_key(&bar.time, |b| b.time) {
             Ok(i) if self.bars[i] == bar => Ok(false),
             Ok(i) => {
@@ -471,6 +485,121 @@ mod tests {
         snap(&mut s, 3, vec![bar(5 * M5, 11.0), bar(6 * M5, 11.0)]).unwrap();
         assert_eq!(s.holes(), [(M5, 5 * M5), (7 * M5, 20 * M5)]);
         assert_eq!(s.gaps(), [5 * M5, 20 * M5]);
+    }
+
+    #[test]
+    fn gemini_r2_sequences_keep_the_holes_sorted() {
+        // Gemini S5 R2: wiederholter leerer Snapshot, geleerte Endkerzen.
+        let span = |from: i64, to: i64| Span {
+            from: from * M5,
+            to: to * M5,
+        };
+        let mut s = live(vec![bar(0, 10.0), bar(M5, 10.0)]);
+        s.snapshot(2, span(10, 11), vec![]).unwrap();
+        assert_eq!(s.holes(), [(2 * M5, 10 * M5)]);
+        assert_eq!(s.snapshot(3, span(10, 11), vec![]), Ok(false));
+        assert_eq!(s.holes(), [(2 * M5, 10 * M5)]);
+        s.snapshot(4, span(15, 16), vec![bar(15 * M5, 10.0)])
+            .unwrap();
+        assert_eq!(s.holes(), [(2 * M5, 10 * M5), (11 * M5 + 1, 15 * M5)]);
+        assert_eq!(s.gaps(), [15 * M5]);
+    }
+
+    proptest::proptest! {
+        /// Beliebige Folgen von Snapshots und Updates: Lücken bleiben
+        /// aufsteigend, ohne Überlappung und innerhalb der belegten Zeit;
+        /// die Marken steigen streng (Gemini S5 R2).
+        #[test]
+        fn holes_stay_sorted_and_disjoint(
+            steps in proptest::collection::vec(
+                (0u8..3, 0i64..60, 0i64..20, proptest::collection::vec(0i64..80, 0..6)),
+                1..25,
+            )
+        ) {
+            let mut s = LiveSeries::new(BarSize::M5);
+            let mut session = 0;
+            for (kind, from, len, times) in steps {
+                if kind == 0 && session > 0 {
+                    let _ = s.update(session, bar(from * M5, 10.0));
+                    continue;
+                }
+                session += 1;
+                let mut t: Vec<i64> = times.into_iter().map(|x| x * M5).collect();
+                t.sort_unstable();
+                t.dedup();
+                let span = Span { from: from * M5, to: (from + len) * M5 };
+                let bars = t.into_iter().map(|x| bar(x, 10.0)).collect();
+                let _ = s.snapshot(session, span, bars);
+            }
+            for w in s.holes().windows(2) {
+                proptest::prop_assert!(w[0].1 < w[1].0, "{:?}", s.holes());
+            }
+            for &(a, b) in s.holes() {
+                proptest::prop_assert!(a < b, "{:?}", s.holes());
+            }
+            let gaps = s.gaps();
+            for w in gaps.windows(2) {
+                proptest::prop_assert!(w[0] < w[1], "{gaps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_time_after_the_last_trade_is_no_gap() {
+        // Codex S5 R2: Snapshot über 0 bis 24·M5, letzter Handel bei 6·M5;
+        // der nächste Snapshot beginnt bei 12·M5. Belegt ist alles.
+        let mut s = LiveSeries::new(BarSize::M5);
+        let quiet = Span {
+            from: 0,
+            to: 24 * M5,
+        };
+        s.snapshot(1, quiet, (0..7).map(|i| bar(i * M5, 10.0)).collect())
+            .unwrap();
+        s.snapshot(
+            2,
+            Span {
+                from: 12 * M5,
+                to: 36 * M5,
+            },
+            vec![bar(30 * M5, 10.0)],
+        )
+        .unwrap();
+        assert!(s.holes().is_empty() && s.gaps().is_empty());
+        // Ein Update belegt seine Kerze: Lücke erst ab ihrem Ende.
+        let mut s = live(vec![bar(0, 10.0)]);
+        s.update(1, bar(2 * M5, 10.0)).unwrap();
+        s.snapshot(
+            2,
+            Span {
+                from: 8 * M5,
+                to: 9 * M5,
+            },
+            vec![bar(9 * M5, 10.0)],
+        )
+        .unwrap();
+        assert_eq!(s.holes(), [(3 * M5, 8 * M5)]);
+        // Ein leerer Snapshot belegt seinen Zeitraum ebenso.
+        let mut s = live(vec![bar(0, 10.0)]);
+        s.snapshot(
+            2,
+            Span {
+                from: M5,
+                to: 10 * M5,
+            },
+            vec![],
+        )
+        .unwrap();
+        // Die nächste Sitzung fragt rückwärts ab „jetzt“ ab und überlappt.
+        s.snapshot(
+            3,
+            Span {
+                from: 10 * M5,
+                to: 12 * M5,
+            },
+            vec![bar(12 * M5, 10.0)],
+        )
+        .unwrap();
+        assert!(s.holes().is_empty());
     }
 
     #[test]

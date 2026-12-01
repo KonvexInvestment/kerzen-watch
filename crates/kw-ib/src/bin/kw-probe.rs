@@ -161,6 +161,13 @@ impl Report {
         self.text.push('\n');
     }
 
+    /// Nur in den Bericht (ignorierter Ordner), nicht auf die Konsole: für
+    /// Zeilen mit Kursen (Codex S5 R2).
+    fn detail(&mut self, line: impl AsRef<str>) {
+        self.text.push_str(&redact(line.as_ref()));
+        self.text.push('\n');
+    }
+
     fn heading(&mut self, title: &str) {
         self.line("");
         self.line(format!("## {title}"));
@@ -201,12 +208,12 @@ impl log::Log for CapturedLog {
         if self.enabled(record.metadata())
             && let Ok(mut lines) = CAPTURED.lock()
         {
-            lines.push(format!(
+            lines.push(kw_ib::local::log_text(&format!(
                 "{} {}: {}",
                 record.level(),
                 record.target(),
                 record.args()
-            ));
+            )));
         }
     }
 
@@ -1181,11 +1188,16 @@ fn load_fixture(path: &Path) -> Result<Fixture, String> {
     Fixture::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Die Abweichungen mit Kursen stehen nur im Bericht.
 fn list_deviations(report: &mut Report, devs: &[Deviation], tz: &str, left: &str, right: &str) {
-    report.line(format!("| Zeit | {left} | {right} |"));
-    report.line("|---|---|---|");
+    report.line(format!(
+        "- {} Abweichungen, Kerzen mit Kursen nur im Bericht",
+        devs.len()
+    ));
+    report.detail(format!("| Zeit | {left} | {right} |"));
+    report.detail("|---|---|---|");
     for d in devs {
-        report.line(format!(
+        report.detail(format!(
             "| {} | {} | {} |",
             fmt_ts(d.time, tz),
             bar_text(d.left),
@@ -1204,6 +1216,7 @@ fn message_text(m: &Message, tz: &str) -> String {
         }
         Message::End { .. } => "Ende des Snapshots".into(),
         Message::Broken { why, .. } => format!("gescheitert: {why}"),
+        Message::Unrouted { why } => format!("ohne Abfrage: {why}"),
     }
 }
 
@@ -1243,11 +1256,12 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
     match read_run(dir) {
         Err(e) => report.fail(format!("Mitschnitt nicht lesbar: {e}")),
         Ok(messages) => {
-            let (verdict, replayed) = compare(chart.bar_size, &chart.bars, &messages);
+            let (verdict, replayed) =
+                compare(chart.bar_size, &chart.bars, &messages, chart.fetched_at);
             let c = replayed.counts;
             source = replayed.source;
             report.line(format!(
-                "- Nachbau: {} Antworten, {} Sitzungen, {} Snapshots ({} als Reihe ungültig), {} Updates, {} Kerzen abgewiesen, {} gescheitert, {} übergangen",
+                "- Nachbau: {} Antworten, {} Sitzungen, {} Snapshots ({} ungültig), {} Updates, {} Kerzen abgewiesen, {} gescheitert, {} ohne Abfrage, {} übergangen",
                 messages.len(),
                 c.sessions,
                 c.snapshots,
@@ -1255,6 +1269,7 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
                 c.updates,
                 c.rejected,
                 c.broken,
+                c.unrouted,
                 c.skipped
             ));
             if c.snapshots == 0 {
@@ -1272,11 +1287,12 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
                 }
                 Outcome::Prefix { after, tail } => {
                     report.line(format!(
-                        "- gleich dem Stand nach Nachricht {} ({} von {}); danach waren beim Schließen noch {} Updates unterwegs:",
+                        "- gleich dem Stand nach Nachricht {} ({} von {}); danach waren beim Schließen noch {} Updates unterwegs (angekommen höchstens {} s vorher):",
                         messages[after].seq,
                         after + 1,
                         messages.len(),
-                        tail.len()
+                        tail.len(),
+                        kw_ib::replay::IN_FLIGHT_SECS
                     ));
                     for r in &tail {
                         report.line(format!(
@@ -1287,9 +1303,19 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
                         ));
                     }
                 }
+                Outcome::Undecided { after, tail } => {
+                    report.line(format!(
+                        "- gleich dem Stand nach Nachricht {}; danach änderten {} Updates die Reihe, aber ihre Ankunft ist nicht belegt (Dateizeiten fehlen oder liegen nach dem Schließen, etwa nach einem Kopieren)",
+                        messages[after].seq,
+                        tail.len()
+                    ));
+                    report.defer(
+                        "Rest nach dem Stand des Charts ohne belegte Ankunft; den Mitschnitt am Ort prüfen",
+                    );
+                }
                 Outcome::Stalled { after, tail } => {
                     report.fail(format!(
-                        "Chart blieb nach Nachricht {} stehen; danach kamen {} Nachrichten",
+                        "Chart blieb nach Nachricht {} stehen; danach änderten {} Nachrichten die Reihe, mehr oder früher als beim Schließen unterwegs sein kann",
                         messages[after].seq,
                         tail.len()
                     ));
@@ -1316,19 +1342,10 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
         report.heading("Chart gegen frische Historie");
         match load_fixture(path) {
             Err(e) => report.fail(format!("Historie nicht lesbar: {e}")),
-            Ok(fresh)
-                if fresh.instrument.con_id != chart.instrument.con_id
-                    || fresh.bar_size != chart.bar_size =>
-            {
-                report.fail(format!(
-                    "Historie passt nicht: {} {} statt {} {}",
-                    fresh.instrument.local_symbol,
-                    fresh.bar_size.as_str(),
-                    chart.instrument.local_symbol,
-                    chart.bar_size.as_str()
-                ));
-            }
-            Ok(fresh) => compare_fresh(&mut report, &chart, &fresh, &source, path),
+            Ok(fresh) => match fresh_mismatch(&chart, &fresh) {
+                Some(why) => report.fail(format!("Historie passt nicht: {why}")),
+                None => compare_fresh(&mut report, &chart, &fresh, &source, path),
+            },
         }
     }
 
@@ -1383,6 +1400,57 @@ fn report_live_requests(report: &mut Report, dir: &Path) {
     }
 }
 
+/// Warum `fresh` nicht als frische Historie zu `chart` taugt (Codex S5
+/// R2): anderes Instrument, andere Kerzen oder Daten, oder vor dem Schließen
+/// des Charts geholt bzw. mit früherem Ende (dann fehlte die Live-Zeit).
+fn fresh_mismatch(chart: &Fixture, fresh: &Fixture) -> Option<String> {
+    let tz = chart.instrument.time_zone.as_str();
+    if fresh.instrument.con_id != chart.instrument.con_id || fresh.bar_size != chart.bar_size {
+        return Some(format!(
+            "{} {} statt {} {}",
+            fresh.instrument.local_symbol,
+            fresh.bar_size.as_str(),
+            chart.instrument.local_symbol,
+            chart.bar_size.as_str()
+        ));
+    }
+    if fresh.use_rth != chart.use_rth || fresh.what_to_show != chart.what_to_show {
+        return Some(format!(
+            "Handelszeit {} / {} statt {} / {}",
+            fresh.use_rth, fresh.what_to_show, chart.use_rth, chart.what_to_show
+        ));
+    }
+    if fresh.fetched_at < chart.fetched_at {
+        return Some(format!(
+            "geholt {}, vor dem Schließen des Charts {}",
+            fmt_ts(fresh.fetched_at, tz),
+            fmt_ts(chart.fetched_at, tz)
+        ));
+    }
+    if let Some(end) = fresh.requested_end.filter(|&e| e < chart.fetched_at) {
+        return Some(format!(
+            "angefragtes Ende {} vor dem Schließen des Charts {}",
+            fmt_ts(end, tz),
+            fmt_ts(chart.fetched_at, tz)
+        ));
+    }
+    None
+}
+
+/// Letzte Kerze von `bars`, die zur Zeit `close` fertig war: Ihr Intervall
+/// ist vorbei, oder die nächste Kerze hatte schon begonnen. So zählt auch
+/// eine verkürzte Kerze (9:30 bei 1h in der regulären Handelszeit, Codex S5
+/// R2).
+fn last_done(bars: &[Bar], step: i64, close: i64) -> Option<i64> {
+    (0..bars.len())
+        .rev()
+        .find(|&k| {
+            bars[k].time.checked_add(step).is_some_and(|e| e <= close)
+                || bars.get(k + 1).is_some_and(|n| n.time <= close)
+        })
+        .map(|k| bars[k].time)
+}
+
 /// Chart gegen eine danach geholte Historie. Verglichen wird ab der ersten
 /// Kerze, die beide haben, bis zur letzten Kerze, die beim Schließen des
 /// Charts schon fertig war (die laufende Kerze darf sich danach ändern), und
@@ -1400,15 +1468,13 @@ fn compare_fresh(
     let tz = chart.instrument.time_zone.as_str();
     let step = chart.bar_size.seconds();
     let first = |b: &[Bar]| b.first().map(|x| x.time);
-    let done_at_close = chart.fetched_at.checked_sub(step).and_then(|t| {
-        fresh
-            .bars
-            .iter()
-            .rev()
-            .find(|b| b.time <= t)
-            .map(|b| b.time)
-    });
-    let (Some(from), Some(to)) = (first(&chart.bars).max(first(&fresh.bars)), done_at_close) else {
+    let done_at_close = last_done(&fresh.bars, step, chart.fetched_at);
+    // Beide müssen Kerzen haben; `Option::max` hielte `None` für kleiner
+    // (Gemini S5 R2).
+    let start = first(&chart.bars)
+        .zip(first(&fresh.bars))
+        .map(|(a, b)| a.max(b));
+    let (Some(from), Some(to)) = (start, done_at_close) else {
         report.fail("Chart und Historie überlappen nicht");
         return;
     };
@@ -1442,18 +1508,16 @@ fn compare_fresh(
         report.line("- keine Abweichung");
         return;
     }
-    report.line(format!(
-        "- {} Abweichungen; Beleg im Live-Mitschnitt je Kerze:",
-        devs.len()
-    ));
     list_deviations(report, &devs, tz, "Chart", "Historie");
+    report.detail("");
+    report.detail("Beleg im Live-Mitschnitt je Kerze (Stand des Charts):");
     for d in &devs {
         let proof = source
             .get(&d.time)
             .map_or("keine Nachricht".into(), |(seq, s)| {
                 format!("Nachricht {seq}, Sitzung {s}")
             });
-        report.line(format!("  - {}: {proof}", fmt_ts(d.time, tz)));
+        report.detail(format!("- {}: {proof}", fmt_ts(d.time, tz)));
     }
     report.defer(format!(
         "{} Abweichungen gegen die frische Historie; Herkunft mit dem Mitschnitt der Historie belegen",
@@ -1464,6 +1528,136 @@ fn compare_fresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 1. Dezember 2026, 9:30 New York.
+    const OPEN: i64 = 1_796_135_400;
+    const H1: i64 = 3600;
+
+    fn bar(time: i64) -> Bar {
+        Bar {
+            time,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+        }
+    }
+
+    fn fixture(times: &[i64], fetched_at: i64) -> Fixture {
+        Fixture {
+            schema_version: SCHEMA_VERSION,
+            instrument: kw_core::Instrument {
+                con_id: 756_733,
+                kind: kw_core::InstrumentKind::Stock,
+                symbol: "SPY".into(),
+                local_symbol: "SPY".into(),
+                exchange: "SMART".into(),
+                primary_exchange: Some("ARCA".into()),
+                trading_class: "SPY".into(),
+                currency: "USD".into(),
+                multiplier: None,
+                min_tick: 0.01,
+                time_zone: "US/Eastern".into(),
+                contract_month: None,
+                last_trade_date: None,
+            },
+            bar_size: BarSize::H1,
+            what_to_show: "TRADES".into(),
+            use_rth: true,
+            requested_end: None,
+            duration: "10 D".into(),
+            fetched_at,
+            rejected_bars: 0,
+            bars: times.iter().map(|&t| bar(t)).collect(),
+            schedule: None,
+        }
+    }
+
+    #[test]
+    fn a_shortened_hourly_bar_counts_as_done_once_the_next_began() {
+        // Codex S5 R2: 9:30 dauert bis 10:00; um 10:15 ist sie fertig.
+        let times = [OPEN, OPEN + H1 / 2, OPEN + H1 / 2 + H1];
+        let bars: Vec<Bar> = times.iter().map(|&t| bar(t)).collect();
+        assert_eq!(last_done(&bars, H1, OPEN + H1 / 2 + 900), Some(OPEN));
+        assert_eq!(
+            last_done(&bars, H1, OPEN + H1 / 2 + H1),
+            Some(OPEN + H1 / 2)
+        );
+        assert_eq!(last_done(&bars, H1, OPEN + 600), None);
+    }
+
+    #[test]
+    fn only_a_matching_later_history_is_fresh() {
+        let close = OPEN + 4 * H1;
+        let chart = fixture(&[OPEN], close);
+        assert_eq!(fresh_mismatch(&chart, &fixture(&[OPEN], close + 60)), None);
+        // Codex S5 R2: eine ältere Datei desselben Instruments.
+        assert!(fresh_mismatch(&chart, &fixture(&[OPEN], close - 86_400)).is_some());
+        let mut ended = fixture(&[OPEN], close + 60);
+        ended.requested_end = Some(close - H1);
+        assert!(fresh_mismatch(&chart, &ended).is_some());
+        let mut full = fixture(&[OPEN], close + 60);
+        full.use_rth = false;
+        assert!(fresh_mismatch(&chart, &full).is_some());
+        let mut other = fixture(&[OPEN], close + 60);
+        other.instrument.con_id += 1;
+        assert!(fresh_mismatch(&chart, &other).is_some());
+    }
+
+    #[test]
+    fn an_empty_chart_against_a_fresh_history_fails() {
+        // Gemini S5 R2: nicht „offen“, sondern nicht bestanden.
+        let close = OPEN + 4 * H1;
+        let mut report = Report::default();
+        let fresh = fixture(&[OPEN, OPEN + H1 / 2], close + 60);
+        compare_fresh(
+            &mut report,
+            &fixture(&[], close),
+            &fresh,
+            &Default::default(),
+            Path::new("frisch.json"),
+        );
+        assert_eq!(report.failures.len(), 1, "{}", report.text);
+        assert!(report.deferred.is_empty());
+    }
+
+    #[test]
+    fn deviations_keep_prices_in_the_report_only() {
+        // Codex S5 R2: Kurse nur im Bericht unter reports/.
+        let close = OPEN + 4 * H1;
+        let mut report = Report::default();
+        let chart = fixture(&[OPEN, OPEN + H1 / 2], close);
+        let mut fresh = fixture(&[OPEN, OPEN + H1 / 2], close + 60);
+        fresh.bars[1].close = 10.75;
+        compare_fresh(
+            &mut report,
+            &chart,
+            &fresh,
+            &Default::default(),
+            Path::new("frisch.json"),
+        );
+        assert_eq!(report.deferred.len(), 1);
+        assert!(report.text.contains("C 10.75"), "{}", report.text);
+    }
+
+    #[test]
+    fn a_run_without_recordings_fails_with_a_report() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("recordings").join("lauf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("chart.json"),
+            fixture(&[OPEN], OPEN + H1).to_json_pretty(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_replay(root.path(), "test", &dir, None),
+            ExitCode::from(1)
+        );
+        let text = std::fs::read_to_string(root.path().join("reports/test-replay.md")).unwrap();
+        assert!(text.contains("kein vollständiger Snapshot"), "{text}");
+        assert!(text.contains("Mitschnitt ohne Anfragen"), "{text}");
+    }
 
     #[test]
     fn accounts_and_addresses_are_redacted() {

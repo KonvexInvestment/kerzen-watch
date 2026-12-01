@@ -14,7 +14,9 @@ kw-core.workspace = true
 check-public.workspace = true
 ibapi.workspace = true
 jiff.workspace = true
-time = "0.3.47"
+time = { version = "0.3.47", features = ["macros", "parsing"] }
+# Zeitzonen für den Nachbau genau wie ibapi (dieselbe Version, die ibapi mitbringt).
+time-tz = "2.0.0"
 # Beweis 10: Antworten der Historie im Mitschnitt ohne ibapi dekodieren
 # (dieselbe Version, die ibapi schon mitbringt).
 prost = "0.14"

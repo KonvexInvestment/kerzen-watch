@@ -104,6 +104,21 @@ pub fn redact(text: &str) -> String {
     check_public::tokens::redact(text, true)
 }
 
+/// Text einer Logzeile für die Ausgabe: `ibapi` hängt an manche Warnungen
+/// die rohe Antwort an (`{message:?}`, etwa `notice.rs:279`,
+/// `transport/sync.rs:757`). Deren Protobuf-Bytes stehen als Zahlenliste da,
+/// an der [`redact`] eine Kontonummer nicht erkennt. Ab der rohen Antwort
+/// fällt der Text deshalb weg; der Rest läuft durch [`redact`] (Codex S5
+/// R2).
+pub fn log_text(text: &str) -> String {
+    const RAW: [&str; 2] = ["ResponseMessage", "raw_bytes"];
+    let cut = RAW.iter().filter_map(|m| text.find(m)).min();
+    match cut {
+        Some(at) => redact(&format!("{}<Antwort ausgelassen>", &text[..at])),
+        None => redact(text),
+    }
+}
+
 /// Adresse der TWS für Log und Bericht: `localhost` oder `<LAN>`, nie die
 /// IP selbst (Invariante „nichts Privates im Repo“, Ausgaben landen oft in
 /// Berichten).
@@ -171,6 +186,31 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_responses_are_cut_from_log_lines() {
+        // So sähe `warn!("could not route message {item:?}")` aus; das Konto
+        // steht als Bytes darin.
+        let bytes: Vec<String> = format!("{}{}", "DU", "1234567")
+            .bytes()
+            .map(|b| b.to_string())
+            .collect();
+        let text = format!(
+            "could not route message Response(ResponseMessage {{ i: 0, fields: [], raw_bytes: Some([10, {}]) }})",
+            bytes.join(", ")
+        );
+        let out = log_text(&text);
+        assert_eq!(
+            out,
+            "could not route message Response(<Antwort ausgelassen>"
+        );
+        let ip = ["192", "168", "1", "20"].join(".");
+        assert_eq!(log_text(&format!("an {ip}")), "an <IP>");
+        assert_eq!(
+            log_text("[2104] Market data farm connection is OK:usfarm"),
+            "[2104] Market data farm connection is OK:usfarm"
+        );
+    }
 
     fn git_in(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")

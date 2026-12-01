@@ -2,8 +2,9 @@
 //! `warn`; `KW_LOG=debug` oder `KW_LOG=trace` hebt beides an, außer bei
 //! `ibapi`: Es bleibt bei `warn`, weil es auf tieferen Stufen rohe
 //! Nachrichten der TWS schreibt. Jede Zeile läuft durch
-//! [`kw_ib::local::redact`]: Meldungen der TWS können Kontonummern oder
-//! Adressen enthalten (Codex und Gemini S5 R1).
+//! [`kw_ib::local::log_text`]: Meldungen der TWS können Kontonummern oder
+//! Adressen enthalten (Codex und Gemini S5 R1), Warnungen von `ibapi` auch
+//! rohe Antworten (Codex S5 R2).
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -43,7 +44,7 @@ fn line(level: Level, target: &str, text: &str) -> String {
         Level::Debug => "Debug",
         Level::Trace => "Spur",
     };
-    kw_ib::local::redact(&format!("kerzen-watch {tag} [{target}]: {text}"))
+    kw_ib::local::log_text(&format!("kerzen-watch {tag} [{target}]: {text}"))
 }
 
 impl Log for Stderr {

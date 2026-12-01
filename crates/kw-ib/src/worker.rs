@@ -232,6 +232,12 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                     from: start.unix_timestamp(),
                     to: end.unix_timestamp(),
                 };
+                if span.to < span.from {
+                    // Die Reihe nähme den Snapshot nicht an und bliebe bei
+                    // der alten Sitzung stehen (Codex S5 R2): neu anfragen.
+                    log::warn!("Sitzung {session}: Snapshot mit umgekehrtem Zeitraum");
+                    return Input::StreamError(Fault::Other);
+                }
                 match Series::new(self.request.bar_size, bars) {
                     Ok(series) => {
                         log::info!(
@@ -390,7 +396,11 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                     }
                     Err(e) => {
                         log::warn!("Sitzung {session}: {e}");
-                        r.on(session, Input::ConnectFailed(Fault::of(e.class())));
+                        let fault = match e {
+                            IbError::ConnectTimeout(_) => Fault::Timeout,
+                            e => Fault::of(e.class()),
+                        };
+                        r.on(session, Input::ConnectFailed(fault));
                     }
                 }
             }
@@ -457,6 +467,17 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
             Step::Heartbeat => {
                 let input = match r.conn.as_mut().map(|c| c.session.heartbeat()) {
                     Some(Ok(())) => Input::HeartbeatOk,
+                    // Eine Meldung der TWS ohne Abfrage-Bezug lässt in
+                    // `ibapi` auch wartende Einmalabfragen scheitern
+                    // (`transport/sync.rs:686`). Die TWS hat damit
+                    // geantwortet; die Meldung selbst kommt über den
+                    // Meldungsstrom und wird dort bewertet (Codex S5 R2).
+                    Some(Err(IbError::Tws { code, .. })) => {
+                        log::info!(
+                            "Sitzung {session}: Lebenszeichen mit Meldung [{code}] beantwortet"
+                        );
+                        Input::HeartbeatOk
+                    }
                     Some(Err(e)) => {
                         log::warn!("Sitzung {session}: {e}");
                         Input::HeartbeatFailed(Fault::of(e.class()))

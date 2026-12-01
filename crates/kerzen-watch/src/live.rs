@@ -55,8 +55,10 @@ pub struct Live {
     worker: Option<Worker>,
     /// Ordner des Mitschnitts (`--record`).
     record: Option<PathBuf>,
-    /// Nach [`Self::stop`]: Die Reihe nimmt nichts mehr an.
-    stopped: bool,
+    /// Nach [`Self::stop`]: Die Reihe nimmt nichts mehr an. Die Zeit ist
+    /// die Schließzeit in `chart.json`; sie gilt für Beweis 10, auch wenn
+    /// das Speichern erst nach der Ereignisschleife kommt (Codex S5 R2).
+    stopped: Option<Timestamp>,
 }
 
 impl Live {
@@ -70,7 +72,7 @@ impl Live {
             gaps: Vec::new(),
             worker: None,
             record,
-            stopped: false,
+            stopped: None,
         }
     }
 
@@ -105,7 +107,7 @@ impl Live {
 
     /// Übernimmt ein Ereignis des Workers in Chart und Ansicht.
     pub fn apply(&mut self, event: LiveEvent, chart: &mut Chart, nav: &mut Navigator) -> Applied {
-        if self.stopped {
+        if self.stopped.is_some() {
             return Applied::default();
         }
         match event {
@@ -170,8 +172,12 @@ impl Live {
                 }
                 self.merged(result, chart, nav, mark)
             }
-            LiveEvent::Rejected { .. } => {
-                self.rejected += 1;
+            LiveEvent::Rejected { session } => {
+                // Wie `LiveSeries::update`: nur die Sitzung des Snapshots
+                // (Gemini S5 R2).
+                if session == self.series.session() && session > 0 {
+                    self.rejected += 1;
+                }
                 Applied::default()
             }
             LiveEvent::Update { session, bar } => {
@@ -214,7 +220,7 @@ impl Live {
         if let Some(mut worker) = self.worker.take() {
             worker.close();
         }
-        self.stopped = true;
+        self.stopped.get_or_insert_with(Timestamp::now);
     }
 
     /// [`Self::stop`] und bei `--record` die Reihe nach `chart.json`.
@@ -224,7 +230,8 @@ impl Live {
         let Some(dir) = self.record.take() else {
             return Ok(());
         };
-        match self.fixture(Timestamp::now()) {
+        let closed = self.stopped.unwrap_or_else(Timestamp::now);
+        match self.fixture(closed) {
             Some(fixture) => save(&dir, &fixture),
             None => {
                 log::warn!("Mitschnitt ohne Instrument, keine chart.json");
@@ -430,8 +437,11 @@ mod tests {
         assert_eq!(chart.bars.len(), 52);
         assert_eq!(live.series(), &chart.bars[..]);
         // Ein abgewiesenes Update zählt mit (Codex S5 R1); ein abgewiesener
-        // Snapshot einer alten Sitzung nicht.
+        // Snapshot oder ein abgewiesenes Update einer alten oder noch
+        // snapshotlosen Sitzung nicht (Gemini S5 R2).
         live.apply(LiveEvent::Rejected { session: 2 }, &mut chart, &mut nav);
+        live.apply(LiveEvent::Rejected { session: 1 }, &mut chart, &mut nav);
+        live.apply(LiveEvent::Rejected { session: 3 }, &mut chart, &mut nav);
         live.apply(
             LiveEvent::Snapshot {
                 session: 1,

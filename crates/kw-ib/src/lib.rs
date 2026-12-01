@@ -16,6 +16,7 @@
 
 pub mod classify;
 pub mod ib;
+pub mod ibtime;
 pub mod live;
 pub mod local;
 pub mod recording;

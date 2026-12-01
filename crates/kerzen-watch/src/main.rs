@@ -129,7 +129,10 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 fn run_bench(cli: &Cli) -> ExitCode {
     if cfg!(debug_assertions) {
         eprintln!(
-            "kerzen-watch: Bench nur im Release-Build: cargo run --release -p kerzen-watch -- --bench"
+            "{}",
+            error_line(
+                "Bench nur im Release-Build: cargo run --release -p kerzen-watch -- --bench"
+            )
         );
         return ExitCode::from(2);
     }
@@ -140,7 +143,12 @@ fn run_bench(cli: &Cli) -> ExitCode {
     if let Some(scale) = cli.bench_scale {
         let (lo, hi) = kw_core::nav::SCALE_RANGE;
         if !(lo..=hi).contains(&scale) {
-            eprintln!("kerzen-watch: Skalierung {scale} ungültig, erlaubt {lo} bis {hi}");
+            eprintln!(
+                "{}",
+                error_line(&format!(
+                    "Skalierung {scale} ungültig, erlaubt {lo} bis {hi}"
+                ))
+            );
             return ExitCode::from(2);
         }
         config.scale = scale;
@@ -155,7 +163,7 @@ fn run_bench(cli: &Cli) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("kerzen-watch: Bench: {e}");
+            eprintln!("{}", error_line(&format!("Bench: {e}")));
             ExitCode::FAILURE
         }
     }
@@ -182,7 +190,7 @@ fn main() -> ExitCode {
     let record = match setup_recording(cli.record) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("kerzen-watch: {e}");
+            eprintln!("{}", error_line(&e.to_string()));
             return ExitCode::from(2);
         }
     };
@@ -202,7 +210,7 @@ fn main() -> ExitCode {
         match Chart::load(&file) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("kerzen-watch: {e}");
+                eprintln!("{}", error_line(&e.to_string()));
                 return ExitCode::from(2);
             }
         }
@@ -211,7 +219,10 @@ fn main() -> ExitCode {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("kerzen-watch: Ereignisschleife nicht verfügbar: {e}");
+            eprintln!(
+                "{}",
+                error_line(&format!("Ereignisschleife nicht verfügbar: {e}"))
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -245,7 +256,10 @@ fn main() -> ExitCode {
         }) {
             Ok(worker) => l.set_worker(worker),
             Err(e) => {
-                eprintln!("kerzen-watch: Live-Thread nicht gestartet: {e}");
+                eprintln!(
+                    "{}",
+                    error_line(&format!("Live-Thread nicht gestartet: {e}"))
+                );
                 return ExitCode::FAILURE;
             }
         }
@@ -255,16 +269,16 @@ fn main() -> ExitCode {
     // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
     let saved = app.close_live();
     if let Err(e) = ran {
-        eprintln!("kerzen-watch: Ereignisschleife: {e}");
+        eprintln!("{}", error_line(&format!("Ereignisschleife: {e}")));
         return ExitCode::FAILURE;
     }
     if let Err(e) = saved {
-        eprintln!("kerzen-watch: {}", redact(&e));
+        eprintln!("{}", error_line(&e));
         return ExitCode::FAILURE;
     }
     match app.failure() {
         Some(message) => {
-            eprintln!("kerzen-watch: {message}");
+            eprintln!("{}", error_line(message));
             ExitCode::FAILURE
         }
         None => ExitCode::SUCCESS,
@@ -274,6 +288,12 @@ fn main() -> ExitCode {
 /// `--record`: Ordner `recordings/<lauf>/` unter der Repo-Wurzel, geprüft
 /// wie in `kw-probe` (ausgeschlossen von Git, kein Link). Ohne `--record`
 /// werden geerbte Mitschnitt-Variablen gelöscht.
+/// Fehlerzeile für stderr, geschwärzt: Pfade, Zonennamen oder Meldungen
+/// können Adressen oder Kontonummern enthalten (Codex S5 R2).
+fn error_line(text: &str) -> String {
+    redact(&format!("kerzen-watch: {text}"))
+}
+
 /// Liest die Kommandozeile. Fehlermeldungen von clap wiederholen die
 /// Eingabe (etwa eine Adresse bei `--host`) und laufen deshalb durch
 /// [`redact`]; Hilfe und Version gehen nach stdout.
@@ -371,5 +391,25 @@ mod tests {
     fn the_default_client_id_follows_the_system() {
         let expected = if cfg!(windows) { 82 } else { 81 };
         assert_eq!(DEFAULT_CLIENT_ID, expected);
+    }
+
+    #[test]
+    fn cli_errors_and_error_lines_do_not_echo_private_input() {
+        // Gemini S5 R2: wie in kw-probe auch hier geprüft.
+        let acct = format!("{}{}", "DU", "1234567");
+        let ip = ["192", "168", "1", "20"].join(".");
+        for args in [
+            vec!["kerzen-watch", "SPY", acct.as_str()],
+            vec!["kerzen-watch", "SPY", "5m", "--port", ip.as_str()],
+        ] {
+            let err = Cli::try_parse_from(&args).err().unwrap();
+            let text = redact(&err.render().to_string());
+            assert!(!text.contains(&acct) && !text.contains(&ip), "{text}");
+        }
+        let line = error_line(&format!("Zeitzone {acct} unbekannt, Ordner //{ip}/kw"));
+        assert_eq!(
+            line,
+            "kerzen-watch: Zeitzone <Konto> unbekannt, Ordner //<IP>/kw"
+        );
     }
 }
