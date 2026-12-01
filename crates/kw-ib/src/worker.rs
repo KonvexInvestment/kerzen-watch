@@ -288,13 +288,9 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
     }
 
-    /// Liest Meldungen und Abo bis höchstens `until`.
-    fn read(&mut self, session: u64, until: Instant) {
-        let Some(conn) = self.conn.take() else {
-            self.on(session, Input::StreamEnded);
-            return;
-        };
-        for n in conn.session.drain_notices() {
+    /// Gibt Meldungen der TWS an den Supervisor.
+    fn notices(&mut self, session: u64, notices: Vec<ibapi::Notice>) {
+        for n in notices {
             log::info!(
                 "Sitzung {session}: Meldung [{}] {:?}: {}",
                 n.code,
@@ -303,6 +299,15 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             );
             self.on(session, Input::Notice(Notice::new(n.code, &n.message)));
         }
+    }
+
+    /// Liest Meldungen und Abo bis höchstens `until`.
+    fn read(&mut self, session: u64, until: Instant) {
+        let Some(conn) = self.conn.take() else {
+            self.on(session, Input::StreamEnded);
+            return;
+        };
+        self.notices(session, conn.session.drain_notices());
         if self.sup.teardown_pending() {
             // Eine Meldung hat die Sitzung schon beendet.
         } else if let Some(sub) = conn.sub.as_ref() {
@@ -396,8 +401,10 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                     }
                     Err(e) => {
                         log::warn!("Sitzung {session}: {e}");
+                        // Auch die Frist des Handshakes in `ibapi` (Gemini
+                        // S5 R3): Die TWS kann die ID schon eingetragen haben.
                         let fault = match e {
-                            IbError::ConnectTimeout(_) => Fault::Timeout,
+                            IbError::ConnectTimeout(_) | IbError::Timeout(_) => Fault::Timeout,
                             e => Fault::of(e.class()),
                         };
                         r.on(session, Input::ConnectFailed(fault));
@@ -470,12 +477,21 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                     // Eine Meldung der TWS ohne Abfrage-Bezug lässt in
                     // `ibapi` auch wartende Einmalabfragen scheitern
                     // (`transport/sync.rs:686`). Die TWS hat damit
-                    // geantwortet; die Meldung selbst kommt über den
-                    // Meldungsstrom und wird dort bewertet (Codex S5 R2).
+                    // geantwortet (Codex S5 R2). Die Meldung selbst steht
+                    // dann schon im Meldungsstrom (`ibapi` sendet sie vor
+                    // dem Fehler) und wird sofort bewertet, damit keine
+                    // Frist im nächsten Schritt ihr zuvorkommt, etwa bei
+                    // 10197 (Gemini S5 R3).
                     Some(Err(IbError::Tws { code, .. })) => {
                         log::info!(
                             "Sitzung {session}: Lebenszeichen mit Meldung [{code}] beantwortet"
                         );
+                        let notices = r
+                            .conn
+                            .as_ref()
+                            .map(|c| c.session.drain_notices())
+                            .unwrap_or_default();
+                        r.notices(session, notices);
                         Input::HeartbeatOk
                     }
                     Some(Err(e)) => {

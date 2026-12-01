@@ -73,7 +73,11 @@ impl std::fmt::Display for IbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IbError::ConnectTimeout(d) => write!(f, "keine Verbindung binnen {} s", d.as_secs()),
-            IbError::ClientIdInUse(id) => write!(f, "Client-ID {id} ist belegt"),
+            IbError::ClientIdInUse(id) => write!(
+                f,
+                "Client-ID {} ist belegt",
+                crate::local::client_id_label(*id)
+            ),
             IbError::Tws {
                 code,
                 message,

@@ -13,7 +13,9 @@
 //!   `chart.json` erhalten (Codex S5 R1).
 //! - Mit `--record` schneidet `ibapi` jede Sitzung unter
 //!   `recordings/<lauf>/` mit; beim Schließen kommt die Reihe des Charts als
-//!   `chart.json` (Schema von `kw-probe fetch`) dazu, für Beweis 10.
+//!   `chart.json` (Schema von `kw-probe fetch`) dazu, für Beweis 10, und
+//!   der Zustand beim Schließen samt Zeit auf die Millisekunde
+//!   (`schluss.txt`, [`kw_ib::replay::Closing`], Codex S5 R3).
 //!   Schließen hält erst den Worker an und friert die Reihe ein
 //!   ([`Live::stop`]); gespeichert wird nach dem Ende der Ereignisschleife,
 //!   damit das Fenster nicht auf die Platte wartet ([`Live::close`]).
@@ -25,6 +27,7 @@ use jiff::tz::TimeZone;
 use kw_core::{BarSize, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
+use kw_ib::replay::{CLOSING_FILE, Closing};
 use kw_ib::worker::{LiveEvent, Worker, use_rth};
 
 use crate::chart::Chart;
@@ -223,21 +226,32 @@ impl Live {
         self.stopped.get_or_insert_with(Timestamp::now);
     }
 
-    /// [`Self::stop`] und bei `--record` die Reihe nach `chart.json`.
-    /// Höchstens einmal wirksam; `Err`, wenn das Speichern scheiterte.
+    /// [`Self::stop`] und bei `--record` den Zustand beim Schließen nach
+    /// `schluss.txt` und die Reihe nach `chart.json`. Höchstens einmal
+    /// wirksam; `Err`, wenn das Speichern scheiterte.
     pub fn close(&mut self) -> Result<(), String> {
         self.stop();
         let Some(dir) = self.record.take() else {
             return Ok(());
         };
         let closed = self.stopped.unwrap_or_else(Timestamp::now);
-        match self.fixture(closed) {
-            Some(fixture) => save(&dir, &fixture),
-            None => {
-                log::warn!("Mitschnitt ohne Instrument, keine chart.json");
-                Ok(())
-            }
-        }
+        let Some(fixture) = self.fixture(closed) else {
+            log::warn!("Mitschnitt ohne Instrument, keine chart.json");
+            return Ok(());
+        };
+        // Der Zustand ist seit `stop` eingefroren wie die Reihe.
+        let closing = Closing {
+            status: self.status.text(),
+            at_ms: closed.as_millisecond(),
+        };
+        let path = dir.join(CLOSING_FILE);
+        kw_ib::local::write_atomic(&path, closing.to_text().as_bytes()).map_err(|e| {
+            format!(
+                "Zustand beim Schließen nicht gespeichert ({}): {e}",
+                path.display()
+            )
+        })?;
+        save(&dir, &fixture)
     }
 
     /// Die Reihe des Charts im Schema von `kw-probe fetch`.
@@ -546,5 +560,29 @@ mod tests {
             &mut nav,
         );
         assert!(live.close().is_err());
+    }
+
+    #[test]
+    fn closing_keeps_the_state_of_the_window() {
+        // Codex S5 R3: „keine Daten“ beim Schließen steht in schluss.txt.
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dir.path().join("lauf");
+        std::fs::create_dir_all(&rec).unwrap();
+        let mut live = Live::new("TEST", BarSize::M5, Some(rec.clone()));
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(LiveEvent::Status(Status::NoData), &mut chart, &mut nav);
+        live.stop();
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        live.close().unwrap();
+        let closing =
+            Closing::parse(&std::fs::read_to_string(rec.join(CLOSING_FILE)).unwrap()).unwrap();
+        assert_eq!(closing.status, "keine Daten");
+        assert!(rec.join("chart.json").exists());
     }
 }

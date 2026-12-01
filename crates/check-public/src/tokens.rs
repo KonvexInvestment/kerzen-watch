@@ -78,7 +78,11 @@ fn account_at(text: &[u8], start: usize) -> Option<Hit> {
 }
 
 fn ipv4_at(text: &[u8], start: usize) -> Option<Hit> {
-    if !text.get(start)?.is_ascii_digit() || (start > 0 && text[start - 1] == b'.') {
+    // Nach „Ziffer.“ steckt die Gruppe in einer längeren Zahlenfolge
+    // (`1.2.3.4.5`); nach „Buchstabe.“ beginnt sie einen Namensteil
+    // (`chart.<Adresse>.json`, Codex S5 R3).
+    let inside_number = start >= 2 && text[start - 1] == b'.' && text[start - 2].is_ascii_digit();
+    if !text.get(start)?.is_ascii_digit() || inside_number {
         return None;
     }
     let len = text[start..]
@@ -221,6 +225,12 @@ mod tests {
             vec![(Kind::Ipv4, true)]
         );
         assert_eq!(kinds(&format!("an {private}.")), vec![(Kind::Ipv4, true)]);
+        // Als Namensteil hinter einem Punkt (Codex S5 R3).
+        assert_eq!(
+            kinds(&format!("chart.{private}.json")),
+            vec![(Kind::Ipv4, true)]
+        );
+        assert_eq!(kinds(&format!(".{private}")), vec![(Kind::Ipv4, true)]);
         for public in [
             join(&["8", "8", "8", "8"], "."),
             join(&["172", "32", "0", "1"], "."),
@@ -231,6 +241,7 @@ mod tests {
         for not_ip in [
             "10.1.2",
             "1.2.3.4.5",
+            "chart.1.2.3.4.5.json",
             "v10.0.0.1",
             "300.1.1.1",
             "ibapi 5.8.0",

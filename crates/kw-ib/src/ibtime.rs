@@ -8,7 +8,9 @@
 //! `ibapi` übernommen (MIT-Lizenz).
 //!
 //! Eigene Namen über `register_timezone_alias` setzt kerzen-watch nicht;
-//! die Variable `IBAPI_TIMEZONE_ALIASES` gilt hier wie dort.
+//! die Variable `IBAPI_TIMEZONE_ALIASES` gilt hier wie dort. Der Nachbau
+//! liest sie aus seiner eigenen Umgebung: Wer sie für einen Lauf setzt,
+//! setzt sie auch für `kw-probe replay` (Codex S5 R3).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -163,6 +165,9 @@ mod tests {
             "20261201 09:30:00",
             "20261301 09:30:00 US/Eastern",
             "20261201 9:30:00 US/Eastern",
+            // Zwei Leerzeichen vor der Uhrzeit: `splitn(3, ' ')` wie in
+            // `ibapi` (Gemini S5 R3, an den Quellen geprüft).
+            "20261201  09:30:00 US/Eastern",
             "20261201 09:30:00 Mars/Olympus",
         ] {
             assert!(read(text).is_err(), "{text:?}");

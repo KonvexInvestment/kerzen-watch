@@ -35,7 +35,9 @@ use kw_ib::ib::{
 };
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
-use kw_ib::replay::{Deviation, Message, Outcome, compare, deviations, read_run};
+use kw_ib::replay::{
+    CLOSING_FILE, Closing, Deviation, Message, Outcome, Stream, compare, deviations, read_run,
+};
 use kw_ib::select::{FutureRoot, InstrumentSpec, expires_at, future_filter, select_stock};
 use kw_ib::stream_check::{StreamCheck, StreamEvent, StreamLimits, Verdict};
 
@@ -460,7 +462,7 @@ fn run_check(
         "- Ziel: {} Port {} Client-ID {}; Mitschnitt: {}",
         host_label(&conn.host),
         conn.port,
-        conn.client_id,
+        kw_ib::local::client_id_label(conn.client_id),
         if rec.is_some() { "ja" } else { "nein" }
     ));
     let report_path = root.join("reports").join(format!("{run}-check.md"));
@@ -1252,12 +1254,57 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
     ));
 
     report.heading("Chart gegen Mitschnitt (Beweis 10)");
+    if chart.bars.is_empty() {
+        // Codex S5 R3: Ein leerer Chart beweist nichts.
+        report.fail("Chart ohne Kerzen");
+    }
+    // Zustand beim Schließen (Codex S5 R3): Nur „live“ kann bestehen.
+    let closing = std::fs::read_to_string(dir.join(CLOSING_FILE))
+        .map_err(|e| e.to_string())
+        .and_then(|t| Closing::parse(&t));
+    let closed_at = match &closing {
+        Ok(c) => {
+            report.line(format!("- Zustand beim Schließen: {}", c.status));
+            if !c.is_live() {
+                report.defer(format!(
+                    "Fenster stand beim Schließen auf „{}“, nicht „live“",
+                    c.status
+                ));
+            }
+            c.at()
+        }
+        Err(e) => {
+            report.defer(format!(
+                "Zustand beim Schließen fehlt ({CLOSING_FILE}: {e})"
+            ));
+            chart.fetched_at as f64
+        }
+    };
     let mut source = std::collections::HashMap::new();
     match read_run(dir) {
         Err(e) => report.fail(format!("Mitschnitt nicht lesbar: {e}")),
-        Ok(messages) => {
-            let (verdict, replayed) =
-                compare(chart.bar_size, &chart.bars, &messages, chart.fetched_at);
+        Ok(run) => {
+            let messages = run.messages;
+            if !run.missing.is_empty() {
+                report.defer(format!(
+                    "Mitschnitt unvollständig: {} Dateinummern fehlen",
+                    run.missing.len()
+                ));
+            }
+            match stream_mismatch(&run.streams, &chart) {
+                Some(why) => report.fail(why),
+                None => report.line(format!(
+                    "- {} Abo-Abfragen passend zum Chart (Instrument, Kerzengröße, Handelszeit, Datenart)",
+                    run.streams.len()
+                )),
+            }
+            let (verdict, replayed) = compare(
+                chart.bar_size,
+                &chart.bars,
+                &run.streams,
+                &messages,
+                closed_at,
+            );
             let c = replayed.counts;
             source = replayed.source;
             report.line(format!(
@@ -1374,6 +1421,36 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
     }
 }
 
+/// Passen die Abo-Abfragen des Laufs zum Chart? Ohne Abo oder bei einer
+/// fremden Abfrage ist der Nachbau kein Beleg für diesen Chart (Codex S5
+/// R3).
+fn stream_mismatch(streams: &[Stream], chart: &Fixture) -> Option<String> {
+    if streams.is_empty() {
+        return Some("keine Abo-Abfrage (keepUpToDate) im Mitschnitt".into());
+    }
+    let bar_size = kw_ib::ib::ib_bar_size(chart.bar_size).to_string();
+    streams.iter().find_map(|s| {
+        let fits = i64::from(s.con_id) == chart.instrument.con_id
+            && s.bar_size == bar_size
+            && s.use_rth == chart.use_rth
+            && s.what_to_show == chart.what_to_show;
+        (!fits).then(|| {
+            format!(
+                "Abo-Abfrage {} passt nicht zum Chart: conId {}, {}, Handelszeit {}, {} statt conId {}, {}, {}, {}",
+                s.seq,
+                s.con_id,
+                s.bar_size,
+                s.use_rth,
+                s.what_to_show,
+                chart.instrument.con_id,
+                bar_size,
+                chart.use_rth,
+                chart.what_to_show
+            )
+        })
+    })
+}
+
 /// Beweis 12 für einen Live-Lauf: Der Mitschnitt hat Anfragen, und jede
 /// Kennung steht in [`ALLOWED_OUTGOING`] (auch das Lebenszeichen).
 fn report_live_requests(report: &mut Report, dir: &Path) {
@@ -1453,9 +1530,9 @@ fn last_done(bars: &[Bar], step: i64, close: i64) -> Option<i64> {
 
 /// Chart gegen eine danach geholte Historie. Verglichen wird ab der ersten
 /// Kerze, die beide haben, bis zur letzten Kerze, die beim Schließen des
-/// Charts schon fertig war (die laufende Kerze darf sich danach ändern), und
-/// höchstens bis zum Ende der Historie (Codex S5 R1: nicht bis zur letzten
-/// Kerze des Charts, sonst fiele ein Chart nicht auf, dem das Ende fehlt).
+/// Charts in einer der beiden Reihen schon fertig war (die laufende Kerze
+/// darf sich danach ändern). So fällt ein Chart auf, dem das Ende fehlt
+/// (Codex S5 R1), und eine Historie, der es fehlt (Codex S5 R3).
 /// Jede Abweichung bleibt offen, bis die Mitschnitte ihre Herkunft belegen;
 /// je Kerze steht die Nachricht des Live-Mitschnitts dabei.
 fn compare_fresh(
@@ -1468,7 +1545,13 @@ fn compare_fresh(
     let tz = chart.instrument.time_zone.as_str();
     let step = chart.bar_size.seconds();
     let first = |b: &[Bar]| b.first().map(|x| x.time);
-    let done_at_close = last_done(&fresh.bars, step, chart.fetched_at);
+    // Bis zur letzten fertigen Kerze beider Reihen: Fehlt der Historie
+    // das Ende, fällt eine Kerze nur im Chart auf (Codex S5 R3).
+    let done_at_close = last_done(&chart.bars, step, chart.fetched_at).max(last_done(
+        &fresh.bars,
+        step,
+        chart.fetched_at,
+    ));
     // Beide müssen Kerzen haben; `Option::max` hielte `None` für kleiner
     // (Gemini S5 R2).
     let start = first(&chart.bars)
@@ -1657,6 +1740,84 @@ mod tests {
         let text = std::fs::read_to_string(root.path().join("reports/test-replay.md")).unwrap();
         assert!(text.contains("kein vollständiger Snapshot"), "{text}");
         assert!(text.contains("Mitschnitt ohne Anfragen"), "{text}");
+        assert!(text.contains("keine Abo-Abfrage"), "{text}");
+        assert!(text.contains("Zustand beim Schließen fehlt"), "{text}");
+        // Codex S5 R3: Zustand beim Schließen nicht „live“, leerer Chart.
+        std::fs::write(
+            dir.join(CLOSING_FILE),
+            Closing {
+                status: "keine Daten".into(),
+                at_ms: (OPEN + H1) * 1000,
+            }
+            .to_text(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("chart.json"),
+            fixture(&[], OPEN + H1).to_json_pretty(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_replay(root.path(), "test", &dir, None),
+            ExitCode::from(1)
+        );
+        let text = std::fs::read_to_string(root.path().join("reports/test-replay.md")).unwrap();
+        assert!(text.contains("„keine Daten“, nicht „live“"), "{text}");
+        assert!(text.contains("Chart ohne Kerzen"), "{text}");
+    }
+
+    #[test]
+    fn only_a_matching_subscription_proves_the_chart() {
+        let chart = fixture(&[OPEN], OPEN + H1);
+        let fits = Stream {
+            seq: 3,
+            session: 1,
+            req_id: 7,
+            con_id: i32::try_from(chart.instrument.con_id).unwrap(),
+            bar_size: kw_ib::ib::ib_bar_size(chart.bar_size).to_string(),
+            use_rth: chart.use_rth,
+            what_to_show: chart.what_to_show.clone(),
+        };
+        assert_eq!(stream_mismatch(std::slice::from_ref(&fits), &chart), None);
+        assert!(stream_mismatch(&[], &chart).is_some());
+        for other in [
+            Stream {
+                bar_size: "1 min".into(),
+                ..fits.clone()
+            },
+            Stream {
+                con_id: fits.con_id + 1,
+                ..fits.clone()
+            },
+            Stream {
+                use_rth: !fits.use_rth,
+                ..fits.clone()
+            },
+            Stream {
+                what_to_show: "MIDPOINT".into(),
+                ..fits.clone()
+            },
+        ] {
+            assert!(stream_mismatch(&[fits.clone(), other], &chart).is_some());
+        }
+    }
+
+    #[test]
+    fn a_history_missing_the_end_shows_the_chart_candle() {
+        // Codex S5 R3: Der Chart hat die fertige Kerze 10:00, die Historie
+        // endet um 9:30. Die Kerze gehört in den Vergleich.
+        let close = OPEN + H1 / 2 + H1 + 900;
+        let mut report = Report::default();
+        let chart = fixture(&[OPEN, OPEN + H1 / 2, OPEN + H1 / 2 + H1], close);
+        compare_fresh(
+            &mut report,
+            &chart,
+            &fixture(&[OPEN], close + 60),
+            &Default::default(),
+            Path::new("frisch.json"),
+        );
+        assert_eq!(report.deferred.len(), 1, "{}", report.text);
+        assert!(report.failures.is_empty());
     }
 
     #[test]

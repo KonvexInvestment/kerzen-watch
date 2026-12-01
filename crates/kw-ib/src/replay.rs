@@ -27,7 +27,13 @@
 //! Kerze aus `kw-core`, der Snapshot einer Sitzung bis `End` als Reihe
 //! geprüft (sonst verworfen, wie im Worker), dann [`LiveSeries`] mit dem
 //! Zeitraum aus `End`. Teilsnapshots und Updates gehören zu ihrer Sitzung
-//! und zur Abfrage, die in dieser Sitzung zuerst antwortete.
+//! und zu deren Abo: der letzten Abfrage mit `keepUpToDate` davor, gelesen
+//! aus den Anfrage-Dateien ([`Stream`]). Antworten mit anderer Kennung
+//! erreichen den Worker nicht und werden übergangen (Codex S5 R3).
+//!
+//! Fehlt eine Dateinummer zwischen 0 und der höchsten, ist der Mitschnitt
+//! unvollständig ([`Run::missing`]): `ibapi` zählt weiter, auch wenn eine
+//! Datei nicht geschrieben werden konnte (`transport/recorder.rs:78–88`).
 //!
 //! Stimmt die Reihe des Charts nicht mit dem Endstand überein, aber mit dem
 //! Stand nach einer früheren Nachricht, waren die übrigen Nachrichten beim
@@ -38,11 +44,11 @@
 //! sich die Ankunft nicht belegen, bleibt es offen ([`Outcome::Undecided`],
 //! Codex S5 R2).
 //!
-//! Grenze: Der Worker verwirft ein schon empfangenes Update, wenn eine
-//! Meldung im selben Durchgang einen Neustart auslöst. Solche Meldungen
-//! liest der Nachbau nicht; der nächste Snapshot überschreibt die Kerze
-//! wieder. Endet ein Lauf vor diesem Snapshot, zeigt der Vergleich die
-//! Kerze als Abweichung.
+//! Das Fenster legt beim Schließen neben `chart.json` seinen Zustand ab
+//! ([`Closing`], `schluss.txt`). Nur ein Lauf, der beim Schließen „live“
+//! war, kann bestehen: Bei „keine Daten“ war die Fläche leer, und während
+//! eines Neustarts verwirft der Worker schon empfangene Updates, die der
+//! Nachbau mitliest (Codex S5 R3).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +63,8 @@ use crate::recording::message_id;
 // Klassische Kennungen; im Mitschnitt mit Protobuf-Aufschlag
 // (`recording::PROTOBUF_OFFSET`), den `message_id` abzieht.
 const HISTORICAL_DATA: i32 = 17;
+/// `RequestHistoricalData` (ausgehend).
+const HISTORICAL_REQUEST: i32 = 20;
 const HISTORICAL_DATA_UPDATE: i32 = 90;
 const HISTORICAL_DATA_END: i32 = 108;
 
@@ -66,9 +74,11 @@ const MIN_UNIX: i64 = -377_705_116_800;
 const MAX_UNIX: i64 = 253_402_300_799;
 
 /// Höchstens so viele Updates können beim Schließen noch unterwegs sein:
-/// Der Worker liest höchstens 250 ms am Stück, die TWS schickt etwa alle
-/// 5 s ein Update.
-pub const MAX_TAIL: usize = 2;
+/// Der Worker liest höchstens 250 ms am Stück, ein Lebenszeichen hält ihn
+/// bis 5 s auf (Gemini S5 R3), und die TWS schickt Updates frühestens alle
+/// 2 s (Probelauf 1m vom 1. Dezember 2026: 305 Updates, höchstens 2 in 6 s).
+/// Zusätzlich entscheidet die Ankunftszeit ([`IN_FLIGHT_SECS`]).
+pub const MAX_TAIL: usize = 4;
 
 /// So lange vor dem Schließen darf ein Update angekommen sein, das der
 /// Chart nicht mehr zeigt: Lesescheibe 250 ms, Lebenszeichen bis 5 s, und
@@ -76,8 +86,10 @@ pub const MAX_TAIL: usize = 2;
 pub const IN_FLIGHT_SECS: f64 = 6.0;
 
 /// Spätere Dateizeiten als Schließen plus diese Spanne stammen nicht aus
-/// dem Lauf (etwa kopierte Mitschnitte); dann gilt keine Dateizeit.
-const PLAUSIBLE_AFTER_CLOSE_SECS: f64 = 60.0;
+/// dem Lauf (etwa kopierte Mitschnitte); dann gilt keine Dateizeit. Nach
+/// dem Schließen schreibt `ibapi` nur noch, bis der Prozess endet, also
+/// Sekunden (Gemini S5 R3: vorher 60 s).
+const PLAUSIBLE_AFTER_CLOSE_SECS: f64 = 15.0;
 
 /// Nur Feld 1 (Abfrage-Kennung), wie `ibapi` `ProtoIdEnvelope`
 /// (`messages.rs:893`); andere Felder werden übersprungen.
@@ -85,6 +97,30 @@ const PLAUSIBLE_AFTER_CLOSE_SECS: f64 = 60.0;
 struct ProtoIdEnvelope {
     #[prost(int32, optional, tag = "1")]
     id: Option<i32>,
+}
+
+/// Die Felder von `HistoricalDataRequest`, die das Abo bestimmen
+/// (`ibapi` `proto/protobuf.rs:2867–2898`).
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProtoRequest {
+    #[prost(int32, optional, tag = "1")]
+    req_id: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    contract: Option<ProtoContract>,
+    #[prost(string, optional, tag = "4")]
+    bar_size_setting: Option<String>,
+    #[prost(bool, optional, tag = "6")]
+    use_rth: Option<bool>,
+    #[prost(string, optional, tag = "7")]
+    what_to_show: Option<String>,
+    #[prost(bool, optional, tag = "9")]
+    keep_up_to_date: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+struct ProtoContract {
+    #[prost(int32, optional, tag = "1")]
+    con_id: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -315,10 +351,120 @@ pub struct Recorded {
     pub message: Message,
 }
 
-/// Liest alle Antworten der Historie eines Laufs, nach Nummer sortiert.
-/// Jeder Unterordner ist eine Sitzung; ihre Reihenfolge ergibt sich aus der
-/// kleinsten Nummer darin.
-pub fn read_run(dir: &Path) -> Result<Vec<Recorded>, String> {
+/// Abfrage einer Historie mit `keepUpToDate` aus einer Anfrage-Datei: das
+/// Abo einer Sitzung (Codex S5 R3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    pub seq: u64,
+    pub session: u64,
+    pub req_id: i32,
+    /// conId des Kontrakts; 0, wenn die Anfrage keine trägt.
+    pub con_id: i32,
+    /// Kerzengröße im Text von IB, etwa `5 mins`.
+    pub bar_size: String,
+    pub use_rth: bool,
+    pub what_to_show: String,
+}
+
+impl Stream {
+    /// Aus einer Anfrage-Datei; `None` für alles außer einer lesbaren
+    /// Historien-Abfrage mit `keepUpToDate`. `ibapi` lässt falsche Felder
+    /// weg (`some_bool`, `some_i32_ne`), fehlend heißt also falsch bzw. 0.
+    pub fn decode(bytes: &[u8], seq: u64, session: u64) -> Option<Stream> {
+        let Some((HISTORICAL_REQUEST, true)) = message_id(bytes) else {
+            return None;
+        };
+        let r = ProtoRequest::decode(&bytes[4..]).ok()?;
+        if r.keep_up_to_date != Some(true) {
+            return None;
+        }
+        Some(Stream {
+            seq,
+            session,
+            req_id: r.req_id?,
+            con_id: r.contract.and_then(|c| c.con_id).unwrap_or(0),
+            bar_size: r.bar_size_setting.unwrap_or_default(),
+            use_rth: r.use_rth.unwrap_or(false),
+            what_to_show: r.what_to_show.unwrap_or_default(),
+        })
+    }
+}
+
+/// Abo der Sitzung `session` zur Zeit der Nachricht `seq`: die letzte
+/// Abo-Abfrage davor.
+fn subscription(streams: &[Stream], session: u64, seq: u64) -> Option<i32> {
+    streams
+        .iter()
+        .filter(|s| s.session == session && s.seq < seq)
+        .max_by_key(|s| s.seq)
+        .map(|s| s.req_id)
+}
+
+/// Name der Datei, in der das Fenster beim Schließen seinen Zustand ablegt.
+pub const CLOSING_FILE: &str = "schluss.txt";
+
+/// Zustand des Fensters beim Schließen ([`CLOSING_FILE`] neben
+/// `chart.json`), für Beweis 10 (Codex S5 R3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closing {
+    /// Text des Zustands wie im Fenster, etwa `live` oder `keine Daten`.
+    pub status: String,
+    /// Schließzeit in Unix-Millisekunden.
+    pub at_ms: i64,
+}
+
+impl Closing {
+    pub fn is_live(&self) -> bool {
+        self.status == "live"
+    }
+
+    /// Schließzeit in Unix-Sekunden.
+    pub fn at(&self) -> f64 {
+        self.at_ms as f64 / 1000.0
+    }
+
+    pub fn to_text(&self) -> String {
+        format!("zustand={}\ngeschlossen_ms={}\n", self.status, self.at_ms)
+    }
+
+    pub fn parse(text: &str) -> Result<Closing, String> {
+        let mut status = None;
+        let mut at_ms = None;
+        for line in text.lines() {
+            match line.split_once('=') {
+                Some(("zustand", v)) => status = Some(v.to_string()),
+                Some(("geschlossen_ms", v)) => {
+                    at_ms = Some(
+                        v.parse::<i64>()
+                            .map_err(|e| format!("geschlossen_ms: {e}"))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+        match (status, at_ms) {
+            (Some(status), Some(at_ms)) => Ok(Closing { status, at_ms }),
+            _ => Err("zustand oder geschlossen_ms fehlt".into()),
+        }
+    }
+}
+
+/// Ein gelesener Lauf.
+#[derive(Debug, Clone, Default)]
+pub struct Run {
+    /// Antworten der Historie, nach Nummer sortiert.
+    pub messages: Vec<Recorded>,
+    /// Abo-Abfragen, nach Nummer sortiert.
+    pub streams: Vec<Stream>,
+    /// Dateinummern zwischen 0 und der höchsten, zu denen keine Datei da
+    /// ist: Der Mitschnitt ist unvollständig.
+    pub missing: Vec<u64>,
+}
+
+/// Liest einen Lauf: alle Antworten der Historie und alle Abo-Abfragen,
+/// nach Nummer sortiert. Jeder Unterordner ist eine Sitzung; ihre
+/// Reihenfolge ergibt sich aus der kleinsten Nummer darin.
+pub fn read_run(dir: &Path) -> Result<Run, String> {
     let read = |d: &Path| std::fs::read_dir(d).map_err(|e| format!("{}: {e}", d.display()));
     let mut sessions: Vec<(u64, Vec<(u64, PathBuf)>)> = Vec::new();
     for entry in read(dir)? {
@@ -343,13 +489,29 @@ pub fn read_run(dir: &Path) -> Result<Vec<Recorded>, String> {
         }
     }
     sessions.sort_by_key(|(first, _)| *first);
+    let mut seqs: Vec<u64> = sessions
+        .iter()
+        .flat_map(|(_, files)| files.iter().map(|(seq, _)| *seq))
+        .collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    let missing = match seqs.last() {
+        Some(&last) => (0..=last)
+            .filter(|n| seqs.binary_search(n).is_err())
+            .collect(),
+        None => Vec::new(),
+    };
     let mut out = Vec::new();
+    let mut streams = Vec::new();
     for (k, (_, files)) in sessions.into_iter().enumerate() {
+        let session = k as u64 + 1;
         for (seq, file) in files {
-            if !file.to_string_lossy().ends_with("-response.msg") {
+            let request = file.to_string_lossy().ends_with("-request.msg");
+            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            if request {
+                streams.extend(Stream::decode(&bytes, seq, session));
                 continue;
             }
-            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             if let Some(message) = Message::decode(&bytes) {
                 let at = std::fs::metadata(&file)
                     .and_then(|m| m.modified())
@@ -358,7 +520,7 @@ pub fn read_run(dir: &Path) -> Result<Vec<Recorded>, String> {
                     .map(|d| d.as_secs_f64());
                 out.push(Recorded {
                     seq,
-                    session: k as u64 + 1,
+                    session,
                     at,
                     message,
                 });
@@ -366,7 +528,12 @@ pub fn read_run(dir: &Path) -> Result<Vec<Recorded>, String> {
         }
     }
     out.sort_by_key(|r| r.seq);
-    Ok(out)
+    streams.sort_by_key(|s| s.seq);
+    Ok(Run {
+        messages: out,
+        streams,
+        missing,
+    })
 }
 
 /// Zählung eines Nachbaus.
@@ -385,7 +552,7 @@ pub struct Counts {
     /// Nachrichten, die `ibapi` keinem Abo zuordnet ([`Message::Unrouted`]).
     pub unrouted: u64,
     /// Nachrichten nach dem Ende ihrer Sitzung (Fehler oder ungültiger
-    /// Snapshot) oder zu einer anderen Abfrage.
+    /// Snapshot) oder zu einer anderen Kennung als dem Abo der Sitzung.
     pub skipped: u64,
 }
 
@@ -409,12 +576,13 @@ pub struct Replay {
 /// zeigen kann (Gemini S5 R2).
 pub fn replay(
     bar_size: BarSize,
+    streams: &[Stream],
     messages: &[Recorded],
     mut each: impl FnMut(usize, &LiveSeries, &Sources, bool),
 ) -> Replay {
     let mut series = LiveSeries::new(bar_size);
     let mut counts = Counts::default();
-    // Je Sitzung: Abfrage, gesammelte Kerzen samt Nachricht und die
+    // Je Sitzung: Abo, gesammelte Kerzen samt Nachricht und die
     // abgewiesenen.
     let mut stream: HashMap<u64, i32> = HashMap::new();
     let mut pending: HashMap<u64, (Vec<(Bar, u64)>, u64)> = HashMap::new();
@@ -427,10 +595,14 @@ pub fn replay(
             counts.unrouted += 1;
             continue;
         }
-        let foreign = r
-            .message
-            .req_id()
-            .is_some_and(|id| *stream.entry(s).or_insert(id) != id);
+        // Ein neues Abo in derselben Sitzung beginnt seinen Snapshot neu.
+        let sub = subscription(streams, s, r.seq);
+        if let Some(id) = sub
+            && stream.insert(s, id).is_some_and(|old| old != id)
+        {
+            pending.remove(&s);
+        }
+        let foreign = r.message.req_id() != sub || sub.is_none();
         if ended.contains(&s) || foreign {
             counts.skipped += 1;
             continue;
@@ -589,8 +761,8 @@ pub enum Outcome {
     Differs(Vec<Deviation>),
 }
 
-/// Konnte `tail` beim Schließen zur Zeit `closed_at` (Unix-Sekunden,
-/// abgerundet) unterwegs sein? `None`: nicht zu entscheiden.
+/// Konnte `tail` beim Schließen zur Zeit `closed_at` (Unix-Sekunden)
+/// unterwegs sein? `None`: nicht zu entscheiden.
 fn in_flight(tail: &[Recorded], last_session: u64, closed_at: Option<f64>) -> Option<bool> {
     let shape = tail.len() <= MAX_TAIL
         && tail
@@ -606,8 +778,7 @@ fn in_flight(tail: &[Recorded], last_session: u64, closed_at: Option<f64>) -> Op
 
 /// Dateizeiten, die zum Lauf passen: alle vorhanden, die erste vor dem
 /// Schließen, keine lange danach.
-fn plausible_times(messages: &[Recorded], closed_at: i64) -> Option<f64> {
-    let closed = closed_at as f64;
+fn plausible_times(messages: &[Recorded], closed: f64) -> Option<f64> {
     let times = messages
         .iter()
         .map(|r| r.at)
@@ -617,18 +788,20 @@ fn plausible_times(messages: &[Recorded], closed_at: i64) -> Option<f64> {
     (first <= closed + 1.0 && last <= closed + PLAUSIBLE_AFTER_CLOSE_SECS).then_some(closed)
 }
 
-/// Vergleicht die Reihe des Charts mit dem Nachbau aus `messages`;
-/// `closed_at` ist die Schließzeit aus `chart.json`. Bei einem früheren
-/// Stand trägt das Ergebnis die Herkunft der Kerzen in diesem Stand.
+/// Vergleicht die Reihe des Charts mit dem Nachbau aus `messages` und den
+/// Abos `streams`; `closed_at` ist die Schließzeit in Unix-Sekunden. Bei
+/// einem früheren Stand trägt das Ergebnis die Herkunft der Kerzen in
+/// diesem Stand.
 pub fn compare(
     bar_size: BarSize,
     chart: &[Bar],
+    streams: &[Stream],
     messages: &[Recorded],
-    closed_at: i64,
+    closed_at: f64,
 ) -> (Outcome, Replay) {
     let mut last_equal: Option<(usize, Sources)> = None;
     let mut changes = Vec::new();
-    let mut replay = replay(bar_size, messages, |i, s, source, changed| {
+    let mut replay = replay(bar_size, streams, messages, |i, s, source, changed| {
         if changed {
             changes.push(i);
         }
@@ -695,6 +868,39 @@ mod tests {
             at: None,
             message,
         }
+    }
+
+    /// Abo mit Kennung 7 vor jeder Sitzung von `run`.
+    fn subs(run: &[Recorded]) -> Vec<Stream> {
+        let mut sessions: Vec<u64> = run.iter().map(|r| r.session).collect();
+        sessions.sort_unstable();
+        sessions.dedup();
+        sessions
+            .into_iter()
+            .map(|session| Stream {
+                seq: 0,
+                session,
+                req_id: 7,
+                con_id: 1,
+                bar_size: "5 mins".into(),
+                use_rth: false,
+                what_to_show: "TRADES".into(),
+            })
+            .collect()
+    }
+
+    /// Abo-Abfrage wie im Mitschnitt.
+    fn stream_request(req_id: i32, keep_up_to_date: bool) -> Vec<u8> {
+        let body = ProtoRequest {
+            req_id: Some(req_id),
+            contract: Some(ProtoContract { con_id: Some(1) }),
+            bar_size_setting: Some("5 mins".into()),
+            use_rth: None,
+            what_to_show: Some("TRADES".into()),
+            keep_up_to_date: keep_up_to_date.then_some(true),
+        }
+        .encode_to_vec();
+        frame(HISTORICAL_REQUEST, body)
     }
 
     /// Wie [`rec`], angekommen bei Unix-Sekunde `at`.
@@ -906,7 +1112,7 @@ mod tests {
             rec(2, 1, data(&[(300, 10.0)])),
             rec(3, 1, end(300, 300)),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!(r.series.bars(), [bar(300, 10.0)]);
         assert_eq!((r.counts.unrouted, r.counts.skipped), (1, 0));
     }
@@ -932,8 +1138,10 @@ mod tests {
             bars: vec![pbar(300, 10.0)],
         }
         .encode_to_vec();
-        // Ordner b ist die erste Sitzung (kleinste Nummer).
-        std::fs::write(b.join("0001-request.msg"), frame(20, vec![])).unwrap();
+        // Ordner b ist die erste Sitzung (kleinste Nummer). Eine Abfrage
+        // ohne `keepUpToDate` (Handelszeitplan) ist kein Abo; Nummer 6 fehlt.
+        std::fs::write(b.join("0000-request.msg"), stream_request(7, true)).unwrap();
+        std::fs::write(b.join("0001-request.msg"), stream_request(8, false)).unwrap();
         std::fs::write(
             b.join("0002-response.msg"),
             frame(HISTORICAL_DATA, data.clone()),
@@ -944,12 +1152,25 @@ mod tests {
             frame(HISTORICAL_DATA_END, end.clone()),
         )
         .unwrap();
-        std::fs::write(a.join("0010-response.msg"), frame(HISTORICAL_DATA, data)).unwrap();
-        std::fs::write(a.join("0011-response.msg"), frame(HISTORICAL_DATA_END, end)).unwrap();
+        std::fs::write(a.join("0004-request.msg"), stream_request(7, true)).unwrap();
+        std::fs::write(a.join("0005-response.msg"), frame(HISTORICAL_DATA, data)).unwrap();
+        std::fs::write(a.join("0007-response.msg"), frame(HISTORICAL_DATA_END, end)).unwrap();
         std::fs::write(dir.path().join("chart.json"), "{}").unwrap();
         let run = read_run(dir.path()).unwrap();
-        let seen: Vec<(u64, u64)> = run.iter().map(|r| (r.seq, r.session)).collect();
-        assert_eq!(seen, [(2, 1), (3, 1), (10, 2), (11, 2)]);
+        let seen: Vec<(u64, u64)> = run.messages.iter().map(|r| (r.seq, r.session)).collect();
+        assert_eq!(seen, [(2, 1), (3, 1), (5, 2), (7, 2)]);
+        let streams: Vec<(u64, u64, i32)> = run
+            .streams
+            .iter()
+            .map(|s| (s.seq, s.session, s.req_id))
+            .collect();
+        assert_eq!(streams, [(0, 1, 7), (4, 2, 7)]);
+        assert_eq!(
+            (run.streams[0].con_id, run.streams[0].bar_size.as_str()),
+            (1, "5 mins")
+        );
+        assert!(!run.streams[0].use_rth);
+        assert_eq!(run.missing, [6]);
     }
 
     #[test]
@@ -971,7 +1192,7 @@ mod tests {
             rec(10, 3, end(900, 1200)),
             rec(11, 1, update(1500, 10.0)),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!(
             r.series.bars(),
             [
@@ -1014,7 +1235,7 @@ mod tests {
             rec(4, 2, end(600, 300)),
             rec(5, 2, update(300, 10.75)),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!(r.series.bars(), [bar(300, 10.0)]);
         assert_eq!(
             (r.counts.snapshots, r.counts.bad_snapshots, r.counts.skipped),
@@ -1031,7 +1252,7 @@ mod tests {
             rec(2, 2, data(&[(300, 10.5), (600, 10.5)])),
             rec(3, 1, end(300, 300)),
             rec(4, 2, end(300, 600)),
-            // Antwort zu einer anderen Abfrage in Sitzung 2: übergangen.
+            // Antwort zu einer anderen Kennung als dem Abo: übergangen.
             rec(
                 5,
                 2,
@@ -1041,9 +1262,75 @@ mod tests {
                 },
             ),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!(r.series.bars(), [bar(300, 10.5), bar(600, 10.5)]);
         assert_eq!(r.counts.skipped, 1);
+    }
+
+    #[test]
+    fn only_the_subscription_of_a_session_counts() {
+        // Codex S5 R3: Ein Update mit lesbarer, fremder Kennung vor dem
+        // Snapshot bindet die Sitzung nicht; ohne Abo zählt nichts.
+        let run = vec![
+            rec(
+                1,
+                1,
+                Message::Update {
+                    req_id: -1,
+                    bar: Some(bar(300, 9.0)),
+                },
+            ),
+            rec(2, 1, data(&[(300, 10.0)])),
+            rec(3, 1, end(300, 300)),
+        ];
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
+        assert_eq!(r.series.bars(), [bar(300, 10.0)]);
+        assert_eq!((r.counts.snapshots, r.counts.skipped), (1, 1));
+        let r = replay(BarSize::M5, &[], &run, |_, _, _, _| {});
+        assert!(r.series.bars().is_empty());
+        assert_eq!((r.counts.snapshots, r.counts.skipped), (0, 3));
+        // Ein neues Abo in derselben Sitzung verwirft den halben Snapshot
+        // des alten.
+        let mut streams = subs(&run);
+        streams.push(Stream {
+            seq: 2,
+            req_id: 9,
+            ..streams[0].clone()
+        });
+        let run = vec![
+            rec(1, 1, data(&[(300, 10.0)])),
+            rec(
+                3,
+                1,
+                Message::Data {
+                    req_id: 9,
+                    bars: vec![Some(bar(600, 11.0))],
+                },
+            ),
+            rec(
+                4,
+                1,
+                Message::End {
+                    req_id: 9,
+                    span: Span { from: 600, to: 600 },
+                },
+            ),
+        ];
+        let r = replay(BarSize::M5, &streams, &run, |_, _, _, _| {});
+        assert_eq!(r.series.bars(), [bar(600, 11.0)]);
+    }
+
+    #[test]
+    fn closing_state_round_trips() {
+        let c = Closing {
+            status: "keine Daten".into(),
+            at_ms: 1_796_135_400_250,
+        };
+        assert_eq!(Closing::parse(&c.to_text()), Ok(c.clone()));
+        assert!(!c.is_live());
+        assert_eq!(c.at(), 1_796_135_400.25);
+        assert!(Closing::parse("zustand=live").is_err());
+        assert!(Closing::parse("zustand=live\ngeschlossen_ms=x").is_err());
     }
 
     #[test]
@@ -1061,7 +1348,7 @@ mod tests {
             ),
             rec(4, 1, update(300, 10.5)),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!(r.series.bars(), [bar(300, 10.0)]);
         assert_eq!((r.counts.broken, r.counts.skipped), (1, 1));
     }
@@ -1075,12 +1362,15 @@ mod tests {
             rec(4, 1, update(900, 10.25)),
         ];
         let full = [bar(300, 10.0), bar(600, 10.5), bar(900, 10.25)];
-        assert_eq!(compare(BarSize::M5, &full, &run, 0).0, Outcome::Exact);
+        assert_eq!(
+            compare(BarSize::M5, &full, &subs(&run), &run, f64::from(0)).0,
+            Outcome::Exact
+        );
         // Das letzte Update kam beim Schließen nicht mehr an. Ohne
         // Ankunftszeiten bleibt das offen.
         let early = [bar(300, 10.0), bar(600, 10.5)];
         assert_eq!(
-            compare(BarSize::M5, &early, &run, 0).0,
+            compare(BarSize::M5, &early, &subs(&run), &run, f64::from(0)).0,
             Outcome::Undecided {
                 after: 2,
                 tail: run[3..].to_vec(),
@@ -1088,7 +1378,7 @@ mod tests {
         );
         let wrong = [bar(300, 10.0), bar(600, 10.75), bar(1200, 10.0)];
         assert_eq!(
-            compare(BarSize::M5, &wrong, &run, 0).0,
+            compare(BarSize::M5, &wrong, &subs(&run), &run, f64::from(0)).0,
             Outcome::Differs(vec![
                 Deviation {
                     time: 600,
@@ -1127,7 +1417,7 @@ mod tests {
         // Geschlossen 2 s nach dem letzten Update: unterwegs. Der gleiche
         // Stand reicht bis zum letzten gleichen Update (Nachricht 7).
         assert_eq!(
-            compare(BarSize::M5, &early, &run, 1010).0,
+            compare(BarSize::M5, &early, &subs(&run), &run, f64::from(1010)).0,
             Outcome::Prefix {
                 after: 6,
                 tail: run[7..].to_vec(),
@@ -1135,16 +1425,23 @@ mod tests {
         );
         // Eine Stunde später geschlossen: Der Chart blieb stehen.
         assert!(matches!(
-            compare(BarSize::M5, &early, &run, 1008 + 3600).0,
+            compare(
+                BarSize::M5,
+                &early,
+                &subs(&run),
+                &run,
+                f64::from(1008 + 3600)
+            )
+            .0,
             Outcome::Stalled { after: 6, .. }
         ));
         // Dateizeiten nach dem Schließen (kopierter Mitschnitt): offen.
         assert!(matches!(
-            compare(BarSize::M5, &early, &run, 900).0,
+            compare(BarSize::M5, &early, &subs(&run), &run, f64::from(900)).0,
             Outcome::Undecided { after: 6, .. }
         ));
         // Die Herkunft gilt für den Stand des Charts: 600 aus Nachricht 3.
-        let (_, r) = compare(BarSize::M5, &early, &run, 1010);
+        let (_, r) = compare(BarSize::M5, &early, &subs(&run), &run, f64::from(1010));
         assert_eq!(r.source[&600], (3, 1));
         assert!(!r.source.contains_key(&900));
     }
@@ -1159,7 +1456,7 @@ mod tests {
             rec_at(3, 1, 1002.0, update(300, 10.25)),
         ];
         assert_eq!(
-            compare(BarSize::M5, &[], &run, 1003).0,
+            compare(BarSize::M5, &[], &subs(&run), &run, f64::from(1003)).0,
             Outcome::Prefix {
                 after: 1,
                 tail: run[2..].to_vec(),
@@ -1173,7 +1470,14 @@ mod tests {
             rec_at(5, 2, 1012.0, update(300, 10.25)),
         ];
         assert_eq!(
-            compare(BarSize::M5, &[bar(300, 10.0)], &run, 1013).0,
+            compare(
+                BarSize::M5,
+                &[bar(300, 10.0)],
+                &subs(&run),
+                &run,
+                f64::from(1013)
+            )
+            .0,
             Outcome::Prefix {
                 after: 3,
                 tail: run[4..].to_vec(),
@@ -1211,7 +1515,7 @@ mod tests {
                 },
             ),
         ];
-        let r = replay(BarSize::M5, &run, |_, _, _, _| {});
+        let r = replay(BarSize::M5, &subs(&run), &run, |_, _, _, _| {});
         assert_eq!((r.counts.rejected, r.counts.updates), (1, 3));
     }
 
@@ -1225,7 +1529,7 @@ mod tests {
         }
         let frozen = [bar(300, 10.0)];
         assert!(matches!(
-            compare(BarSize::M5, &frozen, &run, 0).0,
+            compare(BarSize::M5, &frozen, &subs(&run), &run, f64::from(0)).0,
             Outcome::Stalled { after: 1, .. }
         ));
         // Auch ein ausstehendes Ende einer neuen Sitzung ist zu viel.
@@ -1236,7 +1540,7 @@ mod tests {
             rec(4, 2, end(300, 300)),
         ];
         assert!(matches!(
-            compare(BarSize::M5, &frozen, &run, 0).0,
+            compare(BarSize::M5, &frozen, &subs(&run), &run, f64::from(0)).0,
             Outcome::Stalled { .. }
         ));
     }
@@ -1250,13 +1554,17 @@ mod tests {
     fn real_recordings_decode() {
         let root = crate::local::repo_root().unwrap().join("recordings");
         let mut runs = 0;
-        let mut total = (0, 0, 0);
+        let mut total = (0, 0, 0, 0);
         for run in std::fs::read_dir(&root).unwrap() {
             let run = run.unwrap().path();
             if !run.is_dir() {
                 continue;
             }
-            let messages = read_run(&run).unwrap();
+            let Run {
+                messages,
+                streams,
+                missing,
+            } = read_run(&run).unwrap();
             let (mut bars, mut bad, mut ends, mut updates, mut broken, mut unrouted) =
                 (0, 0, 0, 0, 0, 0);
             for r in &messages {
@@ -1275,11 +1583,15 @@ mod tests {
                 }
             }
             println!(
-                "{}: {} Antworten, {bars} Kerzen, {updates} Updates, {ends} Enden, {bad} abgewiesen, {broken} gescheitert, {unrouted} ohne Abfrage",
+                "{}: {} Antworten, {} Abos, {bars} Kerzen, {updates} Updates, {ends} Enden, {bad} abgewiesen, {broken} gescheitert, {unrouted} ohne Abfrage, {} Nummern fehlen",
                 run.file_name().unwrap().to_string_lossy(),
-                messages.len()
+                messages.len(),
+                streams.len(),
+                missing.len()
             );
             assert_eq!((broken, unrouted), (0, 0), "gescheiterte Nachrichten");
+            assert!(missing.is_empty(), "Mitschnitt unvollständig");
+            total.3 += streams.len();
             assert!(bad * 100 <= bars + updates, "zu viele abgewiesen");
             runs += 1;
             total.0 += bars;
@@ -1289,6 +1601,10 @@ mod tests {
         // Codex S5 R2: Ohne gelesene Kerzen, Enden und Updates wäre der Test
         // auch grün, wenn das Dekodieren nichts erkennt.
         assert!(runs > 0, "keine Mitschnitte");
-        assert!(total.0 > 0 && total.1 > 0 && total.2 > 0, "{total:?}");
+        // Codex S5 R3: Abos aus den Anfrage-Dateien.
+        assert!(
+            total.0 > 0 && total.1 > 0 && total.2 > 0 && total.3 > 0,
+            "{total:?}"
+        );
     }
 }

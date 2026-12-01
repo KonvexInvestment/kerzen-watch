@@ -265,7 +265,8 @@ impl App {
             .map_err(|e| format!("Oberfläche nicht erzeugt: {e}"))?;
         let adapter = gpu::adapter(&instance, Some(&surface)).map_err(|e| e.to_string())?;
         let info = adapter.get_info();
-        log::info!("{}", gpu::describe(&info));
+        log::info!("{}", gpu::describe_kind(&info));
+        log::debug!("{}", gpu::describe(&info));
         if info.device_type == wgpu::DeviceType::Cpu {
             log::warn!("Software-Adapter: Bild und Tempo entsprechen nicht der Grafikkarte");
         }

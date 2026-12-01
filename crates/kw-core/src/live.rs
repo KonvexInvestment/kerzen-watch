@@ -9,8 +9,11 @@
 //!   meldet, erweitert um seine eigenen Kerzen): Jede alte Kerze darin
 //!   fällt weg, auch eine, die der Snapshot nicht mehr enthält (Codex S5 R1).
 //!   Der erste Snapshot nach einem Neustart füllt so die Lücke des Ausfalls.
-//! - **Lücke:** Endet die bisherige Reihe vor dem Anfang des Zeitraums,
-//!   reichte der Ausfall über ihn hinaus; was dazwischen lag, ist unbekannt.
+//! - **Lücke:** Endet die bisher beobachtete Zeit vor dem Anfang des
+//!   Zeitraums, reichte der Ausfall über ihn hinaus; was dazwischen lag, ist
+//!   unbekannt. Beobachtet ist ein Snapshot bis zu seiner Abfragezeit, ein
+//!   Update bis zum Beginn seiner Kerze: Die laufende Kerze vor dem Ausfall
+//!   kann unvollständig sein und gehört zur Lücke (Codex S5 R3).
 //!   Dieses Intervall bleibt offen, bis spätere Snapshots es abdecken; ein
 //!   teilweise gedecktes Intervall bleibt mit seinem Rest offen. Markiert
 //!   wird je offenem Intervall die erste Kerze danach ([`LiveSeries::gaps`]).
@@ -75,9 +78,10 @@ pub struct LiveSeries {
     /// Offene Lücken als halboffene Intervalle `[von, bis)`, aufsteigend
     /// und ohne Überlappung.
     holes: Vec<(i64, i64)>,
-    /// Ende (exklusiv) des Zeitraums, den Snapshots und Updates belegen,
-    /// auch ohne Kerze darin (Codex S5 R2: ruhige Zeit nach dem letzten
-    /// Handel ist keine Lücke).
+    /// Ende (exklusiv) der beobachteten Zeit, auch ohne Kerze darin (Codex
+    /// S5 R2: ruhige Zeit nach dem letzten Handel ist keine Lücke): bei
+    /// Snapshots bis zur Abfragezeit, bei Updates bis zum Beginn ihrer
+    /// Kerze, nicht bis zu deren Ende (Codex S5 R3).
     covered: Option<i64>,
     /// Sitzung des letzten Snapshots; 0 = noch keiner.
     session: u64,
@@ -170,21 +174,15 @@ impl LiveSeries {
         let snap = Series::new(self.bar_size, bars).map_err(Refused::InvalidSnapshot)?;
         self.session = session;
         let snap = snap.bars();
-        let step = self.bar_size.seconds();
         // Zeitraum samt eigener Kerzen; die erste kann vor dem gemeldeten
         // Anfang beginnen (Kerze, in die der Anfang fällt).
         let from = snap.first().map_or(span.from, |b| b.time.min(span.from));
         let to = snap.last().map_or(span.to, |b| b.time.max(span.to));
-        let covered_end = snap
-            .last()
-            .and_then(|b| b.time.checked_add(step))
-            .map_or(to.saturating_add(1), |e| e.max(to.saturating_add(1)));
+        // Beobachtet bis zur Abfragezeit; die letzte Kerze kann danach noch
+        // laufen (Codex S5 R3).
+        let covered_end = to.saturating_add(1);
         let mut holes = self.holes.clone();
-        let old_end = self
-            .bars
-            .last()
-            .and_then(|b| b.time.checked_add(step))
-            .max(self.covered);
+        let old_end = self.covered;
         if let Some(old_end) = old_end
             && old_end < from
         {
@@ -221,9 +219,8 @@ impl LiveSeries {
             self.rejected += 1;
             return Err(Refused::TimeOutOfRange(bar.time));
         }
-        self.covered = self
-            .covered
-            .max(bar.time.checked_add(self.bar_size.seconds()));
+        // Das Update belegt den Beginn seiner Kerze, nicht ihr Ende.
+        self.covered = self.covered.max(bar.time.checked_add(1));
         match self.bars.binary_search_by_key(&bar.time, |b| b.time) {
             Ok(i) if self.bars[i] == bar => Ok(false),
             Ok(i) => {
@@ -259,10 +256,11 @@ mod tests {
     }
 
     /// Zeitraum genau über diese Kerzen.
+    /// Zeitraum eines Snapshots, abgefragt am Ende seiner letzten Kerze.
     fn span_of(bars: &[Bar]) -> Span {
         Span {
             from: bars.first().map_or(0, |b| b.time),
-            to: bars.last().map_or(0, |b| b.time),
+            to: bars.last().map_or(0, |b| b.time + M5 - 1),
         }
     }
 
@@ -545,6 +543,47 @@ mod tests {
     }
 
     #[test]
+    fn a_candle_still_running_before_a_long_outage_is_marked() {
+        // Codex S5 R3: Snapshot mitten in der Kerze 2·M5, ein Update kurz
+        // danach, dann ein Ausfall länger als der Zeitraum des nächsten
+        // Snapshots, der genau am Ende dieser Kerze beginnt. Die Kerze kann
+        // unvollständig sein: Lücke, Marke an der ersten Kerze danach.
+        let mut s = LiveSeries::new(BarSize::M5);
+        s.snapshot(
+            1,
+            Span {
+                from: 0,
+                to: 2 * M5 + 30,
+            },
+            vec![bar(0, 10.0), bar(M5, 10.0), bar(2 * M5, 10.0)],
+        )
+        .unwrap();
+        s.update(1, bar(2 * M5, 10.5)).unwrap();
+        s.snapshot(
+            2,
+            Span {
+                from: 3 * M5,
+                to: 9 * M5,
+            },
+            vec![bar(3 * M5, 11.0), bar(4 * M5, 11.0)],
+        )
+        .unwrap();
+        assert_eq!(s.holes(), [(2 * M5 + 31, 3 * M5)]);
+        assert_eq!(s.gaps(), [3 * M5]);
+        // Ein späterer Snapshot über die Kerze schließt die Lücke.
+        s.snapshot(
+            3,
+            Span {
+                from: 0,
+                to: 9 * M5,
+            },
+            (0..5).map(|i| bar(i * M5, 10.0)).collect(),
+        )
+        .unwrap();
+        assert!(s.holes().is_empty() && s.gaps().is_empty());
+    }
+
+    #[test]
     fn quiet_time_after_the_last_trade_is_no_gap() {
         // Codex S5 R2: Snapshot über 0 bis 24·M5, letzter Handel bei 6·M5;
         // der nächste Snapshot beginnt bei 12·M5. Belegt ist alles.
@@ -565,7 +604,8 @@ mod tests {
         )
         .unwrap();
         assert!(s.holes().is_empty() && s.gaps().is_empty());
-        // Ein Update belegt seine Kerze: Lücke erst ab ihrem Ende.
+        // Ein Update belegt nur den Beginn seiner Kerze; sie kann vor dem
+        // Ausfall unvollständig geblieben sein (Codex S5 R3).
         let mut s = live(vec![bar(0, 10.0)]);
         s.update(1, bar(2 * M5, 10.0)).unwrap();
         s.snapshot(
@@ -577,7 +617,7 @@ mod tests {
             vec![bar(9 * M5, 10.0)],
         )
         .unwrap();
-        assert_eq!(s.holes(), [(3 * M5, 8 * M5)]);
+        assert_eq!(s.holes(), [(2 * M5 + 1, 8 * M5)]);
         // Ein leerer Snapshot belegt seinen Zeitraum ebenso.
         let mut s = live(vec![bar(0, 10.0)]);
         s.snapshot(

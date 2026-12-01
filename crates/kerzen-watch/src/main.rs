@@ -242,7 +242,7 @@ fn main() -> ExitCode {
             bar_size.as_str(),
             host_label(&endpoint.host),
             endpoint.port,
-            endpoint.client_id
+            kw_ib::local::client_id_label(endpoint.client_id)
         );
         let request = LiveRequest {
             endpoint,

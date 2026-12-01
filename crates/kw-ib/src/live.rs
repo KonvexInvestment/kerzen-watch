@@ -60,6 +60,14 @@ pub const BACKOFF: [Duration; 4] = [
 ];
 /// Neuer Versuch bei „andere Sitzung aktiv“ (10197).
 pub const COMPETING_RETRY: Duration = Duration::from_secs(60);
+
+/// So lange nach dem Ende einer eigenen Verbindung (oder einem Versuch ohne
+/// Antwort) kann die TWS die Client-ID noch halten; danach ist „Client-ID
+/// belegt“ wieder endgültig (Codex S5 R3). Eine sauber geschlossene
+/// Verbindung gibt die TWS sofort frei; eine still abgerissene erst, wenn
+/// TCP das Wiederholen aufgibt, je nach System nach einigen bis etwa 15
+/// Minuten.
+pub const ID_GRACE: Duration = Duration::from_secs(15 * 60);
 /// Abstand der Lebenszeichen, gemessen ab dem Senden. Mit der Frist
 /// [`crate::ib::HEARTBEAT_DEADLINE`] (5 s) fällt ein stiller Abriss nach
 /// höchstens 13 s auf (Beweis 11: „getrennt“ ≤ 15 s). Die 10 s aus dem Plan
@@ -174,13 +182,18 @@ impl Fault {
 }
 
 /// Farm aus dem Text von 2103 bis 2108. Die TWS schreibt sie hinter einen
-/// Doppelpunkt („is OK:usfarm.nj“) oder bei 2107/2108 hinter „demand.“
-/// („available upon demand.ushmds“); Punkte im Namen bleiben (Codex S5 R2).
+/// Doppelpunkt („is OK:usfarm.nj“, auch mit Leerzeichen) oder bei
+/// 2107/2108 hinter „demand.“ („available upon demand.ushmds“); Punkte im
+/// Namen bleiben (Codex S5 R2 und R3).
 fn farm_of(text: &str) -> &str {
-    let last = text.split_whitespace().next_back().unwrap_or("");
-    match last.rsplit_once(':') {
-        Some((_, farm)) => farm,
-        None => last.split_once('.').map_or(last, |(_, farm)| farm),
+    let text = text.trim_end();
+    let (head, last) = text.rsplit_once(char::is_whitespace).unwrap_or(("", text));
+    if let Some((_, farm)) = last.rsplit_once(':') {
+        farm
+    } else if head.trim_end().ends_with(':') {
+        last
+    } else {
+        last.split_once('.').map_or(last, |(_, farm)| farm)
     }
 }
 
@@ -295,8 +308,10 @@ pub struct Supervisor {
     broken_farms: BTreeSet<String>,
     lost: bool,
     delayed: bool,
-    /// Eine eigene frühere Verbindung kann die Client-ID noch halten.
-    id_maybe_held: bool,
+    /// Die Sitzung hat eine Verbindung (nach `Connected`).
+    connected: bool,
+    /// Bis dann kann eine eigene frühere Verbindung die Client-ID halten.
+    id_held_until: Option<Instant>,
     /// Die Sitzung muss abgebaut werden (Abo abbrechen, trennen).
     teardown: bool,
     restarts: u64,
@@ -315,7 +330,8 @@ impl Supervisor {
             broken_farms: BTreeSet::new(),
             lost: false,
             delayed: false,
-            id_maybe_held: false,
+            connected: false,
+            id_held_until: None,
             teardown: false,
             restarts: 0,
         }
@@ -420,7 +436,7 @@ impl Supervisor {
         }
         match input {
             Input::Connected => {
-                self.id_maybe_held = true;
+                self.connected = true;
                 self.phase = if self.resolved {
                     Phase::Stream
                 } else {
@@ -446,7 +462,7 @@ impl Supervisor {
             }
             Input::ConnectFailed(f) => {
                 if f == Fault::Timeout {
-                    self.id_maybe_held = true;
+                    self.id_held_until = Some(now + ID_GRACE);
                 }
                 self.fault(f, now)
             }
@@ -460,7 +476,9 @@ impl Supervisor {
                 {
                     self.phase = Phase::Streaming { started, end: true };
                     self.failures = 0;
-                    self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
+                    // Der Takt läuft ab der Stream-Abfrage bzw. dem letzten
+                    // Senden weiter (Codex S5 R3).
+                    self.next_heartbeat.get_or_insert(now + HEARTBEAT_EVERY);
                 }
             }
             Input::StreamEnded => self.restart(now, Why::Backoff),
@@ -503,7 +521,7 @@ impl Supervisor {
             Fault::NoData => Status::NoData,
             Fault::NoPermission => Status::NoPermission,
             Fault::UnknownContract => Status::UnknownContract,
-            Fault::ClientIdInUse if self.id_maybe_held => {
+            Fault::ClientIdInUse if self.id_held_until.is_some_and(|t| now < t) => {
                 return self.restart(now, Why::ClientId);
             }
             Fault::ClientIdInUse => Status::ClientIdInUse,
@@ -520,6 +538,9 @@ impl Supervisor {
     fn restart(&mut self, now: Instant, why: Why) {
         if matches!(self.phase, Phase::Waiting { .. } | Phase::Final(_)) {
             return;
+        }
+        if std::mem::take(&mut self.connected) {
+            self.id_held_until = Some(now + ID_GRACE);
         }
         let mut until = if why == Why::Competing {
             now + COMPETING_RETRY
@@ -608,7 +629,8 @@ mod tests {
     #[test]
     fn a_session_reaches_live_and_reads_with_heartbeats() {
         let t0 = Instant::now();
-        // `End` bei 1 s: erstes Lebenszeichen bei 9 s.
+        // Stream-Abfrage bei 0 s, `End` bei 1 s: erstes Lebenszeichen bei
+        // 8 s; `End` verschiebt den Takt nicht (Codex S5 R3).
         let mut s = live_at(t0);
         assert_eq!(
             s.step(t0 + secs(2.0)),
@@ -618,21 +640,21 @@ mod tests {
         );
         // Das Lesen endet am Lebenszeichen.
         assert_eq!(
-            s.step(t0 + secs(8.9)),
+            s.step(t0 + secs(7.9)),
             Step::Read {
-                until: t0 + secs(9.0)
+                until: t0 + secs(8.0)
             }
         );
-        assert_eq!(s.step(t0 + secs(9.0)), Step::Heartbeat);
+        assert_eq!(s.step(t0 + secs(8.0)), Step::Heartbeat);
         // Das nächste gilt ab dem Senden, auch wenn die Antwort dauert.
-        s.on(1, Input::HeartbeatOk, t0 + secs(12.0));
+        s.on(1, Input::HeartbeatOk, t0 + secs(11.0));
         assert_eq!(
-            s.step(t0 + secs(16.9)),
+            s.step(t0 + secs(15.9)),
             Step::Read {
-                until: t0 + secs(17.0)
+                until: t0 + secs(16.0)
             }
         );
-        assert_eq!(s.step(t0 + secs(17.0)), Step::Heartbeat);
+        assert_eq!(s.step(t0 + secs(16.0)), Step::Heartbeat);
         assert!(!s.take_teardown());
         assert_eq!(s.restarts(), 0);
     }
@@ -662,15 +684,16 @@ mod tests {
             s.status(t0 + secs(14.0)),
             Status::Disconnected { retry_in: 2 }
         );
-        // Mit `End` beginnt das Intervall neu.
+        // `End` kurz vor dem Lebenszeichen verschiebt es nicht (Codex S5
+        // R3: sonst bis zu 16 s ohne Lebenszeichen).
         let mut s = Supervisor::new();
         s.step(t0);
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
         s.on(1, Input::StreamStarted, t0);
-        s.on(1, Input::End, t0 + secs(3.0));
-        assert!(matches!(s.step(t0 + secs(8.5)), Step::Read { .. }));
-        assert_eq!(s.step(t0 + secs(11.0)), Step::Heartbeat);
+        s.on(1, Input::End, t0 + secs(7.9));
+        assert!(matches!(s.step(t0 + secs(7.95)), Step::Read { .. }));
+        assert_eq!(s.step(t0 + secs(8.0)), Step::Heartbeat);
     }
 
     #[test]
@@ -935,6 +958,12 @@ mod tests {
         );
         assert_eq!(Notice::new(2103, "").farm, "");
         assert_eq!(Notice::new(1100, "a:b").farm, "");
+        // Mit Leerzeichen nach dem Doppelpunkt bleibt der ganze Name, damit
+        // die Erholung „OK:usfarm.nj“ dieselbe Farm trifft (Codex S5 R3).
+        assert_eq!(
+            Notice::new(2103, "Market data farm connection is broken: usfarm.nj").farm,
+            "usfarm.nj"
+        );
     }
 
     #[test]
@@ -1121,6 +1150,33 @@ mod tests {
             s.status(t0 + secs(2.0)),
             Status::ClientIdWait { retry_in: 5 }
         );
+    }
+
+    #[test]
+    fn the_own_claim_on_the_client_id_expires() {
+        // Codex S5 R3: TWS neu gestartet, ein anderes Programm hat die ID;
+        // nach der Frist ist „belegt“ wieder endgültig.
+        let grace = ID_GRACE.as_secs_f64();
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::StreamEnded, t0 + secs(20.0));
+        let mut t = 20.0;
+        let mut session = 1;
+        loop {
+            let Step::Wait { until } = s.step(t0 + secs(t)) else {
+                panic!("keine Wartezeit bei {t} s");
+            };
+            t = (until - t0).as_secs_f64();
+            assert_eq!(s.step(until), Step::Connect);
+            session += 1;
+            s.on(session, Input::ConnectFailed(Fault::ClientIdInUse), until);
+            if s.status(until).is_final() {
+                break;
+            }
+            assert!(t < 20.0 + grace, "bei {t} s noch nicht endgültig");
+        }
+        assert_eq!(s.status(t0 + secs(t)), Status::ClientIdInUse);
+        assert!(t >= 20.0 + grace, "schon bei {t} s endgültig");
     }
 
     #[test]

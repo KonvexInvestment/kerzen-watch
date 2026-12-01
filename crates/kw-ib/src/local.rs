@@ -130,6 +130,17 @@ pub fn host_label(host: &str) -> &'static str {
     }
 }
 
+/// Client-ID für Ausgaben: die eigenen (81 am Mac, 82 unter Windows) wie
+/// sie sind, andere als Platzhalter, denn sie gehören anderen Programmen
+/// (Codex S5 R3).
+pub fn client_id_label(id: i32) -> String {
+    if id == 81 || id == 82 {
+        id.to_string()
+    } else {
+        "<andere>".into()
+    }
+}
+
 /// Setzt oder löscht die Mitschnitt-Variablen von `ibapi`
 /// (`IBAPI_RECORDING_DIR` nach `recordings/<run>/`, `IBAPI_RAW_CAPTURE_DIR`
 /// nach `captures/<run>/`). Ohne `record` werden geerbte Variablen
@@ -306,8 +317,16 @@ mod tests {
             Some(r"\\srv\share\kw")
         );
         assert_eq!(strip_verbatim(r"\\?\Volume{1234}\kw"), None);
-        assert_eq!(strip_verbatim("/Volumes/2 TB SSD/Repos"), None);
+        assert_eq!(strip_verbatim("/Volumes/Daten/Repos"), None);
         assert_eq!(strip_verbatim(r"C:\Repos"), None);
+    }
+
+    #[test]
+    fn only_own_client_ids_are_shown() {
+        assert_eq!(client_id_label(81), "81");
+        assert_eq!(client_id_label(82), "82");
+        assert_eq!(client_id_label(7), "<andere>");
+        assert_eq!(client_id_label(0), "<andere>");
     }
 
     #[test]

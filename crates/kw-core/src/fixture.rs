@@ -80,9 +80,11 @@ impl fmt::Display for FixtureError {
                 "Preise mit {chars} Zeichen passen nicht auf die Preisachse (höchstens {})",
                 crate::chart::MAX_PRICE_CHARS
             ),
-            FixtureError::PriceNotExact { index, field, text } => write!(
+            // Ohne den Preis selbst: Fehlertexte landen auf der Konsole
+            // (Codex S5 R3); der Wert steht in der Datei.
+            FixtureError::PriceNotExact { index, field, .. } => write!(
                 f,
-                "Kerze {index}: {field} {text} hat mehr Stellen, als ein f64 trägt"
+                "Kerze {index}: {field} hat mehr Stellen, als ein f64 trägt"
             ),
         }
     }

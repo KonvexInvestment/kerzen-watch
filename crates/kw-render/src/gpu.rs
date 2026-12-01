@@ -74,6 +74,13 @@ pub fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), Gp
 }
 
 /// Eine Zeile für das Log: Name, Backend und Art des Adapters.
+/// Backend und Art des Adapters, ohne seinen Namen: für die Konsole des
+/// Fensters (Codex S5 R3). Den Namen nennt [`describe`] im Bericht von
+/// `--bench` und im Log mit `KW_LOG=debug`.
+pub fn describe_kind(info: &wgpu::AdapterInfo) -> String {
+    format!("Backend {:?}, Typ {:?}", info.backend, info.device_type)
+}
+
 pub fn describe(info: &wgpu::AdapterInfo) -> String {
     format!(
         "Adapter {:?}, Backend {:?}, Typ {:?}",
