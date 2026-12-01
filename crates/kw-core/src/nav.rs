@@ -410,7 +410,9 @@ impl Navigator {
         };
         let last = bars.len() - 1;
         let last_center = center_of(v, last as i128);
-        if (0..sub_width(v.plot)).contains(&last_center) {
+        // Folgen, solange die letzte Kerze irgendetwas zeichnet, auch wenn
+        // ihre Mitte schon rechts außerhalb liegt (Codex S5 R1).
+        if v.drawn_range(bars.len()).contains(&last) {
             return ViewMark::Follow {
                 center: last_center,
             };
@@ -763,6 +765,32 @@ mod tests {
         let mark = n.mark(&b2);
         n.restore(&b2, mark);
         assert_eq!(n.view().unwrap().column_of(1000), last_col);
+    }
+
+    #[test]
+    fn a_partly_visible_last_bar_still_follows() {
+        let b = bars(1000);
+        let (mut n, v) = nav(&b, 1200, 1.5);
+        assert!(v.body_half() >= 1, "Körper zu schmal für den Test");
+        let width = i128::from(v.plot.width);
+        // Schrittweise nach links schieben, bis die Mitte der letzten Kerze
+        // rechts außerhalb liegt.
+        let mut seen = false;
+        for _ in 0..200 {
+            assert!(n.input(&b, Input::Pixels { x: 1.0, y: 0.0 }));
+            let v = *n.view().unwrap();
+            if v.local_column(999) < width {
+                continue;
+            }
+            if v.drawn_range(b.len()).contains(&999) {
+                seen = true;
+                assert!(matches!(n.mark(&b), ViewMark::Follow { .. }));
+            } else {
+                assert!(matches!(n.mark(&b), ViewMark::Keep { .. }));
+                break;
+            }
+        }
+        assert!(seen, "kein Zustand mit halb sichtbarer letzter Kerze");
     }
 
     #[test]

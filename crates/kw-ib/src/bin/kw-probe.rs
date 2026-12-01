@@ -1194,10 +1194,27 @@ fn list_deviations(report: &mut Report, devs: &[Deviation], tz: &str, left: &str
     }
 }
 
+/// Kurzbeschreibung einer Antwort für den Bericht.
+fn message_text(m: &Message, tz: &str) -> String {
+    match m {
+        Message::Data { bars, .. } => format!("Daten, {} Kerzen", bars.len()),
+        Message::Update { bar, .. } => {
+            let t = bar.map_or("ungültig".into(), |b| fmt_ts(b.time, tz));
+            format!("Update {t}")
+        }
+        Message::End { .. } => "Ende des Snapshots".into(),
+        Message::Broken { why, .. } => format!("gescheitert: {why}"),
+    }
+}
+
 /// Beweis 10: Reihe des Charts (`chart.json`) gegen den Nachbau aus dem
 /// Mitschnitt desselben Laufs ([`kw_ib::replay`]), wahlweise gegen eine
-/// frische Historie im überlappenden Zeitraum. Der Bericht enthält Kurse
-/// und geht nach `reports/`.
+/// frische Historie. Dazu Beweis 12 für den Mitschnitt des Laufs. Der
+/// Bericht enthält Kurse und geht nach `reports/`.
+///
+/// Ergebnis: bestanden (0), nicht bestanden (1) oder offen (2), wenn nur
+/// Abweichungen gegen die frische Historie bleiben; ihre Herkunft belegen
+/// die beiden Mitschnitte (Plan, Beweis 10).
 fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> ExitCode {
     let mut report = Report::default();
     report.line(format!("# kw-probe replay {run}"));
@@ -1214,45 +1231,74 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
     };
     let tz = chart.instrument.time_zone.clone();
     report.line(format!(
-        "- {} {}, {} Kerzen im Chart",
+        "- {} {}, {} Kerzen im Chart, {} Kerzen abgewiesen",
         chart.instrument.local_symbol,
         chart.bar_size.as_str(),
-        chart.bars.len()
+        chart.bars.len(),
+        chart.rejected_bars
     ));
 
     report.heading("Chart gegen Mitschnitt (Beweis 10)");
+    let mut source = std::collections::HashMap::new();
     match read_run(dir) {
         Err(e) => report.fail(format!("Mitschnitt nicht lesbar: {e}")),
         Ok(messages) => {
-            let (verdict, c) = compare(chart.bar_size, &chart.bars, &messages);
+            let (verdict, replayed) = compare(chart.bar_size, &chart.bars, &messages);
+            let c = replayed.counts;
+            source = replayed.source;
             report.line(format!(
-                "- Nachbau: {} Sitzungen, {} Snapshots ({} als Reihe ungültig), {} Updates, {} Kerzen abgewiesen",
-                c.sessions, c.snapshots, c.bad_snapshots, c.updates, c.rejected
+                "- Nachbau: {} Antworten, {} Sitzungen, {} Snapshots ({} als Reihe ungültig), {} Updates, {} Kerzen abgewiesen, {} gescheitert, {} übergangen",
+                messages.len(),
+                c.sessions,
+                c.snapshots,
+                c.bad_snapshots,
+                c.updates,
+                c.rejected,
+                c.broken,
+                c.skipped
             ));
+            if c.snapshots == 0 {
+                report.fail("kein vollständiger Snapshot im Mitschnitt");
+            }
+            if c.rejected != u64::from(chart.rejected_bars) {
+                report.line(format!(
+                    "- Hinweis: abgewiesen im Chart {}, im Nachbau {}",
+                    chart.rejected_bars, c.rejected
+                ));
+            }
             match verdict {
                 Outcome::Exact => {
                     report.line("- gleich: die Reihe im Chart ist exakt der Endstand des Nachbaus");
                 }
                 Outcome::Prefix { after, tail } => {
                     report.line(format!(
-                        "- gleich dem Stand nach Nachricht {} ({} von {}); danach kamen {} Nachrichten beim Schließen nicht mehr an:",
+                        "- gleich dem Stand nach Nachricht {} ({} von {}); danach waren beim Schließen noch {} Updates unterwegs:",
                         messages[after].seq,
                         after + 1,
                         messages.len(),
                         tail.len()
                     ));
                     for r in &tail {
-                        let what = match &r.message {
-                            Message::Data { bars, .. } => format!("Daten, {} Kerzen", bars.len()),
-                            Message::Update { bar, .. } => {
-                                let t = bar.map_or("ungültig".into(), |b| fmt_ts(b.time, &tz));
-                                format!("Update {t}")
-                            }
-                            Message::End { .. } => "Ende des Snapshots".into(),
-                        };
                         report.line(format!(
-                            "  - Nachricht {}, Sitzung {}: {what}",
-                            r.seq, r.session
+                            "  - Nachricht {}, Sitzung {}: {}",
+                            r.seq,
+                            r.session,
+                            message_text(&r.message, &tz)
+                        ));
+                    }
+                }
+                Outcome::Stalled { after, tail } => {
+                    report.fail(format!(
+                        "Chart blieb nach Nachricht {} stehen; danach kamen {} Nachrichten",
+                        messages[after].seq,
+                        tail.len()
+                    ));
+                    for r in tail.iter().take(10) {
+                        report.line(format!(
+                            "  - Nachricht {}, Sitzung {}: {}",
+                            r.seq,
+                            r.session,
+                            message_text(&r.message, &tz)
                         ));
                     }
                 }
@@ -1263,6 +1309,8 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
             }
         }
     }
+
+    report_live_requests(&mut report, dir);
 
     if let Some(path) = against {
         report.heading("Chart gegen frische Historie");
@@ -1280,60 +1328,137 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
                     chart.bar_size.as_str()
                 ));
             }
-            Ok(fresh) => {
-                let first = |b: &[Bar]| b.first().map(|x| x.time);
-                let last = |b: &[Bar]| b.last().map(|x| x.time);
-                match (
-                    first(&chart.bars).max(first(&fresh.bars)),
-                    last(&chart.bars).min(last(&fresh.bars)),
-                ) {
-                    (Some(from), Some(to)) if from <= to => {
-                        let within = |b: &[Bar]| -> Vec<Bar> {
-                            b.iter()
-                                .filter(|x| (from..=to).contains(&x.time))
-                                .copied()
-                                .collect()
-                        };
-                        let (a, b) = (within(&chart.bars), within(&fresh.bars));
-                        report.line(format!(
-                            "- Zeitraum {} bis {}: {} Kerzen im Chart, {} in der Historie",
-                            fmt_ts(from, &tz),
-                            fmt_ts(to, &tz),
-                            a.len(),
-                            b.len()
-                        ));
-                        let devs = deviations(&a, &b);
-                        if devs.is_empty() {
-                            report.line("- keine Abweichung");
-                        } else {
-                            report.line(format!("- {} Abweichungen:", devs.len()));
-                            list_deviations(&mut report, &devs, &tz, "Chart", "Historie");
-                        }
-                    }
-                    _ => report.fail("Chart und Historie überlappen nicht"),
-                }
-            }
+            Ok(fresh) => compare_fresh(&mut report, &chart, &fresh, &source, path),
         }
     }
 
     report.heading("Ergebnis");
-    if report.failures.is_empty() {
+    let open = report.deferred.clone();
+    if report.failures.is_empty() && open.is_empty() {
         report.line("- bestanden");
-    } else {
-        for f in report.failures.clone() {
-            report.line(format!("- nicht bestanden: {f}"));
-        }
+    }
+    for f in report.failures.clone() {
+        report.line(format!("- nicht bestanden: {f}"));
+    }
+    for d in &open {
+        report.line(format!("- offen: {d}"));
     }
     let saved = report.save(&report_path);
     match &saved {
         Ok(()) => say(format!("\nBericht: {}", report_path.display())),
         Err(e) => warn(format!("Bericht nicht gespeichert: {e}")),
     }
-    if report.failures.is_empty() && saved.is_ok() {
-        ExitCode::SUCCESS
-    } else {
+    if !report.failures.is_empty() || saved.is_err() {
         ExitCode::from(1)
+    } else if !open.is_empty() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
     }
+}
+
+/// Beweis 12 für einen Live-Lauf: Der Mitschnitt hat Anfragen, und jede
+/// Kennung steht in [`ALLOWED_OUTGOING`] (auch das Lebenszeichen).
+fn report_live_requests(report: &mut Report, dir: &Path) {
+    report.heading("Anfragen des Laufs (Beweis 12)");
+    match recorded_requests(dir) {
+        Err(e) => report.fail(format!("Anfragen nicht lesbar: {e}")),
+        Ok(reqs) if reqs.is_empty() => report.fail("Mitschnitt ohne Anfragen"),
+        Ok(reqs) => {
+            for (id, name) in ALLOWED_OUTGOING {
+                let n = reqs.iter().filter(|r| r.message_id == Some(id)).count();
+                if n > 0 {
+                    report.line(format!("- {id} {name}: {n}"));
+                }
+            }
+            for r in reqs.iter().filter(|r| !r.allowed()) {
+                let name = r.file.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                report.fail(format!(
+                    "Kennung {:?} ({}) in {name}",
+                    r.message_id,
+                    r.name()
+                ));
+            }
+        }
+    }
+}
+
+/// Chart gegen eine danach geholte Historie. Verglichen wird ab der ersten
+/// Kerze, die beide haben, bis zur letzten Kerze, die beim Schließen des
+/// Charts schon fertig war (die laufende Kerze darf sich danach ändern), und
+/// höchstens bis zum Ende der Historie (Codex S5 R1: nicht bis zur letzten
+/// Kerze des Charts, sonst fiele ein Chart nicht auf, dem das Ende fehlt).
+/// Jede Abweichung bleibt offen, bis die Mitschnitte ihre Herkunft belegen;
+/// je Kerze steht die Nachricht des Live-Mitschnitts dabei.
+fn compare_fresh(
+    report: &mut Report,
+    chart: &Fixture,
+    fresh: &Fixture,
+    source: &std::collections::HashMap<i64, (u64, u64)>,
+    path: &Path,
+) {
+    let tz = chart.instrument.time_zone.as_str();
+    let step = chart.bar_size.seconds();
+    let first = |b: &[Bar]| b.first().map(|x| x.time);
+    let done_at_close = chart.fetched_at.checked_sub(step).and_then(|t| {
+        fresh
+            .bars
+            .iter()
+            .rev()
+            .find(|b| b.time <= t)
+            .map(|b| b.time)
+    });
+    let (Some(from), Some(to)) = (first(&chart.bars).max(first(&fresh.bars)), done_at_close) else {
+        report.fail("Chart und Historie überlappen nicht");
+        return;
+    };
+    if from > to {
+        report.fail("Chart und Historie überlappen nicht");
+        return;
+    }
+    let within = |b: &[Bar]| -> Vec<Bar> {
+        b.iter()
+            .filter(|x| (from..=to).contains(&x.time))
+            .copied()
+            .collect()
+    };
+    let (a, b) = (within(&chart.bars), within(&fresh.bars));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    report.line(format!(
+        "- Historie {}, geholt {}",
+        name.as_deref().unwrap_or("?"),
+        fmt_ts(fresh.fetched_at, tz)
+    ));
+    report.line(format!(
+        "- Zeitraum {} bis {} (letzte fertige Kerze beim Schließen {}): {} Kerzen im Chart, {} in der Historie",
+        fmt_ts(from, tz),
+        fmt_ts(to, tz),
+        fmt_ts(chart.fetched_at, tz),
+        a.len(),
+        b.len()
+    ));
+    let devs = deviations(&a, &b);
+    if devs.is_empty() {
+        report.line("- keine Abweichung");
+        return;
+    }
+    report.line(format!(
+        "- {} Abweichungen; Beleg im Live-Mitschnitt je Kerze:",
+        devs.len()
+    ));
+    list_deviations(report, &devs, tz, "Chart", "Historie");
+    for d in &devs {
+        let proof = source
+            .get(&d.time)
+            .map_or("keine Nachricht".into(), |(seq, s)| {
+                format!("Nachricht {seq}, Sitzung {s}")
+            });
+        report.line(format!("  - {}: {proof}", fmt_ts(d.time, tz)));
+    }
+    report.defer(format!(
+        "{} Abweichungen gegen die frische Historie; Herkunft mit dem Mitschnitt der Historie belegen",
+        devs.len()
+    ));
 }
 
 #[cfg(test)]

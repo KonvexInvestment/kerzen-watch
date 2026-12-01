@@ -97,6 +97,13 @@ pub fn check_output_dirs(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Ersetzt Kontonummern und jede IPv4- und IPv6-Adresse, mit derselben
+/// Erkennung wie `check-public`. Für jede Ausgabe, die Meldungen der TWS
+/// oder Eingaben enthalten kann (Log, Fehler der Kommandozeile).
+pub fn redact(text: &str) -> String {
+    check_public::tokens::redact(text, true)
+}
+
 /// Adresse der TWS für Log und Bericht: `localhost` oder `<LAN>`, nie die
 /// IP selbst (Invariante „nichts Privates im Repo“, Ausgaben landen oft in
 /// Berichten).

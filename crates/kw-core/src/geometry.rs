@@ -219,9 +219,13 @@ pub struct Label {
     pub clip: PlotRect,
 }
 
-/// Alles, was zu zeichnen ist: Kerzen, darüber Zusatzrechtecke, darüber Text.
+/// Alles, was zu zeichnen ist: Unterlagen, darüber Kerzen, darüber
+/// Zusatzrechtecke, darüber Text.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scene {
+    /// Rechtecke unter den Kerzen, etwa Lückenlinien: Sie dürfen keine
+    /// Kerze verdecken (Codex S5 R1).
+    pub underlays: Vec<Overlay>,
     pub rects: Vec<Rect>,
     pub hint: Option<Hint>,
     pub overlays: Vec<Overlay>,

@@ -1,5 +1,9 @@
 //! Log nach stderr. Eigene Module ab `info`, fremde (wgpu, naga, winit) ab
-//! `warn`; `KW_LOG=debug` oder `KW_LOG=trace` hebt beides an.
+//! `warn`; `KW_LOG=debug` oder `KW_LOG=trace` hebt beides an, außer bei
+//! `ibapi`: Es bleibt bei `warn`, weil es auf tieferen Stufen rohe
+//! Nachrichten der TWS schreibt. Jede Zeile läuft durch
+//! [`kw_ib::local::redact`]: Meldungen der TWS können Kontonummern oder
+//! Adressen enthalten (Codex und Gemini S5 R1).
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -8,33 +12,48 @@ struct Stderr {
     other: LevelFilter,
 }
 
-const OWN: [&str; 3] = ["kerzen_watch", "kw_render", "kw_core"];
+const OWN: [&str; 4] = ["kerzen_watch", "kw_render", "kw_core", "kw_ib"];
+
+fn is_module(target: &str, module: &str) -> bool {
+    target == module || target.starts_with(&format!("{module}::"))
+}
 
 fn is_own(target: &str) -> bool {
-    OWN.iter()
-        .any(|m| target == *m || target.starts_with(&format!("{m}::")))
+    OWN.iter().any(|m| is_module(target, m))
+}
+
+impl Stderr {
+    fn limit(&self, target: &str) -> LevelFilter {
+        if is_own(target) {
+            self.own
+        } else if is_module(target, "ibapi") {
+            self.other.min(LevelFilter::Warn)
+        } else {
+            self.other
+        }
+    }
+}
+
+/// Eine Zeile, wie sie nach stderr geht.
+fn line(level: Level, target: &str, text: &str) -> String {
+    let tag = match level {
+        Level::Error => "Fehler",
+        Level::Warn => "Warnung",
+        Level::Info => "Info",
+        Level::Debug => "Debug",
+        Level::Trace => "Spur",
+    };
+    kw_ib::local::redact(&format!("kerzen-watch {tag} [{target}]: {text}"))
 }
 
 impl Log for Stderr {
     fn enabled(&self, m: &Metadata<'_>) -> bool {
-        let limit = if is_own(m.target()) {
-            self.own
-        } else {
-            self.other
-        };
-        m.level() <= limit
+        m.level() <= self.limit(m.target())
     }
 
     fn log(&self, r: &Record<'_>) {
         if self.enabled(r.metadata()) {
-            let tag = match r.level() {
-                Level::Error => "Fehler",
-                Level::Warn => "Warnung",
-                Level::Info => "Info",
-                Level::Debug => "Debug",
-                Level::Trace => "Spur",
-            };
-            eprintln!("kerzen-watch {tag} [{}]: {}", r.target(), r.args());
+            eprintln!("{}", line(r.level(), r.target(), &r.args().to_string()));
         }
     }
 
@@ -62,7 +81,30 @@ mod tests {
     fn own_modules_are_recognised() {
         assert!(is_own("kerzen_watch"));
         assert!(is_own("kw_render::gpu"));
+        assert!(is_own("kw_ib::worker"));
         assert!(!is_own("kw_renderer"));
         assert!(!is_own("wgpu_core::device"));
+    }
+
+    #[test]
+    fn ibapi_stays_at_warn() {
+        let s = Stderr {
+            own: LevelFilter::Trace,
+            other: LevelFilter::Debug,
+        };
+        assert_eq!(s.limit("ibapi::transport::sync"), LevelFilter::Warn);
+        assert_eq!(s.limit("wgpu_core"), LevelFilter::Debug);
+        assert_eq!(s.limit("kw_ib::worker"), LevelFilter::Trace);
+    }
+
+    #[test]
+    fn lines_are_redacted() {
+        let acct = format!("{}{}", "DU", "1234567");
+        let ip = ["192", "168", "1", "20"].join(".");
+        let text = format!("Meldung [2100] Konto {acct} von {ip}:7496");
+        assert_eq!(
+            line(Level::Info, "kw_ib::worker", &text),
+            "kerzen-watch Info [kw_ib::worker]: Meldung [2100] Konto <Konto> von <IP>:7496"
+        );
     }
 }

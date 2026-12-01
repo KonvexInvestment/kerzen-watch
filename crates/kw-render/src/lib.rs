@@ -64,23 +64,26 @@ impl Renderer {
         scene: &Scene,
     ) -> Result<(), TextError> {
         let palette = &self.palette;
+        let ink = |o: &kw_core::Overlay| ColoredRect {
+            x: o.x,
+            y: o.y,
+            w: o.w,
+            h: o.h,
+            color: palette.ink(o.ink),
+        };
+        // Reihenfolge ist Zeichenreihenfolge: Unterlagen, Kerzen, Zusätze.
         let rects: Vec<ColoredRect> = scene
-            .rects
+            .underlays
             .iter()
-            .map(|r| ColoredRect {
+            .map(ink)
+            .chain(scene.rects.iter().map(|r| ColoredRect {
                 x: r.x,
                 y: r.y,
                 w: r.w,
                 h: r.h,
                 color: palette.of(r.direction),
-            })
-            .chain(scene.overlays.iter().map(|o| ColoredRect {
-                x: o.x,
-                y: o.y,
-                w: o.w,
-                h: o.h,
-                color: palette.ink(o.ink),
             }))
+            .chain(scene.overlays.iter().map(ink))
             .collect();
         self.rects
             .prepare_colored(device, queue, width, height, &rects);

@@ -5,14 +5,15 @@
 //! Snapshot (die Historie bis jetzt), dann Updates der laufenden Kerze.
 //!
 //! - **Snapshot:** wird geprüft wie eine Testdatei ([`Series::new`]) und
-//!   ersetzt den überlappenden Bereich nach Zeitstempel, also alle Kerzen
-//!   von seiner ersten bis zu seiner letzten Zeit. Der erste Snapshot nach
-//!   einem Neustart füllt so die Lücke des Ausfalls.
-//! - **Lücke:** Endet die bisherige Reihe vor dem Anfang des Snapshots und
-//!   schließt er nicht direkt an, reichte der Ausfall über den Anfang des
-//!   Snapshots hinaus; was dazwischen lag, ist unbekannt. Die Zeit seiner
-//!   ersten Kerze wird als Lücke markiert. Ein späterer Snapshot, der über
-//!   die Stelle reicht, hebt die Markierung auf.
+//!   ersetzt den Zeitraum, den er abdeckt ([`Span`], wie IB ihn mit `End`
+//!   meldet, erweitert um seine eigenen Kerzen): Jede alte Kerze darin
+//!   fällt weg, auch eine, die der Snapshot nicht mehr enthält (Codex S5 R1).
+//!   Der erste Snapshot nach einem Neustart füllt so die Lücke des Ausfalls.
+//! - **Lücke:** Endet die bisherige Reihe vor dem Anfang des Zeitraums,
+//!   reichte der Ausfall über ihn hinaus; was dazwischen lag, ist unbekannt.
+//!   Dieses Intervall bleibt offen, bis spätere Snapshots es abdecken; ein
+//!   teilweise gedecktes Intervall bleibt mit seinem Rest offen. Markiert
+//!   wird je offenem Intervall die erste Kerze danach ([`LiveSeries::gaps`]).
 //! - **Update:** ersetzt die Kerze mit gleicher Zeit oder fügt sie sortiert
 //!   ein. Eine ungültige Kerze wird abgewiesen und gezählt.
 //! - **Sitzungen:** Daten einer älteren Sitzung als der des letzten
@@ -20,6 +21,15 @@
 //!   Snapshot noch fehlt.
 
 use crate::bar::{Bar, BarError, BarSize, Series, SeriesError};
+
+/// Zeitraum eines Snapshots in Unix-Sekunden, beide Enden eingeschlossen:
+/// Anfang und Ende, die IB mit `End` meldet (Anfang des angefragten
+/// Fensters, Zeitpunkt der Abfrage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub from: i64,
+    pub to: i64,
+}
 
 /// Warum Live-Daten nicht übernommen wurden.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +45,8 @@ pub enum Refused {
     TimeOutOfRange(i64),
     /// Der Snapshot ist keine gültige Reihe (etwa doppelter Zeitstempel).
     InvalidSnapshot(SeriesError),
+    /// Zeitraum mit Ende vor dem Anfang.
+    InvalidSpan(Span),
 }
 
 impl std::fmt::Display for Refused {
@@ -47,6 +59,7 @@ impl std::fmt::Display for Refused {
             Refused::InvalidBar(e) => write!(f, "Kerze ungültig: {e}"),
             Refused::TimeOutOfRange(t) => write!(f, "Zeit {t} außerhalb des Bereichs"),
             Refused::InvalidSnapshot(e) => write!(f, "Snapshot ungültig: {e}"),
+            Refused::InvalidSpan(s) => write!(f, "Zeitraum {} bis {} ungültig", s.from, s.to),
         }
     }
 }
@@ -59,10 +72,30 @@ impl std::error::Error for Refused {}
 pub struct LiveSeries {
     bar_size: BarSize,
     bars: Vec<Bar>,
-    gaps: Vec<i64>,
+    /// Offene Lücken als halboffene Intervalle `[von, bis)`, aufsteigend
+    /// und ohne Überlappung.
+    holes: Vec<(i64, i64)>,
     /// Sitzung des letzten Snapshots; 0 = noch keiner.
     session: u64,
     rejected: u64,
+}
+
+/// Zieht `[from, to)` von jedem Intervall ab.
+fn subtract(holes: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for &(a, b) in holes {
+        if b <= from || a >= to {
+            out.push((a, b));
+            continue;
+        }
+        if a < from {
+            out.push((a, from));
+        }
+        if b > to {
+            out.push((to, b));
+        }
+    }
+    out
 }
 
 impl LiveSeries {
@@ -70,7 +103,7 @@ impl LiveSeries {
         LiveSeries {
             bar_size,
             bars: Vec::new(),
-            gaps: Vec::new(),
+            holes: Vec::new(),
             session: 0,
             rejected: 0,
         }
@@ -84,9 +117,26 @@ impl LiveSeries {
         &self.bars
     }
 
-    /// Zeiten der ersten Kerze nach jeder markierten Lücke, aufsteigend.
-    pub fn gaps(&self) -> &[i64] {
-        &self.gaps
+    /// Je offener Lücke die Zeit der ersten Kerze danach, aufsteigend; nur
+    /// wenn es davor und danach Kerzen gibt.
+    pub fn gaps(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new();
+        for &(a, b) in &self.holes {
+            let before = self.bars.partition_point(|x| x.time < a);
+            let after = self.bars.partition_point(|x| x.time < b);
+            if before > 0
+                && let Some(next) = self.bars.get(after)
+                && out.last() != Some(&next.time)
+            {
+                out.push(next.time);
+            }
+        }
+        out
+    }
+
+    /// Offene Lücken als halboffene Intervalle `[von, bis)`.
+    pub fn holes(&self) -> &[(i64, i64)] {
+        &self.holes
     }
 
     /// Sitzung des letzten Snapshots; 0, solange keiner kam.
@@ -99,35 +149,44 @@ impl LiveSeries {
         self.rejected
     }
 
-    /// Übernimmt den Snapshot der Sitzung `session`. `Ok(true)`, wenn sich
-    /// die Reihe oder ihre Lücken geändert haben.
-    pub fn snapshot(&mut self, session: u64, bars: Vec<Bar>) -> Result<bool, Refused> {
+    /// Übernimmt den Snapshot der Sitzung `session` über den Zeitraum
+    /// `span`. `Ok(true)`, wenn sich die Reihe oder ihre Lücken geändert
+    /// haben.
+    pub fn snapshot(&mut self, session: u64, span: Span, bars: Vec<Bar>) -> Result<bool, Refused> {
         if session < self.session {
             return Err(Refused::OldSession {
                 session,
                 current: self.session,
             });
         }
+        if span.to < span.from {
+            return Err(Refused::InvalidSpan(span));
+        }
         let snap = Series::new(self.bar_size, bars).map_err(Refused::InvalidSnapshot)?;
         self.session = session;
         let snap = snap.bars();
-        let (Some(first), Some(last)) = (snap.first(), snap.last()) else {
-            return Ok(false);
-        };
-        let (first, last) = (first.time, last.time);
-        let gap = self.bars.last().is_some_and(|b| {
-            b.time < first && b.time.checked_add(self.bar_size.seconds()) != Some(first)
-        });
-        let start = self.bars.partition_point(|b| b.time < first);
-        let end = self.bars.partition_point(|b| b.time <= last);
-        let gaps_before = self.gaps.clone();
-        self.gaps.retain(|&g| g <= first || g > last);
-        if gap && !self.gaps.contains(&first) {
-            let at = self.gaps.partition_point(|&g| g < first);
-            self.gaps.insert(at, first);
+        let step = self.bar_size.seconds();
+        // Zeitraum samt eigener Kerzen; die erste kann vor dem gemeldeten
+        // Anfang beginnen (Kerze, in die der Anfang fällt).
+        let from = snap.first().map_or(span.from, |b| b.time.min(span.from));
+        let to = snap.last().map_or(span.to, |b| b.time.max(span.to));
+        let covered_end = snap
+            .last()
+            .and_then(|b| b.time.checked_add(step))
+            .map_or(to.saturating_add(1), |e| e.max(to.saturating_add(1)));
+        let mut holes = self.holes.clone();
+        if let Some(old_end) = self.bars.last().and_then(|b| b.time.checked_add(step))
+            && old_end < from
+        {
+            let at = holes.partition_point(|&(a, _)| a < old_end);
+            holes.insert(at, (old_end, from));
         }
-        let changed = self.bars[start..end] != *snap || self.gaps != gaps_before;
+        let holes = subtract(&holes, from, covered_end);
+        let start = self.bars.partition_point(|b| b.time < from);
+        let end = self.bars.partition_point(|b| b.time <= to);
+        let changed = self.bars[start..end] != *snap || holes != self.holes;
         self.bars.splice(start..end, snap.iter().copied());
+        self.holes = holes;
         Ok(changed)
     }
 
@@ -185,9 +244,21 @@ mod tests {
         s.bars().iter().map(|b| b.time).collect()
     }
 
+    /// Zeitraum genau über diese Kerzen.
+    fn span_of(bars: &[Bar]) -> Span {
+        Span {
+            from: bars.first().map_or(0, |b| b.time),
+            to: bars.last().map_or(0, |b| b.time),
+        }
+    }
+
+    fn snap(s: &mut LiveSeries, session: u64, bars: Vec<Bar>) -> Result<bool, Refused> {
+        s.snapshot(session, span_of(&bars), bars)
+    }
+
     fn live(bars: Vec<Bar>) -> LiveSeries {
         let mut s = LiveSeries::new(BarSize::M5);
-        assert_eq!(s.snapshot(1, bars), Ok(true));
+        assert_eq!(snap(&mut s, 1, bars), Ok(true));
         s
     }
 
@@ -234,7 +305,7 @@ mod tests {
     #[test]
     fn data_of_an_old_session_is_dropped() {
         let mut s = live(vec![bar(0, 10.0)]);
-        assert_eq!(s.snapshot(2, vec![bar(0, 10.0), bar(M5, 11.0)]), Ok(true));
+        assert_eq!(snap(&mut s, 2, vec![bar(0, 10.0), bar(M5, 11.0)]), Ok(true));
         assert_eq!(
             s.update(1, bar(2 * M5, 9.5)),
             Err(Refused::OldSession {
@@ -243,7 +314,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            s.snapshot(1, vec![bar(0, 1.0)]),
+            snap(&mut s, 1, vec![bar(0, 9.5)]),
             Err(Refused::OldSession { .. })
         ));
         assert_eq!(times(&s), [0, M5]);
@@ -270,16 +341,16 @@ mod tests {
             bar(2 * M5, 11.0),
             bar(3 * M5, 11.0),
         ]);
-        let snap = vec![
+        let new = vec![
             bar(M5, 11.25),
             bar(2 * M5, 11.5),
             bar(3 * M5, 11.75),
             bar(4 * M5, 12.0),
             bar(5 * M5, 11.0),
         ];
-        assert_eq!(s.snapshot(2, snap.clone()), Ok(true));
+        assert_eq!(snap(&mut s, 2, new.clone()), Ok(true));
         assert_eq!(times(&s), [0, M5, 2 * M5, 3 * M5, 4 * M5, 5 * M5]);
-        assert_eq!(&s.bars()[1..], &snap[..]);
+        assert_eq!(&s.bars()[1..], &new[..]);
         assert_eq!(s.bars()[0].close, 10.0);
         assert!(s.gaps().is_empty());
     }
@@ -290,17 +361,63 @@ mod tests {
         // alte Sitzung hatte und die neue nicht, fällt weg.
         let mut s = live(vec![bar(0, 10.0), bar(M5, 11.0), bar(2 * M5, 11.0)]);
         assert_eq!(
-            s.snapshot(2, vec![bar(0, 10.0), bar(2 * M5, 11.0)]),
+            snap(&mut s, 2, vec![bar(0, 10.0), bar(2 * M5, 11.0)]),
             Ok(true)
         );
         assert_eq!(times(&s), [0, 2 * M5]);
     }
 
     #[test]
+    fn bars_at_the_edges_of_the_span_vanish_too() {
+        // Codex S5 R1: Der Zeitraum reicht weiter als die gelieferten
+        // Kerzen; alte Kerzen am Rand (0 und 3·M5) fallen ebenfalls weg.
+        let mut s = live(vec![
+            bar(0, 10.0),
+            bar(M5, 11.0),
+            bar(2 * M5, 11.0),
+            bar(3 * M5, 11.0),
+        ]);
+        let span = Span {
+            from: 0,
+            to: 3 * M5 + 120,
+        };
+        assert_eq!(
+            s.snapshot(2, span, vec![bar(M5, 11.0), bar(2 * M5, 11.0)]),
+            Ok(true)
+        );
+        assert_eq!(times(&s), [M5, 2 * M5]);
+        // Die erste Kerze darf vor dem gemeldeten Anfang beginnen.
+        let span = Span { from: 90, to: 400 };
+        assert_eq!(
+            s.snapshot(3, span, vec![bar(0, 10.0), bar(M5, 11.0)]),
+            Ok(true)
+        );
+        assert_eq!(times(&s), [0, M5, 2 * M5]);
+    }
+
+    #[test]
+    fn an_empty_snapshot_clears_its_span() {
+        let mut s = live(vec![bar(0, 10.0), bar(M5, 11.0), bar(5 * M5, 11.0)]);
+        let span = Span {
+            from: M5,
+            to: 3 * M5,
+        };
+        assert_eq!(s.snapshot(2, span, Vec::new()), Ok(true));
+        assert_eq!(times(&s), [0, 5 * M5]);
+        assert_eq!(s.session(), 2);
+        assert_eq!(s.snapshot(3, span, Vec::new()), Ok(false));
+        let back = Span { from: 5, to: 1 };
+        assert_eq!(
+            s.snapshot(4, back, Vec::new()),
+            Err(Refused::InvalidSpan(back))
+        );
+    }
+
+    #[test]
     fn the_same_snapshot_again_changes_nothing() {
         let bars = vec![bar(0, 10.0), bar(M5, 11.0)];
         let mut s = live(bars.clone());
-        assert_eq!(s.snapshot(2, bars), Ok(false));
+        assert_eq!(snap(&mut s, 2, bars), Ok(false));
         assert_eq!(s.session(), 2);
     }
 
@@ -308,7 +425,7 @@ mod tests {
     fn duplicate_times_in_a_snapshot_are_refused() {
         let mut s = live(vec![bar(0, 10.0)]);
         assert!(matches!(
-            s.snapshot(2, vec![bar(M5, 10.0), bar(M5, 10.0)]),
+            snap(&mut s, 2, vec![bar(M5, 10.0), bar(M5, 10.0)]),
             Err(Refused::InvalidSnapshot(SeriesError::NotIncreasing { .. }))
         ));
         // Der Snapshot gilt nicht, die Sitzung auch nicht.
@@ -321,33 +438,46 @@ mod tests {
         let mut s = live(vec![bar(0, 10.0), bar(M5, 11.0)]);
         // Der neue Snapshot beginnt erst bei 10·M5: dazwischen unbekannt.
         assert_eq!(
-            s.snapshot(2, vec![bar(10 * M5, 11.0), bar(11 * M5, 11.0)]),
+            snap(&mut s, 2, vec![bar(10 * M5, 11.0), bar(11 * M5, 11.0)]),
             Ok(true)
         );
         assert_eq!(times(&s), [0, M5, 10 * M5, 11 * M5]);
+        assert_eq!(s.holes(), [(2 * M5, 10 * M5)]);
         assert_eq!(s.gaps(), [10 * M5]);
         // Ein späterer Snapshot, der über die Stelle reicht, hebt sie auf.
         assert_eq!(
-            s.snapshot(3, (0..12).map(|i| bar(i * M5, 11.0)).collect()),
+            snap(&mut s, 3, (0..12).map(|i| bar(i * M5, 11.0)).collect()),
             Ok(true)
         );
-        assert!(s.gaps().is_empty());
+        assert!(s.gaps().is_empty() && s.holes().is_empty());
         assert_eq!(s.bars().len(), 12);
+    }
+
+    #[test]
+    fn a_partly_filled_gap_keeps_its_rest() {
+        // Codex S5 R1: Lücke 2·M5 bis 10·M5; ein Snapshot ab 6·M5 deckt nur
+        // ihren hinteren Teil. Offen bleibt 2·M5 bis 6·M5, markiert vor 6·M5.
+        let mut s = live(vec![bar(0, 10.0), bar(M5, 11.0)]);
+        snap(&mut s, 2, vec![bar(10 * M5, 11.0), bar(11 * M5, 11.0)]).unwrap();
+        assert_eq!(
+            snap(&mut s, 3, (6..13).map(|i| bar(i * M5, 11.0)).collect()),
+            Ok(true)
+        );
+        assert_eq!(s.holes(), [(2 * M5, 6 * M5)]);
+        assert_eq!(s.gaps(), [6 * M5]);
+        // Ein Snapshot mitten in der Lücke teilt sie.
+        let mut s = live(vec![bar(0, 10.0)]);
+        snap(&mut s, 2, vec![bar(20 * M5, 11.0)]).unwrap();
+        snap(&mut s, 3, vec![bar(5 * M5, 11.0), bar(6 * M5, 11.0)]).unwrap();
+        assert_eq!(s.holes(), [(M5, 5 * M5), (7 * M5, 20 * M5)]);
+        assert_eq!(s.gaps(), [5 * M5, 20 * M5]);
     }
 
     #[test]
     fn a_snapshot_that_starts_right_after_the_last_bar_is_no_gap() {
         let mut s = live(vec![bar(0, 10.0), bar(M5, 11.0)]);
-        assert_eq!(s.snapshot(2, vec![bar(2 * M5, 11.0)]), Ok(true));
-        assert!(s.gaps().is_empty());
-    }
-
-    #[test]
-    fn an_empty_snapshot_keeps_the_series() {
-        let mut s = live(vec![bar(0, 10.0)]);
-        assert_eq!(s.snapshot(2, Vec::new()), Ok(false));
-        assert_eq!(times(&s), [0]);
-        assert_eq!(s.session(), 2);
+        assert_eq!(snap(&mut s, 2, vec![bar(2 * M5, 11.0)]), Ok(true));
+        assert!(s.gaps().is_empty() && s.holes().is_empty());
     }
 
     #[test]
@@ -356,7 +486,10 @@ mod tests {
         // mit dem endgültigen Wert.
         let mut s = live(vec![bar(0, 10.0)]);
         assert_eq!(s.update(1, bar(M5, 10.5)), Ok(true));
-        assert_eq!(s.snapshot(2, vec![bar(0, 10.0), bar(M5, 10.75)]), Ok(true));
+        assert_eq!(
+            snap(&mut s, 2, vec![bar(0, 10.0), bar(M5, 10.75)]),
+            Ok(true)
+        );
         assert_eq!(s.bars()[1].close, 10.75);
     }
 }

@@ -14,22 +14,34 @@
 //! - Snapshot-Frist abgelaufen,
 //! - 1101, oder 1102 nach einem 1100,
 //! - eine Datenfarm meldet sich zurück (2104, 2106, 2107, 2108), nachdem
-//!   eine gestört war (2103, 2105).
+//!   dieselbe Farm gestört war (2103, 2105). Die Farm steht im Text nach
+//!   dem letzten Doppelpunkt; eine fremde, schon beim Verbinden gestörte
+//!   Farm löst so nicht in jeder Sitzung einen Neustart aus (Gemini S5 R1).
 //!
 //! Der Neustart wartet 2 s, beim nächsten Mal 5, dann 15, dann je 30 s, und
-//! mindestens 15 s seit der letzten Stream-Abfrage (gleiche Abfrage). Ist
-//! eine Sitzung live geworden, beginnt die Folge wieder bei 2 s. Auslöser
-//! während der Wartezeit und Meldungen einer beendeten Sitzung fließen in
-//! diesen einen Neustart ein.
+//! mindestens 15 s seit der letzten Stream-Abfrage (gleiche Abfrage), auch
+//! wenn sie scheiterte. Ist eine Sitzung live geworden, beginnt die Folge
+//! wieder bei 2 s. Auslöser während der Wartezeit und Meldungen einer
+//! beendeten Sitzung fließen in diesen einen Neustart ein.
+//!
+//! **Lebenszeichen** erst ab `End` (vorher wacht die Snapshot-Frist), dann
+//! alle [`HEARTBEAT_EVERY`], gemessen ab dem Senden.
 //!
 //! Nur Hinweis: 2157 und 2158 (Sec-Def-Farm, die conId steht fest);
 //! 2103 und 2105 setzen „veraltet“, bis die Farm zurück ist, 1100 bis 1101
-//! oder 1102.
+//! oder 1102; „veraltet“ gilt auch schon vor `End`. Die Daten-Hinweise
+//! [`DELAYED_CODES`] (keine sekundengenauen Daten) setzen „verzögert“ statt
+//! „live“ für den Rest der Sitzung.
 //!
-//! Kein automatischer Neustart: keine Berechtigung, Kontrakt unbekannt,
-//! Client-ID belegt und „keine Daten“; hier muss der Nutzer handeln. Bei
-//! 10197 (andere Sitzung aktiv) gibt es alle 60 s einen neuen Versuch.
+//! Kein automatischer Neustart: keine Berechtigung, Kontrakt unbekannt
+//! und „keine Daten“; hier muss der Nutzer handeln. „Client-ID belegt“ ist
+//! nur beim ersten Verbindungsversuch endgültig. Danach kann die eigene
+//! frühere Verbindung die ID noch halten (nach stillem Abriss oder einem
+//! aufgegebenen Versuch), deshalb gibt es dann neue Versuche mit der
+//! Wartefolge (Codex und Gemini S5 R1). Bei 10197 (andere Sitzung aktiv)
+//! gibt es alle 60 s einen neuen Versuch.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::classify::ErrorClass;
@@ -44,12 +56,20 @@ pub const BACKOFF: [Duration; 4] = [
 ];
 /// Neuer Versuch bei „andere Sitzung aktiv“ (10197).
 pub const COMPETING_RETRY: Duration = Duration::from_secs(60);
-/// Abstand der Lebenszeichen.
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+/// Abstand der Lebenszeichen, gemessen ab dem Senden. Mit der Frist
+/// [`crate::ib::HEARTBEAT_DEADLINE`] (5 s) fällt ein stiller Abriss nach
+/// höchstens 13 s auf (Beweis 11: „getrennt“ ≤ 15 s). Die 10 s aus dem Plan
+/// ließen dafür keine Reserve (Codex und Gemini S5 R1).
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(8);
 /// Frist für den Snapshot bis `End`.
 pub const SNAPSHOT_DEADLINE: Duration = crate::ib::SNAPSHOT_DEADLINE;
 /// Längstes Lesen am Stück, damit Befehle und Meldungen dazwischen drankommen.
 pub const READ_SLICE: Duration = Duration::from_millis(250);
+/// Daten-Hinweise, nach denen die Kerzen nicht sekundengenau sind (`ibapi`
+/// `DATA_ADVISORY_CODES` ohne 317, Markttiefe): 2188 „Up-to-the-second
+/// historical data requires additional subscription“, 10089, 10090, 10091
+/// und 10167 „Displaying delayed market data“.
+pub const DELAYED_CODES: [i32; 5] = [2188, 10089, 10090, 10091, 10167];
 
 /// Was das Fenster zeigt (Plan S5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +78,8 @@ pub enum Status {
     Loading,
     /// Ab `End`, auch wenn der Markt ruhig ist.
     Live,
+    /// Ab `End`, aber die TWS meldete verzögerte Daten ([`DELAYED_CODES`]).
+    Delayed,
     /// Nach 1100 oder einer gestörten Farm, bis zur Erholung.
     Stale,
     /// Zwischen zwei Sitzungen; neuer Versuch in so vielen Sekunden.
@@ -72,7 +94,13 @@ pub enum Status {
         retry_in: u64,
     },
     UnknownContract,
+    /// Beim ersten Versuch: endgültig.
     ClientIdInUse,
+    /// Nach einem früheren eigenen Versuch; neuer Versuch in so vielen
+    /// Sekunden.
+    ClientIdWait {
+        retry_in: u64,
+    },
 }
 
 impl Status {
@@ -81,6 +109,7 @@ impl Status {
         match self {
             Status::Loading => "lädt".into(),
             Status::Live => "live".into(),
+            Status::Delayed => "verzögert".into(),
             Status::Stale => "veraltet".into(),
             Status::Disconnected { retry_in } => {
                 format!("getrennt, neuer Versuch in {retry_in} s")
@@ -92,6 +121,9 @@ impl Status {
             }
             Status::UnknownContract => "Kontrakt unbekannt".into(),
             Status::ClientIdInUse => "Client-ID belegt".into(),
+            Status::ClientIdWait { retry_in } => {
+                format!("Client-ID belegt, neuer Versuch in {retry_in} s")
+            }
         }
     }
 
@@ -134,8 +166,35 @@ impl Fault {
     }
 }
 
+/// Meldung der TWS, global oder auf dem Abo, die es nicht beendet.
+///
+/// Globale Fehler wie 162 oder 354 ohne Bezug zu einer Abfrage bleiben ein
+/// Hinweis: Fehler zur Stream-Abfrage kommen in `ibapi` auf dem Abo als
+/// Fehler an (Neustart oder Endzustand), eine globale Meldung lässt sich
+/// keiner Abfrage zuordnen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub code: i32,
+    /// Farm bei 2103 bis 2108 (Text nach dem letzten Doppelpunkt), sonst leer.
+    pub farm: String,
+}
+
+impl Notice {
+    pub fn new(code: i32, text: &str) -> Notice {
+        let farm = if (2103..=2108).contains(&code) {
+            text.rsplit_once(':').map_or("", |(_, f)| f.trim())
+        } else {
+            ""
+        };
+        Notice {
+            code,
+            farm: farm.to_string(),
+        }
+    }
+}
+
 /// Ergebnis eines Schritts oder ein Ereignis der Sitzung.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Connected,
     ConnectFailed(Fault),
@@ -153,10 +212,10 @@ pub enum Input {
     StreamError(Fault),
     /// Das Abo endete ohne Fehler und ohne eigenen Abbruch.
     StreamEnded,
-    /// Meldung, global oder auf dem Abo, die es nicht beendet.
-    Notice(i32),
+    Notice(Notice),
     HeartbeatOk,
-    HeartbeatFailed,
+    /// Ohne Antwort in der Frist oder mit Fehler; 10197 wartet 60 s.
+    HeartbeatFailed(Fault),
 }
 
 /// Nächster Schritt des Threads.
@@ -178,6 +237,14 @@ pub enum Step {
     Idle,
 }
 
+/// Grund der Wartezeit vor dem Neustart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Backoff,
+    Competing,
+    ClientId,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Sitzung ist angelegt, Verbindung noch nicht versucht.
@@ -191,7 +258,7 @@ enum Phase {
     },
     Waiting {
         until: Instant,
-        competing: bool,
+        why: Why,
     },
     Final(Status),
 }
@@ -206,8 +273,10 @@ pub struct Supervisor {
     last_stream: Option<Instant>,
     next_heartbeat: Option<Instant>,
     resolved: bool,
-    farm_broken: bool,
+    /// Gestörte Farmen der Sitzung.
+    broken_farms: BTreeSet<String>,
     lost: bool,
+    delayed: bool,
     /// Die Sitzung muss abgebaut werden (Abo abbrechen, trennen).
     teardown: bool,
     restarts: u64,
@@ -223,14 +292,17 @@ impl Supervisor {
             last_stream: None,
             next_heartbeat: None,
             resolved: false,
-            farm_broken: false,
+            broken_farms: BTreeSet::new(),
             lost: false,
+            delayed: false,
             teardown: false,
             restarts: 0,
         }
     }
 
-    /// Nummer der aktuellen Sitzung; sie wächst mit jedem Neustart.
+    /// Nummer der aktuellen Sitzung. Sie wächst mit jedem Neustart, und
+    /// zwar in [`Self::step`]: Wer sie für das Ergebnis eines Schritts
+    /// braucht, liest sie nach `step` (Codex und Gemini S5 R1).
     pub fn session(&self) -> u64 {
         self.session
     }
@@ -257,25 +329,24 @@ impl Supervisor {
             |until: Instant| until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
         match self.phase {
             Phase::Final(s) => s,
-            Phase::Waiting { until, competing } => {
-                if competing {
-                    Status::CompetingSession {
-                        retry_in: secs(until),
-                    }
-                } else {
-                    Status::Disconnected {
-                        retry_in: secs(until),
-                    }
+            Phase::Waiting { until, why } => {
+                let retry_in = secs(until);
+                match why {
+                    Why::Backoff => Status::Disconnected { retry_in },
+                    Why::Competing => Status::CompetingSession { retry_in },
+                    Why::ClientId => Status::ClientIdWait { retry_in },
                 }
             }
-            Phase::Streaming { end: true, .. } if self.lost || self.farm_broken => Status::Stale,
+            Phase::Streaming { .. } if self.lost || !self.broken_farms.is_empty() => Status::Stale,
+            Phase::Streaming { end: true, .. } if self.delayed => Status::Delayed,
             Phase::Streaming { end: true, .. } => Status::Live,
             _ => Status::Loading,
         }
     }
 
     /// Nächster Schritt zum Zeitpunkt `now`. Prüft dabei die Fristen
-    /// (Snapshot, Lebenszeichen) und das Ende der Wartezeit.
+    /// (Snapshot, Lebenszeichen) und das Ende der Wartezeit; nach der
+    /// Wartezeit beginnt hier die neue Sitzung.
     pub fn step(&mut self, now: Instant) -> Step {
         match self.phase {
             Phase::Connect => {
@@ -288,10 +359,11 @@ impl Supervisor {
             Phase::Stream => Step::Stream,
             Phase::Streaming { started, end } => {
                 if !end && now >= started + SNAPSHOT_DEADLINE {
-                    self.restart(now, false);
+                    self.restart(now, Why::Backoff);
                     return self.step(now);
                 }
                 if self.next_heartbeat.is_some_and(|t| now >= t) {
+                    self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
                     return Step::Heartbeat;
                 }
                 let mut until = now + READ_SLICE;
@@ -305,8 +377,9 @@ impl Supervisor {
             }
             Phase::Waiting { until, .. } if now >= until => {
                 self.session += 1;
-                self.farm_broken = false;
+                self.broken_farms.clear();
                 self.lost = false;
+                self.delayed = false;
                 self.next_heartbeat = None;
                 self.phase = Phase::Connecting;
                 Step::Connect
@@ -326,7 +399,6 @@ impl Supervisor {
         }
         match input {
             Input::Connected => {
-                self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
                 self.phase = if self.resolved {
                     Phase::Stream
                 } else {
@@ -344,33 +416,56 @@ impl Supervisor {
                     end: false,
                 };
             }
-            Input::ConnectFailed(f)
-            | Input::ResolveFailed(f)
-            | Input::StreamFailed(f)
-            | Input::StreamError(f) => self.fault(f, now),
-            Input::Historical | Input::Update => {}
+            Input::StreamFailed(f) => {
+                // Die Abfrage kann schon gesendet sein (Bremse in `Session`).
+                self.last_stream = Some(now);
+                self.fault(f, now);
+            }
+            Input::ConnectFailed(f) | Input::ResolveFailed(f) | Input::StreamError(f) => {
+                self.fault(f, now)
+            }
+            Input::Historical | Input::Update | Input::HeartbeatOk => {}
             Input::End => {
-                if let Phase::Streaming { started, .. } = self.phase {
+                if let Phase::Streaming {
+                    started,
+                    end: false,
+                } = self.phase
+                {
                     self.phase = Phase::Streaming { started, end: true };
                     self.failures = 0;
+                    self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
                 }
             }
-            Input::StreamEnded | Input::HeartbeatFailed => self.restart(now, false),
-            Input::HeartbeatOk => self.next_heartbeat = Some(now + HEARTBEAT_EVERY),
-            Input::Notice(code) => self.notice(code, now),
+            Input::StreamEnded => self.restart(now, Why::Backoff),
+            Input::HeartbeatFailed(f) => {
+                let why = if f == Fault::CompetingSession {
+                    Why::Competing
+                } else {
+                    Why::Backoff
+                };
+                self.restart(now, why);
+            }
+            Input::Notice(n) => self.notice(n, now),
         }
     }
 
-    fn notice(&mut self, code: i32, now: Instant) {
-        match code {
+    fn notice(&mut self, n: Notice, now: Instant) {
+        match n.code {
             1100 => self.lost = true,
-            1101 => self.restart(now, false),
-            1102 if self.lost => self.restart(now, false),
+            1101 => self.restart(now, Why::Backoff),
+            1102 if self.lost => self.restart(now, Why::Backoff),
             1102 => {}
-            2103 | 2105 => self.farm_broken = true,
-            2104 | 2106 | 2107 | 2108 if self.farm_broken => self.restart(now, false),
-            502 | 504 | 10182 => self.restart(now, false),
-            10197 => self.restart(now, true),
+            2103 | 2105 => {
+                self.broken_farms.insert(n.farm);
+            }
+            2104 | 2106 | 2107 | 2108 => {
+                if self.broken_farms.remove(&n.farm) {
+                    self.restart(now, Why::Backoff);
+                }
+            }
+            502 | 504 | 10182 => self.restart(now, Why::Backoff),
+            10197 => self.restart(now, Why::Competing),
+            code if DELAYED_CODES.contains(&code) => self.delayed = true,
             // 2157/2158 (Sec-Def-Farm) und alles andere: nur Hinweis.
             _ => {}
         }
@@ -381,20 +476,23 @@ impl Supervisor {
             Fault::NoData => Status::NoData,
             Fault::NoPermission => Status::NoPermission,
             Fault::UnknownContract => Status::UnknownContract,
+            Fault::ClientIdInUse if self.session > 1 => {
+                return self.restart(now, Why::ClientId);
+            }
             Fault::ClientIdInUse => Status::ClientIdInUse,
-            Fault::CompetingSession => return self.restart(now, true),
-            Fault::Cancelled | Fault::Other => return self.restart(now, false),
+            Fault::CompetingSession => return self.restart(now, Why::Competing),
+            Fault::Cancelled | Fault::Other => return self.restart(now, Why::Backoff),
         };
         self.teardown = true;
         self.phase = Phase::Final(final_status);
     }
 
     /// Beendet die Sitzung und wartet auf den Neustart.
-    fn restart(&mut self, now: Instant, competing: bool) {
+    fn restart(&mut self, now: Instant, why: Why) {
         if matches!(self.phase, Phase::Waiting { .. } | Phase::Final(_)) {
             return;
         }
-        let mut until = if competing {
+        let mut until = if why == Why::Competing {
             now + COMPETING_RETRY
         } else {
             now + BACKOFF[self.failures.min(BACKOFF.len() - 1)]
@@ -405,7 +503,7 @@ impl Supervisor {
         self.failures += 1;
         self.restarts += 1;
         self.teardown = true;
-        self.phase = Phase::Waiting { until, competing };
+        self.phase = Phase::Waiting { until, why };
     }
 }
 
@@ -421,6 +519,19 @@ mod tests {
 
     fn secs(s: f64) -> Duration {
         Duration::from_secs_f64(s)
+    }
+
+    /// Meldung ohne Farm.
+    fn n(code: i32) -> Input {
+        Input::Notice(Notice::new(code, ""))
+    }
+
+    /// Farm-Meldung mit Text wie von der TWS.
+    fn farm(code: i32, name: &str) -> Input {
+        Input::Notice(Notice::new(
+            code,
+            &format!("Market data farm connection:{name}"),
+        ))
     }
 
     /// Supervisor bis „live“: verbunden, aufgelöst, Stream, End.
@@ -468,6 +579,7 @@ mod tests {
     #[test]
     fn a_session_reaches_live_and_reads_with_heartbeats() {
         let t0 = Instant::now();
+        // `End` bei 1 s: erstes Lebenszeichen bei 9 s.
         let mut s = live_at(t0);
         assert_eq!(
             s.step(t0 + secs(2.0)),
@@ -477,21 +589,41 @@ mod tests {
         );
         // Das Lesen endet am Lebenszeichen.
         assert_eq!(
-            s.step(t0 + secs(9.9)),
+            s.step(t0 + secs(8.9)),
             Step::Read {
-                until: t0 + secs(10.0)
+                until: t0 + secs(9.0)
             }
         );
-        assert_eq!(s.step(t0 + secs(10.0)), Step::Heartbeat);
-        s.on(1, Input::HeartbeatOk, t0 + secs(10.5));
+        assert_eq!(s.step(t0 + secs(9.0)), Step::Heartbeat);
+        // Das nächste gilt ab dem Senden, auch wenn die Antwort dauert.
+        s.on(1, Input::HeartbeatOk, t0 + secs(12.0));
         assert_eq!(
-            s.step(t0 + secs(20.4)),
+            s.step(t0 + secs(16.9)),
             Step::Read {
-                until: t0 + secs(20.5)
+                until: t0 + secs(17.0)
             }
         );
+        assert_eq!(s.step(t0 + secs(17.0)), Step::Heartbeat);
         assert!(!s.take_teardown());
         assert_eq!(s.restarts(), 0);
+    }
+
+    #[test]
+    fn no_heartbeat_before_end() {
+        // Vor `End` wacht nur die Snapshot-Frist (Codex S5 R1: ein langsames
+        // Lebenszeichen darf ein pünktliches `End` nicht verdrängen).
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamStarted, t0 + secs(1.0));
+        for t in [5.0, 9.0, 12.0, 20.0, 30.5] {
+            assert!(
+                matches!(s.step(t0 + secs(t)), Step::Read { .. }),
+                "bei {t} s"
+            );
+        }
     }
 
     #[test]
@@ -501,9 +633,7 @@ mod tests {
         s.step(t0);
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
-        // Lebenszeichen fällig bei 10 s, Snapshot-Frist bei 25 + 30 s.
         s.on(1, Input::StreamStarted, t0 + secs(25.0));
-        s.on(1, Input::HeartbeatOk, t0 + secs(50.0));
         assert_eq!(
             s.step(t0 + secs(54.9)),
             Step::Read {
@@ -516,7 +646,7 @@ mod tests {
     fn every_trigger_alone_restarts_once() {
         let triggers: Vec<(&str, Input)> = vec![
             ("Socket weg", Input::StreamError(Fault::Other)),
-            ("Lebenszeichen", Input::HeartbeatFailed),
+            ("Lebenszeichen", Input::HeartbeatFailed(Fault::Other)),
             ("Abo endet", Input::StreamEnded),
             ("162 abgebrochen", Input::StreamError(Fault::Cancelled)),
             (
@@ -531,15 +661,16 @@ mod tests {
                 "502",
                 Input::StreamError(Fault::of(Some(ErrorClass::Connection))),
             ),
-            ("504 global", Input::Notice(504)),
-            ("10182 global", Input::Notice(10182)),
-            ("1101", Input::Notice(1101)),
+            ("502 global", n(502)),
+            ("504 global", n(504)),
+            ("10182 global", n(10182)),
+            ("1101", n(1101)),
         ];
         for (name, trigger) in triggers {
             let t0 = Instant::now();
             let mut s = live_at(t0);
             let at = t0 + secs(20.0);
-            s.on(1, trigger, at);
+            s.on(1, trigger.clone(), at);
             // Letzte Stream-Abfrage bei t0, 15 s vorbei: Wartezeit 2 s.
             assert!(s.take_teardown(), "{name}");
             assert_eq!(s.restarts(), 1, "{name}");
@@ -555,7 +686,6 @@ mod tests {
         s.on(1, Input::Connected, t0);
         s.on(1, Input::Resolved, t0);
         s.on(1, Input::StreamStarted, t0);
-        s.on(1, Input::HeartbeatOk, t0 + secs(25.0));
         assert!(matches!(s.step(t0 + secs(29.9)), Step::Read { .. }));
         // Frist 30 s: Neustart, wegen der Stream-Abfrage bei t0 bis 30 + 2 s.
         assert_eq!(
@@ -572,10 +702,10 @@ mod tests {
         let t0 = Instant::now();
         let mut s = live_at(t0);
         let at = t0 + secs(20.0);
-        s.on(1, Input::Notice(1100), at);
+        s.on(1, n(1100), at);
         assert_eq!(s.status(at), Status::Stale);
         assert!(!s.take_teardown());
-        s.on(1, Input::Notice(1102), at + secs(3.0));
+        s.on(1, n(1102), at + secs(3.0));
         assert_restart(&mut s, at + secs(3.0), 2.0, 1);
     }
 
@@ -583,28 +713,93 @@ mod tests {
     fn a_1102_without_1100_is_only_a_hint() {
         let t0 = Instant::now();
         let mut s = live_at(t0);
-        s.on(1, Input::Notice(1102), t0 + secs(20.0));
+        s.on(1, n(1102), t0 + secs(20.0));
         assert!(!s.take_teardown());
         assert_eq!(s.status(t0 + secs(20.0)), Status::Live);
     }
 
     #[test]
     fn a_broken_farm_is_stale_until_it_returns_then_restarts() {
-        for back in [2104, 2106, 2107, 2108] {
-            let t0 = Instant::now();
-            let mut s = live_at(t0);
-            let at = t0 + secs(20.0);
-            for broken in [2103, 2105] {
-                s.on(1, Input::Notice(broken), at);
+        // Jede Störung einzeln mit jeder Erholung (Gemini S5 R1).
+        for broken in [2103, 2105] {
+            for back in [2104, 2106, 2107, 2108] {
+                let t0 = Instant::now();
+                let mut s = live_at(t0);
+                let at = t0 + secs(20.0);
+                s.on(1, farm(broken, "usfarm"), at);
+                assert_eq!(s.status(at), Status::Stale, "{broken}/{back}");
+                assert!(!s.take_teardown());
+                // Eine andere Farm meldet sich: nichts.
+                s.on(1, farm(back, "eufarm"), at + secs(0.5));
+                assert!(!s.take_teardown(), "{broken}/{back}");
+                s.on(1, farm(back, "usfarm"), at + secs(1.0));
+                assert_restart(&mut s, at + secs(1.0), 2.0, 1);
+                // In der neuen Sitzung ist die Farm wieder in Ordnung.
+                s.on(2, Input::StreamStarted, at + secs(3.0));
+                s.on(2, Input::End, at + secs(4.0));
+                assert_eq!(s.status(at + secs(4.0)), Status::Live);
             }
-            assert_eq!(s.status(at), Status::Stale);
+        }
+    }
+
+    #[test]
+    fn a_farm_broken_at_connect_does_not_restart_each_session() {
+        // Gemini S5 R1: Beim Verbinden meldet die TWS alle Farmen; ist eine
+        // fremde gestört und eine andere in Ordnung, gibt es keinen Neustart.
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamStarted, t0);
+        s.on(1, farm(2103, "hfarm"), t0);
+        s.on(1, farm(2104, "usfarm"), t0);
+        s.on(1, farm(2106, "ushmds"), t0);
+        s.on(1, Input::End, t0 + secs(1.0));
+        assert!(!s.take_teardown());
+        assert_eq!(s.status(t0 + secs(1.0)), Status::Stale);
+        // Kommt die gestörte Farm zurück, einmal neu.
+        s.on(1, farm(2104, "hfarm"), t0 + secs(30.0));
+        assert_restart(&mut s, t0 + secs(30.0), 2.0, 1);
+    }
+
+    #[test]
+    fn a_known_outage_shows_stale_before_end_too() {
+        // Codex S5 R1: 1100 oder eine gestörte Farm während des Snapshots.
+        for input in [n(1100), farm(2105, "ushmds")] {
+            let t0 = Instant::now();
+            let mut s = Supervisor::new();
+            s.step(t0);
+            s.on(1, Input::Connected, t0);
+            s.on(1, Input::Resolved, t0);
+            s.on(1, Input::StreamStarted, t0);
+            assert_eq!(s.status(t0), Status::Loading);
+            s.on(1, input.clone(), t0 + secs(1.0));
+            assert_eq!(s.status(t0 + secs(1.0)), Status::Stale, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn delayed_data_is_not_live() {
+        for code in DELAYED_CODES {
+            let t0 = Instant::now();
+            let mut s = Supervisor::new();
+            s.step(t0);
+            s.on(1, Input::Connected, t0);
+            s.on(1, Input::Resolved, t0);
+            s.on(1, Input::StreamStarted, t0);
+            s.on(1, n(code), t0);
+            assert_eq!(s.status(t0), Status::Loading);
+            s.on(1, Input::End, t0 + secs(1.0));
+            assert_eq!(s.status(t0 + secs(1.0)), Status::Delayed, "{code}");
+            assert_eq!(Status::Delayed.text(), "verzögert");
             assert!(!s.take_teardown());
-            s.on(1, Input::Notice(back), at + secs(1.0));
-            assert_restart(&mut s, at + secs(1.0), 2.0, 1);
-            // In der neuen Sitzung ist die Farm wieder in Ordnung.
-            s.on(2, Input::StreamStarted, at + secs(3.0));
-            s.on(2, Input::End, at + secs(4.0));
-            assert_eq!(s.status(at + secs(4.0)), Status::Live);
+            // Eine neue Sitzung beginnt wieder ohne den Hinweis.
+            s.on(1, Input::StreamEnded, t0 + secs(20.0));
+            assert_restart(&mut s, t0 + secs(20.0), 2.0, 1);
+            s.on(2, Input::StreamStarted, t0 + secs(22.0));
+            s.on(2, Input::End, t0 + secs(23.0));
+            assert_eq!(s.status(t0 + secs(23.0)), Status::Live);
         }
     }
 
@@ -612,11 +807,26 @@ mod tests {
     fn farm_ok_without_a_broken_farm_and_secdef_notices_are_hints() {
         let t0 = Instant::now();
         let mut s = live_at(t0);
-        for code in [2104, 2106, 2107, 2108, 2157, 2158, 2119, 399] {
-            s.on(1, Input::Notice(code), t0 + secs(20.0));
+        for code in [2104, 2106, 2107, 2108, 2157, 2158, 2119, 399, 162, 354] {
+            s.on(1, farm(code, "usfarm"), t0 + secs(20.0));
+            s.on(1, n(code), t0 + secs(20.0));
         }
         assert!(!s.take_teardown());
         assert_eq!(s.status(t0 + secs(20.0)), Status::Live);
+    }
+
+    #[test]
+    fn farm_names_come_from_the_text() {
+        assert_eq!(
+            Notice::new(2104, "Market data farm connection is OK:usfarm").farm,
+            "usfarm"
+        );
+        assert_eq!(
+            Notice::new(2105, "HMDS data farm connection is broken: euhmds ").farm,
+            "euhmds"
+        );
+        assert_eq!(Notice::new(2103, "ohne Farm").farm, "");
+        assert_eq!(Notice::new(1100, "a:b").farm, "");
     }
 
     #[test]
@@ -624,11 +834,11 @@ mod tests {
         let t0 = Instant::now();
         let mut s = live_at(t0);
         let at = t0 + secs(20.0);
-        s.on(1, Input::Notice(1100), at);
+        s.on(1, n(1100), at);
         s.on(1, Input::StreamError(Fault::Other), at + secs(0.1));
-        s.on(1, Input::HeartbeatFailed, at + secs(0.2));
+        s.on(1, Input::HeartbeatFailed(Fault::Other), at + secs(0.2));
         s.on(1, Input::StreamEnded, at + secs(0.3));
-        s.on(1, Input::Notice(1101), at + secs(0.4));
+        s.on(1, n(1101), at + secs(0.4));
         // Wartezeit von der ersten Störung an gerechnet.
         assert_restart(&mut s, at + secs(0.1), 2.0, 1);
     }
@@ -640,8 +850,8 @@ mod tests {
         s.on(1, Input::StreamEnded, t0 + secs(20.0));
         assert_restart(&mut s, t0 + secs(20.0), 2.0, 1);
         // Sitzung 2 verbindet; späte Meldungen von Sitzung 1 zählen nicht.
-        s.on(1, Input::HeartbeatFailed, t0 + secs(22.5));
-        s.on(1, Input::Notice(1101), t0 + secs(22.5));
+        s.on(1, Input::HeartbeatFailed(Fault::Other), t0 + secs(22.5));
+        s.on(1, n(1101), t0 + secs(22.5));
         assert!(!s.take_teardown());
         assert_eq!(s.restarts(), 1);
         assert_eq!(s.step(t0 + secs(22.5)), Step::Stream);
@@ -733,23 +943,80 @@ mod tests {
                 s.on(1, Input::Resolved, t0);
                 s.on(1, Input::StreamStarted, t0);
             }
-            s.on(1, input, t0 + secs(1.0));
+            s.on(1, input.clone(), t0 + secs(1.0));
             assert!(s.take_teardown(), "{input:?}");
             assert_eq!(s.status(t0 + secs(100.0)), status, "{input:?}");
             assert!(status.is_final());
             assert_eq!(s.step(t0 + secs(100.0)), Step::Idle);
             // Weitere Ereignisse ändern nichts.
-            s.on(1, Input::Notice(1101), t0 + secs(101.0));
+            s.on(1, n(1101), t0 + secs(101.0));
             assert_eq!(s.restarts(), 0);
             assert!(!s.take_teardown());
         }
     }
 
     #[test]
+    fn client_id_in_use_after_an_own_attempt_retries() {
+        // Codex und Gemini S5 R1: Nach einem stillen Abriss kann die TWS die
+        // eigene alte Verbindung noch halten.
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::HeartbeatFailed(Fault::Other), t0 + secs(20.0));
+        assert!(s.take_teardown());
+        assert_eq!(s.step(t0 + secs(22.0)), Step::Connect);
+        s.on(
+            2,
+            Input::ConnectFailed(Fault::ClientIdInUse),
+            t0 + secs(22.0),
+        );
+        assert!(s.take_teardown());
+        assert_eq!(
+            s.status(t0 + secs(22.0)),
+            Status::ClientIdWait { retry_in: 5 }
+        );
+        assert_eq!(
+            Status::ClientIdWait { retry_in: 5 }.text(),
+            "Client-ID belegt, neuer Versuch in 5 s"
+        );
+        assert!(!s.status(t0 + secs(22.0)).is_final());
+        assert_eq!(s.step(t0 + secs(27.0)), Step::Connect);
+        s.on(3, Input::Connected, t0 + secs(27.0));
+        assert_eq!(s.step(t0 + secs(27.0)), Step::Stream);
+    }
+
+    #[test]
+    fn a_heartbeat_failing_with_10197_waits_60_s() {
+        // Codex S5 R1: 10197 kann als Fehler des Lebenszeichens ankommen.
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(
+            1,
+            Input::HeartbeatFailed(Fault::CompetingSession),
+            t0 + secs(20.0),
+        );
+        assert_eq!(
+            s.status(t0 + secs(20.0)),
+            Status::CompetingSession { retry_in: 60 }
+        );
+    }
+
+    #[test]
+    fn a_failed_stream_request_counts_for_the_15_s_rule() {
+        // Gemini S5 R1: Die Bremse hat die Abfrage schon eingetragen.
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamFailed(Fault::Other), t0);
+        assert_eq!(s.status(t0), Status::Disconnected { retry_in: 15 });
+    }
+
+    #[test]
     fn a_competing_session_retries_every_60_s() {
         let t0 = Instant::now();
         let mut s = live_at(t0);
-        s.on(1, Input::Notice(10197), t0 + secs(20.0));
+        s.on(1, n(10197), t0 + secs(20.0));
         assert!(s.take_teardown());
         assert_eq!(
             s.status(t0 + secs(20.0)),
@@ -798,6 +1065,6 @@ mod tests {
             "getrennt, neuer Versuch in 15 s"
         );
         assert_eq!(Status::ClientIdInUse.text(), "Client-ID belegt");
-        assert!(!Status::Live.is_final());
+        assert!(!Status::Live.is_final() && !Status::Delayed.is_final());
     }
 }

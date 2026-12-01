@@ -296,6 +296,26 @@ impl Session {
         self.throttle.clone()
     }
 
+    /// Wartezeit der Bremse vor dem Auflösen von `spec`. Der Worker wartet
+    /// sie vorher unterbrechbar ab, sonst schliefe [`Self::resolve`] bis zu
+    /// 15 s am Stück (Gemini S5 R1).
+    pub fn wait_before_resolve(&self, spec: &InstrumentSpec) -> Duration {
+        self.throttle
+            .wait_before(Instant::now(), &contract_key(spec))
+    }
+
+    /// Wartezeit der Bremse vor [`Self::stream`] mit denselben Angaben.
+    pub fn wait_before_stream(
+        &self,
+        instrument: &Instrument,
+        bar_size: BarSize,
+        use_rth: bool,
+        duration: IbDuration,
+    ) -> Duration {
+        let key = Self::stream_key(instrument, bar_size, use_rth, duration);
+        self.throttle.wait_before(Instant::now(), &key)
+    }
+
     /// Lebenszeichen: fragt die Serverzeit ab (`server_time()`), mit der
     /// Frist für Einmalabfragen dieser Sitzung ([`HEARTBEAT_DEADLINE`] bei
     /// [`Connecting`]). Es ist keine Datenabfrage und läuft nicht über die

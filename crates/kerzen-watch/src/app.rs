@@ -162,11 +162,10 @@ impl App {
     }
 
     /// Beendet den Live-Worker ohne zu warten und speichert bei `--record`
-    /// die Reihe. Auch nach dem Ende der Schleife aufrufbar.
-    pub fn close_live(&mut self) {
-        if let Some(live) = self.live.as_mut() {
-            live.close();
-        }
+    /// die Reihe; nach dem Ende der Schleife aufrufen. `Err`, wenn das
+    /// Speichern scheiterte.
+    pub fn close_live(&mut self) -> Result<(), String> {
+        self.live.as_mut().map_or(Ok(()), Live::close)
     }
 
     /// Verschiebt nach dem ersten Bild `duration` lang in jedem Bild (Beweis 7).
@@ -204,22 +203,30 @@ impl App {
     }
 
     /// Achsen nach neuen Daten, Tick oder Zeitzone; die Mindestgröße folgt.
-    /// Ist das Fenster kleiner als die neue Mindestgröße, wächst es mit.
+    /// Die Schriftmaße bleiben (Codex und Gemini S5 R1: kein neues
+    /// `FontSystem` je Update). Nur wenn sich die Mindestgröße ändert, geht
+    /// sie ans Fenster; ist es dann kleiner, wächst es mit.
     fn data_changed(&mut self) {
-        self.axes = Axes::new(&self.chart, kw_render::metrics());
+        let before = self.axes.min_window;
+        self.axes = Axes::new(&self.chart, self.axes.metrics);
         let Some(g) = self.gfx.as_ref() else { return };
         let (min_w, min_h) = self.axes.min_window;
+        if (min_w, min_h) == before {
+            return;
+        }
         g.window
             .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
-        let size = g
-            .window
-            .inner_size()
-            .to_logical::<f64>(g.window.scale_factor());
-        if size.width > 0.0 && (size.width < min_w || size.height < min_h) {
-            let _ = g.window.request_inner_size(LogicalSize::new(
-                size.width.max(min_w),
-                size.height.max(min_h),
-            ));
+        if !at_least_min(&self.axes, &g.window) {
+            let size = g
+                .window
+                .inner_size()
+                .to_logical::<f64>(g.window.scale_factor());
+            if size.width > 0.0 && size.height > 0.0 {
+                let _ = g.window.request_inner_size(LogicalSize::new(
+                    size.width.max(min_w),
+                    size.height.max(min_h),
+                ));
+            }
         }
     }
 
@@ -604,7 +611,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                self.close_live();
+                // Nur anhalten; gespeichert wird nach der Schleife, damit das
+                // Fenster sofort zugeht (Codex S5 R1).
+                if let Some(live) = self.live.as_mut() {
+                    live.stop();
+                }
                 self.gfx = None;
                 event_loop.exit();
             }

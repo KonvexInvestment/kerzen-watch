@@ -225,7 +225,8 @@ pub fn chart_scene(
     // Trennlinien; die senkrechte endet an der Zeitachse.
     scene.overlays.extend(overlay(pw, 0, 1, ph, Ink::Axis));
     scene.overlays.extend(overlay(0, ph, w, 1, Ink::Axis));
-    // Lücken: Linie mittig zwischen der Kerze davor und der danach.
+    // Lücken: Linie mittig zwischen der Kerze davor und der danach, unter
+    // den Kerzen; bei einem Pixel je Kerze fiele sie sonst auf eine Kerze.
     for &gap in decor.gaps {
         let i = bars.partition_point(|b| b.time < gap);
         if i == 0 || i >= bars.len() || bars[i].time != gap {
@@ -234,7 +235,7 @@ pub fn chart_scene(
         let x = (view.local_column(i - 1) + view.local_column(i)).div_euclid(2);
         if (0..i128::from(pw)).contains(&x) {
             scene
-                .overlays
+                .underlays
                 .extend(overlay(x as i64, 0, 1, ph, Ink::Axis));
         }
     }
@@ -816,10 +817,17 @@ mod tests {
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
         let lines: Vec<_> = scene
-            .overlays
+            .underlays
             .iter()
             .filter(|o| o.ink == Ink::Axis && o.w == 1 && o.x < pw)
             .collect();
+        assert!(
+            !scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == Ink::Axis && o.w == 1 && o.x > 0 && o.x < pw),
+            "Lücken liegen unter den Kerzen"
+        );
         // Nur die Lücke vor Kerze 20; vor der ersten Kerze und an Zeiten
         // ohne Kerze keine Linie.
         assert_eq!(lines.len(), 1, "{lines:?}");

@@ -29,7 +29,7 @@ use clap::Parser;
 use jiff::Timestamp;
 use kw_core::BarSize;
 use kw_ib::ib::Endpoint;
-use kw_ib::local::{configure_recording, host_label, repo_root};
+use kw_ib::local::{configure_recording, host_label, redact, repo_root};
 use kw_ib::select::{InstrumentSpec, parse_month};
 use kw_ib::worker::{LiveRequest, Worker};
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -90,8 +90,13 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["file", "lizenzen"])]
     bench: bool,
     /// Schritte des Bench-Skripts (1 bis 1 000 000); gemessen werden die,
-    /// die die Ansicht ändern
-    #[arg(long, default_value_t = 3000, requires = "bench")]
+    /// die die Ansicht ändern [Standard: 3000]
+    #[arg(
+        long,
+        default_value_t = 3000,
+        hide_default_value = true,
+        requires = "bench"
+    )]
     bench_frames: usize,
     /// Zielgröße im Bench statt der des Systems, etwa 2880x5120
     #[arg(long, value_name = "BxH", value_parser = parse_size, requires = "bench")]
@@ -158,7 +163,10 @@ fn run_bench(cli: &Cli) -> ExitCode {
 
 fn main() -> ExitCode {
     logger::install();
-    let cli = Cli::parse();
+    let cli = match parse_cli() {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
     if cli.lizenzen {
         println!(
             "kerzen-watch: MIT oder Apache-2.0.\n\nMitgelieferte Schrift Fira Mono:\n\n{}",
@@ -245,9 +253,13 @@ fn main() -> ExitCode {
     }
     let ran = event_loop.run_app(&mut app);
     // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
-    app.close_live();
+    let saved = app.close_live();
     if let Err(e) = ran {
         eprintln!("kerzen-watch: Ereignisschleife: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = saved {
+        eprintln!("kerzen-watch: {}", redact(&e));
         return ExitCode::FAILURE;
     }
     match app.failure() {
@@ -262,6 +274,21 @@ fn main() -> ExitCode {
 /// `--record`: Ordner `recordings/<lauf>/` unter der Repo-Wurzel, geprüft
 /// wie in `kw-probe` (ausgeschlossen von Git, kein Link). Ohne `--record`
 /// werden geerbte Mitschnitt-Variablen gelöscht.
+/// Liest die Kommandozeile. Fehlermeldungen von clap wiederholen die
+/// Eingabe (etwa eine Adresse bei `--host`) und laufen deshalb durch
+/// [`redact`]; Hilfe und Version gehen nach stdout.
+fn parse_cli() -> Result<Cli, ExitCode> {
+    Cli::try_parse().map_err(|e| {
+        let text = redact(&e.render().to_string());
+        if e.use_stderr() {
+            eprint!("{text}");
+        } else {
+            print!("{text}");
+        }
+        ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2))
+    })
+}
+
 fn setup_recording(record: bool) -> Result<Option<PathBuf>, String> {
     let root = if record { repo_root()? } else { PathBuf::new() };
     // Eindeutig je Lauf, auch bei zwei Starts in derselben Sekunde.

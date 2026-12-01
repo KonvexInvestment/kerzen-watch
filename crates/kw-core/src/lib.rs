@@ -33,7 +33,7 @@ pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{Column, Direction, Hint, Ink, Label, Overlay, Part, Rect, Scene, TextStyle};
 pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
-pub use live::{LiveSeries, Refused};
+pub use live::{LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use schedule::{Session, TradingSchedule};
 pub use text::TextMetrics;
