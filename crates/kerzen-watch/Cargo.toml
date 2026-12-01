@@ -19,6 +19,10 @@ winit.workspace = true
 clap.workspace = true
 log.workspace = true
 
+# Windows: ohne Konsolenfenster gebaut, Ausgabe in die Konsole des Aufrufers.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 serde.workspace = true

@@ -22,6 +22,10 @@
 //!   und ihr Ergebnis muss diese Nummer tragen (Codex und Gemini S5 R1).
 //! - Die Bremse ([`Throttle`]) wird vor dem Auflösen und vor dem Stream
 //!   unterbrechbar abgewartet.
+//! - Wechsel ([`Worker::switch`]): anderes Symbol oder andere Kerzengröße
+//!   über dieselbe Verbindung. Der Thread übernimmt ihn zwischen zwei
+//!   Schritten, bricht das Abo ab und meldet [`LiveEvent::Switched`]; alle
+//!   Ereignisse danach gehören zur neuen Anfrage, alle davor zur alten.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -69,6 +73,11 @@ pub enum LiveEvent {
         bars: Vec<Bar>,
         rejected: u32,
     },
+    /// Ab hier gehören alle Ereignisse zum Wechsel `generation`
+    /// ([`Worker::switch`]).
+    Switched {
+        generation: u64,
+    },
     /// Update der laufenden Kerze.
     Update {
         session: u64,
@@ -81,8 +90,20 @@ pub enum LiveEvent {
     },
 }
 
+/// Anderes Symbol oder andere Kerzengröße im selben Fenster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Switch {
+    /// Nummer des Wechsels, vom Fenster vergeben und steigend.
+    pub generation: u64,
+    pub spec: InstrumentSpec,
+    /// Futures: Kontraktmonat `JJJJ-MM`; sonst der nächste nicht abgelaufene.
+    pub month: Option<String>,
+    pub bar_size: BarSize,
+}
+
 enum Command {
     Close,
+    Switch(Switch),
 }
 
 /// Der Thread einer Live-Verbindung.
@@ -106,6 +127,13 @@ impl Worker {
             commands,
             thread: Some(thread),
         })
+    }
+
+    /// Wechselt Symbol oder Kerzengröße; die Verbindung bleibt. Das
+    /// Fenster erkennt an [`LiveEvent::Switched`] mit derselben Nummer, ab
+    /// wann die Ereignisse zur neuen Anfrage gehören.
+    pub fn switch(&self, switch: Switch) {
+        let _ = self.commands.send(Command::Switch(switch));
     }
 
     /// Beendet die Verbindung, ohne zu warten.
@@ -149,34 +177,100 @@ fn teardown(conn: Option<Conn>) {
     }
 }
 
-/// `true`, wenn das Fenster schließen will (Befehl oder Kanal zu).
-fn closing(rx: &Receiver<Command>) -> bool {
-    match rx.try_recv() {
-        Ok(Command::Close) | Err(TryRecvError::Disconnected) => true,
-        Err(TryRecvError::Empty) => false,
+/// Befehle des Fensters. Ein Wechsel wird gemerkt und zwischen zwei
+/// Schritten übernommen; mehrere in Folge zählen nur mit dem letzten.
+struct Inbox {
+    rx: Receiver<Command>,
+    switch: Option<Switch>,
+}
+
+/// Warum ein Warten endete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Woke {
+    Timeout,
+    /// Ein Wechsel ist gekommen: Schritt abbrechen und übernehmen.
+    Switch,
+    Close,
+}
+
+impl Inbox {
+    fn take(&mut self, command: Command) -> Woke {
+        match command {
+            Command::Close => Woke::Close,
+            Command::Switch(s) => {
+                self.switch = Some(s);
+                Woke::Switch
+            }
+        }
+    }
+
+    /// `true`, wenn das Fenster schließen will (Befehl oder Kanal zu).
+    /// Wechsel werden dabei gemerkt.
+    fn closing(&mut self) -> bool {
+        loop {
+            match self.rx.try_recv() {
+                Ok(c) => {
+                    if self.take(c) == Woke::Close {
+                        return true;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+    }
+
+    /// Wartet höchstens `wait` auf einen Befehl.
+    fn wait(&mut self, wait: Duration) -> Woke {
+        if self.closing() {
+            return Woke::Close;
+        }
+        if self.switch.is_some() {
+            return Woke::Switch;
+        }
+        match self.rx.recv_timeout(wait) {
+            Ok(c) => self.take(c),
+            Err(RecvTimeoutError::Disconnected) => Woke::Close,
+            Err(RecvTimeoutError::Timeout) => Woke::Timeout,
+        }
+    }
+
+    /// Wartet `wait` ab, in kurzen Stücken, damit Schließen und Wechsel
+    /// sofort wirken.
+    fn pause(&mut self, wait: Duration) -> Woke {
+        let until = Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Woke::Timeout;
+            }
+            match self.wait(left.min(Duration::from_millis(200))) {
+                Woke::Timeout => {}
+                woke => return woke,
+            }
+        }
     }
 }
 
-/// Wartet höchstens `wait` auf einen Befehl; `true` heißt schließen.
-fn wait_for_close(rx: &Receiver<Command>, wait: Duration) -> bool {
-    match rx.recv_timeout(wait) {
-        Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => true,
-        Err(RecvTimeoutError::Timeout) => false,
+/// Bricht nur das Abo ab, in einem abgelösten Thread; die Verbindung
+/// bleibt (Wechsel).
+fn cancel(sub: Subscription<HistoricalBarUpdate>) {
+    let spawned = thread::Builder::new()
+        .name("kw-ib-cancel".into())
+        .spawn(move || {
+            sub.cancel();
+            drop(sub);
+        });
+    if let Err(e) = spawned {
+        log::warn!("Abbruch des Abos ohne eigenen Thread nicht möglich: {e}");
     }
 }
 
-/// Wartet `wait` ab, in kurzen Stücken, damit Schließen sofort wirkt;
-/// `true` heißt schließen.
-fn pause(rx: &Receiver<Command>, wait: Duration) -> bool {
-    let until = Instant::now() + wait;
-    loop {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        if wait_for_close(rx, left.min(Duration::from_millis(200))) {
-            return true;
-        }
+/// Symbol für das Log.
+fn describe(spec: &InstrumentSpec) -> String {
+    match spec {
+        InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
+        InstrumentSpec::Future(root) => format!("{root:?}").to_ascii_uppercase(),
     }
 }
 
@@ -288,6 +382,37 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
     }
 
+    /// Übernimmt einen Wechsel: Abo abbrechen, Anfrage tauschen, neue
+    /// Sitzung im Supervisor, dann [`LiveEvent::Switched`]. Bleibt das
+    /// Instrument, folgt es gleich noch einmal für den neuen Chart.
+    fn switch(&mut self, switch: Switch) {
+        let keep = switch.spec == self.request.spec && switch.month == self.request.month;
+        log::info!(
+            "Wechsel {}: {} {}",
+            switch.generation,
+            describe(&switch.spec),
+            switch.bar_size.as_str()
+        );
+        self.request.spec = switch.spec;
+        self.request.month = switch.month;
+        self.request.bar_size = switch.bar_size;
+        if !keep {
+            self.instrument = None;
+        }
+        if let Some(sub) = self.conn.as_mut().and_then(|c| c.sub.take()) {
+            cancel(sub);
+        }
+        self.snapshot.clear();
+        self.rejected = 0;
+        self.sup.switch(keep, Instant::now());
+        self.send(LiveEvent::Switched {
+            generation: switch.generation,
+        });
+        if let Some(instrument) = self.instrument.clone() {
+            self.send(LiveEvent::Instrument(Box::new(instrument)));
+        }
+    }
+
     /// Gibt Meldungen der TWS an den Supervisor.
     fn notices(&mut self, session: u64, notices: Vec<ibapi::Notice>) {
         for n in notices {
@@ -334,6 +459,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
 }
 
 fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) -> bool) {
+    let mut inbox = Inbox { rx, switch: None };
     let mut r = Run {
         request,
         emit,
@@ -346,7 +472,12 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
         gone: false,
     };
     let mut shown: Option<Status> = None;
-    'run: while !closing(&rx) {
+    'run: while !inbox.closing() {
+        if let Some(switch) = inbox.switch.take() {
+            r.switch(switch);
+            // Der neue Chart beginnt ohne Zustand: ihn sicher senden.
+            shown = None;
+        }
         let now = Instant::now();
         let step = r.sup.step(now);
         if r.sup.take_teardown() {
@@ -380,7 +511,7 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                 let result = loop {
                     // Schließen oder Fenster weg (Windows-Abnahme S5): Der
                     // verworfene Versuch trennt eine späte Verbindung selbst.
-                    if closing(&rx) || r.gone {
+                    if inbox.closing() || r.gone {
                         break 'run;
                     }
                     if let Some(result) = attempt.poll(READ_SLICE) {
@@ -417,8 +548,10 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                     r.on(session, Input::ResolveFailed(Fault::Other));
                     continue;
                 };
-                if pause(&rx, c.session.wait_before_resolve(&request.spec)) {
-                    break;
+                match inbox.pause(c.session.wait_before_resolve(&request.spec)) {
+                    Woke::Timeout => {}
+                    Woke::Switch => continue,
+                    Woke::Close => break,
                 }
                 let resolved = c
                     .session
@@ -449,8 +582,10 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                         let wait = c
                             .session
                             .wait_before_stream(instrument, bar_size, use_rth, duration);
-                        if pause(&rx, wait) {
-                            break;
+                        match inbox.pause(wait) {
+                            Woke::Timeout => {}
+                            Woke::Switch => continue,
+                            Woke::Close => break,
                         }
                         c.session
                             .stream(instrument, bar_size, use_rth, duration)
@@ -507,12 +642,12 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                 let wait = until
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(200));
-                if wait_for_close(&rx, wait) {
+                if inbox.wait(wait) == Woke::Close {
                     break;
                 }
             }
             Step::Idle => {
-                if wait_for_close(&rx, Duration::from_secs(1)) {
+                if inbox.wait(Duration::from_secs(1)) == Woke::Close {
                     break;
                 }
             }
@@ -561,6 +696,80 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         done()
+    }
+
+    fn switch(generation: u64, symbol: &str) -> Switch {
+        Switch {
+            generation,
+            spec: InstrumentSpec::parse(symbol, None),
+            month: None,
+            bar_size: BarSize::M1,
+        }
+    }
+
+    #[test]
+    fn the_inbox_keeps_the_last_switch_and_wakes_for_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut inbox = Inbox { rx, switch: None };
+        tx.send(Command::Switch(switch(1, "VX"))).unwrap();
+        tx.send(Command::Switch(switch(2, "RTY"))).unwrap();
+        assert!(!inbox.closing());
+        assert_eq!(inbox.switch.as_ref().map(|s| s.generation), Some(2));
+        // Ein gemerkter Wechsel bricht jedes Warten sofort ab.
+        let t = Instant::now();
+        assert_eq!(inbox.pause(Duration::from_secs(5)), Woke::Switch);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        inbox.switch = None;
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            tx.send(Command::Switch(switch(3, "SPY"))).unwrap();
+            tx
+        });
+        let t = Instant::now();
+        assert_eq!(inbox.pause(Duration::from_secs(5)), Woke::Switch);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let tx = sender.join().unwrap();
+        tx.send(Command::Close).unwrap();
+        assert!(inbox.closing());
+        drop(tx);
+        inbox.switch = None;
+        assert_eq!(inbox.wait(Duration::from_secs(5)), Woke::Close);
+    }
+
+    #[test]
+    fn a_switch_is_confirmed_while_waiting_for_the_tws() {
+        // Niemand hört auf dem Port: Der Worker wartet auf den Neustart.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (events, emit) = collect();
+        let mut worker = Worker::start(request(port), emit).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e,
+                LiveEvent::Status(Status::Disconnected { .. })
+            ))));
+        let t = Instant::now();
+        worker.switch(switch(1, "VX"));
+        assert!(wait_until(Duration::from_secs(1), || events
+            .lock()
+            .unwrap()
+            .contains(&LiveEvent::Switched { generation: 1 })));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Nach dem Wechsel kommt der Zustand noch einmal für den neuen Chart.
+        assert!(wait_until(Duration::from_secs(1), || {
+            let e = events.lock().unwrap();
+            let at = e
+                .iter()
+                .position(|e| *e == LiveEvent::Switched { generation: 1 })
+                .unwrap();
+            e[at..].iter().any(|e| matches!(e, LiveEvent::Status(_)))
+        }));
+        worker.close();
     }
 
     #[test]

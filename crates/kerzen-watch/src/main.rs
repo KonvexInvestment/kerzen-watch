@@ -8,12 +8,20 @@
 //! - S4: Preisachse, Zeitachse in Börsenzeit und Fadenkreuz im selben Fenster.
 //! - S5: `kerzen-watch SYMBOL BARSIZE [--month] [--exchange] [--host --port
 //!   --client-id] [--record]` zeigt den Chart live von der TWS, nur lesend.
+//! - Alltag: `kerzen-watch` ohne Argumente (Doppelklick auf das Programm)
+//!   zeigt den zuletzt gezeigten Live-Chart ([`zuletzt`]); im Fenster
+//!   wechseln Symbol und Kerzengröße per Tastatur ([`entry`]). Unter
+//!   Windows öffnet das Programm kein Konsolenfenster; aus einer Konsole
+//!   gestartet, schreibt es in diese.
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod bench;
 #[cfg(test)]
 mod beweis9;
 mod chart;
+mod entry;
 mod frame;
 mod input;
 mod live;
@@ -21,6 +29,7 @@ mod logger;
 mod pace;
 #[cfg(test)]
 mod snapshot;
+mod zuletzt;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,11 +46,14 @@ use winit::event_loop::{ControlFlow, EventLoop};
 use crate::app::{App, UserEvent};
 use crate::chart::Chart;
 use crate::live::Live;
+use crate::zuletzt::Zuletzt;
 
 /// Client-ID je System (Projektregel): 81 am Mac, 82 unter Windows.
 const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
 
-/// Kerzen-Chart live von der TWS, aus einer Testdatei oder künstlich.
+/// Kerzen-Chart live von der TWS, aus einer Testdatei oder künstlich. Ohne
+/// Argumente der zuletzt gezeigte Live-Chart; im Fenster Symbol oder
+/// Kerzengröße (1, 5, 15, 60) tippen und Enter.
 #[derive(Debug, Parser)]
 #[command(name = "kerzen-watch", version)]
 struct Cli {
@@ -61,10 +73,10 @@ struct Cli {
     /// Live: Primärbörse bei mehrdeutigen Aktien
     #[arg(long, requires = "symbol")]
     exchange: Option<String>,
-    /// Live: Adresse der TWS [Standard: 127.0.0.1]
+    /// Live: Adresse der TWS [Standard: die zuletzt genutzte, sonst 127.0.0.1]
     #[arg(long, requires = "symbol")]
     host: Option<String>,
-    /// Live: Port der TWS [Standard: 7496]
+    /// Live: Port der TWS [Standard: der zuletzt genutzte, sonst 7496]
     #[arg(long, requires = "symbol")]
     port: Option<u16>,
     /// Live: eigene Client-ID [Standard: 81 am Mac, 82 unter Windows]
@@ -75,7 +87,7 @@ struct Cli {
     #[arg(long, requires = "symbol")]
     record: bool,
     /// Testdatei im Schema von kw-probe fetch
-    #[arg(long, value_name = "DATEI", required_unless_present_any = ["lizenzen", "bench", "synthetic", "symbol"])]
+    #[arg(long, value_name = "DATEI")]
     file: Option<PathBuf>,
     /// 100 000 künstliche Kerzen wie im Bench statt einer Testdatei
     #[arg(long, conflicts_with_all = ["file", "lizenzen", "bench"])]
@@ -169,7 +181,38 @@ fn run_bench(cli: &Cli) -> ExitCode {
     }
 }
 
+/// Live-Chart des Starts: von der Kommandozeile, sonst (ohne Datei und
+/// künstliche Reihe) der zuletzt gezeigte. Adresse und Port der TWS
+/// kommen ohne Angabe vom letzten Mal.
+fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
+    if let (Some(symbol), Some(bar_size)) = (&cli.symbol, cli.bar_size) {
+        return Some(Zuletzt {
+            symbol: symbol.to_ascii_uppercase(),
+            exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
+            bar_size,
+            host: cli.host.clone().unwrap_or_else(|| last.host.clone()),
+            port: cli.port.unwrap_or(last.port),
+        });
+    }
+    (cli.file.is_none() && !cli.synthetic).then(|| last.clone())
+}
+
+/// Windows: Ohne Konsolenfenster gebaut; aus einer Konsole gestartet,
+/// schreibt das Programm in diese.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    #[allow(unsafe_code)]
+    // SAFETY: AttachConsole hat keine Vorbedingungen. Ohne Konsole des
+    // Elternprozesses scheitert es, und die Ausgabe bleibt stumm.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    attach_console();
     logger::install();
     let cli = match parse_cli() {
         Ok(cli) => cli,
@@ -194,11 +237,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut live = cli
-        .symbol
-        .as_deref()
-        .zip(cli.bar_size)
-        .map(|(symbol, bar_size)| Live::new(symbol, bar_size, record));
+    let target = live_target(&cli, &Zuletzt::load());
+    let mut live = target.as_ref().map(|t| {
+        let spec = InstrumentSpec::parse(&t.symbol, t.exchange.as_deref());
+        Live::new(&t.symbol, t.bar_size, record)
+            .with_request(spec, cli.month.clone())
+            .with_last(t.clone())
+    });
     let chart = if let Some(live) = &live {
         live.empty_chart()
     } else if cli.synthetic {
@@ -231,30 +276,34 @@ fn main() -> ExitCode {
     if let Some(seconds) = cli.auto_pan {
         app = app.with_auto_pan(std::time::Duration::from_secs(seconds));
     }
-    if let (Some(mut l), Some(symbol), Some(bar_size)) = (live.take(), &cli.symbol, cli.bar_size) {
+    if let (Some(mut l), Some(t)) = (live.take(), &target) {
         let endpoint = Endpoint {
-            host: cli.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
-            port: cli.port.unwrap_or(7496),
+            host: t.host.clone(),
+            port: t.port,
             client_id: cli.client_id.unwrap_or(DEFAULT_CLIENT_ID),
         };
         log::info!(
-            "Live: {symbol} {}, TWS {}:{}, Client-ID {}",
-            bar_size.as_str(),
+            "Live: {} {}, TWS {}:{}, Client-ID {}",
+            t.symbol,
+            t.bar_size.as_str(),
             host_label(&endpoint.host),
             endpoint.port,
             kw_ib::local::client_id_label(endpoint.client_id)
         );
         let request = LiveRequest {
             endpoint,
-            spec: InstrumentSpec::parse(symbol, cli.exchange.as_deref()),
+            spec: InstrumentSpec::parse(&t.symbol, t.exchange.as_deref()),
             month: cli.month.clone(),
-            bar_size,
+            bar_size: t.bar_size,
         };
         let proxy = event_loop.create_proxy();
         match Worker::start(request, move |e| {
             proxy.send_event(UserEvent::Live(e)).is_ok()
         }) {
-            Ok(worker) => l.set_worker(worker),
+            Ok(worker) => {
+                l.set_worker(worker);
+                t.save();
+            }
             Err(e) => {
                 eprintln!(
                     "{}",
@@ -384,7 +433,36 @@ mod tests {
             assert!(parse(args).is_err(), "{args:?}");
         }
         assert!(parse(&["--file", "a.json"]).is_ok());
-        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn without_arguments_the_last_chart_comes_back() {
+        let last = Zuletzt {
+            symbol: "VX".into(),
+            exchange: None,
+            bar_size: BarSize::M15,
+            host: "tws.example".into(),
+            port: 7497,
+        };
+        assert_eq!(live_target(&parse(&[]).unwrap(), &last), Some(last.clone()));
+        // Symbol von der Kommandozeile, Verbindung vom letzten Mal.
+        let t = live_target(&parse(&["spy", "1m", "--exchange", "arca"]).unwrap(), &last).unwrap();
+        assert_eq!(
+            (t.symbol.as_str(), t.exchange.as_deref(), t.bar_size),
+            ("SPY", Some("ARCA"), BarSize::M1)
+        );
+        assert_eq!((t.host.as_str(), t.port), ("tws.example", 7497));
+        let t = live_target(
+            &parse(&["RTY", "5m", "--host", "127.0.0.1"]).unwrap(),
+            &last,
+        )
+        .unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("127.0.0.1", 7497));
+        assert_eq!(
+            live_target(&parse(&["--file", "a.json"]).unwrap(), &last),
+            None
+        );
+        assert_eq!(live_target(&parse(&["--synthetic"]).unwrap(), &last), None);
     }
 
     #[test]

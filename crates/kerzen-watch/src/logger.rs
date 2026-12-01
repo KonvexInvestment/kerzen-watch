@@ -5,12 +5,23 @@
 //! [`kw_ib::local::log_text`]: Meldungen der TWS können Kontonummern oder
 //! Adressen enthalten (Codex und Gemini S5 R1), Warnungen von `ibapi` auch
 //! rohe Antworten (Codex S5 R2).
+//!
+//! Ist stderr kein Terminal (Start per Doppelklick), gehen die Zeilen
+//! zusätzlich nach `kerzen-watch.log` im Ordner von [`crate::zuletzt`],
+//! neu je Start.
+
+use std::fs::File;
+use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+
+pub const LOG_FILE: &str = "kerzen-watch.log";
 
 struct Stderr {
     own: LevelFilter,
     other: LevelFilter,
+    file: Option<Mutex<File>>,
 }
 
 const OWN: [&str; 4] = ["kerzen_watch", "kw_render", "kw_core", "kw_ib"];
@@ -54,7 +65,13 @@ impl Log for Stderr {
 
     fn log(&self, r: &Record<'_>) {
         if self.enabled(r.metadata()) {
-            eprintln!("{}", line(r.level(), r.target(), &r.args().to_string()));
+            let text = line(r.level(), r.target(), &r.args().to_string());
+            eprintln!("{text}");
+            if let Some(file) = &self.file
+                && let Ok(mut f) = file.lock()
+            {
+                let _ = writeln!(f, "{} {text}", jiff::Timestamp::now().strftime("%H:%M:%S"));
+            }
         }
     }
 
@@ -68,7 +85,15 @@ pub fn install() {
         Ok("debug") => (LevelFilter::Debug, LevelFilter::Info),
         _ => (LevelFilter::Info, LevelFilter::Warn),
     };
-    let logger = Box::leak(Box::new(Stderr { own, other }));
+    let file = if std::io::stderr().is_terminal() {
+        None
+    } else {
+        crate::zuletzt::dir().and_then(|d| {
+            std::fs::create_dir_all(&d).ok()?;
+            File::create(d.join(LOG_FILE)).ok().map(Mutex::new)
+        })
+    };
+    let logger = Box::leak(Box::new(Stderr { own, other, file }));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(own.max(other));
     }
@@ -92,6 +117,7 @@ mod tests {
         let s = Stderr {
             own: LevelFilter::Trace,
             other: LevelFilter::Debug,
+            file: None,
         };
         assert_eq!(s.limit("ibapi::transport::sync"), LevelFilter::Warn);
         assert_eq!(s.limit("wgpu_core"), LevelFilter::Debug);

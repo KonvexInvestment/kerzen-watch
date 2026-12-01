@@ -19,6 +19,11 @@
 //!   Schließen hält erst den Worker an und friert die Reihe ein
 //!   ([`Live::stop`]); gespeichert wird nach dem Ende der Ereignisschleife,
 //!   damit das Fenster nicht auf die Platte wartet ([`Live::close`]).
+//! - Wechsel im Fenster ([`Live::switch`]): Symbol oder Kerzengröße über
+//!   dieselbe Verbindung. Der Chart beginnt leer; bis der Worker den
+//!   Wechsel bestätigt ([`LiveEvent::Switched`]), gehören alle Ereignisse
+//!   noch zur alten Anfrage und werden verworfen. Mit `--record` gibt es
+//!   keinen Wechsel: Ein Mitschnitt gilt einem Chart.
 
 use std::path::{Path, PathBuf};
 
@@ -28,9 +33,12 @@ use kw_core::{BarSize, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSIO
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
 use kw_ib::replay::{CLOSING_FILE, Closing};
-use kw_ib::worker::{LiveEvent, Worker, use_rth};
+use kw_ib::select::InstrumentSpec;
+use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth};
 
 use crate::chart::Chart;
+use crate::entry::Wish;
+use crate::zuletzt::Zuletzt;
 
 /// Was ein Ereignis geändert hat.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +70,28 @@ pub struct Live {
     /// die Schließzeit in `chart.json`; sie gilt für Beweis 10, auch wenn
     /// das Speichern erst nach der Ereignisschleife kommt (Codex S5 R2).
     stopped: Option<Timestamp>,
+    /// Was der Worker zeigen soll, für den nächsten Wechsel.
+    spec: InstrumentSpec,
+    month: Option<String>,
+    /// Nummer des letzten Wechsels.
+    generation: u64,
+    /// Bis der Worker diesen Wechsel bestätigt, wird alles verworfen.
+    awaiting: Option<u64>,
+    /// Der zuletzt gezeigte Chart; jeder Wechsel wird gespeichert.
+    last: Option<Zuletzt>,
+}
+
+/// Symbol einer Anfrage für Titel und `zuletzt.txt`.
+pub fn spec_symbol(spec: &InstrumentSpec) -> String {
+    match spec {
+        InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
+        InstrumentSpec::Future(root) => format!("{root:?}").to_ascii_uppercase(),
+    }
 }
 
 impl Live {
     pub fn new(symbol: &str, bar_size: BarSize, record: Option<PathBuf>) -> Live {
+        let spec = InstrumentSpec::parse(symbol, None);
         Live {
             label: format!("{symbol} {}", bar_size.as_str()),
             series: LiveSeries::new(bar_size),
@@ -76,7 +102,75 @@ impl Live {
             worker: None,
             record,
             stopped: None,
+            spec,
+            month: None,
+            generation: 0,
+            awaiting: None,
+            last: None,
         }
+    }
+
+    /// Anfrage des Starts (Primärbörse, Kontraktmonat) für spätere Wechsel
+    /// der Kerzengröße.
+    pub fn with_request(mut self, spec: InstrumentSpec, month: Option<String>) -> Live {
+        self.spec = spec;
+        self.month = month;
+        self
+    }
+
+    /// Speichert jeden Wechsel als letzten Chart.
+    pub fn with_last(mut self, last: Zuletzt) -> Live {
+        self.last = Some(last);
+        self
+    }
+
+    /// `true`, wenn im Fenster gewechselt werden kann: Worker läuft, kein
+    /// Mitschnitt.
+    pub fn can_switch(&self) -> bool {
+        self.worker.is_some() && self.record.is_none() && self.stopped.is_none()
+    }
+
+    /// Wechselt Symbol oder Kerzengröße und gibt den leeren neuen Chart
+    /// zurück; `None`, wenn kein Wechsel geht ([`Self::can_switch`]). Ein
+    /// neues Symbol nimmt bei Futures den vorderen Kontrakt.
+    pub fn switch(&mut self, wish: Wish) -> Option<Chart> {
+        if !self.can_switch() {
+            return None;
+        }
+        let (spec, month, bar_size) = match wish {
+            Wish::Symbol(symbol) => (
+                InstrumentSpec::parse(&symbol, None),
+                None,
+                self.series.bar_size(),
+            ),
+            Wish::BarSize(b) => (self.spec.clone(), self.month.clone(), b),
+        };
+        self.generation += 1;
+        self.worker.as_ref()?.switch(Switch {
+            generation: self.generation,
+            spec: spec.clone(),
+            month: month.clone(),
+            bar_size,
+        });
+        self.label = format!("{} {}", spec_symbol(&spec), bar_size.as_str());
+        self.series = LiveSeries::new(bar_size);
+        self.status = Status::Loading;
+        self.instrument = None;
+        self.rejected = 0;
+        self.gaps.clear();
+        self.awaiting = Some(self.generation);
+        if let Some(last) = self.last.as_mut() {
+            last.symbol = spec_symbol(&spec);
+            last.exchange = match &spec {
+                InstrumentSpec::Stock { exchange, .. } => exchange.clone(),
+                InstrumentSpec::Future(_) => None,
+            };
+            last.bar_size = bar_size;
+            last.save();
+        }
+        self.spec = spec;
+        self.month = month;
+        Some(self.empty_chart())
     }
 
     /// Leerer Chart, bis das Instrument aufgelöst ist. Der Tick 0,01 und
@@ -113,7 +207,15 @@ impl Live {
         if self.stopped.is_some() {
             return Applied::default();
         }
+        if let Some(generation) = self.awaiting {
+            if event == (LiveEvent::Switched { generation }) {
+                self.awaiting = None;
+            }
+            return Applied::default();
+        }
         match event {
+            // Ein älterer Wechsel; Ereignisse danach kamen schon.
+            LiveEvent::Switched { .. } => Applied::default(),
             LiveEvent::Instrument(instrument) => {
                 chart.min_tick = instrument.min_tick;
                 chart.time_zone = instrument.exchange_time_zone().unwrap_or_else(|| {
@@ -356,6 +458,105 @@ mod tests {
         let mut nav = Navigator::new(chart.min_tick);
         nav.layout(&chart.bars, PLOT, 1.0);
         (live, chart, nav)
+    }
+
+    /// Live mit Worker gegen einen Port ohne TWS; seine Ereignisse gehen
+    /// ins Leere, der Test gibt sie selbst.
+    fn with_worker(record: Option<PathBuf>) -> Live {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let request = kw_ib::worker::LiveRequest {
+            endpoint: kw_ib::ib::Endpoint {
+                host: "127.0.0.1".into(),
+                port,
+                client_id: 81,
+            },
+            spec: InstrumentSpec::parse("TEST", None),
+            month: None,
+            bar_size: BarSize::M5,
+        };
+        let mut live = Live::new("TEST", BarSize::M5, record);
+        live.set_worker(Worker::start(request, |_| true).unwrap());
+        live
+    }
+
+    #[test]
+    fn a_switch_starts_empty_and_drops_the_old_request() {
+        let mut live = with_worker(None);
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        let snapshot = |session| LiveEvent::Snapshot {
+            session,
+            span: span(300, 300 * 10),
+            bars: (1..=10).map(|i| bar(300 * i, 10.0)).collect(),
+            rejected: 0,
+        };
+        live.apply(snapshot(1), &mut chart, &mut nav);
+        assert_eq!(chart.bars.len(), 10);
+        // Kerzengröße: gleiches Instrument, neuer leerer Chart.
+        let mut chart = live.switch(Wish::BarSize(BarSize::M1)).unwrap();
+        assert!(chart.bars.is_empty());
+        assert_eq!(chart.title, "kerzen-watch – TEST 1m – lädt");
+        assert_eq!(chart.bar_size, BarSize::M1);
+        // Noch zur alten Anfrage: verworfen.
+        for e in [
+            snapshot(1),
+            LiveEvent::Status(Status::Live),
+            LiveEvent::Instrument(Box::new(instrument())),
+        ] {
+            assert_eq!(live.apply(e, &mut chart, &mut nav), Applied::default());
+        }
+        assert!(chart.bars.is_empty());
+        assert_eq!(live.overlay_text().as_deref(), Some("lädt"));
+        // Ein zweiter Wechsel vor der Bestätigung: erst seine zählt.
+        let mut chart = live.switch(Wish::Symbol("VX".into())).unwrap();
+        assert_eq!(chart.title, "kerzen-watch – VX 1m – lädt");
+        let switched = |generation| LiveEvent::Switched { generation };
+        live.apply(switched(1), &mut chart, &mut nav);
+        live.apply(snapshot(2), &mut chart, &mut nav);
+        assert!(chart.bars.is_empty());
+        live.apply(switched(2), &mut chart, &mut nav);
+        let a = live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.title && a.data);
+        assert_eq!(chart.title, "kerzen-watch – TESTZ6 1m – lädt");
+        let bars: Vec<Bar> = (1..=10).map(|i| bar(60 * i, 10.0)).collect();
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 3,
+                span: span(60, 600),
+                bars,
+                rejected: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(chart.bars.len(), 10);
+        assert_eq!(live.spec, InstrumentSpec::parse("VX", None));
+    }
+
+    #[test]
+    fn no_switch_while_recording() {
+        let rec = tempfile::tempdir().unwrap();
+        let mut live = with_worker(Some(rec.path().to_path_buf()));
+        assert!(!live.can_switch());
+        assert_eq!(live.switch(Wish::BarSize(BarSize::M1)), None);
+        live.record = None;
+        assert!(live.can_switch());
+        live.stop();
+        assert!(!live.can_switch());
+        let (no_worker, _, _) = setup();
+        assert!(!no_worker.can_switch());
     }
 
     #[test]

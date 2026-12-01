@@ -26,6 +26,10 @@
 //!   und gehen durch [`Live::apply`]; danach Achsen und Mindestgröße neu,
 //!   der Zustand in den Titel und, außer bei „live“, ins Bild. Schließen
 //!   beendet den Worker, ohne zu warten.
+//! - Tastatur im Live-Chart ([`crate::entry`]): Symbol oder Kerzengröße
+//!   tippen, Enter wechselt, Escape bricht ab. Die Eingabe steht im Bild
+//!   statt des Zustands. Mit Befehls-, Steuerungs- oder Wahltaste zählt
+//!   kein Tastendruck (Menükürzel wie Befehl + Q).
 //! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
 //!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
@@ -47,11 +51,13 @@ use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::chart::{Axes, Chart};
+use crate::entry::{Entry, Wish};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::Live;
@@ -135,6 +141,9 @@ pub struct App {
     auto_pan: Option<AutoPan>,
     /// Live-Chart (Plan S5); `None` bei Testdatei und künstlicher Reihe.
     live: Option<Live>,
+    /// Getipptes Symbol oder Kerzengröße.
+    entry: Entry,
+    modifiers: ModifiersState,
 }
 
 impl App {
@@ -152,6 +161,8 @@ impl App {
             frames: 0,
             auto_pan: None,
             live: None,
+            entry: Entry::default(),
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -227,6 +238,57 @@ impl App {
                     size.height.max(min_h),
                 ));
             }
+        }
+    }
+
+    /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste.
+    fn key(&mut self, event: &KeyEvent) {
+        if event.state != ElementState::Pressed || !self.live.as_ref().is_some_and(Live::can_switch)
+        {
+            return;
+        }
+        let m = self.modifiers;
+        if m.super_key() || m.control_key() || m.alt_key() {
+            return;
+        }
+        let changed = match &event.logical_key {
+            Key::Named(NamedKey::Enter) => {
+                let was = self.entry.clone();
+                if let Some(wish) = self.entry.submit() {
+                    self.switch(wish);
+                }
+                self.entry != was
+            }
+            Key::Named(NamedKey::Escape) => self.entry.cancel(),
+            Key::Named(NamedKey::Backspace) => self.entry.backspace(),
+            _ => event
+                .text
+                .as_deref()
+                .is_some_and(|t| self.entry.type_text(t)),
+        };
+        if changed && let Some(g) = self.gfx.as_mut() {
+            g.want_frame();
+        }
+    }
+
+    /// Neuer leerer Chart für Symbol oder Kerzengröße; die Maus bleibt, wo
+    /// sie ist.
+    fn switch(&mut self, wish: Wish) {
+        let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
+            return;
+        };
+        let cursor = self.nav.cursor();
+        self.chart = chart;
+        self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
+        if let Some((x, y)) = cursor {
+            self.nav
+                .input(&self.chart.bars, Input::CursorMoved { x, y });
+        }
+        self.drawn_cross = None;
+        self.data_changed();
+        if let Some(g) = self.gfx.as_mut() {
+            g.window.set_title(&self.chart.title);
+            g.want_frame();
         }
     }
 
@@ -357,7 +419,10 @@ impl App {
                 } else {
                     None
                 };
-                let status = self.live.as_ref().and_then(Live::overlay_text);
+                let status = self
+                    .entry
+                    .overlay_text()
+                    .or_else(|| self.live.as_ref().and_then(Live::overlay_text));
                 let decor = Decor {
                     status: status.as_deref(),
                     gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
@@ -621,6 +686,12 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => self.key(&event),
             WindowEvent::Resized(size) => {
                 let Some(g) = self.gfx.as_mut() else { return };
                 g.config.width = size.width;

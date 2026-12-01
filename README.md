@@ -2,7 +2,7 @@
 
 Eine native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Die Daten kommen über die API von Interactive Brokers (TWS), und zwar nur lesend.
 
-**Stand:** Die Planung ist abgeschlossen, die Umsetzung hat noch nicht begonnen.
+**Stand:** Meilenstein 1 ist fertig. kerzen-watch zeigt Charts live von der TWS und startet ohne Terminal.
 - Plan für Meilenstein 1: [docs/plans/2026-11-29-kerzen-watch-m1-plan.md](docs/plans/2026-11-29-kerzen-watch-m1-plan.md)
 - Prüfprotokoll der drei Prüfrunden mit Codex und Gemini: [docs/plans/2026-11-29-kerzen-watch-m1-review-log.md](docs/plans/2026-11-29-kerzen-watch-m1-review-log.md)
 
@@ -19,6 +19,18 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 3. Bewegen
 4. Achsen und Fadenkreuz
 5. Live
+
+## Benutzen
+
+- **macOS:** `scripts/mac-app.sh` baut das Programm und legt es nach „Programme“. Danach startet es per Doppelklick, aus Spotlight oder dem Dock.
+- **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
+- **Im Fenster:**
+  - Ein Symbol tippen (`SPY`, `VX`, `RTY`) und Enter drücken. Bei Futures wird der vordere Kontrakt genommen.
+  - Eine Kerzengröße tippen (`1`, `5`, `15` oder `60`) und Enter drücken.
+  - Escape bricht eine Eingabe ab.
+  - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
+- **Start:** Das Programm beginnt mit dem zuletzt gezeigten Chart, beim ersten Start mit SPY 5m.
+- **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.
 
 ## Grundsätze
 
