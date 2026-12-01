@@ -52,12 +52,14 @@ impl Entry {
         !self.text.is_empty()
     }
 
-    /// Hängt getippten Text an; nur Buchstaben, Ziffern und Punkt, als
-    /// Großbuchstaben. `true`, wenn sich etwas geändert hat.
+    /// Hängt getippten Text an, Buchstaben als Großbuchstaben. Jedes
+    /// sichtbare Zeichen bleibt stehen, auch ein unpassendes, damit `1,5`
+    /// nicht still zu `15` wird (Codex Alltag R1); Enter weist es dann ab.
+    /// `true`, wenn sich etwas geändert hat.
     pub fn type_text(&mut self, typed: &str) -> bool {
         let mut changed = false;
         for c in typed.chars() {
-            if !(c.is_ascii_alphanumeric() || c == '.') || self.text.len() >= MAX_LEN {
+            if c.is_control() || c.is_whitespace() || self.text.chars().count() >= MAX_LEN {
                 continue;
             }
             self.text.push(c.to_ascii_uppercase());
@@ -157,6 +159,10 @@ mod tests {
         assert!(e.type_text("5"));
         assert_eq!(e.overlay_text().as_deref(), Some("Eingabe: 5"));
         assert_eq!(e.submit(), Some(Wish::BarSize(BarSize::M5)));
+        e.type_text("1,5");
+        assert_eq!(e.submit(), None);
+        assert_eq!(e.overlay_text().as_deref(), Some("Eingabe: 1,5 – ungültig"));
+        e.cancel();
         e.type_text("ABC");
         assert!(e.cancel());
         assert!(!e.cancel());

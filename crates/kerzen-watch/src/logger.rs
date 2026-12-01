@@ -66,7 +66,9 @@ impl Log for Stderr {
     fn log(&self, r: &Record<'_>) {
         if self.enabled(r.metadata()) {
             let text = line(r.level(), r.target(), &r.args().to_string());
-            eprintln!("{text}");
+            // Ein geschlossenes stderr darf keinen Thread beenden (Codex
+            // Alltag R1): kein `eprintln!`, das bei Fehlern abbricht.
+            let _ = writeln!(std::io::stderr(), "{text}");
             if let Some(file) = &self.file
                 && let Ok(mut f) = file.lock()
             {

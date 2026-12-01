@@ -77,8 +77,11 @@ pub struct Live {
     generation: u64,
     /// Bis der Worker diesen Wechsel bestätigt, wird alles verworfen.
     awaiting: Option<u64>,
-    /// Der zuletzt gezeigte Chart; jeder Wechsel wird gespeichert.
+    /// Der zuletzt gezeigte Chart; gespeichert mit dem ersten Snapshot
+    /// des Starts bzw. Wechsels, damit ein Tippfehler den letzten
+    /// funktionierenden Chart nicht ersetzt (Codex Alltag R1).
     last: Option<Zuletzt>,
+    unsaved: bool,
 }
 
 /// Symbol einer Anfrage für Titel und `zuletzt.txt`.
@@ -107,6 +110,7 @@ impl Live {
             generation: 0,
             awaiting: None,
             last: None,
+            unsaved: false,
         }
     }
 
@@ -118,16 +122,20 @@ impl Live {
         self
     }
 
-    /// Speichert jeden Wechsel als letzten Chart.
+    /// Merkt sich den Chart des Starts und jedes Wechsels als letzten,
+    /// sobald sein erster Snapshot da ist.
     pub fn with_last(mut self, last: Zuletzt) -> Live {
         self.last = Some(last);
+        self.unsaved = true;
         self
     }
 
     /// `true`, wenn im Fenster gewechselt werden kann: Worker läuft, kein
-    /// Mitschnitt.
+    /// Mitschnitt. Ein beendeter Worker bestätigte keinen Wechsel mehr.
     pub fn can_switch(&self) -> bool {
-        self.worker.is_some() && self.record.is_none() && self.stopped.is_none()
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+            && self.record.is_none()
+            && self.stopped.is_none()
     }
 
     /// Wechselt Symbol oder Kerzengröße und gibt den leeren neuen Chart
@@ -166,7 +174,7 @@ impl Live {
                 InstrumentSpec::Future(_) => None,
             };
             last.bar_size = bar_size;
-            last.save();
+            self.unsaved = true;
         }
         self.spec = spec;
         self.month = month;
@@ -268,6 +276,10 @@ impl Live {
                 let mark = nav.mark(&chart.bars);
                 let result = self.series.snapshot(session, span, bars);
                 if result.is_ok() {
+                    if let Some(last) = self.last.as_ref().filter(|_| self.unsaved) {
+                        last.save();
+                        self.unsaved = false;
+                    }
                     self.rejected += u64::from(rejected);
                     if rejected > 0 {
                         log::warn!(
@@ -543,6 +555,26 @@ mod tests {
         );
         assert_eq!(chart.bars.len(), 10);
         assert_eq!(live.spec, InstrumentSpec::parse("VX", None));
+    }
+
+    #[test]
+    fn the_last_chart_waits_for_its_first_snapshot() {
+        let mut live = with_worker(None);
+        live.last = Some(Zuletzt::default());
+        live.switch(Wish::Symbol("XYZ".into())).unwrap();
+        assert!(live.unsaved, "noch kein Snapshot");
+        assert_eq!(live.last.as_ref().unwrap().symbol, "XYZ");
+        // Gespeichert wird erst mit dem Snapshot; im Test ohne Ordner.
+        live.last = None;
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        live.apply(LiveEvent::Switched { generation: 1 }, &mut chart, &mut nav);
+        live.apply(
+            LiveEvent::Status(Status::UnknownContract),
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.unsaved);
     }
 
     #[test]

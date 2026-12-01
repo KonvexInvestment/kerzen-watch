@@ -530,6 +530,11 @@ impl Supervisor {
                 return self.restart(now, Why::Backoff);
             }
         };
+        // Die Frist für die eigene Client-ID beginnt mit dem Abbau
+        // (Codex Alltag R1).
+        if std::mem::take(&mut self.connected) {
+            self.id_held_until = Some(now + ID_GRACE);
+        }
         self.teardown = true;
         self.phase = Phase::Final(final_status);
     }
@@ -543,9 +548,9 @@ impl Supervisor {
     ///   Anfrage; die Wartezeit bleibt.
     /// - Endzustand (etwa „Kontrakt unbekannt“ nach einem Tippfehler): Die
     ///   Verbindung ist abgebaut, die neue Sitzung verbindet neu. Antwortet
-    ///   die TWS dann, die Client-ID sei belegt, kann das die eben
-    ///   getrennte eigene Verbindung sein ([`ID_GRACE`]).
-    pub fn switch(&mut self, keep_instrument: bool, now: Instant) {
+    ///   die TWS dann, die Client-ID sei belegt, kann das die eigene
+    ///   Verbindung sein, solange [`ID_GRACE`] ab dem Abbau läuft.
+    pub fn switch(&mut self, keep_instrument: bool) {
         if !keep_instrument {
             self.resolved = false;
         }
@@ -563,9 +568,6 @@ impl Supervisor {
                 };
             }
             Phase::Final(_) => {
-                if std::mem::take(&mut self.connected) {
-                    self.id_held_until = Some(now + ID_GRACE);
-                }
                 self.session += 1;
                 self.next_heartbeat = None;
                 self.broken_farms.clear();
@@ -1224,8 +1226,10 @@ mod tests {
     fn a_switch_keeps_the_connection_and_starts_a_new_session() {
         let t0 = Instant::now();
         let mut s = live_at(t0);
+        s.on(1, n(DELAYED_CODES[0]), t0 + secs(4.0));
+        assert_eq!(s.status(t0 + secs(4.0)), Status::Delayed);
         // Anderes Symbol: neu auflösen, ohne neu zu verbinden.
-        s.switch(false, t0 + secs(5.0));
+        s.switch(false);
         assert_eq!(s.session(), 2);
         assert!(!s.take_teardown(), "Verbindung bleibt");
         assert_eq!(s.status(t0 + secs(5.0)), Status::Loading);
@@ -1239,7 +1243,7 @@ mod tests {
         s.on(2, Input::End, t0 + secs(7.0));
         assert_eq!(s.status(t0 + secs(7.0)), Status::Live);
         // Nur die Kerzengröße: gleich den Stream anfragen.
-        s.switch(true, t0 + secs(8.0));
+        s.switch(true);
         assert_eq!(s.session(), 3);
         assert_eq!(s.step(t0 + secs(8.0)), Step::Stream);
         assert_eq!(s.restarts(), 0);
@@ -1256,7 +1260,7 @@ mod tests {
         assert_eq!(s.status(t0), Status::UnknownContract);
         assert!(s.take_teardown());
         assert_eq!(s.step(t0), Step::Idle);
-        s.switch(false, t0 + secs(3.0));
+        s.switch(false);
         assert_eq!(s.status(t0 + secs(3.0)), Status::Loading);
         assert_eq!(s.step(t0 + secs(3.0)), Step::Connect);
         assert_eq!(s.session(), 2);
@@ -1280,7 +1284,7 @@ mod tests {
         let Step::Wait { until } = s.step(t0 + secs(10.0)) else {
             panic!("keine Wartezeit");
         };
-        s.switch(false, t0 + secs(11.0));
+        s.switch(false);
         assert_eq!(s.step(t0 + secs(11.0)), Step::Wait { until });
         assert_eq!(s.step(until), Step::Connect);
         s.on(2, Input::Connected, until);

@@ -393,6 +393,16 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             describe(&switch.spec),
             switch.bar_size.as_str()
         );
+        // Meldungen, die vor dem Wechsel kamen, gehören zur alten Sitzung;
+        // was die Verbindung betrifft (Farmen, 1100), bleibt über den
+        // Wechsel (Codex Alltag R1).
+        let notices = self
+            .conn
+            .as_ref()
+            .map(|c| c.session.drain_notices())
+            .unwrap_or_default();
+        let old = self.sup.session();
+        self.notices(old, notices);
         self.request.spec = switch.spec;
         self.request.month = switch.month;
         self.request.bar_size = switch.bar_size;
@@ -404,7 +414,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
         self.snapshot.clear();
         self.rejected = 0;
-        self.sup.switch(keep, Instant::now());
+        self.sup.switch(keep);
         self.send(LiveEvent::Switched {
             generation: switch.generation,
         });

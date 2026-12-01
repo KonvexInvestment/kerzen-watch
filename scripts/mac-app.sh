@@ -12,10 +12,11 @@ cd "$(dirname "$0")/.."
 cargo build --release -p kerzen-watch
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-app=target/release/kerzen-watch.app
+release=${CARGO_TARGET_DIR:-target}/release
+app=$release/kerzen-watch.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-cp target/release/kerzen-watch "$app/Contents/MacOS/kerzen-watch"
+cp "$release/kerzen-watch" "$app/Contents/MacOS/kerzen-watch"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

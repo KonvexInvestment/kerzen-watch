@@ -56,6 +56,7 @@ const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
 /// Kerzengröße (1, 5, 15, 60) tippen und Enter.
 #[derive(Debug, Parser)]
 #[command(name = "kerzen-watch", version)]
+#[command(group(clap::ArgGroup::new("quelle").args(["file", "synthetic"])))]
 struct Cli {
     /// Live: Symbol, etwa SPY, VX oder RTY
     #[arg(
@@ -93,7 +94,12 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["file", "lizenzen", "bench"])]
     synthetic: bool,
     /// Nach dem Start so viele Sekunden in jedem Bild verschieben (Messung des Bildtakts)
-    #[arg(long, value_name = "SEKUNDEN", conflicts_with_all = ["lizenzen", "bench"])]
+    #[arg(
+        long,
+        value_name = "SEKUNDEN",
+        requires = "quelle",
+        conflicts_with_all = ["lizenzen", "bench"]
+    )]
     auto_pan: Option<u64>,
     /// Lizenz der mitgelieferten Schrift (Fira Mono, SIL OFL 1.1) ausgeben
     #[arg(long)]
@@ -300,10 +306,7 @@ fn main() -> ExitCode {
         match Worker::start(request, move |e| {
             proxy.send_event(UserEvent::Live(e)).is_ok()
         }) {
-            Ok(worker) => {
-                l.set_worker(worker);
-                t.save();
-            }
+            Ok(worker) => l.set_worker(worker),
             Err(e) => {
                 eprintln!(
                     "{}",
@@ -433,6 +436,10 @@ mod tests {
             assert!(parse(args).is_err(), "{args:?}");
         }
         assert!(parse(&["--file", "a.json"]).is_ok());
+        // Die Messung braucht eine Datei oder die künstliche Reihe, nicht
+        // den letzten Live-Chart (Codex Alltag R1).
+        assert!(parse(&["--auto-pan", "10"]).is_err());
+        assert!(parse(&["--synthetic", "--auto-pan", "10"]).is_ok());
     }
 
     #[test]

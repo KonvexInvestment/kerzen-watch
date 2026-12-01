@@ -16,7 +16,8 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build fehlgeschlagen" }
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\kerzen-watch'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $exe = Join-Path $dir 'kerzen-watch.exe'
-Copy-Item -Force 'target\release\kerzen-watch.exe' $exe
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+Copy-Item -Force (Join-Path $target 'release\kerzen-watch.exe') $exe
 
 $shell = New-Object -ComObject WScript.Shell
 foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
