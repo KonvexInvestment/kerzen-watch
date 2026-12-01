@@ -195,6 +195,12 @@ struct ChartWindow {
     mouse: Option<(f64, f64)>,
     /// Die Maus steht auf der Leiste (Pfeil statt Fadenkreuz).
     over_list: bool,
+    /// Erste gezeigte Zeile der Leiste (Blättern in langen Listen).
+    list_first: usize,
+    /// Beim nächsten Bild die Zeile des Charts in den sichtbaren Teil holen.
+    list_reveal: bool,
+    /// Angefangene Zeile beim Blättern mit dem Touchpad, physisch.
+    list_scroll_px: f64,
 }
 
 impl ChartWindow {
@@ -218,6 +224,9 @@ impl ChartWindow {
             list: true,
             mouse: None,
             over_list: false,
+            list_first: 0,
+            list_reveal: true,
+            list_scroll_px: 0.0,
         }
     }
 
@@ -244,9 +253,29 @@ impl ChartWindow {
         )
     }
 
-    /// Das Symbol des Fensters für die Watchlist.
+    /// Das Symbol des Fensters für die Watchlist; `None` bei festem
+    /// Kontraktmonat (`--month`), denn die Liste zeigt den vorderen
+    /// Kontrakt (Codex Watchlist R1).
     fn current_item(&self) -> Option<Item> {
-        self.live.as_ref().map(|l| Item::of(&l.chart_spec()))
+        let live = self.live.as_ref()?;
+        if live.request().1.is_some() {
+            return None;
+        }
+        Item::parse(&Item::of(&live.chart_spec()).key())
+    }
+
+    /// Blättert die Leiste um `rows` Zeilen (positiv: nach unten).
+    fn scroll_list(&mut self, rows: i64, list: &Watchlist) {
+        let Some(l) = self.sidebar() else { return };
+        let n = list.items().len();
+        let first = i64::try_from(self.list_first).unwrap_or(0) + rows;
+        let first = l.first_row(n, usize::try_from(first.max(0)).unwrap_or(0), None);
+        if first != self.list_first {
+            self.list_first = first;
+            if let Some(g) = self.gfx.as_mut() {
+                g.want_frame();
+            }
+        }
     }
 
     fn is_window(&self, id: WindowId) -> bool {
@@ -376,6 +405,7 @@ impl ChartWindow {
         let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
             return;
         };
+        self.list_reveal = true;
         let cursor = self.nav.cursor();
         self.chart = chart;
         self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
@@ -496,6 +526,15 @@ impl ChartWindow {
     fn redraw(&mut self, list: &Watchlist) -> Result<(), String> {
         let sidebar = self.sidebar();
         let shown = self.current_item();
+        if let Some(l) = sidebar {
+            let reveal = shown
+                .as_ref()
+                .filter(|_| self.list_reveal)
+                .and_then(|c| list.items().iter().position(|i| i == c));
+            self.list_first = l.first_row(list.items().len(), self.list_first, reveal);
+            self.list_reveal = false;
+        }
+        let list_first = self.list_first;
         let Some(g) = self.gfx.as_mut() else {
             return Ok(());
         };
@@ -565,6 +604,7 @@ impl ChartWindow {
                     &l,
                     watchlist::TITLE,
                     &rows,
+                    list_first,
                     Some(watchlist::HINT),
                     &mut scene,
                 );
@@ -712,7 +752,7 @@ impl ChartWindow {
                 } => {
                     let item = match (sidebar, self.mouse) {
                         (Some(l), Some((x, y))) => l
-                            .row_at(x, y, list.items().len())
+                            .row_at(x, y, list.items().len(), self.list_first)
                             .and_then(|k| list.items().get(k)),
                         _ => None,
                     };
@@ -722,10 +762,23 @@ impl ChartWindow {
                     }
                     return Ok(None);
                 }
-                // Rad und Pinch über der Leiste bewegen den Chart nicht.
-                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } => {
+                // Rad und Touchpad blättern die Leiste; den Chart bewegen
+                // sie dort nicht, ebenso wenig Pinch.
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let rows = match *delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -(y.round() as i64),
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            let row_h = sidebar.map_or(1, |l| l.row_h.max(1)) as f64;
+                            self.list_scroll_px -= p.y;
+                            let rows = (self.list_scroll_px / row_h).trunc();
+                            self.list_scroll_px -= rows * row_h;
+                            rows as i64
+                        }
+                    };
+                    self.scroll_list(rows, list);
                     return Ok(None);
                 }
+                WindowEvent::PinchGesture { .. } => return Ok(None),
                 _ => {}
             }
         }
@@ -1317,7 +1370,9 @@ impl ApplicationHandler<UserEvent> for App {
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
                 Some(Shortcut::ToggleList) => {
                     let w = &mut self.windows[i];
-                    if w.live.is_some() {
+                    // Nicht beim Mitschnitt: Dort gibt es keine Leiste, und
+                    // der nächste normale Start soll sie zeigen.
+                    if w.live.as_ref().is_some_and(Live::can_switch) {
                         w.list = !w.list;
                         if let Some(g) = w.gfx.as_mut() {
                             g.want_frame();

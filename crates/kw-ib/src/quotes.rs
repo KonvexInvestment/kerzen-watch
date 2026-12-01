@@ -9,25 +9,34 @@
 //! - Kontrakte: zuerst aus dem Speicher des Hubs (ein Chart hat das Symbol
 //!   gerade aufgelöst), sonst selbst gesucht, aber nur, wenn die Bremse
 //!   [`QUIET`] lang frei war. So gehen Charts beim Start und beim Wechsel
-//!   vor, und die Watchlist füllt sich in den Pausen.
+//!   vor, und die Watchlist füllt sich in den Pausen. Gesucht wird in einem
+//!   Hilfsthread an einer eigenen Session, damit eine langsame Suche die
+//!   Kurse nicht anhält; reihum, damit ein scheiterndes Symbol die übrigen
+//!   nicht aufhält (Codex Watchlist R1).
 //! - Kurse: ein laufendes Abo (`reqMktData`) je Symbol, im Abstand
 //!   [`SUBSCRIBE_GAP`]; nicht über die Bremse, die den Abfragen von Historie
 //!   und Kontrakten gilt. Den Marktdatentyp schaltet das Programm nicht um
 //!   (keine Einstellungen über die API): Fehlt ein Kursabo bei IB, steht
-//!   „kein Abo“ in der Liste.
-//! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut.
-//!   Nach 1101 (Verbindung zurück, Daten verloren) werden alle Abos neu
-//!   gestellt. Ein Futures-Kontrakt wird nach seinem Handelsende neu
-//!   gesucht.
+//!   „kein Abo“ in der Liste; liefert die TWS verzögerte Kurse, sind sie
+//!   so markiert ([`QuoteRow::delayed`]).
+//! - Veraltet ([`QuoteRow::stale`]) sind alle Kurse ohne Verbindung, nach
+//!   1100 bis 1101/1102 und solange eine Kursfarm gestört ist (2103 bis
+//!   2104). Nach 1101 (Daten verloren) wird jedes Abo neu gestellt, im
+//!   selben Abstand wie neue Abos; ein neues Abo beginnt ohne alte Werte,
+//!   damit kein neuer Kurs mit einem alten Schluss verrechnet wird.
+//! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut. Ein
+//!   Futures-Kontrakt wird nach seinem Handelsende neu gesucht.
 //! - Die Liste geht höchstens alle [`EMIT_EVERY`] an die Fenster, als
 //!   ganzer Stand in der Reihenfolge der Watchlist.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ibapi::contracts::tick_types::TickType;
+use ibapi::market_data::MarketDataType;
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
@@ -35,13 +44,14 @@ use kw_core::Instrument;
 
 use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
-use crate::live::Fault;
+use crate::live::{Fault, Notice};
 use crate::select::{InstrumentSpec, expires_at};
 
 /// So lange muss die Bremse frei sein, bevor die Watchlist einen Kontrakt
 /// sucht; länger als der Abstand zwischen zwei Abfragen eines Charts.
 pub const QUIET: Duration = Duration::from_millis(2_500);
-/// Abstand zwischen zwei Kursabos.
+/// Abstand zwischen zwei Kursabos (auch beim Erneuern: Abbruch und neues
+/// Abo zusammen).
 pub const SUBSCRIBE_GAP: Duration = Duration::from_millis(250);
 /// Nach einem Fehler wird ein Symbol so viel später erneut versucht.
 pub const RETRY: Duration = Duration::from_secs(60);
@@ -51,6 +61,11 @@ pub const EMIT_EVERY: Duration = Duration::from_millis(250);
 pub const RECONNECT: Duration = Duration::from_secs(1);
 /// Takt des Threads ohne Ereignisse.
 const TICK: Duration = Duration::from_millis(100);
+/// Hinweise der TWS zu einem Abo ohne Kursrechte (`ibapi`: Hinweise, kein
+/// Abbruch des Abos).
+const NO_ENTITLEMENT: [i32; 3] = [10089, 10090, 10091];
+/// Hinweis der TWS: Es kommen verzögerte Kurse.
+const DELAYED_NOTICE: i32 = 10167;
 
 /// Letzter Kurs und Schluss des Vortags.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -89,6 +104,29 @@ impl Quote {
     }
 }
 
+/// `true` bei einem Tick mit verzögertem Kurs oder der Meldung, dass
+/// verzögerte Kurse kommen; `false` bei laufenden; `None`, wenn der Tick
+/// nichts darüber sagt.
+fn delayed_tick(tick: &TickTypes) -> Option<bool> {
+    let kind = match tick {
+        TickTypes::Price(p) => &p.tick_type,
+        TickTypes::PriceSize(p) => &p.price_tick_type,
+        TickTypes::MarketDataType(t) => {
+            return match t {
+                MarketDataType::Delayed | MarketDataType::DelayedFrozen => Some(true),
+                MarketDataType::Realtime | MarketDataType::Frozen => Some(false),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    match kind {
+        TickType::DelayedLast | TickType::DelayedClose => Some(true),
+        TickType::Last | TickType::Close => Some(false),
+        _ => None,
+    }
+}
+
 /// Zustand eines Symbols.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuoteStatus {
@@ -108,6 +146,10 @@ pub struct QuoteRow {
     /// Tick des Kontrakts für die Stellen des Kurses.
     pub min_tick: Option<f64>,
     pub status: QuoteStatus,
+    /// Der Kurs kann alt sein: keine Verbindung, 1100 oder Kursfarm gestört.
+    pub stale: bool,
+    /// Die TWS liefert verzögerte Kurse.
+    pub delayed: bool,
 }
 
 /// Ein Symbol der Watchlist.
@@ -149,6 +191,47 @@ pub fn reconcile<T>(
         }
     }
     out
+}
+
+/// Erster Index ab `cursor` (reihum), für den `pick` gilt.
+pub fn rotate(n: usize, cursor: usize, pick: impl Fn(usize) -> bool) -> Option<usize> {
+    (0..n).map(|k| (cursor + k) % n).find(|&i| pick(i))
+}
+
+/// Zustand der Kursdaten der Verbindung aus den Meldungen der TWS.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Feed {
+    /// 1100 bis 1101 oder 1102.
+    lost: bool,
+    /// Gestörte Kursfarmen (2103 bis 2104).
+    broken: BTreeSet<String>,
+}
+
+impl Feed {
+    /// Übernimmt eine Meldung; `true` bei 1101: Jedes Abo ist neu zu
+    /// stellen.
+    pub fn notice(&mut self, n: &Notice) -> bool {
+        match n.code {
+            1100 => self.lost = true,
+            1101 => {
+                self.lost = false;
+                return true;
+            }
+            1102 => self.lost = false,
+            2103 => {
+                self.broken.insert(n.farm.clone());
+            }
+            2104 | 2108 => {
+                self.broken.remove(&n.farm);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn stale(&self) -> bool {
+        self.lost || !self.broken.is_empty()
+    }
 }
 
 enum Command {
@@ -205,7 +288,10 @@ struct Entry {
     /// Handelsende bei Futures.
     expires: Option<Timestamp>,
     sub: Option<Subscription<TickTypes>>,
+    /// Das Abo ist neu zu stellen (nach 1101).
+    renew: bool,
     quote: Quote,
+    delayed: bool,
     status: QuoteStatus,
     /// Nach einem Fehler erst ab dann wieder.
     retry_at: Option<Instant>,
@@ -219,7 +305,9 @@ impl Entry {
             instrument: None,
             expires: None,
             sub: None,
+            renew: false,
             quote: Quote::default(),
+            delayed: false,
             status: QuoteStatus::Waiting,
             retry_at: None,
         }
@@ -241,16 +329,19 @@ impl Entry {
     fn fail(&mut self, now: Instant, fault: Fault, why: &dyn std::fmt::Display) {
         log::warn!("Kurse {}: {why}", self.key);
         self.sub = None;
+        self.renew = false;
         self.status = QuoteStatus::Failed(failure_text(fault));
         self.retry_at = Some(now + RETRY);
     }
 
-    fn row(&self) -> QuoteRow {
+    fn row(&self, stale: bool) -> QuoteRow {
         QuoteRow {
             key: self.key.clone(),
             quote: self.quote,
             min_tick: self.instrument.as_ref().map(|i| i.min_tick),
             status: self.status.clone(),
+            stale: stale || self.sub.is_none(),
+            delayed: self.delayed,
         }
     }
 
@@ -265,6 +356,15 @@ impl Entry {
             match item {
                 Ok(SubscriptionItem::Data(tick)) => {
                     changed |= self.quote.apply(&tick);
+                    if let Some(d) = delayed_tick(&tick).filter(|d| *d != self.delayed) {
+                        log::info!(
+                            "Kurse {}: {}",
+                            self.key,
+                            if d { "verzögert" } else { "laufend" }
+                        );
+                        self.delayed = d;
+                        changed = true;
+                    }
                     if self.status != QuoteStatus::Live
                         && (self.quote.last.is_some() || self.quote.close.is_some())
                     {
@@ -274,6 +374,14 @@ impl Entry {
                 }
                 Ok(SubscriptionItem::Notice(n)) => {
                     log::info!("Kurse {}: TWS {} {}", self.key, n.code, n.message);
+                    if NO_ENTITLEMENT.contains(&n.code) && self.status != QuoteStatus::Live {
+                        // Das Abo bleibt; kommen doch Kurse, gelten sie.
+                        self.status = QuoteStatus::Failed(failure_text(Fault::NoPermission));
+                        changed = true;
+                    } else if n.code == DELAYED_NOTICE && !self.delayed {
+                        self.delayed = true;
+                        changed = true;
+                    }
                 }
                 Err(e) => {
                     failed = Some(IbError::from_api(e, "Kurse"));
@@ -292,11 +400,30 @@ impl Entry {
     }
 }
 
-/// Erster Eintrag, dessen Kontrakt fehlt und der dran ist.
-fn next_to_resolve(entries: &mut [Entry], now: Instant) -> Option<&mut Entry> {
-    entries
-        .iter_mut()
-        .find(|e| e.instrument.is_none() && e.due(now))
+/// Eine laufende Kontraktsuche im Hilfsthread.
+struct Lookup {
+    key: String,
+    spec: InstrumentSpec,
+    result: Receiver<Result<Instrument, ResolveError>>,
+}
+
+/// Startet die Suche nach `spec` an einer eigenen Session derselben
+/// Verbindung.
+fn start_lookup(session: &Session, key: &str, spec: &InstrumentSpec) -> Result<Lookup, IbError> {
+    let mut own = session.attach()?;
+    let (tx, rx) = mpsc::channel();
+    let wanted = spec.clone();
+    thread::Builder::new()
+        .name("kw-ib-kurse-suche".into())
+        .spawn(move || {
+            let _ = tx.send(own.resolve(&wanted, None, None));
+        })
+        .map_err(|e| IbError::Api(format!("Suche nicht gestartet: {e}")))?;
+    Ok(Lookup {
+        key: key.to_owned(),
+        spec: spec.clone(),
+        result: rx,
+    })
 }
 
 fn run(
@@ -307,8 +434,11 @@ fn run(
 ) {
     let mut entries = reconcile(Vec::new(), &list, |e: &Entry| &e.key, Entry::new);
     let mut conn: Option<Session> = None;
+    let mut feed = Feed::default();
     let mut joining: Option<u64> = None;
     let mut next_connect = Instant::now();
+    let mut lookup: Option<Lookup> = None;
+    let mut cursor = 0usize;
     let mut last_subscribe: Option<Instant> = None;
     let mut last_emit: Option<Instant> = None;
     let mut dirty = true;
@@ -327,17 +457,61 @@ fn run(
                 }
             }
         }
+        // Ergebnis der laufenden Suche, auch für ein inzwischen entferntes
+        // Symbol: Der Hub merkt es sich bzw. gibt die Suche frei.
+        if let Some(l) = lookup.as_ref() {
+            let done = match l.result.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(ResolveError::Ib(IbError::Data(
+                    "Suche ohne Ergebnis beendet".into(),
+                )))),
+            };
+            if let Some(result) = done {
+                let entry = entries
+                    .iter_mut()
+                    .find(|e| e.key == l.key && e.spec == l.spec && e.instrument.is_none());
+                match result {
+                    Ok(instrument) => {
+                        log::info!(
+                            "Kurse {}: {} aufgelöst (conId {})",
+                            l.key,
+                            instrument.local_symbol,
+                            instrument.con_id
+                        );
+                        hub.remember(&l.spec, None, &instrument);
+                        if let Some(e) = entry {
+                            e.set_instrument(instrument);
+                        }
+                    }
+                    Err(err) => {
+                        hub.release(&l.spec, None);
+                        let fault = match &err {
+                            ResolveError::Ib(i) => Fault::of(i.class()),
+                            _ => Fault::UnknownContract,
+                        };
+                        match entry {
+                            Some(e) => e.fail(Instant::now(), fault, &err),
+                            None => log::info!("Kurse {}: {err}", l.key),
+                        }
+                    }
+                }
+                lookup = None;
+                dirty = true;
+            }
+        }
         let now = Instant::now();
         if conn.as_ref().is_some_and(|s| !s.is_connected()) {
             log::info!("Kurse: Verbindung weg");
             conn = None;
+            feed = Feed::default();
         }
         if conn.is_none() {
             for e in &mut entries {
-                if e.sub.take().is_some() || e.status == QuoteStatus::Live {
-                    e.status = QuoteStatus::Waiting;
+                if e.sub.take().is_some() {
                     dirty = true;
                 }
+                e.renew = false;
             }
         }
         if conn.is_none() && !entries.is_empty() {
@@ -346,8 +520,15 @@ fn run(
                     None => {}
                     Some(Ok(joined)) => {
                         log::info!("Kurse: an Verbindung {}", joined.link);
+                        // Nur 1100 aus dem Stand der Verbindung: Die
+                        // gestörten Farmen dort mischen Kurs- und
+                        // Historienfarmen.
+                        for n in joined.seed.iter().filter(|n| n.code == 1100) {
+                            feed.notice(n);
+                        }
                         conn = Some(joined.session);
                         joining = None;
+                        dirty = true;
                     }
                     Some(Err(f)) => {
                         log::info!("Kurse: keine Verbindung ({})", f.message);
@@ -363,12 +544,16 @@ fn run(
             }
         }
         if let Some(session) = conn.as_mut() {
-            // Daten verloren und wieder da: alle Abos neu.
-            if session.drain_notices().iter().any(|n| n.code == 1101) {
-                log::info!("Kurse: 1101, Abos neu");
-                for e in &mut entries {
-                    e.sub = None;
+            for n in session.drain_notices() {
+                let n = Notice::new(n.code, &n.message);
+                let was = feed.stale();
+                if feed.notice(&n) {
+                    log::info!("Kurse: 1101, Abos neu");
+                    for e in &mut entries {
+                        e.renew = e.sub.is_some();
+                    }
                 }
+                dirty |= feed.stale() != was;
             }
             let wall = Timestamp::now();
             for e in &mut entries {
@@ -381,60 +566,66 @@ fn run(
                     dirty = true;
                 }
             }
-            if let Some(e) = next_to_resolve(&mut entries, now) {
+            // Was ein Chart schon aufgelöst hat, gilt sofort für alle.
+            for e in entries.iter_mut().filter(|e| e.instrument.is_none()) {
                 if let Some(instrument) = hub.instrument(&e.spec, None) {
                     e.set_instrument(instrument);
                     dirty = true;
-                } else if session.idle().is_none_or(|d| d >= QUIET)
-                    && session.wait_before_resolve(&e.spec).is_zero()
-                    && hub.claim(&e.spec, None)
-                {
-                    match session.resolve(&e.spec, None, None) {
-                        Ok(instrument) => {
-                            log::info!(
-                                "Kurse {}: {} aufgelöst (conId {})",
-                                e.key,
-                                instrument.local_symbol,
-                                instrument.con_id
-                            );
-                            hub.remember(&e.spec, None, &instrument);
-                            e.set_instrument(instrument);
-                        }
-                        Err(err) => {
-                            hub.release(&e.spec, None);
-                            let fault = match &err {
-                                ResolveError::Ib(i) => Fault::of(i.class()),
-                                _ => Fault::UnknownContract,
-                            };
-                            e.fail(Instant::now(), fault, &err);
-                        }
-                    }
-                    dirty = true;
                 }
             }
-            let gap_over = last_subscribe.is_none_or(|t| now >= t + SUBSCRIBE_GAP);
+            if lookup.is_none()
+                && session.idle().is_none_or(|d| d >= QUIET)
+                && let Some(i) = rotate(entries.len(), cursor, |i| {
+                    let e = &entries[i];
+                    e.instrument.is_none()
+                        && e.due(now)
+                        && session.wait_before_resolve(&e.spec).is_zero()
+                })
+            {
+                cursor = i + 1;
+                let e = &mut entries[i];
+                if hub.claim(&e.spec, None) {
+                    match start_lookup(session, &e.key, &e.spec) {
+                        Ok(l) => lookup = Some(l),
+                        Err(err) => {
+                            hub.release(&e.spec, None);
+                            e.fail(now, Fault::Other, &err);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            let gap_over = last_subscribe.is_none_or(|t| Instant::now() >= t + SUBSCRIBE_GAP);
             if gap_over
                 && let Some(e) = entries
                     .iter_mut()
-                    .find(|e| e.instrument.is_some() && e.sub.is_none() && e.due(now))
-                && let Some(instrument) = e.instrument.as_ref()
+                    .find(|e| e.instrument.is_some() && (e.sub.is_none() || e.renew) && e.due(now))
+                && let Some(instrument) = e.instrument.clone()
             {
-                match session.market_data(instrument) {
+                // Erst das alte Abo beenden, dann ohne alte Werte neu.
+                e.sub = None;
+                e.renew = false;
+                e.quote = Quote::default();
+                e.delayed = false;
+                e.status = QuoteStatus::Waiting;
+                match session.market_data(&instrument) {
                     Ok(sub) => {
                         e.sub = Some(sub);
                         e.retry_at = None;
                     }
                     Err(err) => e.fail(now, Fault::of(err.class()), &err),
                 }
-                last_subscribe = Some(now);
+                last_subscribe = Some(Instant::now());
                 dirty = true;
             }
         }
+        let now = Instant::now();
         for e in &mut entries {
             dirty |= e.read(now);
         }
         if dirty && last_emit.is_none_or(|t| now >= t + EMIT_EVERY) {
-            if !emit(entries.iter().map(Entry::row).collect()) {
+            let stale = conn.is_none() || feed.stale();
+            if !emit(entries.iter().map(|e| e.row(stale)).collect()) {
                 break;
             }
             last_emit = Some(now);
@@ -519,6 +710,64 @@ mod tests {
             make,
         );
         assert_eq!(new, [("RTY".into(), 2), ("VX".into(), 1)]);
+    }
+
+    #[test]
+    fn outages_make_quotes_stale_and_1101_renews_them() {
+        let mut feed = Feed::default();
+        assert!(!feed.stale());
+        assert!(!feed.notice(&Notice::new(
+            1100,
+            "Connectivity between IB and TWS has been lost."
+        )));
+        assert!(feed.stale());
+        assert!(
+            feed.notice(&Notice::new(1101, "restored - data lost")),
+            "1101: neu"
+        );
+        assert!(!feed.stale());
+        feed.notice(&Notice::new(
+            2103,
+            "Market data farm connection is broken:usfarm",
+        ));
+        assert!(feed.stale());
+        // Eine Historienfarm ändert nichts an den Kursen.
+        feed.notice(&Notice::new(2106, "HMDS data farm connection is OK:ushmds"));
+        assert!(feed.stale());
+        feed.notice(&Notice::new(
+            2104,
+            "Market data farm connection is OK:usfarm",
+        ));
+        assert!(!feed.stale());
+        feed.notice(&Notice::new(1100, ""));
+        assert!(!feed.notice(&Notice::new(1102, "restored - data maintained")));
+        assert!(!feed.stale());
+    }
+
+    #[test]
+    fn lookups_go_round_so_one_symbol_does_not_block_the_others() {
+        let open = [true, false, true, true];
+        assert_eq!(rotate(4, 0, |i| open[i]), Some(0));
+        assert_eq!(rotate(4, 1, |i| open[i]), Some(2));
+        assert_eq!(rotate(4, 4, |i| open[i]), Some(0), "nach dem Ende von vorn");
+        assert_eq!(rotate(4, 3, |i| i == 1), Some(1));
+        assert_eq!(rotate(4, 2, |_| false), None);
+        assert_eq!(rotate(0, 0, |_| true), None);
+    }
+
+    #[test]
+    fn delayed_ticks_and_types_are_recognised() {
+        assert_eq!(delayed_tick(&price(TickType::DelayedLast, 1.0)), Some(true));
+        assert_eq!(delayed_tick(&price(TickType::Last, 1.0)), Some(false));
+        assert_eq!(delayed_tick(&price(TickType::Bid, 1.0)), None);
+        assert_eq!(
+            delayed_tick(&TickTypes::MarketDataType(MarketDataType::DelayedFrozen)),
+            Some(true)
+        );
+        assert_eq!(
+            delayed_tick(&TickTypes::MarketDataType(MarketDataType::Realtime)),
+            Some(false)
+        );
     }
 
     #[test]

@@ -14,8 +14,10 @@
 //!
 //! Die Leiste ist [`SIDEBAR_CHARS`] Zeichen breit, mit 1 px Trennlinie
 //! links. Je Symbol eine Zeile: Symbol links, Kurs und Änderung rechts
-//! bündig, die Änderung grün oder rot. Passen nicht alle Zeilen, fehlen die
-//! letzten. Treffer einer Maus: [`SidebarLayout::row_at`].
+//! bündig, die Änderung grün oder rot; ein veralteter Kurs ist gedimmt.
+//! Passen nicht alle Zeilen, zeigt die Leiste ab der Zeile `first`
+//! ([`SidebarLayout::first_row`]); Treffer einer Maus:
+//! [`SidebarLayout::row_at`].
 
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{Direction, Ink, Label, Overlay, Scene, TextStyle};
@@ -37,6 +39,8 @@ pub struct SidebarRow {
     pub direction: Direction,
     /// Der Chart des Fensters.
     pub current: bool,
+    /// Der Kurs kann alt sein: Kurs und Änderung in gedimmter Farbe.
+    pub stale: bool,
 }
 
 /// Lage der Leiste in einem Fenster, in physischen Pixeln.
@@ -98,14 +102,32 @@ impl SidebarLayout {
         rows.min(usize::try_from(room).unwrap_or(0))
     }
 
-    /// Nummer der Zeile unter der Maus bei `(x, y)` physisch; `None`
-    /// außerhalb der gezeigten Zeilen.
-    pub fn row_at(&self, x: f64, y: f64, rows: usize) -> Option<usize> {
+    /// Erste gezeigte Zeile: `first`, so begrenzt, dass die Leiste voll
+    /// bleibt; liegt `reveal` außerhalb, so verschoben, dass sie zu sehen
+    /// ist (Auswahl mit ↑/↓).
+    pub fn first_row(&self, rows: usize, first: usize, reveal: Option<usize>) -> usize {
+        let visible = self.visible_rows(rows);
+        let mut first = first;
+        if let Some(r) = reveal.filter(|&r| r < rows) {
+            if r < first {
+                first = r;
+            } else if visible > 0 && r >= first + visible {
+                first = r + 1 - visible;
+            }
+        }
+        first.min(rows.saturating_sub(visible))
+    }
+
+    /// Nummer der Zeile unter der Maus bei `(x, y)` physisch, wenn die
+    /// Leiste ab Zeile `first` zeigt; `None` außerhalb der gezeigten
+    /// Zeilen.
+    pub fn row_at(&self, x: f64, y: f64, rows: usize, first: usize) -> Option<usize> {
         if !self.contains(x) || y < self.row_h as f64 {
             return None;
         }
         let k = ((y - self.row_h as f64) / self.row_h as f64).floor();
-        (k >= 0.0 && (k as usize) < self.visible_rows(rows)).then_some(k as usize)
+        let shown = self.visible_rows(rows.saturating_sub(first));
+        (k >= 0.0 && (k as usize) < shown).then_some(first + k as usize)
     }
 
     fn text_width(&self, text: &str) -> i64 {
@@ -150,15 +172,17 @@ fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> O
     })
 }
 
-/// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Zeilen,
-/// die passen, und unten `hint`, wenn Platz ist.
+/// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Zeilen ab
+/// `first`, die passen, und unten `hint`, wenn Platz ist.
 pub fn sidebar_scene(
     l: &SidebarLayout,
     title: &str,
     rows: &[SidebarRow],
+    first: usize,
     hint: Option<&str>,
     scene: &mut Scene,
 ) {
+    let rows = rows.get(first..).unwrap_or_default();
     let inner_x = l.x0 + 1;
     let inner_w = l.width - 1;
     let right = l.x0 + l.width - l.pad_x;
@@ -204,14 +228,16 @@ pub fn sidebar_scene(
             style,
             symbol_clip,
         ));
-        scene.labels.extend(label(
-            &row.price,
-            price_left,
-            top,
-            TextStyle::Strong,
-            row_clip,
-        ));
+        let price_style = if row.stale {
+            TextStyle::Normal
+        } else {
+            TextStyle::Strong
+        };
+        scene
+            .labels
+            .extend(label(&row.price, price_left, top, price_style, row_clip));
         let change_style = match row.direction {
+            _ if row.stale => TextStyle::Normal,
             Direction::Up => TextStyle::Up,
             Direction::Down => TextStyle::Down,
             Direction::Flat => TextStyle::Normal,
@@ -257,6 +283,7 @@ mod tests {
             change: "+0.41%".into(),
             direction: Direction::Up,
             current,
+            stale: false,
         }
     }
 
@@ -278,16 +305,46 @@ mod tests {
     fn clicks_hit_the_rows_below_the_header() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let h = l.row_h as f64;
-        assert_eq!(l.row_at(1000.0, h * 0.5, 3), None, "Kopf");
-        assert_eq!(l.row_at(1000.0, h * 1.5, 3), Some(0));
-        assert_eq!(l.row_at(1000.0, h * 3.99, 3), Some(2));
-        assert_eq!(l.row_at(1000.0, h * 4.5, 3), None, "unter der letzten");
-        assert_eq!(l.row_at(900.0, h * 1.5, 3), None, "im Chart");
+        assert_eq!(l.row_at(1000.0, h * 0.5, 3, 0), None, "Kopf");
+        assert_eq!(l.row_at(1000.0, h * 1.5, 3, 0), Some(0));
+        assert_eq!(l.row_at(1000.0, h * 3.99, 3, 0), Some(2));
+        assert_eq!(l.row_at(1000.0, h * 4.5, 3, 0), None, "unter der letzten");
+        assert_eq!(l.row_at(900.0, h * 1.5, 3, 0), None, "im Chart");
         // Kleines Fenster: nur so viele Zeilen, wie zwischen Kopf und
         // Hinweis passen.
         let small = SidebarLayout::new(1200, (l.row_h * 4) as u32, 1.0, METRICS).unwrap();
         assert_eq!(small.visible_rows(10), 2);
-        assert_eq!(small.row_at(1000.0, h * 3.5, 10), None);
+        assert_eq!(small.row_at(1000.0, h * 3.5, 10, 0), None);
+        // Geblättert: die erste gezeigte Zeile ist Zeile 5.
+        assert_eq!(small.row_at(1000.0, h * 1.5, 10, 5), Some(5));
+        assert_eq!(small.row_at(1000.0, h * 2.5, 10, 5), Some(6));
+        assert_eq!(small.row_at(1000.0, h * 2.5, 6, 5), None, "nur noch eine");
+    }
+
+    #[test]
+    fn a_long_list_scrolls_and_shows_the_selected_row() {
+        let l = SidebarLayout::new(1200, 0, 1.0, METRICS);
+        assert_eq!(l, None);
+        let probe = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        // Platz für 3 Zeilen.
+        let l = SidebarLayout::new(1200, (probe.row_h * 5) as u32, 1.0, METRICS).unwrap();
+        assert_eq!(l.visible_rows(50), 3);
+        assert_eq!(l.first_row(50, 0, None), 0);
+        assert_eq!(l.first_row(50, 60, None), 47, "nicht über das Ende");
+        assert_eq!(l.first_row(50, 0, Some(10)), 8, "Auswahl unten sichtbar");
+        assert_eq!(l.first_row(50, 20, Some(10)), 10, "Auswahl oben sichtbar");
+        assert_eq!(l.first_row(50, 9, Some(10)), 9, "schon sichtbar");
+        assert_eq!(l.first_row(2, 5, Some(1)), 0, "alles passt");
+        let rows: Vec<SidebarRow> = (0..50).map(|i| row(&format!("S{i}"), false)).collect();
+        let mut scene = Scene::default();
+        sidebar_scene(&l, "W", &rows, 8, None, &mut scene);
+        let symbols: Vec<&str> = scene
+            .labels
+            .iter()
+            .map(|t| t.text.as_str())
+            .filter(|t| t.starts_with('S'))
+            .collect();
+        assert_eq!(symbols, ["S8", "S9", "S10"]);
     }
 
     #[test]
@@ -297,10 +354,13 @@ mod tests {
         let mut down = row("VX", true);
         down.direction = Direction::Down;
         down.change = "-2.10%".into();
+        let mut stale = row("RTY", false);
+        stale.stale = true;
         sidebar_scene(
             &l,
             "Watchlist",
-            &[row("SPY", false), down],
+            &[row("SPY", false), down, stale],
+            0,
             Some("+ aufnehmen  - entfernen"),
             &mut scene,
         );
@@ -319,6 +379,9 @@ mod tests {
                 ("VX", TextStyle::Crosshair),
                 ("598.12", TextStyle::Strong),
                 ("-2.10%", TextStyle::Down),
+                ("RTY", TextStyle::Normal),
+                ("598.12", TextStyle::Normal),
+                ("+0.41%", TextStyle::Normal),
                 ("+ aufnehmen  - entfernen", TextStyle::Normal),
             ]
         );
@@ -348,7 +411,7 @@ mod tests {
     fn a_long_symbol_stops_before_the_price() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let mut scene = Scene::default();
-        sidebar_scene(&l, "W", &[row("BRK.B@NYSEXYZ", false)], None, &mut scene);
+        sidebar_scene(&l, "W", &[row("BRK.B@NYSEXYZ", false)], 0, None, &mut scene);
         let symbol = &scene.labels[1];
         let price = &scene.labels[2];
         let clip_end = i64::from(symbol.clip.x0) + i64::from(symbol.clip.width);

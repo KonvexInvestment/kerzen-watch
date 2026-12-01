@@ -4,7 +4,11 @@
 //! - Gespeichert in `watchlist.txt` neben `zuletzt.txt`
 //!   ([`crate::zuletzt::dir`]), ein Symbol je Zeile wie `VX` oder
 //!   `SPY@ARCA`; Zeilen mit `#` sind Kommentar. Fehlt die Datei, gilt
-//!   [`DEFAULT`]. Das Programm schreibt sie bei jeder Änderung neu.
+//!   [`DEFAULT`]. Das Programm schreibt sie bei jeder Änderung neu, außer
+//!   sie war da, aber nicht lesbar (etwa andere Kodierung): Dann bleibt sie,
+//!   wie sie ist (Codex Watchlist R1).
+//! - Futures (`VX`, `RTY`) stehen ohne Börse in der Liste; ein Chart mit
+//!   festem Kontraktmonat (`--month`) ist keine Zeile der Liste.
 //! - Im Fenster: Klick auf eine Zeile oder ↑/↓ wechselt den Chart des
 //!   Fensters, die Kerzengröße bleibt. `+` nimmt den Chart des Fensters auf,
 //!   `-` entfernt ihn, beides nur ohne laufende Eingabe. Befehl + L (Windows
@@ -56,10 +60,12 @@ impl Item {
         if symbol.chars().count() > entry::MAX_LEN || exchange.is_some_and(|x| !plain(x)) {
             return None;
         }
-        Some(Item {
-            symbol,
-            exchange: exchange.map(str::to_ascii_uppercase),
-        })
+        // Futures haben ihre Börse fest; `VX@CFE` ist `VX`.
+        let exchange = match InstrumentSpec::parse(&symbol, None) {
+            InstrumentSpec::Future(_) => None,
+            InstrumentSpec::Stock { .. } => exchange.map(str::to_ascii_uppercase),
+        };
+        Some(Item { symbol, exchange })
     }
 
     /// Das Symbol eines Charts.
@@ -96,6 +102,8 @@ impl Item {
 pub struct Watchlist {
     items: Vec<Item>,
     quotes: Vec<QuoteRow>,
+    /// Die Datei war da, aber nicht lesbar: nicht überschreiben.
+    keep_file: bool,
 }
 
 impl Watchlist {
@@ -103,23 +111,26 @@ impl Watchlist {
     pub fn standard() -> Watchlist {
         Watchlist {
             items: DEFAULT.iter().filter_map(|w| Item::parse(w)).collect(),
-            quotes: Vec::new(),
+            ..Watchlist::default()
         }
     }
 
     /// Liest den Text; unlesbare und doppelte Zeilen fallen weg.
     pub fn parse(text: &str) -> Watchlist {
         let mut list = Watchlist::default();
-        for line in text.lines() {
+        for (n, line) in text.lines().enumerate() {
             let word = line.trim();
             if word.is_empty() || word.starts_with('#') {
                 continue;
             }
+            // Nur die Nummer ins Log: Die Zeile könnte eine Notiz sein.
             match Item::parse(word) {
                 Some(item) => {
-                    list.add(item);
+                    if !list.add(item) {
+                        log::info!("Watchlist: Zeile {} doppelt oder zu viele", n + 1);
+                    }
                 }
-                None => log::warn!("Watchlist: Zeile {word:?} übergangen"),
+                None => log::warn!("Watchlist: Zeile {} ist kein Symbol, übergangen", n + 1),
             }
         }
         list
@@ -134,13 +145,31 @@ impl Watchlist {
         text
     }
 
-    /// Aus `dir`; ohne Datei [`Self::standard`].
+    /// Aus `dir`; ohne Datei [`Self::standard`]. Ist sie da, aber nicht
+    /// lesbar, gilt der Standard, und die Datei wird nicht überschrieben.
     pub fn load_from(dir: &Path) -> Watchlist {
-        std::fs::read_to_string(dir.join(FILE))
-            .map_or_else(|_| Watchlist::standard(), |t| Watchlist::parse(&t))
+        match std::fs::read_to_string(dir.join(FILE)) {
+            Ok(text) => Watchlist::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Watchlist::standard(),
+            Err(e) => {
+                log::warn!(
+                    "Watchlist nicht lesbar ({}), Datei bleibt unverändert",
+                    e.kind()
+                );
+                Watchlist {
+                    keep_file: true,
+                    ..Watchlist::standard()
+                }
+            }
+        }
     }
 
     pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        if self.keep_file {
+            return Err(std::io::Error::other(
+                "die Datei war nicht lesbar und bleibt unverändert",
+            ));
+        }
         std::fs::create_dir_all(dir)?;
         kw_ib::local::write_atomic(&dir.join(FILE), self.to_text().as_bytes())
     }
@@ -165,9 +194,12 @@ impl Watchlist {
         &self.items
     }
 
-    /// Hängt `item` an; `false`, wenn es schon drin ist oder die Liste voll.
+    /// Hängt `item` an; `false`, wenn es schon drin ist, die Liste voll
+    /// ist oder es sich nicht so speichern lässt, dass es wieder gelesen
+    /// wird (etwa `BRK B` von der Kommandozeile).
     pub fn add(&mut self, item: Item) -> bool {
-        if self.items.len() >= MAX_ITEMS || self.items.contains(&item) {
+        let readable = Item::parse(&item.key()).as_ref() == Some(&item);
+        if !readable || self.items.len() >= MAX_ITEMS || self.items.contains(&item) {
             return false;
         }
         self.items.push(item);
@@ -222,6 +254,7 @@ impl Watchlist {
                     change,
                     direction,
                     current: current == Some(item),
+                    stale: quote.is_none_or(|q| q.stale),
                 }
             })
             .collect()
@@ -263,6 +296,14 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
         }
         _ => (String::new(), Direction::Flat),
     };
+    // Verzögert: statt der Änderung der Hinweis.
+    if q.delayed {
+        return (
+            format_fixed(price, decimals),
+            "verz.".into(),
+            Direction::Flat,
+        );
+    }
     (format_fixed(price, decimals), change, direction)
 }
 
@@ -282,6 +323,8 @@ mod tests {
             quote: Quote { last, close },
             min_tick: Some(tick),
             status: QuoteStatus::Live,
+            stale: false,
+            delayed: false,
         }
     }
 
@@ -374,6 +417,8 @@ mod tests {
                 quote: Quote::default(),
                 min_tick: None,
                 status: QuoteStatus::Failed("kein Abo"),
+                stale: true,
+                delayed: false,
             },
         ]);
         let rows = list.rows(Some(&item("RTY")));
@@ -415,6 +460,42 @@ mod tests {
         assert_eq!(
             (rows[2].change.as_str(), rows[2].direction),
             ("-1.00%", Direction::Down)
+        );
+        assert!(rows[0].stale && !rows[2].stale);
+        // Verzögert und veraltet.
+        let mut q = quote("DIA", Some(99.0), Some(100.0), 0.01);
+        q.delayed = true;
+        q.stale = true;
+        list.set_quotes(vec![q]);
+        let r = &list.rows(None)[2];
+        assert_eq!((r.change.as_str(), r.stale), ("verz.", true));
+    }
+
+    #[test]
+    fn futures_ignore_an_exchange_and_unreadable_items_are_not_added() {
+        assert_eq!(item("VX@CFE"), item("VX"));
+        let mut list = Watchlist::default();
+        let spaced = Item {
+            symbol: "BRK B".into(),
+            exchange: None,
+        };
+        assert!(!list.add(spaced));
+        assert!(list.add(item("BRK.B")));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        // UTF-16 mit BOM: kein gültiges UTF-8.
+        std::fs::write(&path, [0xff, 0xfe, b'V', 0, b'X', 0]).unwrap();
+        let mut list = Watchlist::load_from(dir.path());
+        assert_eq!(list.items(), Watchlist::standard().items());
+        assert!(list.add(item("QQQ")));
+        assert!(list.save_to(dir.path()).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [0xff, 0xfe, b'V', 0, b'X', 0]
         );
     }
 }

@@ -36,7 +36,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - `+` nimmt den Chart des Fensters in die Liste auf, `-` entfernt ihn.
   - Befehl + L (Windows: Strg + L) blendet die Leiste ein und aus.
   - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. Beim ersten Start enthält sie SPY, RTY und VX.
-  - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile.
+  - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.
+  - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile; verzögerte Kurse sind mit „verz.“ markiert. Ohne Verbindung oder bei einer Störung der Kursdaten sind die Kurse gedimmt.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.
 
