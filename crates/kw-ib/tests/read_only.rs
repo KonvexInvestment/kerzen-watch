@@ -169,7 +169,8 @@ fn client_bindings(text: &str) -> Vec<(usize, String)> {
 /// aufrufen.
 fn client_escapes(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
-    let field = Regex::new(r"\bself\s*\.\s*client\b").unwrap();
+    // Auch über die geteilte Verbindung (`self.link.client`, Mehrere Charts).
+    let field = Regex::new(r"\bself\s*\.\s*(?:link\s*\.\s*)?client\b").unwrap();
     let call = Regex::new(r"^\s*\.\s*[a-z_][a-z0-9_]*\s*\(").unwrap();
     for m in field.find_iter(text) {
         if !call.is_match(&text[m.end()..]) {
@@ -177,7 +178,7 @@ fn client_escapes(text: &str) -> Vec<usize> {
         }
     }
     let alias = Regex::new(
-        r"&\s*(?:mut\s+)?(?:self\s*\.\s*)?client\b|=\s*(?:self\s*\.\s*)?client\s*[;,)]|[(,]\s*client\s*\)",
+        r"&\s*(?:mut\s+)?(?:self\s*\.\s*(?:link\s*\.\s*)?)?client\b|=\s*(?:self\s*\.\s*(?:link\s*\.\s*)?)?client\s*[;,)]|[(,]\s*client\s*\)",
     )
     .unwrap();
     out.extend(alias.find_iter(text).map(|m| line_of(text, m.start())));
@@ -313,6 +314,9 @@ fn client_rules_catch_examples() {
     assert_eq!(client_escapes(alias), [2]);
     for bad in [
         "let c = self.client;",
+        "let c = &self.link.client;",
+        "let c = self.link.client;",
+        "helper(&self.link.client);",
         "helper(&client);",
         "helper(client)",
         "let x = (self.client, 1);",
@@ -321,6 +325,8 @@ fn client_rules_catch_examples() {
     }
     for fine in [
         "self.client.server_version()",
+        "self.link.client.server_version()",
+        "self.link\n    .client\n    .historical_data(&c)",
         "self\n    .client\n    .historical_data(&c)",
         "let (client, notices) = connect(endpoint)?;",
         "Session { client, notices }",

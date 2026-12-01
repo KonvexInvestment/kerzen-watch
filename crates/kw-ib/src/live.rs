@@ -577,6 +577,13 @@ impl Supervisor {
         }
     }
 
+    /// Eine eigene frühere Verbindung kann die Client-ID bis `until` noch
+    /// halten, auch wenn dieser Chart sie nicht selbst aufgebaut hat
+    /// (mehrere Charts an einer Verbindung, [`crate::hub::Hub`]).
+    pub fn hold_id(&mut self, until: Instant) {
+        self.id_held_until = Some(self.id_held_until.map_or(until, |t| t.max(until)));
+    }
+
     /// Beendet die Sitzung und wartet auf den Neustart.
     fn restart(&mut self, now: Instant, why: Why) {
         if matches!(self.phase, Phase::Waiting { .. } | Phase::Final(_)) {
@@ -1162,6 +1169,28 @@ mod tests {
         assert_eq!(s.step(t0 + secs(27.0)), Step::Connect);
         s.on(3, Input::Connected, t0 + secs(27.0));
         assert_eq!(s.step(t0 + secs(27.0)), Step::Stream);
+    }
+
+    #[test]
+    fn a_chart_that_joins_later_knows_the_held_client_id() {
+        // Codex Mehrere Charts R1: Ein neues Fenster während eines
+        // Neuaufbaus hat keine eigene Vorgeschichte; der Hub gibt sie.
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.hold_id(t0 + ID_GRACE);
+        s.hold_id(t0 + secs(1.0));
+        s.on(1, Input::ConnectFailed(Fault::ClientIdInUse), t0);
+        assert_eq!(s.status(t0), Status::ClientIdWait { retry_in: 2 });
+        assert!(s.take_teardown());
+        // Nach der Frist ist „belegt“ wieder endgültig.
+        assert_eq!(s.step(t0 + secs(2.0)), Step::Connect);
+        s.on(
+            2,
+            Input::ConnectFailed(Fault::ClientIdInUse),
+            t0 + ID_GRACE + secs(1.0),
+        );
+        assert_eq!(s.status(t0 + ID_GRACE + secs(1.0)), Status::ClientIdInUse);
     }
 
     #[test]

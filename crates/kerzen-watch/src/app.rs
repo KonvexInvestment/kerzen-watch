@@ -63,7 +63,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 use crate::chart::{Axes, Chart};
@@ -77,12 +78,10 @@ use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
 pub enum UserEvent {
-    DeviceLost(String),
+    /// Das Grafikgerät des Fensters mit dem Chart `chart` ist verloren.
+    DeviceLost { chart: u64, reason: String },
     /// Vom Worker des Live-Charts mit der Nummer `chart`.
-    Live {
-        chart: u64,
-        event: LiveEvent,
-    },
+    Live { chart: u64, event: LiveEvent },
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -338,7 +337,14 @@ impl ChartWindow {
             .with_inner_size(LogicalSize::new(width.max(min_w), height.max(min_h)))
             .with_min_inner_size(LogicalSize::new(min_w, min_h));
         if let Some(f) = self.place.filter(|f| on_screen(event_loop, f)) {
-            attrs = attrs.with_position(LogicalPosition::new(f.x, f.y));
+            attrs = if LOGICAL_POSITION {
+                attrs.with_position(LogicalPosition::new(f.x, f.y))
+            } else {
+                attrs.with_position(winit::dpi::PhysicalPosition::new(
+                    f.x.round() as i32,
+                    f.y.round() as i32,
+                ))
+            };
         }
         let window = Arc::new(
             event_loop
@@ -364,9 +370,13 @@ impl ChartWindow {
         let proxy = proxy.clone();
         let lost = Arc::new(AtomicBool::new(false));
         let mark = lost.clone();
+        let chart = self.id;
         device.set_device_lost_callback(move |reason, message| {
             mark.store(true, Ordering::SeqCst);
-            let _ = proxy.send_event(UserEvent::DeviceLost(format!("{reason:?} {message}")));
+            let _ = proxy.send_event(UserEvent::DeviceLost {
+                chart,
+                reason: format!("{reason:?} {message}"),
+            });
         });
         let config = surface_config(&surface, &adapter, window.inner_size())?;
         log::info!(
@@ -682,23 +692,17 @@ pub enum Shortcut {
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
     shortcut_for(
-        &event.logical_key,
-        event.physical_key,
+        &event.key_without_modifiers(),
         pressed,
         m,
         cfg!(target_os = "macos"),
     )
 }
 
-/// Wie [`shortcut`], ohne `KeyEvent`. Der Buchstabe gilt nach Belegung
-/// oder Lage der Taste, damit Strg den Buchstaben nicht verdeckt.
-fn shortcut_for(
-    logical: &Key,
-    physical: PhysicalKey,
-    pressed: bool,
-    m: ModifiersState,
-    mac: bool,
-) -> Option<Shortcut> {
+/// Wie [`shortcut`], ohne `KeyEvent`. Der Buchstabe gilt nach der Belegung
+/// ohne Umschalttasten (`key_without_modifiers`), damit Strg ihn nicht
+/// verdeckt und auf AZERTY Strg + Z nicht schließt (Codex Mehrere Charts R1).
+fn shortcut_for(key: &Key, pressed: bool, m: ModifiersState, mac: bool) -> Option<Shortcut> {
     let command = if mac {
         m.super_key() && !m.control_key()
     } else {
@@ -707,16 +711,10 @@ fn shortcut_for(
     if !pressed || !command || m.alt_key() || m.shift_key() {
         return None;
     }
-    let letter = |c: &str, code: KeyCode| {
-        matches!(logical, Key::Character(k) if k.eq_ignore_ascii_case(c))
-            || physical == PhysicalKey::Code(code)
-    };
-    if letter("n", KeyCode::KeyN) {
-        Some(Shortcut::NewWindow)
-    } else if letter("w", KeyCode::KeyW) {
-        Some(Shortcut::CloseWindow)
-    } else {
-        None
+    match key {
+        Key::Character(k) if k.eq_ignore_ascii_case("n") => Some(Shortcut::NewWindow),
+        Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
+        _ => None,
     }
 }
 
@@ -868,7 +866,10 @@ impl App {
             return;
         };
         let (spec, month, bar_size) = live.request();
-        let kept = live.kept().cloned().unwrap_or_else(|| live.chart_spec());
+        // Ohne geladenen Chart (Tippfehler von der Kommandozeile) gilt das
+        // neue Fenster erst mit seinem ersten Snapshot (Codex Mehrere
+        // Charts R1).
+        let kept = live.kept().cloned();
         let place = source.frame.map(|f| Frame {
             x: f.x + CASCADE,
             y: f.y + CASCADE,
@@ -876,7 +877,7 @@ impl App {
         });
         let new = Live::new(&spec_symbol(&spec), bar_size, None)
             .with_request(spec.clone(), month.clone())
-            .with_kept(Some(kept));
+            .with_kept(kept);
         let request = LiveRequest {
             spec,
             month,
@@ -976,18 +977,24 @@ fn surface_config(
     })
 }
 
-/// Lage und Größe der Innenfläche in logischen Punkten, wie sie beim
-/// Öffnen wieder gesetzt wird: am Mac die Lage der Innenfläche, unter
-/// Windows die des Rahmens (winit `with_position`). `None` bei Größe 0.
+/// Lage am Mac in logischen Punkten (ein Koordinatenraum für alle
+/// Bildschirme), unter Windows in Pixeln des Desktops: Dort hat jeder
+/// Bildschirm seine Skalierung, und winit rechnete eine logische Lage mit
+/// der Skalierung des neuen Fensters um (Codex Mehrere Charts R1).
+const LOGICAL_POSITION: bool = cfg!(target_os = "macos");
+
+/// Lage und Größe, wie sie beim Öffnen wieder gesetzt werden: am Mac die
+/// Lage der Innenfläche, unter Windows die des Rahmens (winit
+/// `with_position`); die Größe der Innenfläche in logischen Punkten.
+/// `None` bei Größe 0.
 fn frame_of(window: &Window) -> Option<Frame> {
     let scale = window.scale_factor();
-    let position = if cfg!(target_os = "macos") {
-        window.inner_position()
+    let position = if LOGICAL_POSITION {
+        window.inner_position().ok()?.to_logical::<f64>(scale)
     } else {
-        window.outer_position()
-    }
-    .ok()?
-    .to_logical::<f64>(scale);
+        let p = window.outer_position().ok()?;
+        winit::dpi::LogicalPosition::new(f64::from(p.x), f64::from(p.y))
+    };
     let size = window.inner_size().to_logical::<f64>(scale);
     (size.width > 0.0 && size.height > 0.0).then_some(Frame {
         x: position.x,
@@ -1002,7 +1009,11 @@ fn frame_of(window: &Window) -> Option<Frame> {
 fn on_screen(event_loop: &ActiveEventLoop, f: &Frame) -> bool {
     let (x, y) = (f.x + 40.0, f.y + 10.0);
     event_loop.available_monitors().any(|m| {
-        let scale = m.scale_factor();
+        let scale = if LOGICAL_POSITION {
+            m.scale_factor()
+        } else {
+            1.0
+        };
         let p = m.position().to_logical::<f64>(scale);
         let size = m.size().to_logical::<f64>(scale);
         (p.x..p.x + size.width).contains(&x) && (p.y..p.y + size.height).contains(&y)
@@ -1025,8 +1036,15 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::DeviceLost(reason) => {
-                if self.windows.iter().any(|w| w.gfx.is_some()) {
+            UserEvent::DeviceLost { chart, reason } => {
+                // Nur, wenn das Fenster noch zeichnet; ein schon
+                // geschlossenes beendet die anderen nicht (Codex Mehrere
+                // Charts R1).
+                if self
+                    .windows
+                    .iter()
+                    .any(|w| w.id == chart && w.gfx.is_some())
+                {
                     self.fail(
                         event_loop,
                         format!("Grafikgerät verloren ({reason}), Programm endet"),
@@ -1051,8 +1069,23 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         match &event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+            WindowEvent::CloseRequested => {
                 self.close_window(event_loop, i);
+                return;
+            }
+            // Kein Schließen durch den Nutzer: Beim Beenden (Befehl + Q)
+            // meldet winit jedes Fenster so. Das Fenster bleibt in
+            // `zuletzt.txt` (Codex Mehrere Charts R1); nur Grafik und Worker
+            // halten an.
+            WindowEvent::Destroyed => {
+                let w = &mut self.windows[i];
+                w.gfx = None;
+                if let Some(live) = w.live.as_mut() {
+                    live.stop();
+                }
+                if self.windows.iter().all(|w| w.gfx.is_none()) {
+                    event_loop.exit();
+                }
                 return;
             }
             WindowEvent::KeyboardInput {
@@ -1086,35 +1119,35 @@ mod tests {
     fn command_n_and_w_open_and_close_windows() {
         let cmd = ModifiersState::SUPER;
         let ctrl = ModifiersState::CONTROL;
-        let any = PhysicalKey::Code(KeyCode::KeyA);
-        let n = PhysicalKey::Code(KeyCode::KeyN);
         // Mac: Befehlstaste.
         assert_eq!(
-            shortcut_for(&key("n"), n, true, cmd, true),
+            shortcut_for(&key("n"), true, cmd, true),
             Some(Shortcut::NewWindow)
         );
         assert_eq!(
-            shortcut_for(&key("W"), any, true, cmd, true),
+            shortcut_for(&key("W"), true, cmd, true),
             Some(Shortcut::CloseWindow)
         );
-        assert_eq!(shortcut_for(&key("n"), n, true, ctrl, true), None);
-        assert_eq!(shortcut_for(&key("n"), n, false, cmd, true), None);
+        assert_eq!(shortcut_for(&key("n"), true, ctrl, true), None);
+        assert_eq!(shortcut_for(&key("n"), false, cmd, true), None);
         assert_eq!(
-            shortcut_for(&key("n"), n, true, cmd | ModifiersState::SHIFT, true),
+            shortcut_for(&key("n"), true, cmd | ModifiersState::SHIFT, true),
             None
         );
         assert_eq!(
-            shortcut_for(&key("n"), n, true, cmd | ModifiersState::ALT, true),
+            shortcut_for(&key("n"), true, cmd | ModifiersState::ALT, true),
             None
         );
-        assert_eq!(shortcut_for(&key("v"), any, true, cmd, true), None);
-        // Windows: Strg; der Buchstabe auch nur über die Lage der Taste.
+        assert_eq!(shortcut_for(&key("v"), true, cmd, true), None);
+        // Windows: Strg. Auf AZERTY liegt Z dort, wo sonst W ist; es zählt
+        // der Buchstabe, nicht die Lage.
         assert_eq!(
-            shortcut_for(&key("\u{e}"), n, true, ctrl, false),
+            shortcut_for(&key("n"), true, ctrl, false),
             Some(Shortcut::NewWindow)
         );
-        assert_eq!(shortcut_for(&key("n"), n, true, cmd, false), None);
-        assert_eq!(shortcut_for(&key("n"), n, true, cmd | ctrl, false), None);
+        assert_eq!(shortcut_for(&key("z"), true, ctrl, false), None);
+        assert_eq!(shortcut_for(&key("n"), true, cmd, false), None);
+        assert_eq!(shortcut_for(&key("n"), true, cmd | ctrl, false), None);
     }
 
     #[test]

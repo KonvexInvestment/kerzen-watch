@@ -90,8 +90,24 @@ impl Default for Zuletzt {
     }
 }
 
-/// Symbol und Börse wie `SPY@ARCA`; Symbole aus Buchstaben, Ziffern und
-/// Punkten ([`crate::entry`]).
+/// Symbol oder Börse, die sich speichern und wieder lesen lassen: nur
+/// Buchstaben, Ziffern, Punkt und Bindestrich. Anderes (etwa ein Leerzeichen
+/// von der Kommandozeile) wird nicht gespeichert, statt beim nächsten Start
+/// die Zeile zu zerbrechen (Codex Mehrere Charts R1).
+fn plain(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+impl ChartSpec {
+    fn is_plain(&self) -> bool {
+        plain(&self.symbol) && self.exchange.as_deref().is_none_or(plain)
+    }
+}
+
+/// Symbol und Börse wie `SPY@ARCA`.
 fn chart_word(c: &ChartSpec) -> String {
     match &c.exchange {
         Some(x) => format!("{}@{x}", c.symbol),
@@ -106,7 +122,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         Some((s, x)) => (s, Some(x)),
         None => (first, None),
     };
-    if symbol.is_empty() || exchange.is_some_and(str::is_empty) {
+    if !plain(symbol) || exchange.is_some_and(|x| !plain(x)) {
         return None;
     }
     let bar_size: BarSize = words.next()?.parse().ok()?;
@@ -146,7 +162,7 @@ fn parse_window(value: &str) -> Option<Saved> {
 impl Zuletzt {
     pub fn to_text(&self) -> String {
         let mut text = format!("host={}\nport={}\n", self.host, self.port);
-        for w in &self.windows {
+        for w in self.windows.iter().filter(|w| w.chart.is_plain()) {
             text.push_str(&format!(
                 "fenster={} {}",
                 chart_word(&w.chart),
@@ -193,7 +209,7 @@ impl Zuletzt {
                     }
                 }
                 "symbol" if !value.is_empty() => {
-                    old.symbol = value.to_owned();
+                    old.symbol = value.to_ascii_uppercase();
                     has_old = true;
                 }
                 "exchange" => old.exchange = (!value.is_empty()).then(|| value.to_owned()),
@@ -205,7 +221,7 @@ impl Zuletzt {
                 _ => {}
             }
         }
-        if windows.is_empty() && has_old {
+        if windows.is_empty() && has_old && old.is_plain() {
             windows.push(Saved {
                 chart: old,
                 frame: None,
@@ -234,9 +250,9 @@ impl Zuletzt {
     }
 
     /// In den Ordner des Benutzers; ein Fehler kommt nur ins Log. Ohne
-    /// Fenster bleibt die Datei, wie sie ist.
+    /// speicherbares Fenster bleibt die Datei, wie sie ist.
     pub fn save(&self) {
-        if self.windows.is_empty() {
+        if !self.windows.iter().any(|w| w.chart.is_plain()) {
             return;
         }
         let Some(d) = dir() else {
@@ -327,6 +343,30 @@ mod tests {
         assert!(z.windows.iter().all(|w| w.frame.is_none()));
         let many = "fenster=SPY 5m\n".repeat(40);
         assert_eq!(Zuletzt::parse(&many).windows.len(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn only_plain_symbols_are_written_and_read() {
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![
+                Saved {
+                    chart: chart("BRK B", None, BarSize::M5),
+                    frame: None,
+                },
+                Saved {
+                    chart: chart("BRK.B", Some("NYSE"), BarSize::M5),
+                    frame: None,
+                },
+            ],
+        };
+        let back = Zuletzt::parse(&z.to_text());
+        assert_eq!(back.windows.len(), 1);
+        assert_eq!(back.windows[0].chart.symbol, "BRK.B");
+        // Alte Datei mit Leerzeichen im Symbol: Standard statt halber Zeile.
+        let old = Zuletzt::parse("symbol=BRK B\nbarsize=5m\n");
+        assert_eq!(old.windows[0].chart, ChartSpec::default());
     }
 
     #[test]

@@ -281,8 +281,15 @@ fn main() -> ExitCode {
             kw_ib::local::client_id_label(endpoint.client_id),
             if record.is_some() { 1 } else { t.windows.len() }
         );
+        // Mit Mitschnitt verbindet jeder Neustart neu wie in S5: Der
+        // Nachbau zählt eine Sitzung je Verbindung (Codex Mehrere Charts R1).
+        let hub = if record.is_some() {
+            Hub::new(endpoint).exclusive()
+        } else {
+            Hub::new(endpoint)
+        };
         app = app.with_live_setup(LiveSetup {
-            hub: Arc::new(Hub::new(endpoint)),
+            hub: Arc::new(hub),
             host: t.host.clone(),
             port: t.port,
         });

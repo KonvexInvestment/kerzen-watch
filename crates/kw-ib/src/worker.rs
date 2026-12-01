@@ -432,6 +432,25 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
     }
 
+    /// Nach einem Fehler ohne Antwort der TWS (Frist, Socket): Antwortet
+    /// die Verbindung auch auf ein Lebenszeichen nicht, wird sie für alle
+    /// Charts getrennt. Sonst hinge ein Chart, der noch nie bis zum Stream
+    /// kam, sich bei jedem Neustart wieder an eine tote Verbindung (Codex
+    /// Mehrere Charts R1).
+    fn probe(&mut self, e: &IbError) {
+        if !matches!(e, IbError::Timeout(_) | IbError::Api(_)) {
+            return;
+        }
+        let Some(c) = self.conn.as_mut() else { return };
+        match c.session.heartbeat() {
+            Ok(()) | Err(IbError::Tws { .. }) => {}
+            Err(p) => {
+                log::warn!("Verbindung {} antwortet nicht: {p}", c.link);
+                self.hub.lost(c.link);
+            }
+        }
+    }
+
     /// Gibt Meldungen der TWS an den Supervisor.
     fn notices(&mut self, session: u64, notices: Vec<ibapi::Notice>) {
         for n in notices {
@@ -505,6 +524,13 @@ fn run(
         let now = Instant::now();
         let step = r.sup.step(now);
         if r.sup.take_teardown() {
+            // `--record`: Jeder Neustart verbindet neu, damit der Mitschnitt
+            // je Verbindung eine Sitzung bleibt (Codex Mehrere Charts R1).
+            if r.hub.is_exclusive()
+                && let Some(c) = &r.conn
+            {
+                r.hub.lost(c.link);
+            }
             teardown(r.conn.take());
             r.snapshot.clear();
             r.rejected = 0;
@@ -549,18 +575,41 @@ fn run(
                             link: joined.link,
                         });
                         r.on(session, Input::Connected);
+                        // Stand der Verbindung: 1100, gestörte Farmen.
+                        for n in joined.seed {
+                            r.on(session, Input::Notice(n));
+                        }
                     }
                     Err(f) => {
                         log::warn!("Sitzung {session}: {}", f.message);
+                        // Ein anderer Chart oder ein früherer Versuch kann
+                        // die Client-ID noch halten.
+                        if let Some(until) = r.hub.id_held_until() {
+                            r.sup.hold_id(until);
+                        }
                         r.on(session, Input::ConnectFailed(f.fault));
                     }
                 }
             }
             Step::Resolve => {
                 let request = r.request.clone();
-                // Ein anderer Chart hat das Instrument gerade aufgelöst.
-                if let Some(instrument) = r.hub.instrument(&request.spec, request.month.as_deref())
-                {
+                let (spec, month) = (&request.spec, request.month.as_deref());
+                // Hat ein anderer Chart das Instrument gerade aufgelöst oder
+                // löst er es gerade auf, gilt sein Ergebnis.
+                let known = loop {
+                    if let Some(instrument) = r.hub.instrument(spec, month) {
+                        break Some(instrument);
+                    }
+                    if r.hub.claim(spec, month) {
+                        break None;
+                    }
+                    match inbox.pause(Duration::from_millis(200)) {
+                        Woke::Timeout => {}
+                        Woke::Switch => continue 'run,
+                        Woke::Close => break 'run,
+                    }
+                };
+                if let Some(instrument) = known {
                     log::info!(
                         "Sitzung {session}: {} wie im anderen Chart (conId {})",
                         instrument.local_symbol,
@@ -572,17 +621,22 @@ fn run(
                     continue;
                 }
                 let Some(c) = r.conn.as_mut() else {
+                    r.hub.release(spec, month);
                     r.on(session, Input::ResolveFailed(Fault::Other));
                     continue;
                 };
-                match inbox.pause(c.session.wait_before_resolve(&request.spec)) {
+                match inbox.pause(c.session.wait_before_resolve(spec)) {
                     Woke::Timeout => {}
-                    Woke::Switch => continue,
-                    Woke::Close => break,
+                    Woke::Switch => {
+                        r.hub.release(spec, month);
+                        continue;
+                    }
+                    Woke::Close => {
+                        r.hub.release(spec, month);
+                        break;
+                    }
                 }
-                let resolved = c
-                    .session
-                    .resolve(&request.spec, request.month.as_deref(), None);
+                let resolved = c.session.resolve(spec, month, None);
                 match resolved {
                     Ok(instrument) => {
                         log::info!(
@@ -590,14 +644,17 @@ fn run(
                             instrument.local_symbol,
                             instrument.con_id
                         );
-                        r.hub
-                            .remember(&request.spec, request.month.as_deref(), &instrument);
+                        r.hub.remember(spec, month, &instrument);
                         r.instrument = Some(instrument.clone());
                         r.send(LiveEvent::Instrument(Box::new(instrument)));
                         r.on(session, Input::Resolved);
                     }
                     Err(e) => {
+                        r.hub.release(spec, month);
                         log::warn!("Sitzung {session}: {e}");
+                        if let ResolveError::Ib(e) = &e {
+                            r.probe(e);
+                        }
                         r.on(session, Input::ResolveFailed(resolve_fault(&e)));
                     }
                 }
@@ -630,6 +687,7 @@ fn run(
                     }
                     Err(e) => {
                         log::warn!("Sitzung {session}: {e}");
+                        r.probe(&e);
                         r.on(session, Input::StreamFailed(Fault::of(e.class())));
                     }
                 }
