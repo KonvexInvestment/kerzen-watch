@@ -26,7 +26,12 @@
 //!   über dieselbe Verbindung. Der Thread übernimmt ihn zwischen zwei
 //!   Schritten, bricht das Abo ab und meldet [`LiveEvent::Switched`]; alle
 //!   Ereignisse danach gehören zur neuen Anfrage, alle davor zur alten.
+//! - Mehrere Charts: Die Verbindung kommt vom [`Hub`], den alle Worker
+//!   eines Programms teilen. Der Abbau einer Sitzung bricht nur das eigene
+//!   Abo ab; getrennt wird, wenn das Lebenszeichen ausbleibt
+//!   ([`Hub::lost`]), dann für alle Charts.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,15 +41,14 @@ use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Series, Span};
 
 use crate::classify::classify;
-use crate::ib::{Connecting, Endpoint, IbError, ResolveError, Session, default_duration, map_bars};
+use crate::hub::Hub;
+use crate::ib::{IbError, ResolveError, Session, default_duration, map_bars};
 use crate::live::{Fault, Input, Notice, READ_SLICE, Status, Step, Supervisor};
 use crate::select::InstrumentSpec;
-use crate::throttle::Throttle;
 
 /// Was der Chart live zeigen soll.
 #[derive(Debug, Clone)]
 pub struct LiveRequest {
-    pub endpoint: Endpoint,
     pub spec: InstrumentSpec,
     /// Futures: Kontraktmonat `JJJJ-MM`; sonst der nächste nicht abgelaufene.
     pub month: Option<String>,
@@ -113,16 +117,18 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Startet den Thread. `emit` bekommt jedes Ereignis; gibt es `false`
-    /// zurück (Fenster weg), endet der Thread.
+    /// Startet den Thread an der gemeinsamen Verbindung `hub`. `emit`
+    /// bekommt jedes Ereignis; gibt es `false` zurück (Fenster weg), endet
+    /// der Thread.
     pub fn start(
+        hub: Arc<Hub>,
         request: LiveRequest,
         emit: impl FnMut(LiveEvent) -> bool + Send + 'static,
     ) -> std::io::Result<Worker> {
         let (commands, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("kw-ib-live".into())
-            .spawn(move || run(request, rx, emit))?;
+            .spawn(move || run(hub, request, rx, emit))?;
         Ok(Worker {
             commands,
             thread: Some(thread),
@@ -159,9 +165,12 @@ impl Drop for Worker {
 struct Conn {
     sub: Option<Subscription<HistoricalBarUpdate>>,
     session: Session,
+    /// Nummer der Verbindung im [`Hub`].
+    link: u64,
 }
 
-/// Abo abbrechen und trennen in einem abgelösten Thread.
+/// Abo abbrechen und die Session abgeben, in einem abgelösten Thread. Die
+/// Verbindung trennt erst, wenn niemand mehr an ihr hängt.
 fn teardown(conn: Option<Conn>) {
     let Some(c) = conn else { return };
     let spawned = thread::Builder::new()
@@ -283,12 +292,12 @@ fn resolve_fault(e: &ResolveError) -> Fault {
 
 /// Zustand des Threads.
 struct Run<E> {
+    hub: Arc<Hub>,
     request: LiveRequest,
     emit: E,
     sup: Supervisor,
     conn: Option<Conn>,
     instrument: Option<Instrument>,
-    throttle: Throttle,
     snapshot: Vec<Bar>,
     rejected: u32,
     /// Das Fenster nimmt keine Ereignisse mehr an.
@@ -468,15 +477,20 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     }
 }
 
-fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) -> bool) {
+fn run(
+    hub: Arc<Hub>,
+    request: LiveRequest,
+    rx: Receiver<Command>,
+    emit: impl FnMut(LiveEvent) -> bool,
+) {
     let mut inbox = Inbox { rx, switch: None };
     let mut r = Run {
+        hub,
         request,
         emit,
         sup: Supervisor::new(),
         conn: None,
         instrument: None,
-        throttle: Throttle::new(),
         snapshot: Vec::new(),
         rejected: 0,
         gone: false,
@@ -491,9 +505,6 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
         let now = Instant::now();
         let step = r.sup.step(now);
         if r.sup.take_teardown() {
-            if let Some(c) = &r.conn {
-                r.throttle = c.session.throttle();
-            }
             teardown(r.conn.take());
             r.snapshot.clear();
             r.rejected = 0;
@@ -510,8 +521,8 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
         let session = r.sup.session();
         match step {
             Step::Connect => {
-                let mut attempt = match Connecting::start(&r.request.endpoint, r.throttle.clone()) {
-                    Ok(a) => a,
+                let link = match r.hub.join() {
+                    Ok(link) => link,
                     Err(e) => {
                         log::warn!("Sitzung {session}: {e}");
                         r.on(session, Input::ConnectFailed(Fault::Other));
@@ -520,40 +531,46 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                 };
                 let result = loop {
                     // Schließen oder Fenster weg (Windows-Abnahme S5): Der
-                    // verworfene Versuch trennt eine späte Verbindung selbst.
+                    // Versuch bleibt beim Hub; die anderen Charts warten
+                    // weiter auf ihn.
                     if inbox.closing() || r.gone {
                         break 'run;
                     }
-                    if let Some(result) = attempt.poll(READ_SLICE) {
+                    if let Some(result) = r.hub.poll(link, READ_SLICE) {
                         break result;
                     }
                 };
                 match result {
-                    Ok(session_ok) => {
-                        log::info!(
-                            "Sitzung {session}: verbunden, Server {}",
-                            session_ok.server_version()
-                        );
+                    Ok(joined) => {
+                        log::info!("Sitzung {session}: an Verbindung {}", joined.link);
                         r.conn = Some(Conn {
                             sub: None,
-                            session: session_ok,
+                            session: joined.session,
+                            link: joined.link,
                         });
                         r.on(session, Input::Connected);
                     }
-                    Err(e) => {
-                        log::warn!("Sitzung {session}: {e}");
-                        // Auch die Frist des Handshakes in `ibapi` (Gemini
-                        // S5 R3): Die TWS kann die ID schon eingetragen haben.
-                        let fault = match e {
-                            IbError::ConnectTimeout(_) | IbError::Timeout(_) => Fault::Timeout,
-                            e => Fault::of(e.class()),
-                        };
-                        r.on(session, Input::ConnectFailed(fault));
+                    Err(f) => {
+                        log::warn!("Sitzung {session}: {}", f.message);
+                        r.on(session, Input::ConnectFailed(f.fault));
                     }
                 }
             }
             Step::Resolve => {
                 let request = r.request.clone();
+                // Ein anderer Chart hat das Instrument gerade aufgelöst.
+                if let Some(instrument) = r.hub.instrument(&request.spec, request.month.as_deref())
+                {
+                    log::info!(
+                        "Sitzung {session}: {} wie im anderen Chart (conId {})",
+                        instrument.local_symbol,
+                        instrument.con_id
+                    );
+                    r.instrument = Some(instrument.clone());
+                    r.send(LiveEvent::Instrument(Box::new(instrument)));
+                    r.on(session, Input::Resolved);
+                    continue;
+                }
                 let Some(c) = r.conn.as_mut() else {
                     r.on(session, Input::ResolveFailed(Fault::Other));
                     continue;
@@ -573,6 +590,8 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                             instrument.local_symbol,
                             instrument.con_id
                         );
+                        r.hub
+                            .remember(&request.spec, request.month.as_deref(), &instrument);
                         r.instrument = Some(instrument.clone());
                         r.send(LiveEvent::Instrument(Box::new(instrument)));
                         r.on(session, Input::Resolved);
@@ -641,6 +660,12 @@ fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) 
                     }
                     Some(Err(e)) => {
                         log::warn!("Sitzung {session}: {e}");
+                        // Die Verbindung antwortet nicht: für alle Charts
+                        // trennen, sonst hingen sich die anderen beim
+                        // Neustart wieder an sie.
+                        if let Some(c) = &r.conn {
+                            r.hub.lost(c.link);
+                        }
                         Input::HeartbeatFailed(Fault::of(e.class()))
                     }
                     None => Input::HeartbeatFailed(Fault::Other),
@@ -672,13 +697,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    fn request(port: u16) -> LiveRequest {
+    fn hub(port: u16) -> Arc<Hub> {
+        Arc::new(Hub::new(crate::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            client_id: 81,
+        }))
+    }
+
+    fn request() -> LiveRequest {
         LiveRequest {
-            endpoint: Endpoint {
-                host: "127.0.0.1".into(),
-                port,
-                client_id: 81,
-            },
             spec: InstrumentSpec::parse("SPY", None),
             month: None,
             bar_size: BarSize::M5,
@@ -754,7 +782,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let (events, emit) = collect();
-        let mut worker = Worker::start(request(port), emit).unwrap();
+        let mut worker = Worker::start(hub(port), request(), emit).unwrap();
         assert!(wait_until(Duration::from_secs(3), || events
             .lock()
             .unwrap()
@@ -793,7 +821,7 @@ mod tests {
             drop(socket);
         });
         let (events, emit) = collect();
-        let mut worker = Worker::start(request(port), emit).unwrap();
+        let mut worker = Worker::start(hub(port), request(), emit).unwrap();
         // Der Verbindungsversuch läuft und hängt.
         assert!(wait_until(Duration::from_secs(2), || !events
             .lock()
@@ -826,7 +854,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let (events, emit) = collect();
-        let mut worker = Worker::start(request(port), emit).unwrap();
+        let mut worker = Worker::start(hub(port), request(), emit).unwrap();
         assert!(wait_until(Duration::from_secs(6), || {
             events
                 .lock()
@@ -849,7 +877,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let (_events, emit) = collect();
-        let mut worker = Worker::start(request(port), emit).unwrap();
+        let mut worker = Worker::start(hub(port), request(), emit).unwrap();
         let handle = worker.thread.take().unwrap();
         drop(worker);
         assert!(wait_until(Duration::from_secs(1), || handle.is_finished()));
@@ -862,7 +890,7 @@ mod tests {
         // endet trotzdem sofort, ohne Schließen-Befehl (Windows-Abnahme S5).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut worker = Worker::start(request(port), |_| false).unwrap();
+        let mut worker = Worker::start(hub(port), request(), |_| false).unwrap();
         let handle = worker.thread.take().unwrap();
         assert!(wait_until(Duration::from_secs(1), || handle.is_finished()));
         drop(listener);
@@ -887,7 +915,7 @@ mod tests {
             }
         });
         let (events, emit) = collect();
-        let worker = Worker::start(request(port), emit).unwrap();
+        let worker = Worker::start(hub(port), request(), emit).unwrap();
         assert!(wait_until(Duration::from_secs(8), || {
             events
                 .lock()
@@ -905,5 +933,38 @@ mod tests {
             .filter(|e| **e == LiveEvent::Status(Status::Loading))
             .count();
         assert_eq!(loading, 2, "{seen:?}");
+    }
+
+    #[test]
+    fn two_charts_share_the_attempt_of_one_connection() {
+        // Mehrere Charts: Server, der annimmt und gleich schließt. Beide
+        // Worker hängen am selben Hub; der erste Versuch ist ein einziger,
+        // und beide warten danach auf ihren Neustart.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let hub = hub(port);
+        let (a_events, a_emit) = collect();
+        let (b_events, b_emit) = collect();
+        let a = Worker::start(hub.clone(), request(), a_emit).unwrap();
+        let b = Worker::start(hub, request(), b_emit).unwrap();
+        let waiting = |events: &Arc<Mutex<Vec<LiveEvent>>>| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Status(Status::Disconnected { .. })))
+        };
+        assert!(wait_until(Duration::from_secs(1), || waiting(&a_events)
+            && waiting(&b_events)));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop((a, b));
     }
 }

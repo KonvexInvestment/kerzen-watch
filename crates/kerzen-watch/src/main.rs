@@ -13,6 +13,10 @@
 //!   wechseln Symbol und Kerzengröße per Tastatur ([`entry`]). Unter
 //!   Windows öffnet das Programm kein Konsolenfenster; aus einer Konsole
 //!   gestartet, schreibt es in diese.
+//! - Mehrere Charts: Ohne Argumente kommen alle zuletzt offenen Fenster
+//!   zurück; Befehl + N bzw. Strg + N öffnet ein weiteres. Alle teilen sich
+//!   eine TWS-Verbindung mit der Client-ID des Systems. Mit `--record` gibt
+//!   es nur ein Fenster: Der Mitschnitt gilt einem Chart.
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
@@ -33,20 +37,23 @@ mod zuletzt;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use jiff::Timestamp;
 use kw_core::BarSize;
+use kw_ib::hub::Hub;
 use kw_ib::ib::Endpoint;
 use kw_ib::local::{configure_recording, host_label, redact, repo_root};
 use kw_ib::select::{InstrumentSpec, parse_month};
-use kw_ib::worker::{LiveRequest, Worker};
+use kw_ib::worker::LiveRequest;
 use winit::event_loop::{ControlFlow, EventLoop};
 
-use crate::app::{App, UserEvent};
+use crate::app::{App, LiveSetup, UserEvent};
 use crate::chart::Chart;
 use crate::live::Live;
-use crate::zuletzt::Zuletzt;
+use crate::zuletzt::{ChartSpec, Saved, Zuletzt};
 
 /// Client-ID je System (Projektregel): 81 am Mac, 82 unter Windows.
 const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
@@ -187,17 +194,22 @@ fn run_bench(cli: &Cli) -> ExitCode {
     }
 }
 
-/// Live-Chart des Starts: von der Kommandozeile, sonst (ohne Datei und
-/// künstliche Reihe) der zuletzt gezeigte. Adresse und Port der TWS
+/// Live-Charts des Starts: einer von der Kommandozeile, sonst (ohne Datei
+/// und künstliche Reihe) die zuletzt offenen. Adresse und Port der TWS
 /// kommen ohne Angabe vom letzten Mal.
 fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
     if let (Some(symbol), Some(bar_size)) = (&cli.symbol, cli.bar_size) {
         return Some(Zuletzt {
-            symbol: symbol.to_ascii_uppercase(),
-            exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
-            bar_size,
             host: cli.host.clone().unwrap_or_else(|| last.host.clone()),
             port: cli.port.unwrap_or(last.port),
+            windows: vec![Saved {
+                chart: ChartSpec {
+                    symbol: symbol.to_ascii_uppercase(),
+                    exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
+                    bar_size,
+                },
+                frame: None,
+            }],
         });
     }
     (cli.file.is_none() && !cli.synthetic).then(|| last.clone())
@@ -244,29 +256,6 @@ fn main() -> ExitCode {
         }
     };
     let target = live_target(&cli, &Zuletzt::load());
-    let mut live = target.as_ref().map(|t| {
-        let spec = InstrumentSpec::parse(&t.symbol, t.exchange.as_deref());
-        Live::new(&t.symbol, t.bar_size, record)
-            .with_request(spec, cli.month.clone())
-            .with_last(t.clone())
-    });
-    let chart = if let Some(live) = &live {
-        live.empty_chart()
-    } else if cli.synthetic {
-        Chart::synthetic()
-    } else {
-        let Some(file) = cli.file else {
-            return ExitCode::from(2);
-        };
-        match Chart::load(&file) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("{}", error_line(&e.to_string()));
-                return ExitCode::from(2);
-            }
-        }
-    };
-    log::info!("{}: {} Kerzen", chart.title, chart.bars.len());
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
@@ -278,44 +267,67 @@ fn main() -> ExitCode {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(chart, event_loop.create_proxy());
-    if let Some(seconds) = cli.auto_pan {
-        app = app.with_auto_pan(std::time::Duration::from_secs(seconds));
-    }
-    if let (Some(mut l), Some(t)) = (live.take(), &target) {
+    let mut app = App::new(event_loop.create_proxy());
+    if let Some(mut t) = target {
         let endpoint = Endpoint {
             host: t.host.clone(),
             port: t.port,
             client_id: cli.client_id.unwrap_or(DEFAULT_CLIENT_ID),
         };
         log::info!(
-            "Live: {} {}, TWS {}:{}, Client-ID {}",
-            t.symbol,
-            t.bar_size.as_str(),
+            "Live: TWS {}:{}, Client-ID {}, {} Fenster",
             host_label(&endpoint.host),
             endpoint.port,
-            kw_ib::local::client_id_label(endpoint.client_id)
+            kw_ib::local::client_id_label(endpoint.client_id),
+            if record.is_some() { 1 } else { t.windows.len() }
         );
-        let request = LiveRequest {
-            endpoint,
-            spec: InstrumentSpec::parse(&t.symbol, t.exchange.as_deref()),
-            month: cli.month.clone(),
-            bar_size: t.bar_size,
-        };
-        let proxy = event_loop.create_proxy();
-        match Worker::start(request, move |e| {
-            proxy.send_event(UserEvent::Live(e)).is_ok()
-        }) {
-            Ok(worker) => l.set_worker(worker),
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    error_line(&format!("Live-Thread nicht gestartet: {e}"))
-                );
+        app = app.with_live_setup(LiveSetup {
+            hub: Arc::new(Hub::new(endpoint)),
+            host: t.host.clone(),
+            port: t.port,
+        });
+        // Ein Mitschnitt gilt einem Chart.
+        if record.is_some() {
+            t.windows.truncate(1);
+        }
+        // Von der Kommandozeile gilt der Chart erst mit seinem ersten
+        // Snapshot als gespeichert; gespeicherte Fenster bleiben es auch
+        // ohne TWS.
+        let from_cli = cli.symbol.is_some();
+        let mut record = record;
+        for w in t.windows {
+            let spec = InstrumentSpec::parse(&w.chart.symbol, w.chart.exchange.as_deref());
+            let month = cli.month.clone().filter(|_| from_cli);
+            let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
+                .with_request(spec.clone(), month.clone())
+                .with_kept((!from_cli).then(|| w.chart.clone()));
+            let request = LiveRequest {
+                spec,
+                month,
+                bar_size: w.chart.bar_size,
+            };
+            if let Err(e) = app.add_live(live, request, w.frame) {
+                eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
         }
-        app = app.with_live(l);
+    } else {
+        let chart = if cli.synthetic {
+            Chart::synthetic()
+        } else {
+            let Some(file) = cli.file else {
+                return ExitCode::from(2);
+            };
+            match Chart::load(&file) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{}", error_line(&e.to_string()));
+                    return ExitCode::from(2);
+                }
+            }
+        };
+        log::info!("{}: {} Kerzen", chart.title, chart.bars.len());
+        app.add_chart(chart, cli.auto_pan.map(Duration::from_secs));
     }
     let ran = event_loop.run_app(&mut app);
     // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
@@ -443,19 +455,27 @@ mod tests {
     }
 
     #[test]
-    fn without_arguments_the_last_chart_comes_back() {
+    fn without_arguments_the_last_charts_come_back() {
+        let saved = |symbol: &str| Saved {
+            chart: ChartSpec {
+                symbol: symbol.into(),
+                exchange: None,
+                bar_size: BarSize::M15,
+            },
+            frame: None,
+        };
         let last = Zuletzt {
-            symbol: "VX".into(),
-            exchange: None,
-            bar_size: BarSize::M15,
             host: "tws.example".into(),
             port: 7497,
+            windows: vec![saved("VX"), saved("RTY")],
         };
         assert_eq!(live_target(&parse(&[]).unwrap(), &last), Some(last.clone()));
         // Symbol von der Kommandozeile, Verbindung vom letzten Mal.
         let t = live_target(&parse(&["spy", "1m", "--exchange", "arca"]).unwrap(), &last).unwrap();
+        assert_eq!(t.windows.len(), 1);
+        let c = &t.windows[0].chart;
         assert_eq!(
-            (t.symbol.as_str(), t.exchange.as_deref(), t.bar_size),
+            (c.symbol.as_str(), c.exchange.as_deref(), c.bar_size),
             ("SPY", Some("ARCA"), BarSize::M1)
         );
         assert_eq!((t.host.as_str(), t.port), ("tws.example", 7497));

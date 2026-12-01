@@ -15,6 +15,7 @@
 //! (`tests/read_only.rs`) wacht darüber.
 
 pub mod classify;
+pub mod hub;
 pub mod ib;
 pub mod ibtime;
 pub mod live;

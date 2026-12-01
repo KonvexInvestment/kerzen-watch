@@ -29,7 +29,9 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Eine Kerzengröße tippen (`1`, `5`, `15` oder `60`) und Enter drücken.
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
-- **Start:** Das Programm beginnt mit dem zuletzt gezeigten Chart, beim ersten Start mit SPY 5m.
+  - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
+  - Alle Fenster teilen sich eine Verbindung zur TWS.
+- **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.
 
 ## Grundsätze

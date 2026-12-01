@@ -6,7 +6,7 @@
 //! andere Methode aufrufen kann; der Quelltexttest `tests/read_only.rs`
 //! prüft die erlaubten Aufrufe hier.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -241,12 +241,11 @@ impl Connecting {
     pub fn poll(&mut self, wait: Duration) -> Option<Result<Session, IbError>> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         match self.rx.recv_timeout(wait.min(left)) {
-            Ok(Ok((client, notices))) => Some(Ok(Session {
+            Ok(Ok((client, notices))) => Some(Ok(Session::new(
                 client,
                 notices,
-                throttle: std::mem::take(&mut self.throttle),
-                sent: SentRequests::default(),
-            })),
+                std::mem::take(&mut self.throttle),
+            ))),
             Ok(Err(e)) => Some(Err(IbError::from_api(e, "Verbinden"))),
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < self.deadline => None,
             Err(_) => Some(Err(IbError::ConnectTimeout(CONNECT_DEADLINE))),
@@ -271,41 +270,90 @@ pub struct SentRequests {
     pub historical: u32,
 }
 
-/// Eine Verbindung mit Bremse.
-pub struct Session {
+/// Die Verbindung selbst, geteilt von allen [`Session`]s, die an ihr
+/// hängen: Client, Bremse und Zähler. Fällt die letzte weg, wird getrennt.
+struct Link {
     client: Client,
+    throttle: Mutex<Throttle>,
+    sent: Mutex<SentRequests>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.client.disconnect();
+    }
+}
+
+/// Sperre ohne Abbruch: Ein Thread, der beim Halten abstürzte, hinterlässt
+/// nur Zahlen, die weiter gelten.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Eine Verbindung mit Bremse. Mehrere Charts teilen sich eine Verbindung
+/// über [`Session::attach`]: Jede Session hat ihren eigenen Strom globaler
+/// Meldungen, Bremse und Zähler sind gemeinsam (Funktion „Mehrere Charts“).
+pub struct Session {
+    link: Arc<Link>,
     notices: NoticeStream,
-    throttle: Throttle,
-    sent: SentRequests,
 }
 
 impl Session {
+    fn new(client: Client, notices: NoticeStream, throttle: Throttle) -> Session {
+        Session {
+            link: Arc::new(Link {
+                client,
+                throttle: Mutex::new(throttle),
+                sent: Mutex::new(SentRequests::default()),
+            }),
+            notices,
+        }
+    }
+
     pub fn open(endpoint: &Endpoint) -> Result<Session, IbError> {
         let (client, notices) = connect(endpoint)?;
+        Ok(Session::new(client, notices, Throttle::new()))
+    }
+
+    /// Weitere Session auf derselben Verbindung, mit eigenem Strom globaler
+    /// Meldungen ab jetzt; Meldungen vom Verbindungsaufbau sieht sie nicht.
+    pub fn attach(&self) -> Result<Session, IbError> {
+        let notices = self
+            .link
+            .client
+            .notice_stream()
+            .map_err(|e| IbError::from_api(e, "Meldungen"))?;
         Ok(Session {
-            client,
+            link: self.link.clone(),
             notices,
-            throttle: Throttle::new(),
-            sent: SentRequests::default(),
         })
     }
 
-    /// Bisher gesendete Anfragen.
-    pub fn sent(&self) -> SentRequests {
-        self.sent
+    /// `true`, solange die Verbindung steht (Socket offen, nicht getrennt).
+    pub fn is_connected(&self) -> bool {
+        self.link.client.is_connected()
     }
 
-    /// Stand der Bremse, für die nächste Sitzung ([`Connecting::start`]).
+    /// Trennt die Verbindung für alle Sessions daran: Jedes Abo endet.
+    pub fn disconnect(&self) {
+        self.link.client.disconnect();
+    }
+
+    /// Bisher gesendete Anfragen, über alle Sessions der Verbindung.
+    pub fn sent(&self) -> SentRequests {
+        *locked(&self.link.sent)
+    }
+
+    /// Stand der Bremse, für die nächste Verbindung ([`Connecting::start`]).
     pub fn throttle(&self) -> Throttle {
-        self.throttle.clone()
+        locked(&self.link.throttle).clone()
     }
 
     /// Wartezeit der Bremse vor dem Auflösen von `spec`. Der Worker wartet
     /// sie vorher unterbrechbar ab, sonst schliefe [`Self::resolve`] bis zu
     /// 15 s am Stück (Gemini S5 R1).
     pub fn wait_before_resolve(&self, spec: &InstrumentSpec) -> Duration {
-        self.throttle
-            .wait_before(Instant::now(), &contract_key(spec))
+        locked(&self.link.throttle).wait_before(Instant::now(), &contract_key(spec))
     }
 
     /// Wartezeit der Bremse vor [`Self::stream`] mit denselben Angaben.
@@ -317,7 +365,7 @@ impl Session {
         duration: IbDuration,
     ) -> Duration {
         let key = Self::stream_key(instrument, bar_size, use_rth, duration);
-        self.throttle.wait_before(Instant::now(), &key)
+        locked(&self.link.throttle).wait_before(Instant::now(), &key)
     }
 
     /// Lebenszeichen: fragt die Serverzeit ab (`server_time()`), mit der
@@ -326,28 +374,42 @@ impl Session {
     /// Bremse: Deren 15 s für gleiche Abfragen widersprächen dem Takt von
     /// 10 s aus dem Plan.
     pub fn heartbeat(&mut self) -> Result<(), IbError> {
-        self.client
+        self.link
+            .client
             .server_time()
             .map(|_| ())
             .map_err(|e| IbError::from_api(e, "Lebenszeichen"))
     }
 
     pub fn server_version(&self) -> i32 {
-        self.client.server_version()
+        self.link.client.server_version()
     }
 
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
     pub fn wait_before(&self, key: &str) -> Duration {
-        self.throttle.wait_before(Instant::now(), key)
+        locked(&self.link.throttle).wait_before(Instant::now(), key)
     }
 
     /// Wartet, bis die Bremse die Abfrage `key` erlaubt, und hält sie fest.
+    /// Mehrere Sessions einer Verbindung: geschlafen wird ohne Sperre,
+    /// gezählt erst, wenn die Bremse unter der Sperre frei ist.
     fn pace(&mut self, key: &str) {
-        let wait = self.throttle.wait_before(Instant::now(), key);
-        if !wait.is_zero() {
+        loop {
+            let wait = {
+                let mut throttle = locked(&self.link.throttle);
+                let wait = throttle.wait_before(Instant::now(), key);
+                if wait.is_zero() {
+                    throttle.record(Instant::now(), key);
+                    return;
+                }
+                wait
+            };
             thread::sleep(wait);
         }
-        self.throttle.record(Instant::now(), key);
+    }
+
+    fn count(&self, f: impl FnOnce(&mut SentRequests)) {
+        f(&mut locked(&self.link.sent));
     }
 
     /// Kontraktsuche per `contract_details_stream` mit Frist. Verwerfen des
@@ -362,8 +424,9 @@ impl Session {
         let (symbol, query) = spec.query();
         let contract = query_contract(&symbol, &query);
         self.pace(&contract_key(spec));
-        self.sent.contract_details += 1;
+        self.count(|s| s.contract_details += 1);
         let subscription = self
+            .link
             .client
             .contract_details_stream(&contract)
             .subscribe()
@@ -397,8 +460,9 @@ impl Session {
     pub fn history(&mut self, request: &HistoryRequest) -> Result<History, IbError> {
         let contract = con_id_contract(&request.instrument, request.end.is_some())?;
         self.pace(&request.key());
-        self.sent.historical += 1;
+        self.count(|s| s.historical += 1);
         let mut builder = self
+            .link
             .client
             .historical_data(&contract, ib_bar_size(request.bar_size))
             .what_to_show(WhatToShow::Trades)
@@ -427,8 +491,9 @@ impl Session {
             "schedule:{}:{use_rth}:{duration}:{end_key:?}",
             instrument.con_id
         ));
-        self.sent.historical += 1;
+        self.count(|s| s.historical += 1);
         let mut builder = self
+            .link
             .client
             .historical_schedules(&contract, duration)
             .trading_hours(TradingHours::from_use_rth(use_rth));
@@ -452,8 +517,9 @@ impl Session {
     ) -> Result<MarketHours, IbError> {
         let contract = con_id_contract(instrument, false)?;
         self.pace(&format!("hours:{}", instrument.con_id));
-        self.sent.contract_details += 1;
+        self.count(|s| s.contract_details += 1);
         let details = self
+            .link
             .client
             .contract_details_stream(&contract)
             .subscribe()
@@ -486,8 +552,9 @@ impl Session {
     ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
         let contract = con_id_contract(instrument, false)?;
         self.pace(&Self::stream_key(instrument, bar_size, use_rth, duration));
-        self.sent.historical += 1;
-        self.client
+        self.count(|s| s.historical += 1);
+        self.link
+            .client
             .historical_data(&contract, ib_bar_size(bar_size))
             .what_to_show(WhatToShow::Trades)
             .trading_hours(TradingHours::from_use_rth(use_rth))
@@ -499,12 +566,6 @@ impl Session {
     /// Alle bisher eingegangenen globalen Meldungen, ohne zu warten.
     pub fn drain_notices(&self) -> Vec<Notice> {
         std::iter::from_fn(|| self.notices.try_next()).collect()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.client.disconnect();
     }
 }
 

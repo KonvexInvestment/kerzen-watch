@@ -1,14 +1,25 @@
-//! Der zuletzt gezeigte Live-Chart, damit `kerzen-watch` ohne Argumente
+//! Die zuletzt offenen Live-Charts, damit `kerzen-watch` ohne Argumente
 //! (Doppelklick) dort weitermacht.
 //!
-//! Gespeichert werden Symbol, Primärbörse, Kerzengröße und die Adresse der
-//! TWS, als Textzeilen `schlüssel=wert` in `zuletzt.txt` im Ordner des
-//! Benutzers: macOS `~/Library/Application Support/kerzen-watch/`, Windows
+//! Gespeichert werden die Adresse der TWS und je Fenster Symbol,
+//! Primärbörse, Kerzengröße sowie Lage und Größe in logischen Punkten, als
+//! Textzeilen in `zuletzt.txt` im Ordner des Benutzers: macOS
+//! `~/Library/Application Support/kerzen-watch/`, Windows
 //! `%APPDATA%\kerzen-watch\`, sonst `$XDG_CONFIG_HOME/kerzen-watch/` bzw.
 //! `~/.config/kerzen-watch/`. Die Datei liegt außerhalb des Repos; die
 //! Adresse kann privat sein. Kontraktmonat und Client-ID werden nicht
 //! gespeichert: Futures nehmen den vorderen Kontrakt, die ID ist je System
 //! fest.
+//!
+//! ```text
+//! host=127.0.0.1
+//! port=7496
+//! fenster=VX 5m 40,60 1200x700
+//! fenster=SPY@ARCA 15m
+//! ```
+//!
+//! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
+//! `barsize=`) gilt weiter als ein Fenster.
 
 use std::path::{Path, PathBuf};
 
@@ -21,64 +32,187 @@ pub const DEFAULT_SYMBOL: &str = "SPY";
 pub const DEFAULT_BAR_SIZE: BarSize = BarSize::M5;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 7496;
+/// Höchstens so viele Fenster kommen zurück.
+pub const MAX_WINDOWS: usize = 16;
 
+/// Was ein Fenster zeigt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Zuletzt {
+pub struct ChartSpec {
     pub symbol: String,
     pub exchange: Option<String>,
     pub bar_size: BarSize,
+}
+
+impl Default for ChartSpec {
+    fn default() -> Self {
+        ChartSpec {
+            symbol: DEFAULT_SYMBOL.into(),
+            exchange: None,
+            bar_size: DEFAULT_BAR_SIZE,
+        }
+    }
+}
+
+/// Lage und Größe der Innenfläche in logischen Punkten.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Ein gespeichertes Fenster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Saved {
+    pub chart: ChartSpec,
+    pub frame: Option<Frame>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zuletzt {
     pub host: String,
     pub port: u16,
+    /// Nie leer.
+    pub windows: Vec<Saved>,
 }
 
 impl Default for Zuletzt {
     fn default() -> Self {
         Zuletzt {
-            symbol: DEFAULT_SYMBOL.into(),
-            exchange: None,
-            bar_size: DEFAULT_BAR_SIZE,
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT,
+            windows: vec![Saved {
+                chart: ChartSpec::default(),
+                frame: None,
+            }],
         }
     }
 }
 
+/// Symbol und Börse wie `SPY@ARCA`; Symbole aus Buchstaben, Ziffern und
+/// Punkten ([`crate::entry`]).
+fn chart_word(c: &ChartSpec) -> String {
+    match &c.exchange {
+        Some(x) => format!("{}@{x}", c.symbol),
+        None => c.symbol.clone(),
+    }
+}
+
+fn parse_window(value: &str) -> Option<Saved> {
+    let mut words = value.split_whitespace();
+    let first = words.next()?;
+    let (symbol, exchange) = match first.split_once('@') {
+        Some((s, x)) => (s, Some(x)),
+        None => (first, None),
+    };
+    if symbol.is_empty() || exchange.is_some_and(str::is_empty) {
+        return None;
+    }
+    let bar_size: BarSize = words.next()?.parse().ok()?;
+    let at = words.next().and_then(|w| {
+        let (x, y) = w.split_once(',')?;
+        Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?))
+    });
+    let size = words.next().and_then(|w| {
+        let (width, height) = w.split_once('x')?;
+        Some((width.parse::<f64>().ok()?, height.parse::<f64>().ok()?))
+    });
+    let frame = match (at, size) {
+        (Some((x, y)), Some((width, height)))
+            if [x, y, width, height].iter().all(|v| v.is_finite())
+                && width > 0.0
+                && height > 0.0 =>
+        {
+            Some(Frame {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+        _ => None,
+    };
+    Some(Saved {
+        chart: ChartSpec {
+            symbol: symbol.to_ascii_uppercase(),
+            exchange: exchange.map(str::to_ascii_uppercase),
+            bar_size,
+        },
+        frame,
+    })
+}
+
 impl Zuletzt {
     pub fn to_text(&self) -> String {
-        format!(
-            "symbol={}\nexchange={}\nbarsize={}\nhost={}\nport={}\n",
-            self.symbol,
-            self.exchange.as_deref().unwrap_or(""),
-            self.bar_size.as_str(),
-            self.host,
-            self.port
-        )
+        let mut text = format!("host={}\nport={}\n", self.host, self.port);
+        for w in &self.windows {
+            text.push_str(&format!(
+                "fenster={} {}",
+                chart_word(&w.chart),
+                w.chart.bar_size.as_str()
+            ));
+            if let Some(f) = w.frame {
+                text.push_str(&format!(
+                    " {},{} {}x{}",
+                    f.x.round(),
+                    f.y.round(),
+                    f.width.round(),
+                    f.height.round()
+                ));
+            }
+            text.push('\n');
+        }
+        text
     }
 
     /// Liest den Text; fehlende oder unlesbare Werte nehmen den Standard.
     pub fn parse(text: &str) -> Zuletzt {
         let mut z = Zuletzt::default();
+        let mut windows = Vec::new();
+        // Format aus „Alltag ohne Terminal“: ein Fenster.
+        let mut old = ChartSpec::default();
+        let mut has_old = false;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
             let value = value.trim();
             match key.trim() {
-                "symbol" if !value.is_empty() => z.symbol = value.to_owned(),
-                "exchange" => z.exchange = (!value.is_empty()).then(|| value.to_owned()),
-                "barsize" => {
-                    if let Ok(b) = value.parse() {
-                        z.bar_size = b;
-                    }
-                }
                 "host" if !value.is_empty() => z.host = value.to_owned(),
                 "port" => {
                     if let Ok(p) = value.parse() {
                         z.port = p;
                     }
                 }
+                "fenster" => {
+                    if let Some(w) = parse_window(value)
+                        && windows.len() < MAX_WINDOWS
+                    {
+                        windows.push(w);
+                    }
+                }
+                "symbol" if !value.is_empty() => {
+                    old.symbol = value.to_owned();
+                    has_old = true;
+                }
+                "exchange" => old.exchange = (!value.is_empty()).then(|| value.to_owned()),
+                "barsize" => {
+                    if let Ok(b) = value.parse() {
+                        old.bar_size = b;
+                    }
+                }
                 _ => {}
             }
+        }
+        if windows.is_empty() && has_old {
+            windows.push(Saved {
+                chart: old,
+                frame: None,
+            });
+        }
+        if !windows.is_empty() {
+            z.windows = windows;
         }
         z
     }
@@ -99,14 +233,18 @@ impl Zuletzt {
         dir().map_or_else(Zuletzt::default, |d| Zuletzt::load_from(&d))
     }
 
-    /// In den Ordner des Benutzers; ein Fehler kommt nur ins Log.
+    /// In den Ordner des Benutzers; ein Fehler kommt nur ins Log. Ohne
+    /// Fenster bleibt die Datei, wie sie ist.
     pub fn save(&self) {
+        if self.windows.is_empty() {
+            return;
+        }
         let Some(d) = dir() else {
-            log::warn!("Kein Ordner für den letzten Chart");
+            log::warn!("Kein Ordner für die letzten Charts");
             return;
         };
         if let Err(e) = self.save_to(&d) {
-            log::warn!("Letzter Chart nicht gespeichert: {e}");
+            log::warn!("Letzte Charts nicht gespeichert: {e}");
         }
     }
 }
@@ -132,25 +270,63 @@ pub fn dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    fn chart(symbol: &str, exchange: Option<&str>, bar_size: BarSize) -> ChartSpec {
+        ChartSpec {
+            symbol: symbol.into(),
+            exchange: exchange.map(Into::into),
+            bar_size,
+        }
+    }
+
     #[test]
     fn round_trip_and_defaults() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Zuletzt::load_from(dir.path()), Zuletzt::default());
         let z = Zuletzt {
-            symbol: "VX".into(),
-            exchange: Some("ARCA".into()),
-            bar_size: BarSize::M15,
             host: "<Mac-IP>".into(),
             port: 7497,
+            windows: vec![
+                Saved {
+                    chart: chart("VX", None, BarSize::M15),
+                    frame: Some(Frame {
+                        x: -1200.0,
+                        y: 40.0,
+                        width: 900.0,
+                        height: 600.0,
+                    }),
+                },
+                Saved {
+                    chart: chart("SPY", Some("ARCA"), BarSize::H1),
+                    frame: None,
+                },
+            ],
         };
         let sub = dir.path().join("neu");
         z.save_to(&sub).unwrap();
         assert_eq!(Zuletzt::load_from(&sub), z);
-        let partial = Zuletzt::parse("symbol=RTY\nbarsize=1x\nport=\nunbekannt=1\n");
-        assert_eq!(partial.symbol, "RTY");
-        assert_eq!(partial.bar_size, DEFAULT_BAR_SIZE);
+        let partial = Zuletzt::parse("fenster=rty 1m\nfenster=XYZ 2m\nport=\nunbekannt=1\n");
+        assert_eq!(partial.windows.len(), 1, "2m ist keine Kerzengröße");
+        assert_eq!(partial.windows[0].chart, chart("RTY", None, BarSize::M1));
         assert_eq!(partial.port, DEFAULT_PORT);
-        assert_eq!(partial.exchange, None);
+    }
+
+    #[test]
+    fn the_file_of_one_chart_still_counts() {
+        let z = Zuletzt::parse("symbol=RTY\nexchange=\nbarsize=1x\nhost=h\nport=7497\n");
+        assert_eq!(z.windows.len(), 1);
+        assert_eq!(z.windows[0].chart, chart("RTY", None, DEFAULT_BAR_SIZE));
+        assert_eq!((z.host.as_str(), z.port), ("h", 7497));
+    }
+
+    #[test]
+    fn broken_window_lines_are_skipped_or_lose_only_the_frame() {
+        let z = Zuletzt::parse(
+            "fenster=\nfenster=@ARCA 5m\nfenster=SPY@ 5m\nfenster=VX 5m 1,2 0x5\nfenster=VX 5m a,b\n",
+        );
+        assert_eq!(z.windows.len(), 2);
+        assert!(z.windows.iter().all(|w| w.frame.is_none()));
+        let many = "fenster=SPY 5m\n".repeat(40);
+        assert_eq!(Zuletzt::parse(&many).windows.len(), MAX_WINDOWS);
     }
 
     #[test]

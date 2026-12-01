@@ -24,6 +24,11 @@
 //!   Wechsel bestätigt ([`LiveEvent::Switched`]), gehören alle Ereignisse
 //!   noch zur alten Anfrage und werden verworfen. Mit `--record` gibt es
 //!   keinen Wechsel: Ein Mitschnitt gilt einem Chart.
+//! - Gespeichert wird je Fenster der Chart, der zuletzt geladen hat
+//!   ([`Live::kept`]): Erst mit dem ersten Snapshot eines Starts oder
+//!   Wechsels gilt er, damit ein Tippfehler den letzten funktionierenden
+//!   Chart nicht ersetzt (Codex Alltag R1). Das Speichern selbst macht die
+//!   App für alle Fenster zusammen ([`Applied::kept`]).
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +43,7 @@ use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth};
 
 use crate::chart::Chart;
 use crate::entry::Wish;
-use crate::zuletzt::Zuletzt;
+use crate::zuletzt::ChartSpec;
 
 /// Was ein Ereignis geändert hat.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +54,8 @@ pub struct Applied {
     pub data: bool,
     /// Ein neues Bild ist nötig.
     pub frame: bool,
+    /// Der Chart zum Speichern ([`Live::kept`]) ist neu.
+    pub kept: bool,
 }
 
 /// Zustand des Live-Charts.
@@ -77,11 +84,9 @@ pub struct Live {
     generation: u64,
     /// Bis der Worker diesen Wechsel bestätigt, wird alles verworfen.
     awaiting: Option<u64>,
-    /// Der zuletzt gezeigte Chart; gespeichert mit dem ersten Snapshot
-    /// des Starts bzw. Wechsels, damit ein Tippfehler den letzten
-    /// funktionierenden Chart nicht ersetzt (Codex Alltag R1).
-    last: Option<Zuletzt>,
-    unsaved: bool,
+    /// Der Chart, der zuletzt geladen hat, zum Speichern; gesetzt mit dem
+    /// ersten Snapshot des Starts bzw. Wechsels.
+    kept: Option<ChartSpec>,
 }
 
 /// Symbol einer Anfrage für Titel und `zuletzt.txt`.
@@ -109,8 +114,7 @@ impl Live {
             month: None,
             generation: 0,
             awaiting: None,
-            last: None,
-            unsaved: false,
+            kept: None,
         }
     }
 
@@ -122,12 +126,38 @@ impl Live {
         self
     }
 
-    /// Merkt sich den Chart des Starts und jedes Wechsels als letzten,
-    /// sobald sein erster Snapshot da ist.
-    pub fn with_last(mut self, last: Zuletzt) -> Live {
-        self.last = Some(last);
-        self.unsaved = true;
+    /// Chart zum Speichern, bis der erste Snapshot einen eigenen setzt:
+    /// beim Start aus `zuletzt.txt` und bei einem neuen Fenster dessen
+    /// Vorlage, damit ein Fenster ohne TWS nicht verloren geht.
+    pub fn with_kept(mut self, kept: Option<ChartSpec>) -> Live {
+        self.kept = kept;
         self
+    }
+
+    /// Der Chart, der zuletzt geladen hat (oder die Vorlage, bis dahin).
+    pub fn kept(&self) -> Option<&ChartSpec> {
+        self.kept.as_ref()
+    }
+
+    /// Was der Worker gerade zeigen soll.
+    pub fn chart_spec(&self) -> ChartSpec {
+        ChartSpec {
+            symbol: spec_symbol(&self.spec),
+            exchange: match &self.spec {
+                InstrumentSpec::Stock { exchange, .. } => exchange.clone(),
+                InstrumentSpec::Future(_) => None,
+            },
+            bar_size: self.series.bar_size(),
+        }
+    }
+
+    /// Anfrage für ein neues Fenster mit demselben Chart.
+    pub fn request(&self) -> (InstrumentSpec, Option<String>, BarSize) {
+        (
+            self.spec.clone(),
+            self.month.clone(),
+            self.series.bar_size(),
+        )
     }
 
     /// `true`, wenn im Fenster gewechselt werden kann: Worker läuft, kein
@@ -167,15 +197,6 @@ impl Live {
         self.rejected = 0;
         self.gaps.clear();
         self.awaiting = Some(self.generation);
-        if let Some(last) = self.last.as_mut() {
-            last.symbol = spec_symbol(&spec);
-            last.exchange = match &spec {
-                InstrumentSpec::Stock { exchange, .. } => exchange.clone(),
-                InstrumentSpec::Future(_) => None,
-            };
-            last.bar_size = bar_size;
-            self.unsaved = true;
-        }
         self.spec = spec;
         self.month = month;
         Some(self.empty_chart())
@@ -245,6 +266,7 @@ impl Live {
                     title: true,
                     data: true,
                     frame: true,
+                    kept: false,
                 }
             }
             LiveEvent::Status(status) => {
@@ -265,6 +287,7 @@ impl Live {
                     title: true,
                     data: clear,
                     frame: true,
+                    kept: false,
                 }
             }
             LiveEvent::Snapshot {
@@ -275,10 +298,12 @@ impl Live {
             } => {
                 let mark = nav.mark(&chart.bars);
                 let result = self.series.snapshot(session, span, bars);
+                let mut kept = false;
                 if result.is_ok() {
-                    if let Some(last) = self.last.as_ref().filter(|_| self.unsaved) {
-                        last.save();
-                        self.unsaved = false;
+                    let now = self.chart_spec();
+                    if self.kept.as_ref() != Some(&now) {
+                        self.kept = Some(now);
+                        kept = true;
                     }
                     self.rejected += u64::from(rejected);
                     if rejected > 0 {
@@ -287,7 +312,10 @@ impl Live {
                         );
                     }
                 }
-                self.merged(result, chart, nav, mark)
+                Applied {
+                    kept,
+                    ..self.merged(result, chart, nav, mark)
+                }
             }
             LiveEvent::Rejected { session } => {
                 // Wie `LiveSeries::update`: nur die Sitzung des Snapshots
@@ -321,6 +349,7 @@ impl Live {
                     title: false,
                     data: true,
                     frame: true,
+                    kept: false,
                 }
             }
             Ok(false) => Applied::default(),
@@ -479,18 +508,18 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
+        let hub = std::sync::Arc::new(kw_ib::hub::Hub::new(kw_ib::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            client_id: 81,
+        }));
         let request = kw_ib::worker::LiveRequest {
-            endpoint: kw_ib::ib::Endpoint {
-                host: "127.0.0.1".into(),
-                port,
-                client_id: 81,
-            },
             spec: InstrumentSpec::parse("TEST", None),
             month: None,
             bar_size: BarSize::M5,
         };
         let mut live = Live::new("TEST", BarSize::M5, record);
-        live.set_worker(Worker::start(request, |_| true).unwrap());
+        live.set_worker(Worker::start(hub, request, |_| true).unwrap());
         live
     }
 
@@ -558,23 +587,41 @@ mod tests {
     }
 
     #[test]
-    fn the_last_chart_waits_for_its_first_snapshot() {
-        let mut live = with_worker(None);
-        live.last = Some(Zuletzt::default());
-        live.switch(Wish::Symbol("XYZ".into())).unwrap();
-        assert!(live.unsaved, "noch kein Snapshot");
-        assert_eq!(live.last.as_ref().unwrap().symbol, "XYZ");
-        // Gespeichert wird erst mit dem Snapshot; im Test ohne Ordner.
-        live.last = None;
-        let mut chart = live.empty_chart();
+    fn the_kept_chart_waits_for_its_first_snapshot() {
+        let saved = ChartSpec {
+            symbol: "TEST".into(),
+            exchange: None,
+            bar_size: BarSize::M5,
+        };
+        let mut live = with_worker(None).with_kept(Some(saved.clone()));
+        let mut chart = live.switch(Wish::Symbol("XYZ".into())).unwrap();
         let mut nav = Navigator::new(chart.min_tick);
         live.apply(LiveEvent::Switched { generation: 1 }, &mut chart, &mut nav);
-        live.apply(
+        let a = live.apply(
             LiveEvent::Status(Status::UnknownContract),
             &mut chart,
             &mut nav,
         );
-        assert!(live.unsaved);
+        assert!(!a.kept);
+        assert_eq!(live.kept(), Some(&saved), "Tippfehler ersetzt nichts");
+        let mut chart = live.switch(Wish::BarSize(BarSize::H1)).unwrap();
+        live.apply(LiveEvent::Switched { generation: 2 }, &mut chart, &mut nav);
+        let snapshot = LiveEvent::Snapshot {
+            session: 1,
+            span: span(3600, 3600 * 3),
+            bars: (1..=3).map(|i| bar(3600 * i, 10.0)).collect(),
+            rejected: 0,
+        };
+        let a = live.apply(snapshot.clone(), &mut chart, &mut nav);
+        assert!(a.kept && a.data);
+        let expected = ChartSpec {
+            symbol: "XYZ".into(),
+            exchange: None,
+            bar_size: BarSize::H1,
+        };
+        assert_eq!(live.kept(), Some(&expected));
+        // Ein weiterer Snapshot desselben Charts ändert nichts.
+        assert!(!live.apply(snapshot, &mut chart, &mut nav).kept);
     }
 
     #[test]

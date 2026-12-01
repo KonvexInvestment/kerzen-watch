@@ -65,6 +65,12 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "disconnect",
     // Lebenszeichen der Live-Sitzung (Plan S5.1), nur lesend.
     "server_time",
+    // Mehrere Charts an einer Verbindung: Beide bleiben in `ibapi` und
+    // senden nichts an die TWS. `notice_stream` meldet sich beim internen
+    // Nachrichtenbus an (`message_bus.notice_subscribe()`), `is_connected`
+    // liest den Zustand des Sockets.
+    "notice_stream",
+    "is_connected",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
