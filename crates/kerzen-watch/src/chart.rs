@@ -108,6 +108,8 @@ impl Axes {
             index: &self.index,
             tick: self.tick,
             metrics: self.metrics,
+            status: None,
+            gaps: &[],
         }
     }
 }

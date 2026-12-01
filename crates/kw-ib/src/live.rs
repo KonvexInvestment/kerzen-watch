@@ -1,0 +1,803 @@
+//! Zustände und Neustarts der Live-Verbindung (Plan S5.1 und S5.3), rein
+//! und mit eingesetzter Uhr testbar. Den Thread, der mit der TWS spricht,
+//! enthält [`crate::worker`]; er fragt den [`Supervisor`] nach dem nächsten
+//! Schritt ([`Supervisor::step`]) und meldet ihm jedes Ergebnis
+//! ([`Supervisor::on`]).
+//!
+//! **Neustart statt Reparatur.** Eine Sitzung ist: verbinden → beim ersten
+//! Mal das Instrument auflösen → `stream()` → Snapshot bis `End` → live.
+//! Jeder dieser Auslöser beendet die Sitzung und führt zum selben Neustart:
+//! - Socket weg oder Lebenszeichen ausgeblieben,
+//! - Abo endet ohne eigenen Abbruch (auch mit 162 „abgebrochen“),
+//! - Fehler auf dem Abo: 162 außer „keine Daten“, 502, 504, 10182 und jeder
+//!   andere Fehler, der das Abo beendet,
+//! - Snapshot-Frist abgelaufen,
+//! - 1101, oder 1102 nach einem 1100,
+//! - eine Datenfarm meldet sich zurück (2104, 2106, 2107, 2108), nachdem
+//!   eine gestört war (2103, 2105).
+//!
+//! Der Neustart wartet 2 s, beim nächsten Mal 5, dann 15, dann je 30 s, und
+//! mindestens 15 s seit der letzten Stream-Abfrage (gleiche Abfrage). Ist
+//! eine Sitzung live geworden, beginnt die Folge wieder bei 2 s. Auslöser
+//! während der Wartezeit und Meldungen einer beendeten Sitzung fließen in
+//! diesen einen Neustart ein.
+//!
+//! Nur Hinweis: 2157 und 2158 (Sec-Def-Farm, die conId steht fest);
+//! 2103 und 2105 setzen „veraltet“, bis die Farm zurück ist, 1100 bis 1101
+//! oder 1102.
+//!
+//! Kein automatischer Neustart: keine Berechtigung, Kontrakt unbekannt,
+//! Client-ID belegt und „keine Daten“; hier muss der Nutzer handeln. Bei
+//! 10197 (andere Sitzung aktiv) gibt es alle 60 s einen neuen Versuch.
+
+use std::time::{Duration, Instant};
+
+use crate::classify::ErrorClass;
+use crate::throttle::IDENTICAL_GAP;
+
+/// Wartezeiten vor dem n-ten Neustart in Folge; danach gilt die letzte.
+pub const BACKOFF: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+/// Neuer Versuch bei „andere Sitzung aktiv“ (10197).
+pub const COMPETING_RETRY: Duration = Duration::from_secs(60);
+/// Abstand der Lebenszeichen.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+/// Frist für den Snapshot bis `End`.
+pub const SNAPSHOT_DEADLINE: Duration = crate::ib::SNAPSHOT_DEADLINE;
+/// Längstes Lesen am Stück, damit Befehle und Meldungen dazwischen drankommen.
+pub const READ_SLICE: Duration = Duration::from_millis(250);
+
+/// Was das Fenster zeigt (Plan S5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Bis zum ersten `End` einer Sitzung.
+    Loading,
+    /// Ab `End`, auch wenn der Markt ruhig ist.
+    Live,
+    /// Nach 1100 oder einer gestörten Farm, bis zur Erholung.
+    Stale,
+    /// Zwischen zwei Sitzungen; neuer Versuch in so vielen Sekunden.
+    Disconnected {
+        retry_in: u64,
+    },
+    /// 162 mit „keine Daten“.
+    NoData,
+    NoPermission,
+    /// 10197; neuer Versuch in so vielen Sekunden.
+    CompetingSession {
+        retry_in: u64,
+    },
+    UnknownContract,
+    ClientIdInUse,
+}
+
+impl Status {
+    /// Text im Fenster.
+    pub fn text(&self) -> String {
+        match self {
+            Status::Loading => "lädt".into(),
+            Status::Live => "live".into(),
+            Status::Stale => "veraltet".into(),
+            Status::Disconnected { retry_in } => {
+                format!("getrennt, neuer Versuch in {retry_in} s")
+            }
+            Status::NoData => "keine Daten".into(),
+            Status::NoPermission => "keine Berechtigung".into(),
+            Status::CompetingSession { retry_in } => {
+                format!("andere Sitzung aktiv, neuer Versuch in {retry_in} s")
+            }
+            Status::UnknownContract => "Kontrakt unbekannt".into(),
+            Status::ClientIdInUse => "Client-ID belegt".into(),
+        }
+    }
+
+    /// Endgültig: ohne Handeln des Nutzers kommt nichts mehr.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            Status::NoData | Status::NoPermission | Status::UnknownContract | Status::ClientIdInUse
+        )
+    }
+}
+
+/// Grund eines gescheiterten Schritts, grob nach der Folge für die Sitzung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    NoData,
+    NoPermission,
+    UnknownContract,
+    ClientIdInUse,
+    CompetingSession,
+    /// Abfrage abgebrochen (162 „abgebrochen“), ohne dass wir es wollten.
+    Cancelled,
+    /// Alles andere: Verbindung, Fristen, Pacing, unbekannte Fehler.
+    Other,
+}
+
+impl Fault {
+    /// Folge aus einer Fehlerklasse; `None` (kein TWS-Fehler, etwa Socket
+    /// weg oder Frist) ist [`Fault::Other`].
+    pub fn of(class: Option<ErrorClass>) -> Fault {
+        match class {
+            Some(ErrorClass::NoData) => Fault::NoData,
+            Some(ErrorClass::Permission) => Fault::NoPermission,
+            Some(ErrorClass::Contract) => Fault::UnknownContract,
+            Some(ErrorClass::ClientIdInUse) => Fault::ClientIdInUse,
+            Some(ErrorClass::CompetingSession) => Fault::CompetingSession,
+            Some(ErrorClass::Cancelled) => Fault::Cancelled,
+            _ => Fault::Other,
+        }
+    }
+}
+
+/// Ergebnis eines Schritts oder ein Ereignis der Sitzung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Connected,
+    ConnectFailed(Fault),
+    Resolved,
+    ResolveFailed(Fault),
+    /// Die Stream-Abfrage ist gesendet.
+    StreamStarted,
+    StreamFailed(Fault),
+    /// Teil des Snapshots ist da.
+    Historical,
+    /// Der Snapshot ist vollständig und geprüft.
+    End,
+    Update,
+    /// Fehler, der das Abo beendet.
+    StreamError(Fault),
+    /// Das Abo endete ohne Fehler und ohne eigenen Abbruch.
+    StreamEnded,
+    /// Meldung, global oder auf dem Abo, die es nicht beendet.
+    Notice(i32),
+    HeartbeatOk,
+    HeartbeatFailed,
+}
+
+/// Nächster Schritt des Threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Neue Sitzung: verbinden (Nummer schon vergeben, [`Supervisor::session`]).
+    Connect,
+    /// Instrument auflösen (nur in der ersten Sitzung, die so weit kommt).
+    Resolve,
+    /// Stream abfragen.
+    Stream,
+    /// Abo und Meldungen lesen, höchstens bis `until`.
+    Read { until: Instant },
+    /// Lebenszeichen senden und auf die Antwort warten.
+    Heartbeat,
+    /// Nichts zu tun bis `until` (Wartezeit vor dem Neustart).
+    Wait { until: Instant },
+    /// Endgültiger Zustand; nur noch auf Befehle warten.
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Sitzung ist angelegt, Verbindung noch nicht versucht.
+    Connect,
+    Connecting,
+    Resolve,
+    Stream,
+    Streaming {
+        started: Instant,
+        end: bool,
+    },
+    Waiting {
+        until: Instant,
+        competing: bool,
+    },
+    Final(Status),
+}
+
+/// Zustand der Live-Verbindung.
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    phase: Phase,
+    session: u64,
+    /// Neustarts in Folge, ohne dass eine Sitzung live wurde.
+    failures: usize,
+    last_stream: Option<Instant>,
+    next_heartbeat: Option<Instant>,
+    resolved: bool,
+    farm_broken: bool,
+    lost: bool,
+    /// Die Sitzung muss abgebaut werden (Abo abbrechen, trennen).
+    teardown: bool,
+    restarts: u64,
+}
+
+impl Supervisor {
+    /// Beginnt mit Sitzung 1.
+    pub fn new() -> Supervisor {
+        Supervisor {
+            phase: Phase::Connect,
+            session: 1,
+            failures: 0,
+            last_stream: None,
+            next_heartbeat: None,
+            resolved: false,
+            farm_broken: false,
+            lost: false,
+            teardown: false,
+            restarts: 0,
+        }
+    }
+
+    /// Nummer der aktuellen Sitzung; sie wächst mit jedem Neustart.
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Zahl der Neustarts bisher.
+    pub fn restarts(&self) -> u64 {
+        self.restarts
+    }
+
+    /// `true`, wenn die laufende Sitzung abgebaut werden muss; setzt die
+    /// Marke zurück.
+    pub fn take_teardown(&mut self) -> bool {
+        std::mem::take(&mut self.teardown)
+    }
+
+    /// `true`, solange ein verlangter Abbau aussteht.
+    pub fn teardown_pending(&self) -> bool {
+        self.teardown
+    }
+
+    /// Anzeige zum Zeitpunkt `now`.
+    pub fn status(&self, now: Instant) -> Status {
+        let secs =
+            |until: Instant| until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+        match self.phase {
+            Phase::Final(s) => s,
+            Phase::Waiting { until, competing } => {
+                if competing {
+                    Status::CompetingSession {
+                        retry_in: secs(until),
+                    }
+                } else {
+                    Status::Disconnected {
+                        retry_in: secs(until),
+                    }
+                }
+            }
+            Phase::Streaming { end: true, .. } if self.lost || self.farm_broken => Status::Stale,
+            Phase::Streaming { end: true, .. } => Status::Live,
+            _ => Status::Loading,
+        }
+    }
+
+    /// Nächster Schritt zum Zeitpunkt `now`. Prüft dabei die Fristen
+    /// (Snapshot, Lebenszeichen) und das Ende der Wartezeit.
+    pub fn step(&mut self, now: Instant) -> Step {
+        match self.phase {
+            Phase::Connect => {
+                self.phase = Phase::Connecting;
+                Step::Connect
+            }
+            // Der Thread meldet das Ergebnis; bis dahin nichts Neues.
+            Phase::Connecting => Step::Connect,
+            Phase::Resolve => Step::Resolve,
+            Phase::Stream => Step::Stream,
+            Phase::Streaming { started, end } => {
+                if !end && now >= started + SNAPSHOT_DEADLINE {
+                    self.restart(now, false);
+                    return self.step(now);
+                }
+                if self.next_heartbeat.is_some_and(|t| now >= t) {
+                    return Step::Heartbeat;
+                }
+                let mut until = now + READ_SLICE;
+                if let Some(t) = self.next_heartbeat {
+                    until = until.min(t);
+                }
+                if !end {
+                    until = until.min(started + SNAPSHOT_DEADLINE);
+                }
+                Step::Read { until }
+            }
+            Phase::Waiting { until, .. } if now >= until => {
+                self.session += 1;
+                self.farm_broken = false;
+                self.lost = false;
+                self.next_heartbeat = None;
+                self.phase = Phase::Connecting;
+                Step::Connect
+            }
+            Phase::Waiting { until, .. } => Step::Wait { until },
+            Phase::Final(_) => Step::Idle,
+        }
+    }
+
+    /// Ergebnis oder Ereignis der Sitzung `session` zum Zeitpunkt `now`.
+    /// Eingaben einer älteren Sitzung und Eingaben während der Wartezeit
+    /// oder nach einem endgültigen Zustand bewirken nichts.
+    pub fn on(&mut self, session: u64, input: Input, now: Instant) {
+        if session != self.session || matches!(self.phase, Phase::Waiting { .. } | Phase::Final(_))
+        {
+            return;
+        }
+        match input {
+            Input::Connected => {
+                self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
+                self.phase = if self.resolved {
+                    Phase::Stream
+                } else {
+                    Phase::Resolve
+                };
+            }
+            Input::Resolved => {
+                self.resolved = true;
+                self.phase = Phase::Stream;
+            }
+            Input::StreamStarted => {
+                self.last_stream = Some(now);
+                self.phase = Phase::Streaming {
+                    started: now,
+                    end: false,
+                };
+            }
+            Input::ConnectFailed(f)
+            | Input::ResolveFailed(f)
+            | Input::StreamFailed(f)
+            | Input::StreamError(f) => self.fault(f, now),
+            Input::Historical | Input::Update => {}
+            Input::End => {
+                if let Phase::Streaming { started, .. } = self.phase {
+                    self.phase = Phase::Streaming { started, end: true };
+                    self.failures = 0;
+                }
+            }
+            Input::StreamEnded | Input::HeartbeatFailed => self.restart(now, false),
+            Input::HeartbeatOk => self.next_heartbeat = Some(now + HEARTBEAT_EVERY),
+            Input::Notice(code) => self.notice(code, now),
+        }
+    }
+
+    fn notice(&mut self, code: i32, now: Instant) {
+        match code {
+            1100 => self.lost = true,
+            1101 => self.restart(now, false),
+            1102 if self.lost => self.restart(now, false),
+            1102 => {}
+            2103 | 2105 => self.farm_broken = true,
+            2104 | 2106 | 2107 | 2108 if self.farm_broken => self.restart(now, false),
+            502 | 504 | 10182 => self.restart(now, false),
+            10197 => self.restart(now, true),
+            // 2157/2158 (Sec-Def-Farm) und alles andere: nur Hinweis.
+            _ => {}
+        }
+    }
+
+    fn fault(&mut self, fault: Fault, now: Instant) {
+        let final_status = match fault {
+            Fault::NoData => Status::NoData,
+            Fault::NoPermission => Status::NoPermission,
+            Fault::UnknownContract => Status::UnknownContract,
+            Fault::ClientIdInUse => Status::ClientIdInUse,
+            Fault::CompetingSession => return self.restart(now, true),
+            Fault::Cancelled | Fault::Other => return self.restart(now, false),
+        };
+        self.teardown = true;
+        self.phase = Phase::Final(final_status);
+    }
+
+    /// Beendet die Sitzung und wartet auf den Neustart.
+    fn restart(&mut self, now: Instant, competing: bool) {
+        if matches!(self.phase, Phase::Waiting { .. } | Phase::Final(_)) {
+            return;
+        }
+        let mut until = if competing {
+            now + COMPETING_RETRY
+        } else {
+            now + BACKOFF[self.failures.min(BACKOFF.len() - 1)]
+        };
+        if let Some(t) = self.last_stream {
+            until = until.max(t + IDENTICAL_GAP);
+        }
+        self.failures += 1;
+        self.restarts += 1;
+        self.teardown = true;
+        self.phase = Phase::Waiting { until, competing };
+    }
+}
+
+impl Default for Supervisor {
+    fn default() -> Self {
+        Supervisor::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    /// Supervisor bis „live“: verbunden, aufgelöst, Stream, End.
+    fn live_at(t0: Instant) -> Supervisor {
+        let mut s = Supervisor::new();
+        assert_eq!(s.step(t0), Step::Connect);
+        s.on(1, Input::Connected, t0);
+        assert_eq!(s.step(t0), Step::Resolve);
+        s.on(1, Input::Resolved, t0);
+        assert_eq!(s.step(t0), Step::Stream);
+        s.on(1, Input::StreamStarted, t0);
+        assert_eq!(s.status(t0), Status::Loading);
+        s.on(1, Input::Historical, t0);
+        s.on(1, Input::End, t0 + secs(1.0));
+        assert_eq!(s.status(t0 + secs(1.0)), Status::Live);
+        s
+    }
+
+    /// Prüft, dass genau ein Neustart läuft: Abbau verlangt, Wartezeit
+    /// `wait` ab `at`, danach Sitzung `session + 1` mit Verbindung ohne
+    /// erneutes Auflösen.
+    fn assert_restart(s: &mut Supervisor, at: Instant, wait: f64, restarts: u64) {
+        assert!(s.take_teardown(), "Abbau verlangt");
+        assert!(!s.take_teardown());
+        assert_eq!(s.restarts(), restarts);
+        let session = s.session();
+        assert_eq!(
+            s.status(at),
+            Status::Disconnected {
+                retry_in: wait.ceil() as u64
+            }
+        );
+        assert_eq!(
+            s.step(at + secs(wait - 0.01)),
+            Step::Wait {
+                until: at + secs(wait)
+            }
+        );
+        assert_eq!(s.step(at + secs(wait)), Step::Connect);
+        assert_eq!(s.session(), session + 1);
+        s.on(session + 1, Input::Connected, at + secs(wait));
+        assert_eq!(s.step(at + secs(wait)), Step::Stream);
+    }
+
+    #[test]
+    fn a_session_reaches_live_and_reads_with_heartbeats() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        assert_eq!(
+            s.step(t0 + secs(2.0)),
+            Step::Read {
+                until: t0 + secs(2.25)
+            }
+        );
+        // Das Lesen endet am Lebenszeichen.
+        assert_eq!(
+            s.step(t0 + secs(9.9)),
+            Step::Read {
+                until: t0 + secs(10.0)
+            }
+        );
+        assert_eq!(s.step(t0 + secs(10.0)), Step::Heartbeat);
+        s.on(1, Input::HeartbeatOk, t0 + secs(10.5));
+        assert_eq!(
+            s.step(t0 + secs(20.4)),
+            Step::Read {
+                until: t0 + secs(20.5)
+            }
+        );
+        assert!(!s.take_teardown());
+        assert_eq!(s.restarts(), 0);
+    }
+
+    #[test]
+    fn reading_before_end_stops_at_the_snapshot_deadline() {
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        // Lebenszeichen fällig bei 10 s, Snapshot-Frist bei 25 + 30 s.
+        s.on(1, Input::StreamStarted, t0 + secs(25.0));
+        s.on(1, Input::HeartbeatOk, t0 + secs(50.0));
+        assert_eq!(
+            s.step(t0 + secs(54.9)),
+            Step::Read {
+                until: t0 + secs(55.0)
+            }
+        );
+    }
+
+    #[test]
+    fn every_trigger_alone_restarts_once() {
+        let triggers: Vec<(&str, Input)> = vec![
+            ("Socket weg", Input::StreamError(Fault::Other)),
+            ("Lebenszeichen", Input::HeartbeatFailed),
+            ("Abo endet", Input::StreamEnded),
+            ("162 abgebrochen", Input::StreamError(Fault::Cancelled)),
+            (
+                "162 Pacing",
+                Input::StreamError(Fault::of(Some(ErrorClass::Pacing))),
+            ),
+            (
+                "162 sonst",
+                Input::StreamError(Fault::of(Some(ErrorClass::HmdsOther))),
+            ),
+            (
+                "502",
+                Input::StreamError(Fault::of(Some(ErrorClass::Connection))),
+            ),
+            ("504 global", Input::Notice(504)),
+            ("10182 global", Input::Notice(10182)),
+            ("1101", Input::Notice(1101)),
+        ];
+        for (name, trigger) in triggers {
+            let t0 = Instant::now();
+            let mut s = live_at(t0);
+            let at = t0 + secs(20.0);
+            s.on(1, trigger, at);
+            // Letzte Stream-Abfrage bei t0, 15 s vorbei: Wartezeit 2 s.
+            assert!(s.take_teardown(), "{name}");
+            assert_eq!(s.restarts(), 1, "{name}");
+            assert_eq!(s.status(at), Status::Disconnected { retry_in: 2 }, "{name}");
+        }
+    }
+
+    #[test]
+    fn missing_snapshot_end_restarts_at_the_deadline() {
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamStarted, t0);
+        s.on(1, Input::HeartbeatOk, t0 + secs(25.0));
+        assert!(matches!(s.step(t0 + secs(29.9)), Step::Read { .. }));
+        // Frist 30 s: Neustart, wegen der Stream-Abfrage bei t0 bis 30 + 2 s.
+        assert_eq!(
+            s.step(t0 + secs(30.0)),
+            Step::Wait {
+                until: t0 + secs(32.0)
+            }
+        );
+        assert_restart(&mut s, t0 + secs(30.0), 2.0, 1);
+    }
+
+    #[test]
+    fn lost_connection_1100_then_1102_restarts() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        let at = t0 + secs(20.0);
+        s.on(1, Input::Notice(1100), at);
+        assert_eq!(s.status(at), Status::Stale);
+        assert!(!s.take_teardown());
+        s.on(1, Input::Notice(1102), at + secs(3.0));
+        assert_restart(&mut s, at + secs(3.0), 2.0, 1);
+    }
+
+    #[test]
+    fn a_1102_without_1100_is_only_a_hint() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::Notice(1102), t0 + secs(20.0));
+        assert!(!s.take_teardown());
+        assert_eq!(s.status(t0 + secs(20.0)), Status::Live);
+    }
+
+    #[test]
+    fn a_broken_farm_is_stale_until_it_returns_then_restarts() {
+        for back in [2104, 2106, 2107, 2108] {
+            let t0 = Instant::now();
+            let mut s = live_at(t0);
+            let at = t0 + secs(20.0);
+            for broken in [2103, 2105] {
+                s.on(1, Input::Notice(broken), at);
+            }
+            assert_eq!(s.status(at), Status::Stale);
+            assert!(!s.take_teardown());
+            s.on(1, Input::Notice(back), at + secs(1.0));
+            assert_restart(&mut s, at + secs(1.0), 2.0, 1);
+            // In der neuen Sitzung ist die Farm wieder in Ordnung.
+            s.on(2, Input::StreamStarted, at + secs(3.0));
+            s.on(2, Input::End, at + secs(4.0));
+            assert_eq!(s.status(at + secs(4.0)), Status::Live);
+        }
+    }
+
+    #[test]
+    fn farm_ok_without_a_broken_farm_and_secdef_notices_are_hints() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        for code in [2104, 2106, 2107, 2108, 2157, 2158, 2119, 399] {
+            s.on(1, Input::Notice(code), t0 + secs(20.0));
+        }
+        assert!(!s.take_teardown());
+        assert_eq!(s.status(t0 + secs(20.0)), Status::Live);
+    }
+
+    #[test]
+    fn several_triggers_of_one_outage_give_one_restart() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        let at = t0 + secs(20.0);
+        s.on(1, Input::Notice(1100), at);
+        s.on(1, Input::StreamError(Fault::Other), at + secs(0.1));
+        s.on(1, Input::HeartbeatFailed, at + secs(0.2));
+        s.on(1, Input::StreamEnded, at + secs(0.3));
+        s.on(1, Input::Notice(1101), at + secs(0.4));
+        // Wartezeit von der ersten Störung an gerechnet.
+        assert_restart(&mut s, at + secs(0.1), 2.0, 1);
+    }
+
+    #[test]
+    fn inputs_of_an_old_session_are_dropped() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::StreamEnded, t0 + secs(20.0));
+        assert_restart(&mut s, t0 + secs(20.0), 2.0, 1);
+        // Sitzung 2 verbindet; späte Meldungen von Sitzung 1 zählen nicht.
+        s.on(1, Input::HeartbeatFailed, t0 + secs(22.5));
+        s.on(1, Input::Notice(1101), t0 + secs(22.5));
+        assert!(!s.take_teardown());
+        assert_eq!(s.restarts(), 1);
+        assert_eq!(s.step(t0 + secs(22.5)), Step::Stream);
+    }
+
+    #[test]
+    fn waits_grow_2_5_15_30_and_reset_after_live() {
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        let mut at = t0;
+        assert_eq!(s.step(at), Step::Connect);
+        // Die Verbindung scheitert jedes Mal; eine Stream-Abfrage gab es nie.
+        for wait in [2.0, 5.0, 15.0, 30.0, 30.0] {
+            s.on(s.session(), Input::ConnectFailed(Fault::Other), at);
+            assert!(s.take_teardown());
+            assert_eq!(
+                s.step(at),
+                Step::Wait {
+                    until: at + secs(wait)
+                }
+            );
+            at += secs(wait);
+            assert_eq!(s.step(at), Step::Connect);
+        }
+        assert_eq!((s.restarts(), s.session()), (5, 6));
+        // Live setzt die Folge zurück.
+        let n = s.session();
+        s.on(n, Input::Connected, at);
+        s.on(n, Input::Resolved, at);
+        s.on(n, Input::StreamStarted, at);
+        s.on(n, Input::End, at + secs(1.0));
+        s.on(n, Input::StreamEnded, at + secs(20.0));
+        assert_restart(&mut s, at + secs(20.0), 2.0, 6);
+    }
+
+    #[test]
+    fn a_restart_waits_15_s_after_the_last_stream_request() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        // Abbruch 3 s nach der Stream-Abfrage: 2 s reichen nicht, 15 s ab t0.
+        s.on(1, Input::StreamEnded, t0 + secs(3.0));
+        assert!(s.take_teardown());
+        assert_eq!(
+            s.step(t0 + secs(3.0)),
+            Step::Wait {
+                until: t0 + secs(15.0)
+            }
+        );
+        assert_eq!(
+            s.status(t0 + secs(3.0)),
+            Status::Disconnected { retry_in: 12 }
+        );
+        assert_eq!(s.step(t0 + secs(15.0)), Step::Connect);
+    }
+
+    #[test]
+    fn final_states_do_not_restart() {
+        let cases = [
+            (Input::StreamError(Fault::NoData), Status::NoData),
+            (
+                Input::StreamError(Fault::NoPermission),
+                Status::NoPermission,
+            ),
+            (
+                Input::ResolveFailed(Fault::UnknownContract),
+                Status::UnknownContract,
+            ),
+            (
+                Input::ResolveFailed(Fault::NoPermission),
+                Status::NoPermission,
+            ),
+            (
+                Input::ConnectFailed(Fault::ClientIdInUse),
+                Status::ClientIdInUse,
+            ),
+            (
+                Input::StreamFailed(Fault::UnknownContract),
+                Status::UnknownContract,
+            ),
+        ];
+        for (input, status) in cases {
+            let t0 = Instant::now();
+            let mut s = Supervisor::new();
+            s.step(t0);
+            if !matches!(input, Input::ConnectFailed(_)) {
+                s.on(1, Input::Connected, t0);
+            }
+            if matches!(input, Input::StreamError(_) | Input::StreamFailed(_)) {
+                s.on(1, Input::Resolved, t0);
+                s.on(1, Input::StreamStarted, t0);
+            }
+            s.on(1, input, t0 + secs(1.0));
+            assert!(s.take_teardown(), "{input:?}");
+            assert_eq!(s.status(t0 + secs(100.0)), status, "{input:?}");
+            assert!(status.is_final());
+            assert_eq!(s.step(t0 + secs(100.0)), Step::Idle);
+            // Weitere Ereignisse ändern nichts.
+            s.on(1, Input::Notice(1101), t0 + secs(101.0));
+            assert_eq!(s.restarts(), 0);
+            assert!(!s.take_teardown());
+        }
+    }
+
+    #[test]
+    fn a_competing_session_retries_every_60_s() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::Notice(10197), t0 + secs(20.0));
+        assert!(s.take_teardown());
+        assert_eq!(
+            s.status(t0 + secs(20.0)),
+            Status::CompetingSession { retry_in: 60 }
+        );
+        assert_eq!(s.step(t0 + secs(80.0)), Step::Connect);
+        // Auch als Fehler auf dem Abo.
+        s.on(2, Input::Connected, t0 + secs(80.0));
+        s.on(2, Input::StreamStarted, t0 + secs(80.0));
+        s.on(
+            2,
+            Input::StreamError(Fault::of(Some(ErrorClass::CompetingSession))),
+            t0 + secs(81.0),
+        );
+        assert_eq!(
+            s.status(t0 + secs(81.0)),
+            Status::CompetingSession { retry_in: 60 }
+        );
+    }
+
+    #[test]
+    fn the_instrument_is_resolved_only_once() {
+        let t0 = Instant::now();
+        let mut s = live_at(t0);
+        s.on(1, Input::StreamEnded, t0 + secs(20.0));
+        assert_restart(&mut s, t0 + secs(20.0), 2.0, 1);
+    }
+
+    #[test]
+    fn a_failed_first_connect_still_resolves_later() {
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::ConnectFailed(Fault::Other), t0);
+        assert!(s.take_teardown());
+        assert_eq!(s.step(t0 + secs(2.0)), Step::Connect);
+        s.on(2, Input::Connected, t0 + secs(2.0));
+        assert_eq!(s.step(t0 + secs(2.0)), Step::Resolve);
+    }
+
+    #[test]
+    fn status_texts() {
+        assert_eq!(Status::Loading.text(), "lädt");
+        assert_eq!(
+            Status::Disconnected { retry_in: 15 }.text(),
+            "getrennt, neuer Versuch in 15 s"
+        );
+        assert_eq!(Status::ClientIdInUse.text(), "Client-ID belegt");
+        assert!(!Status::Live.is_final());
+    }
+}

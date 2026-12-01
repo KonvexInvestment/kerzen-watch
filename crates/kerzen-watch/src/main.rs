@@ -6,6 +6,8 @@
 //!   offscreen (nur im Release-Build); `--synthetic --auto-pan 10` verschiebt
 //!   im echten Fenster für die Messung des Bildtakts.
 //! - S4: Preisachse, Zeitachse in Börsenzeit und Fadenkreuz im selben Fenster.
+//! - S5: `kerzen-watch SYMBOL BARSIZE [--month] [--exchange] [--host --port
+//!   --client-id] [--record]` zeigt den Chart live von der TWS, nur lesend.
 
 mod app;
 mod bench;
@@ -14,6 +16,7 @@ mod beweis9;
 mod chart;
 mod frame;
 mod input;
+mod live;
 mod logger;
 mod pace;
 #[cfg(test)]
@@ -23,17 +26,56 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use jiff::Timestamp;
+use kw_core::BarSize;
+use kw_ib::ib::Endpoint;
+use kw_ib::local::{configure_recording, host_label, repo_root};
+use kw_ib::select::{InstrumentSpec, parse_month};
+use kw_ib::worker::{LiveRequest, Worker};
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use crate::app::{App, UserEvent};
 use crate::chart::Chart;
+use crate::live::Live;
 
-/// Kerzen-Chart aus einer Testdatei.
+/// Client-ID je System (Projektregel): 81 am Mac, 82 unter Windows.
+const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
+
+/// Kerzen-Chart live von der TWS, aus einer Testdatei oder künstlich.
 #[derive(Debug, Parser)]
 #[command(name = "kerzen-watch", version)]
 struct Cli {
+    /// Live: Symbol, etwa SPY, VX oder RTY
+    #[arg(
+        value_name = "SYMBOL",
+        requires = "bar_size",
+        conflicts_with_all = ["file", "synthetic", "lizenzen", "bench", "auto_pan"]
+    )]
+    symbol: Option<String>,
+    /// Live: Kerzengröße 1m, 5m, 15m oder 1h
+    #[arg(value_name = "BARSIZE", requires = "symbol")]
+    bar_size: Option<BarSize>,
+    /// Live, Futures: Kontraktmonat JJJJ-MM; ohne Angabe der nächste nicht abgelaufene
+    #[arg(long, value_name = "JJJJ-MM", requires = "symbol", value_parser = check_month)]
+    month: Option<String>,
+    /// Live: Primärbörse bei mehrdeutigen Aktien
+    #[arg(long, requires = "symbol")]
+    exchange: Option<String>,
+    /// Live: Adresse der TWS [Standard: 127.0.0.1]
+    #[arg(long, requires = "symbol")]
+    host: Option<String>,
+    /// Live: Port der TWS [Standard: 7496]
+    #[arg(long, requires = "symbol")]
+    port: Option<u16>,
+    /// Live: eigene Client-ID [Standard: 81 am Mac, 82 unter Windows]
+    #[arg(long, requires = "symbol")]
+    client_id: Option<i32>,
+    /// Live: jede Sitzung unter recordings/<lauf>/ mitschneiden, beim
+    /// Schließen die Reihe des Charts als chart.json dazu (Beweise 10 und 12)
+    #[arg(long, requires = "symbol")]
+    record: bool,
     /// Testdatei im Schema von kw-probe fetch
-    #[arg(long, value_name = "DATEI", required_unless_present_any = ["lizenzen", "bench", "synthetic"])]
+    #[arg(long, value_name = "DATEI", required_unless_present_any = ["lizenzen", "bench", "synthetic", "symbol"])]
     file: Option<PathBuf>,
     /// 100 000 künstliche Kerzen wie im Bench statt einer Testdatei
     #[arg(long, conflicts_with_all = ["file", "lizenzen", "bench"])]
@@ -57,6 +99,13 @@ struct Cli {
     /// Skalierung im Bench statt der des Systems
     #[arg(long, requires = "bench")]
     bench_scale: Option<f64>,
+}
+
+/// Kontraktmonat `JJJJ-MM`, geprüft wie in `kw-probe`; weitergegeben wird
+/// der Text, wie er kam.
+fn check_month(s: &str) -> Result<String, String> {
+    parse_month(s).map_err(|e| e.to_string())?;
+    Ok(s.to_owned())
 }
 
 /// `BxH` in Pixeln, beide größer als 0.
@@ -120,7 +169,23 @@ fn main() -> ExitCode {
     if cli.bench {
         return run_bench(&cli);
     }
-    let chart = if cli.synthetic {
+    // Vor jedem weiteren Thread: Mitschnitt einrichten oder geerbte
+    // Variablen löschen.
+    let record = match setup_recording(cli.record) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("kerzen-watch: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut live = cli
+        .symbol
+        .as_deref()
+        .zip(cli.bar_size)
+        .map(|(symbol, bar_size)| Live::new(symbol, bar_size, record));
+    let chart = if let Some(live) = &live {
+        live.empty_chart()
+    } else if cli.synthetic {
         Chart::synthetic()
     } else {
         let Some(file) = cli.file else {
@@ -147,7 +212,41 @@ fn main() -> ExitCode {
     if let Some(seconds) = cli.auto_pan {
         app = app.with_auto_pan(std::time::Duration::from_secs(seconds));
     }
-    if let Err(e) = event_loop.run_app(&mut app) {
+    if let (Some(mut l), Some(symbol), Some(bar_size)) = (live.take(), &cli.symbol, cli.bar_size) {
+        let endpoint = Endpoint {
+            host: cli.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
+            port: cli.port.unwrap_or(7496),
+            client_id: cli.client_id.unwrap_or(DEFAULT_CLIENT_ID),
+        };
+        log::info!(
+            "Live: {symbol} {}, TWS {}:{}, Client-ID {}",
+            bar_size.as_str(),
+            host_label(&endpoint.host),
+            endpoint.port,
+            endpoint.client_id
+        );
+        let request = LiveRequest {
+            endpoint,
+            spec: InstrumentSpec::parse(symbol, cli.exchange.as_deref()),
+            month: cli.month.clone(),
+            bar_size,
+        };
+        let proxy = event_loop.create_proxy();
+        match Worker::start(request, move |e| {
+            proxy.send_event(UserEvent::Live(e)).is_ok()
+        }) {
+            Ok(worker) => l.set_worker(worker),
+            Err(e) => {
+                eprintln!("kerzen-watch: Live-Thread nicht gestartet: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        app = app.with_live(l);
+    }
+    let ran = event_loop.run_app(&mut app);
+    // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
+    app.close_live();
+    if let Err(e) = ran {
         eprintln!("kerzen-watch: Ereignisschleife: {e}");
         return ExitCode::FAILURE;
     }
@@ -157,5 +256,93 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         None => ExitCode::SUCCESS,
+    }
+}
+
+/// `--record`: Ordner `recordings/<lauf>/` unter der Repo-Wurzel, geprüft
+/// wie in `kw-probe` (ausgeschlossen von Git, kein Link). Ohne `--record`
+/// werden geerbte Mitschnitt-Variablen gelöscht.
+fn setup_recording(record: bool) -> Result<Option<PathBuf>, String> {
+    let root = if record { repo_root()? } else { PathBuf::new() };
+    // Eindeutig je Lauf, auch bei zwei Starts in derselben Sekunde.
+    let run = format!(
+        "{}-{}",
+        Timestamp::now().strftime("%Y%m%dT%H%M%SZ"),
+        std::process::id()
+    );
+    #[allow(unsafe_code)]
+    // SAFETY: Läuft in `main` vor dem ersten weiteren Thread (Ereignisschleife,
+    // Worker); der Logger startet keinen.
+    let dir = unsafe { configure_recording(&root, &run, record) };
+    if let Some(dir) = &dir {
+        log::info!("Mitschnitt nach {}", dir.display());
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("kerzen-watch").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn live_takes_symbol_bar_size_and_connection() {
+        let cli = parse(&[
+            "VX",
+            "5m",
+            "--month",
+            "2026-12",
+            "--host",
+            "tws.example",
+            "--port",
+            "7497",
+            "--client-id",
+            "82",
+            "--record",
+        ])
+        .unwrap();
+        assert_eq!(cli.symbol.as_deref(), Some("VX"));
+        assert_eq!(cli.bar_size, Some(BarSize::M5));
+        assert_eq!(cli.month.as_deref(), Some("2026-12"));
+        assert_eq!(cli.host.as_deref(), Some("tws.example"));
+        assert_eq!(
+            (cli.port, cli.client_id, cli.record),
+            (Some(7497), Some(82), true)
+        );
+        let plain = parse(&["SPY", "1h"]).unwrap();
+        assert_eq!(
+            (plain.host, plain.port, plain.client_id),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn live_arguments_are_checked() {
+        // Ohne Kerzengröße, mit falschem Monat, zusammen mit Datei oder Bench.
+        for args in [
+            &["SPY"][..],
+            &["SPY", "2m"],
+            &["VX", "5m", "--month", "2026-13"],
+            &["SPY", "5m", "--file", "a.json"],
+            &["SPY", "5m", "--bench"],
+            &["SPY", "5m", "--synthetic"],
+            &["SPY", "5m", "--auto-pan", "10"],
+            // Verbindungsangaben nur live.
+            &["--file", "a.json", "--host", "127.0.0.1"],
+            &["--synthetic", "--record"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["--file", "a.json"]).is_ok());
+        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn the_default_client_id_follows_the_system() {
+        let expected = if cfg!(windows) { 82 } else { 81 };
+        assert_eq!(DEFAULT_CLIENT_ID, expected);
     }
 }

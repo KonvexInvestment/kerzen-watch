@@ -63,6 +63,8 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "historical_data",
     "historical_schedules",
     "disconnect",
+    // Lebenszeichen der Live-Sitzung (Plan S5.1), nur lesend.
+    "server_time",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -150,6 +150,14 @@ pub struct Decor<'a> {
     pub index: &'a TimeIndex,
     pub tick: Option<Tick>,
     pub metrics: TextMetrics,
+    /// Zustand der Live-Verbindung, wenn er nicht „live“ ist (Plan S5.3):
+    /// ohne Kerzen statt [`EMPTY_HINT`](crate::geometry::EMPTY_HINT) in der
+    /// Mitte, mit Kerzen in einem Kasten oben rechts in der Fläche.
+    pub status: Option<&'a str>,
+    /// Lücken der Reihe: Zeiten der ersten Kerze nach einem Ausfall
+    /// ([`LiveSeries::gaps`](crate::LiveSeries::gaps)), aufsteigend; je eine
+    /// senkrechte Linie in Achsenfarbe vor dieser Kerze.
+    pub gaps: &'a [i64],
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -195,6 +203,9 @@ pub fn chart_scene(
     cursor: Option<(f64, f64)>,
 ) -> Scene {
     let mut scene = geometry::scene(bars, view);
+    if let (Some(hint), Some(status)) = (scene.hint.as_mut(), decor.status) {
+        hint.text = status.to_owned();
+    }
     let p = layout.plot;
     // Fenster über i32::MAX Pixel gibt es nicht; so passt jede Rechnung
     // unten in i64 und jedes Ergebnis wieder in i32 (Codex S4 R1).
@@ -214,6 +225,20 @@ pub fn chart_scene(
     // Trennlinien; die senkrechte endet an der Zeitachse.
     scene.overlays.extend(overlay(pw, 0, 1, ph, Ink::Axis));
     scene.overlays.extend(overlay(0, ph, w, 1, Ink::Axis));
+    // Lücken: Linie mittig zwischen der Kerze davor und der danach.
+    for &gap in decor.gaps {
+        let i = bars.partition_point(|b| b.time < gap);
+        if i == 0 || i >= bars.len() || bars[i].time != gap {
+            continue;
+        }
+        let x = (view.local_column(i - 1) + view.local_column(i)).div_euclid(2);
+        if (0..i128::from(pw)).contains(&x) {
+            scene
+                .overlays
+                .extend(overlay(x as i64, 0, 1, ph, Ink::Axis));
+        }
+    }
+    let mut legend_right = 0;
 
     let axis = price_axis(view, decor.tick, layout.box_h);
     let price_x = pw + 1 + pad_x;
@@ -316,6 +341,7 @@ pub fn chart_scene(
         .unwrap_or_else(|| parts.to_vec());
         let legend_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
         let legend_h = lines.len() as i64 * box_h + 2 * pad_y;
+        legend_right = legend_w.min(pw);
         scene.overlays.extend(overlay(
             0,
             0,
@@ -328,6 +354,26 @@ pub fn chart_scene(
             scene
                 .labels
                 .extend(label(text, pad_x, top, TextStyle::Crosshair, p));
+        }
+    }
+    // Zustand oben rechts in der Fläche; ausgelassen, wenn er nicht in die
+    // Fläche passt oder die Werte des Fadenkreuzes verdecken würde. Er
+    // steht dann nur im Fenstertitel.
+    if let Some(status) = decor.status.filter(|_| !bars.is_empty()) {
+        let box_w = width_of(status) + 2 * pad_x;
+        let left = pw - box_w;
+        let height = box_h + 2 * pad_y;
+        if left >= legend_right && height <= ph {
+            scene
+                .overlays
+                .extend(overlay(left, 0, box_w, height, Ink::LabelBack));
+            scene.labels.extend(label(
+                status.to_owned(),
+                left + pad_x,
+                pad_y,
+                TextStyle::Crosshair,
+                p,
+            ));
         }
     }
     // Achsentext vor dem Text des Fadenkreuzes, damit dessen Kästen oben liegen.
@@ -519,6 +565,8 @@ mod tests {
                 index: &index,
                 tick,
                 metrics: METRICS,
+                status: None,
+                gaps: &[],
             };
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
@@ -625,6 +673,8 @@ mod tests {
                 index: &index,
                 tick,
                 metrics: METRICS,
+                status: None,
+                gaps: &[],
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -666,5 +716,115 @@ mod tests {
             );
             assert_eq!(off.overlays.len(), 2);
         }
+    }
+
+    fn chicago() -> TimeZone {
+        TimeZone::get("America/Chicago").unwrap()
+    }
+
+    #[test]
+    fn a_status_replaces_the_empty_hint() {
+        let index = TimeIndex::new(&[], chicago(), 300);
+        let layout = ChartLayout::new(1200, 700, 1.0, METRICS, 7);
+        let view = Navigator::new(0.25).layout(&[], layout.plot, 1.0);
+        let decor = Decor {
+            index: &index,
+            tick: Tick::of(0.25),
+            metrics: METRICS,
+            status: Some("lädt"),
+            gaps: &[],
+        };
+        let scene = chart_scene(&[], &view, &layout, decor, None);
+        assert_eq!(scene.hint.map(|h| h.text).as_deref(), Some("lädt"));
+        // Ohne Kerzen kein Kasten oben rechts.
+        assert!(scene.labels.iter().all(|l| l.text != "lädt"));
+        let plain = Decor {
+            status: None,
+            ..decor
+        };
+        let scene = chart_scene(&[], &view, &layout, plain, None);
+        assert_eq!(
+            scene.hint.map(|h| h.text).as_deref(),
+            Some(geometry::EMPTY_HINT)
+        );
+    }
+
+    #[test]
+    fn a_status_box_sits_top_right_and_yields_to_the_legend() {
+        let data = bars(300);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let status = "getrennt, neuer Versuch in 15 s";
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: Some(status),
+            gaps: &[],
+        };
+        let pc = price_chars(&data, tick);
+        let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
+        let mut nav = Navigator::new(0.25);
+        let view = nav.layout(&data, layout.plot, 2.0);
+        let (pw, ph) = (layout.plot.width as i32, layout.plot.height as f64);
+        for cursor in [None, Some((f64::from(pw) / 2.0, ph / 2.0))] {
+            let scene = chart_scene(&data, &view, &layout, decor, cursor);
+            assert!(scene.hint.is_none());
+            let l = scene.labels.iter().find(|l| l.text == status).unwrap();
+            let width = METRICS.box_width(status, 2.0) as i32;
+            assert_eq!(l.left + width + layout.pad_x as i32, pw);
+            assert_eq!(l.top, layout.pad_y as i32);
+            assert_eq!(l.style, TextStyle::Crosshair);
+            assert!(
+                scene
+                    .overlays
+                    .iter()
+                    .any(|o| o.ink == Ink::LabelBack && o.x + o.w as i32 == pw && o.y == 0)
+            );
+        }
+        // Fläche, in die der Kasten allein passt, aber nicht neben die
+        // Werte des Fadenkreuzes: mit Fadenkreuz entfällt er.
+        let box_w = METRICS.box_width(status, 1.0)
+            + 2 * ChartLayout::new(1800, 1050, 1.0, METRICS, pc).pad_x;
+        let axis = 1800 - ChartLayout::new(1800, 1050, 1.0, METRICS, pc).plot.width;
+        let layout = ChartLayout::new(box_w + 100 + axis, 1050, 1.0, METRICS, pc);
+        assert_eq!(layout.plot.width, box_w + 100);
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let idle = chart_scene(&data, &view, &layout, decor, None);
+        assert!(idle.labels.iter().any(|l| l.text == status));
+        let x = f64::from(layout.plot.width) / 2.0;
+        let crossed = chart_scene(&data, &view, &layout, decor, Some((x, 5.0)));
+        assert!(crossed.labels.iter().any(|l| l.text.starts_with("O ")));
+        assert!(crossed.labels.iter().all(|l| l.text != status));
+    }
+
+    #[test]
+    fn a_gap_gets_a_line_between_its_bars() {
+        let data = bars(40);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let gaps = [12_345, data[0].time, data[20].time, data[20].time + 1];
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &gaps,
+        };
+        let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let pw = layout.plot.width as i32;
+        let lines: Vec<_> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::Axis && o.w == 1 && o.x < pw)
+            .collect();
+        // Nur die Lücke vor Kerze 20; vor der ersten Kerze und an Zeiten
+        // ohne Kerze keine Linie.
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!((lines[0].y, lines[0].h), (0, layout.plot.height));
+        let x = i128::from(lines[0].x);
+        assert!(view.local_column(19) < x && x < view.local_column(20));
     }
 }

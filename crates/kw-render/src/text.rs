@@ -158,12 +158,12 @@ impl TextLayer {
         if let Some(hint) = &scene.hint {
             let b = self
                 .shaped
-                .entry(hint.text.to_string())
-                .or_insert_with(|| shape(&mut self.font_system, hint.text));
+                .entry(hint.text.clone())
+                .or_insert_with(|| shape(&mut self.font_system, &hint.text));
             let (w, h) = extent(b);
             let left = (hint.center_x as f32 - w * scale / 2.0).round();
             let top = (hint.center_y as f32 - h * scale / 2.0).round();
-            lines.push((hint.text, left, top, palette.text, hint.clip));
+            lines.push((&hint.text, left, top, palette.text, hint.clip));
         }
         for l in &scene.labels {
             if !self.shaped.contains_key(&l.text) {

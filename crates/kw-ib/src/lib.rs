@@ -6,13 +6,21 @@
 //! - [`ib`]: Adapter zu `ibapi` mit Fristen.
 //! - [`recording`]: Auswertung des Mitschnitts.
 //! - [`stream_check`]: Prüfung der Folge `Historical → End → Update` in der Probe.
+//! - [`live`]: Zustände und Neustarts der Live-Verbindung, rein.
+//! - [`local`]: private Ausgabeordner und Mitschnitt.
+//! - [`replay`]: Beweis 10, Reihe aus dem Mitschnitt nachbauen und vergleichen.
+//! - [`worker`]: Thread je Chart, der die Live-Verbindung hält.
 //!
 //! Es gibt keine Order-Funktionen; ein Quelltexttest
 //! (`tests/read_only.rs`) wacht darüber.
 
 pub mod classify;
 pub mod ib;
+pub mod live;
+pub mod local;
 pub mod recording;
+pub mod replay;
 pub mod select;
 pub mod stream_check;
 pub mod throttle;
+pub mod worker;

@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 kw-core.workspace = true
 kw-render.workspace = true
+# Live-Daten (S5): Worker-Thread und Mitschnitt; den ibapi-Client fasst nur kw-ib an.
+kw-ib.workspace = true
 jiff.workspace = true
 wgpu.workspace = true
 winit.workspace = true
@@ -18,6 +20,7 @@ clap.workspace = true
 log.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

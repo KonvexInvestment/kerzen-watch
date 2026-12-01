@@ -149,6 +149,17 @@ struct ZoomAnchor {
     after: Viewport,
 }
 
+/// Lage der Ansicht vor einer Änderung der Reihe ([`Navigator::mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMark {
+    /// Noch keine Ansicht oder keine Kerzen.
+    Fresh,
+    /// Die letzte Kerze war zu sehen, ihre Mitte lag bei `center` (Teilpixel).
+    Follow { center: i128 },
+    /// Kerze mit Zeit `time` hatte ihre Mitte bei `center`.
+    Keep { time: i64, center: i128 },
+}
+
 /// Ansicht samt Maus- und Ziehzustand.
 #[derive(Debug, Clone)]
 pub struct Navigator {
@@ -355,17 +366,7 @@ impl Navigator {
     pub fn layout(&mut self, bars: &[Bar], plot: PlotRect, scale: f64) -> Viewport {
         let scale = normalize_scale(scale);
         let next = match self.view {
-            None => {
-                let mut v = Viewport::start(bars, plot, scale, self.min_tick);
-                let (anchor, center) = (i128::from(v.anchor), i128::from(v.anchor_center));
-                place(&mut v, anchor, center);
-                if !bars.is_empty() {
-                    // Für s ≤ Breite liegt die Startansicht schon innerhalb.
-                    keep_inside(&mut v, bars.len());
-                    v.fit_prices(bars, self.min_tick);
-                }
-                v
-            }
+            None => self.start_view(bars, plot, scale),
             Some(v) if v.plot == plot && v.scale == scale => return v,
             Some(v) => {
                 if v.scale != scale && self.pointer == Pointer::Logical {
@@ -391,6 +392,79 @@ impl Navigator {
             let next = self.refit(bars, &v, v.plot, v.scale);
             self.view = Some(next);
         }
+    }
+
+    /// Tick des Instruments; live erst nach dem Auflösen bekannt. Der
+    /// Preisbereich wird danach neu angepasst.
+    pub fn set_min_tick(&mut self, bars: &[Bar], min_tick: f64) {
+        self.min_tick = min_tick;
+        self.bars_changed(bars);
+    }
+
+    /// Merkt sich vor einer Änderung der Reihe durch Live-Daten, wo die
+    /// Ansicht steht (Plan S5.2). Danach [`Self::restore`] mit der neuen
+    /// Reihe.
+    pub fn mark(&self, bars: &[Bar]) -> ViewMark {
+        let Some(v) = self.view.as_ref().filter(|_| !bars.is_empty()) else {
+            return ViewMark::Fresh;
+        };
+        let last = bars.len() - 1;
+        let last_center = center_of(v, last as i128);
+        if (0..sub_width(v.plot)).contains(&last_center) {
+            return ViewMark::Follow {
+                center: last_center,
+            };
+        }
+        let at = (i128::from(v.anchor)).clamp(0, last as i128) as usize;
+        ViewMark::Keep {
+            time: bars[at].time,
+            center: center_of(v, at as i128),
+        }
+    }
+
+    /// Ansicht nach einer Änderung der Reihe durch Live-Daten:
+    /// - **Follow** (die letzte Kerze war zu sehen): Die neue letzte Kerze
+    ///   steht, wo die alte stand; neue Kerzen schieben die Ansicht also
+    ///   weiter.
+    /// - **Keep**: Die Kerze mit der gemerkten Zeit (oder die erste danach)
+    ///   bleibt an ihrer Stelle, auch wenn davor Kerzen dazukamen.
+    /// - **Fresh** (vorher keine Kerzen): Startansicht.
+    ///
+    /// Danach wie [`Self::bars_changed`]: Abstand und Lage in die Grenzen,
+    /// Preisbereich neu.
+    pub fn restore(&mut self, bars: &[Bar], mark: ViewMark) {
+        let Some(mut v) = self.view else { return };
+        if bars.is_empty() {
+            self.bars_changed(bars);
+            return;
+        }
+        match mark {
+            ViewMark::Fresh => {
+                self.view = Some(self.start_view(bars, v.plot, v.scale));
+                self.exact = None;
+                return;
+            }
+            ViewMark::Follow { center } => place(&mut v, bars.len() as i128 - 1, center),
+            ViewMark::Keep { time, center } => {
+                let at = bars.partition_point(|b| b.time < time);
+                place(&mut v, at as i128, center);
+            }
+        }
+        let next = self.refit(bars, &v, v.plot, v.scale);
+        self.view = Some(next);
+    }
+
+    /// Startansicht für diese Fläche, kanonisch gespeichert und in den Grenzen.
+    fn start_view(&self, bars: &[Bar], plot: PlotRect, scale: f64) -> Viewport {
+        let mut v = Viewport::start(bars, plot, scale, self.min_tick);
+        let (anchor, center) = (i128::from(v.anchor), i128::from(v.anchor_center));
+        place(&mut v, anchor, center);
+        if !bars.is_empty() {
+            // Für s ≤ Breite liegt die Startansicht schon innerhalb.
+            keep_inside(&mut v, bars.len());
+            v.fit_prices(bars, self.min_tick);
+        }
+        v
     }
 
     /// [`relayout`], dann in die Grenzen und Preisbereich neu. Der
@@ -658,6 +732,73 @@ mod tests {
         let s = i128::from(v.spacing);
         let k = i128::from(v.anchor) + floor_div(m - i128::from(v.anchor_center) + s / 2, s);
         (k, m - center_of(v, k))
+    }
+
+    /// Kerzen mit Zeiten `t·60` für jedes `t` in `ts`, Preise wie [`bars`].
+    fn bars_at(ts: impl IntoIterator<Item = i64>) -> Vec<Bar> {
+        let all = bars(2000);
+        ts.into_iter()
+            .map(|t| Bar {
+                time: t * 60,
+                ..all[t as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_view_at_the_right_edge_follows_new_bars() {
+        let b = bars(1000);
+        let (mut n, v) = nav(&b, 1200, 1.5);
+        let last_col = v.column_of(999);
+        let mark = n.mark(&b);
+        assert!(matches!(mark, ViewMark::Follow { .. }));
+        let b2 = bars(1001);
+        n.restore(&b2, mark);
+        let v2 = *n.view().unwrap();
+        // Die neue Kerze steht, wo die alte letzte stand; alles rückt um einen Platz.
+        assert_eq!(v2.column_of(1000), last_col);
+        assert_eq!(v2.column_of(999), v.column_of(998));
+        assert_eq!(v2.spacing, v.spacing);
+        // Ein Update der letzten Kerze (gleiche Länge) bewegt nichts.
+        let mark = n.mark(&b2);
+        n.restore(&b2, mark);
+        assert_eq!(n.view().unwrap().column_of(1000), last_col);
+    }
+
+    #[test]
+    fn a_view_moved_away_keeps_its_bars_when_bars_arrive() {
+        let b = bars_at(100..1000);
+        let (mut n, _) = nav(&b, 1200, 1.5);
+        // Inhalt um 900 px nach rechts: die letzte Kerze ist nicht mehr zu sehen.
+        assert!(n.input(&b, Input::Pixels { x: 900.0, y: 0.0 }));
+        let v = *n.view().unwrap();
+        assert!(v.column_of(b.len() - 1) >= 1200);
+        let shown = v.drawn_range(b.len());
+        let k = shown.start + 10;
+        let (time, col) = (b[k].time, v.column_of(k));
+        let mark = n.mark(&b);
+        assert!(matches!(mark, ViewMark::Keep { .. }));
+
+        // Eine neue Kerze am Ende und 100 ältere vorn (Snapshot nach Neustart).
+        let b2 = bars_at(0..1001);
+        n.restore(&b2, mark);
+        let v2 = *n.view().unwrap();
+        let k2 = b2.partition_point(|x| x.time < time);
+        assert_eq!(k2, k + 100);
+        assert_eq!(v2.column_of(k2), col);
+        assert_eq!(v2.spacing, v.spacing);
+    }
+
+    #[test]
+    fn the_first_bars_get_the_start_view() {
+        let mut n = Navigator::new(0.01);
+        n.layout(&[], plot(1200, 600), 1.5);
+        let mark = n.mark(&[]);
+        assert_eq!(mark, ViewMark::Fresh);
+        let b = bars(1000);
+        n.restore(&b, mark);
+        let (_, start) = nav(&b, 1200, 1.5);
+        assert_eq!(*n.view().unwrap(), start);
     }
 
     #[test]

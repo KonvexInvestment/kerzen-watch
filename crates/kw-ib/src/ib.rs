@@ -40,6 +40,9 @@ pub const CONTRACT_DEADLINE: Duration = Duration::from_secs(10);
 pub const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(30);
 /// Frist für Einmalabfragen (`fetch()`, `historical_schedules`).
 pub const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Frist für das Lebenszeichen einer Live-Sitzung (Plan S5.1). In einer
+/// Live-Sitzung ist es die einzige Einmalabfrage.
+pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Fehler aus der IB-Anbindung.
 #[derive(Debug)]
@@ -56,6 +59,8 @@ pub enum IbError {
     },
     /// Frist einer Abfrage abgelaufen.
     Timeout(&'static str),
+    /// Die Verbindung zur TWS ist weg (Socket geschlossen, Client beendet).
+    ConnectionLost(&'static str),
     /// conId fehlt oder passt nicht in den IB-Wertebereich.
     InvalidConId(i64),
     /// Die Antwort verletzt eine Regel (etwa doppelte Zeitstempel).
@@ -75,6 +80,7 @@ impl std::fmt::Display for IbError {
                 class,
             } => write!(f, "TWS {code} ({class:?}): {message}"),
             IbError::Timeout(what) => write!(f, "Frist abgelaufen: {what}"),
+            IbError::ConnectionLost(what) => write!(f, "Verbindung weg: {what}"),
             IbError::InvalidConId(id) => write!(f, "ungültige conId {id}"),
             IbError::Data(e) => write!(f, "Daten: {e}"),
             IbError::Api(e) => write!(f, "ibapi: {e}"),
@@ -89,6 +95,7 @@ impl IbError {
         match self {
             IbError::ClientIdInUse(_) => Some(ErrorClass::ClientIdInUse),
             IbError::Tws { class, .. } => Some(*class),
+            IbError::ConnectionLost(_) => Some(ErrorClass::Connection),
             _ => None,
         }
     }
@@ -103,6 +110,8 @@ impl IbError {
             },
             Error::ClientIdInUse { client_id } => IbError::ClientIdInUse(client_id),
             Error::Timeout => IbError::Timeout(what),
+            Error::ConnectionFailed | Error::Shutdown => IbError::ConnectionLost(what),
+            other if other.is_connection_lost() => IbError::ConnectionLost(what),
             other => IbError::Api(format!("{what}: {}", api_error_text(&other))),
         }
     }
@@ -156,14 +165,18 @@ fn connect(endpoint: &Endpoint) -> Result<(Client, NoticeStream), IbError> {
     connect_within(endpoint, CONNECT_DEADLINE)
 }
 
-/// Verbindet ohne automatische Wiederverbindung. Der Versuch läuft in einem
-/// Hilfsthread, weil der TCP-Aufbau in `ibapi` keine eigene Frist hat
-/// (`transport/sync.rs:1313`). Kommt die Verbindung nach Ablauf der Frist
-/// doch noch zustande, trennt der Hilfsthread sie sofort.
-fn connect_within(
+/// Ergebnis eines Verbindungsversuchs aus dem Hilfsthread.
+type ConnectResult = Result<(Client, NoticeStream), Error>;
+
+/// Startet einen Verbindungsversuch ohne automatische Wiederverbindung in
+/// einem Hilfsthread, weil der TCP-Aufbau in `ibapi` keine eigene Frist hat
+/// (`transport/sync.rs:1313`). Wartet niemand mehr auf das Ergebnis (Frist
+/// abgelaufen oder Versuch verworfen), trennt der Hilfsthread eine späte
+/// Verbindung sofort.
+fn spawn_connect(
     endpoint: &Endpoint,
-    deadline: Duration,
-) -> Result<(Client, NoticeStream), IbError> {
+    one_shot: Duration,
+) -> Result<mpsc::Receiver<ConnectResult>, IbError> {
     let (tx, rx) = mpsc::channel();
     let address = format!("{}:{}", endpoint.host, endpoint.port);
     let client_id = endpoint.client_id;
@@ -175,18 +188,65 @@ fn connect_within(
                     .address(address)
                     .client_id(client_id)
                     .max_reconnect_attempts(0)
-                    .one_shot_timeout(ONE_SHOT_TIMEOUT)
+                    .one_shot_timeout(one_shot)
                     .connect_with_notice_stream(),
             );
-            // Niemand wartet mehr (Frist abgelaufen): späte Verbindung trennen.
             if let Err(mpsc::SendError(Ok((client, _notices)))) = sent {
                 client.disconnect();
             }
         })
         .map_err(|e| IbError::Api(format!("Hilfsthread: {e}")))?;
+    Ok(rx)
+}
+
+/// Verbindet ohne automatische Wiederverbindung mit Frist `deadline`.
+fn connect_within(
+    endpoint: &Endpoint,
+    deadline: Duration,
+) -> Result<(Client, NoticeStream), IbError> {
+    let rx = spawn_connect(endpoint, ONE_SHOT_TIMEOUT)?;
     match rx.recv_timeout(deadline) {
         Ok(result) => result.map_err(|e| IbError::from_api(e, "Verbinden")),
         Err(_) => Err(IbError::ConnectTimeout(deadline)),
+    }
+}
+
+/// Ein laufender Verbindungsversuch für eine Live-Sitzung (Plan S5.1). Der
+/// Aufrufer fragt ihn in kurzen Abständen ab und kann ihn jederzeit
+/// verwerfen, etwa beim Schließen des Fensters; eine späte Verbindung
+/// trennt dann der Hilfsthread.
+pub struct Connecting {
+    rx: mpsc::Receiver<ConnectResult>,
+    deadline: Instant,
+    throttle: Throttle,
+}
+
+impl Connecting {
+    /// Startet den Versuch mit [`CONNECT_DEADLINE`]. Die Sitzung bekommt
+    /// [`HEARTBEAT_DEADLINE`] als Frist für Einmalabfragen und übernimmt die
+    /// Bremse der vorigen Sitzung, damit deren Abfragen weiter zählen.
+    pub fn start(endpoint: &Endpoint, throttle: Throttle) -> Result<Connecting, IbError> {
+        Ok(Connecting {
+            rx: spawn_connect(endpoint, HEARTBEAT_DEADLINE)?,
+            deadline: Instant::now() + CONNECT_DEADLINE,
+            throttle,
+        })
+    }
+
+    /// Wartet höchstens `wait` auf das Ergebnis. `None`: noch offen.
+    pub fn poll(&mut self, wait: Duration) -> Option<Result<Session, IbError>> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        match self.rx.recv_timeout(wait.min(left)) {
+            Ok(Ok((client, notices))) => Some(Ok(Session {
+                client,
+                notices,
+                throttle: std::mem::take(&mut self.throttle),
+                sent: SentRequests::default(),
+            })),
+            Ok(Err(e)) => Some(Err(IbError::from_api(e, "Verbinden"))),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < self.deadline => None,
+            Err(_) => Some(Err(IbError::ConnectTimeout(CONNECT_DEADLINE))),
+        }
     }
 }
 
@@ -229,6 +289,23 @@ impl Session {
     /// Bisher gesendete Anfragen.
     pub fn sent(&self) -> SentRequests {
         self.sent
+    }
+
+    /// Stand der Bremse, für die nächste Sitzung ([`Connecting::start`]).
+    pub fn throttle(&self) -> Throttle {
+        self.throttle.clone()
+    }
+
+    /// Lebenszeichen: fragt die Serverzeit ab (`server_time()`), mit der
+    /// Frist für Einmalabfragen dieser Sitzung ([`HEARTBEAT_DEADLINE`] bei
+    /// [`Connecting`]). Es ist keine Datenabfrage und läuft nicht über die
+    /// Bremse: Deren 15 s für gleiche Abfragen widersprächen dem Takt von
+    /// 10 s aus dem Plan.
+    pub fn heartbeat(&mut self) -> Result<(), IbError> {
+        self.client
+            .server_time()
+            .map(|_| ())
+            .map_err(|e| IbError::from_api(e, "Lebenszeichen"))
     }
 
     pub fn server_version(&self) -> i32 {

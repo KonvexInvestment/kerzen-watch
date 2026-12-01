@@ -2,6 +2,8 @@
 //!
 //! - `kw-probe check --host --port --client-id [--record]`
 //! - `kw-probe fetch SYMBOL BARSIZE [--month] [--exchange] [--end] [--duration] [--schedule] [--host --port --client-id] [--record]`
+//! - `kw-probe replay recordings/<lauf>/ [--against fixtures/real/<datei>.json]`
+//!   (Beweis 10, ohne TWS)
 //!
 //! Nur lesend. Jede Ausgabe (stdout, stderr, Bericht, auch Fehler der
 //! Kommandozeile) läuft durch [`redact`], das Kontonummern und IPv4-Adressen
@@ -24,14 +26,16 @@ use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use kw_core::tz::normalize_time_zone;
 use kw_core::{
-    BarSize, Fixture, Instrument, InstrumentKind, MarketHours, MarketStatus, SCHEMA_VERSION,
+    Bar, BarSize, Fixture, Instrument, InstrumentKind, MarketHours, MarketStatus, SCHEMA_VERSION,
 };
 use kw_ib::classify::{ErrorClass, classify};
 use kw_ib::ib::{
     Endpoint, HistoryRequest, IbError, SNAPSHOT_DEADLINE, SentRequests, Session,
     candidate_from_details, default_duration, resolve_candidates,
 };
+use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
+use kw_ib::replay::{Deviation, Message, Outcome, compare, deviations, read_run};
 use kw_ib::select::{FutureRoot, InstrumentSpec, expires_at, future_filter, select_stock};
 use kw_ib::stream_check::{StreamCheck, StreamEvent, StreamLimits, Verdict};
 
@@ -87,6 +91,16 @@ enum Command {
         /// Keine Streams.
         #[arg(long)]
         no_stream: bool,
+    },
+    /// Beweis 10: baut die Reihe eines Live-Laufs (`kerzen-watch … --record`)
+    /// aus dem Mitschnitt nach und vergleicht sie mit `chart.json`. Ohne TWS.
+    Replay {
+        /// Ordner des Laufs, recordings/<lauf>/
+        dir: PathBuf,
+        /// Frische Historie (kw-probe fetch) zum Vergleich; jede Abweichung
+        /// wird aufgelistet.
+        #[arg(long, value_name = "DATEI")]
+        against: Option<PathBuf>,
     },
     /// Holt eine Historie und schreibt sie als Testdatei.
     Fetch {
@@ -167,32 +181,6 @@ impl Report {
     }
 }
 
-/// Schreibt erst in eine Nachbardatei und ersetzt das Ziel nur, wenn das
-/// vollständig gelang; ein voller Datenträger lässt eine alte Datei heil.
-/// `rename` ersetzt auch unter Windows eine vorhandene Datei.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::other("Dateiname fehlt"))?;
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        use std::io::Write;
-        f.write_all(bytes)?;
-        f.sync_all()
-    });
-    match written.and_then(|()| std::fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Warnungen aus ibapi
 
@@ -243,14 +231,6 @@ fn stamp(t: Timestamp) -> String {
     t.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
-fn host_label(host: &str) -> &str {
-    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-        "localhost"
-    } else {
-        "<LAN>"
-    }
-}
-
 /// Zeit in Börsenzeit plus UTC; eine unbekannte Zone wird kenntlich gemacht.
 fn fmt_ts(t: i64, tz: &str) -> String {
     let Ok(ts) = Timestamp::from_second(t) else {
@@ -271,114 +251,6 @@ fn fmt_ts(t: i64, tz: &str) -> String {
 
 fn to_odt(t: Timestamp) -> time::OffsetDateTime {
     time::OffsetDateTime::from_unix_timestamp(t.as_second()).expect("Zeitpunkt im gültigen Bereich")
-}
-
-/// Private Ausgabeordner relativ zur Repo-Wurzel.
-const OUTPUT_DIRS: [&str; 4] = ["captures", "recordings", "fixtures/real", "reports"];
-
-/// Wurzel des kerzen-watch-Repos, aus dem dieses Programm gebaut wurde
-/// (`crates/kw-ib/../..`), unabhängig vom Arbeitsordner. Geprüft wird, dass
-/// es wirklich dieses Repo ist und dass jeder private Ausgabeordner dort
-/// liegt und von Git ausgeschlossen wird ([`check_output_dirs`]).
-fn repo_root() -> Result<PathBuf, String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("Repo-Wurzel nicht gefunden: {e}"))?;
-    let root = plain_path(root);
-    check_repo_root(&root)?;
-    Ok(root)
-}
-
-/// `canonicalize` liefert unter Windows `\\?\C:\…`. In solchen Pfaden
-/// wandelt Windows `/` nicht in `\` um, `ibapi` hängt die Dateinamen des
-/// Mitschnitts aber mit `/` an (`transport/recorder.rs:55`); ohne den Vorsatz
-/// klappt das. Andere Pfade bleiben unverändert.
-fn plain_path(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(strip_verbatim) {
-        Some(plain) => PathBuf::from(plain),
-        None => path,
-    }
-}
-
-/// `\\?\C:\a` → `C:\a`, `\\?\UNC\srv\share\a` → `\\srv\share\a`; sonst `None`.
-fn strip_verbatim(text: &str) -> Option<String> {
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return Some(format!(r"\\{rest}"));
-    }
-    let rest = text.strip_prefix(r"\\?\")?;
-    let b = rest.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
-        .then(|| rest.to_owned())
-}
-
-fn check_repo_root(root: &Path) -> Result<(), String> {
-    if !root.join("crates/kw-ib/src/bin/kw-probe.rs").is_file() {
-        return Err(format!("{} ist kein kerzen-watch-Repo", root.display()));
-    }
-    check_output_dirs(root)
-}
-
-/// Vor dem ersten Schreiben: Jeder private Ausgabeordner, soweit es ihn
-/// schon gibt, ist ein echter Ordner unter `root` (kein Link, auch kein
-/// verlinkter Zwischenordner wie `fixtures/`), und Git schließt Dateien
-/// darin aus (`git check-ignore`, also die wirksame Regel, nicht der Text
-/// der `.gitignore`).
-fn check_output_dirs(root: &Path) -> Result<(), String> {
-    for rel in OUTPUT_DIRS {
-        let mut path = root.to_path_buf();
-        for part in rel.split('/') {
-            path.push(part);
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("{rel}/: {} ist ein Link", path.display()));
-                }
-                Ok(m) if !m.is_dir() => {
-                    return Err(format!("{rel}/: {} ist kein Ordner", path.display()));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(format!("{rel}/: {e}")),
-            }
-        }
-        if let Ok(real) = root.join(rel).canonicalize()
-            && plain_path(real) != root.join(rel)
-        {
-            return Err(format!("{rel}/ zeigt aus dem Repo heraus"));
-        }
-        let probe = format!("{rel}/kw-probe-check");
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["check-ignore", "-q", "--", &probe])
-            .status()
-            .map_err(|e| format!("git nicht aufrufbar, Ausschluss von {rel}/ unklar: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "{rel}/ ist laut git check-ignore nicht ausgeschlossen"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Setzt oder löscht die Mitschnitt-Variablen. Muss vor dem ersten Thread laufen.
-fn configure_recording(root: &Path, run: &str, record: bool) -> Option<PathBuf> {
-    let rec = root.join("recordings").join(run);
-    let cap = root.join("captures").join(run);
-    #[allow(unsafe_code)]
-    // SAFETY: Wird als erstes in `main` aufgerufen, bevor irgendein Thread
-    // läuft; `ibapi` liest die Variablen erst beim Verbinden.
-    unsafe {
-        if record {
-            std::env::set_var("IBAPI_RECORDING_DIR", &rec);
-            std::env::set_var("IBAPI_RAW_CAPTURE_DIR", &cap);
-        } else {
-            std::env::remove_var("IBAPI_RECORDING_DIR");
-            std::env::remove_var("IBAPI_RAW_CAPTURE_DIR");
-        }
-    }
-    record.then_some(rec)
 }
 
 fn endpoint(conn: &Conn) -> Endpoint {
@@ -1242,10 +1114,14 @@ fn main() -> ExitCode {
     };
     // Eindeutig je Lauf, auch bei zwei Starts in derselben Sekunde.
     let run = format!("{}-{}", stamp(Timestamp::now()), std::process::id());
-    let conn = match &cli.command {
-        Command::Check { conn, .. } | Command::Fetch { conn, .. } => conn,
+    let record = match &cli.command {
+        Command::Check { conn, .. } | Command::Fetch { conn, .. } => conn.record,
+        Command::Replay { .. } => false,
     };
-    let rec = configure_recording(&root, &run, conn.record);
+    #[allow(unsafe_code)]
+    // SAFETY: Bis hier läuft in diesem Prozess kein weiterer Thread; der
+    // Logger startet keinen.
+    let rec = unsafe { configure_recording(&root, &run, record) };
     match &cli.command {
         Command::Check {
             conn,
@@ -1286,6 +1162,177 @@ fn main() -> ExitCode {
             },
             conn,
         ),
+        Command::Replay { dir, against } => run_replay(&root, &run, dir, against.as_deref()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Beweis 10
+
+fn bar_text(b: Option<Bar>) -> String {
+    match b {
+        Some(b) => format!("O {} H {} L {} C {}", b.open, b.high, b.low, b.close),
+        None => "fehlt".into(),
+    }
+}
+
+fn load_fixture(path: &Path) -> Result<Fixture, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Fixture::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn list_deviations(report: &mut Report, devs: &[Deviation], tz: &str, left: &str, right: &str) {
+    report.line(format!("| Zeit | {left} | {right} |"));
+    report.line("|---|---|---|");
+    for d in devs {
+        report.line(format!(
+            "| {} | {} | {} |",
+            fmt_ts(d.time, tz),
+            bar_text(d.left),
+            bar_text(d.right)
+        ));
+    }
+}
+
+/// Beweis 10: Reihe des Charts (`chart.json`) gegen den Nachbau aus dem
+/// Mitschnitt desselben Laufs ([`kw_ib::replay`]), wahlweise gegen eine
+/// frische Historie im überlappenden Zeitraum. Der Bericht enthält Kurse
+/// und geht nach `reports/`.
+fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> ExitCode {
+    let mut report = Report::default();
+    report.line(format!("# kw-probe replay {run}"));
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+    report.line(format!("- Lauf: {}", name.as_deref().unwrap_or("?")));
+    let report_path = root.join("reports").join(format!("{run}-replay.md"));
+    let chart = match load_fixture(&dir.join("chart.json")) {
+        Ok(c) => c,
+        Err(e) => {
+            report.fail(format!("Reihe des Charts nicht lesbar: {e}"));
+            let _ = report.save(&report_path);
+            return ExitCode::from(1);
+        }
+    };
+    let tz = chart.instrument.time_zone.clone();
+    report.line(format!(
+        "- {} {}, {} Kerzen im Chart",
+        chart.instrument.local_symbol,
+        chart.bar_size.as_str(),
+        chart.bars.len()
+    ));
+
+    report.heading("Chart gegen Mitschnitt (Beweis 10)");
+    match read_run(dir) {
+        Err(e) => report.fail(format!("Mitschnitt nicht lesbar: {e}")),
+        Ok(messages) => {
+            let (verdict, c) = compare(chart.bar_size, &chart.bars, &messages);
+            report.line(format!(
+                "- Nachbau: {} Sitzungen, {} Snapshots ({} als Reihe ungültig), {} Updates, {} Kerzen abgewiesen",
+                c.sessions, c.snapshots, c.bad_snapshots, c.updates, c.rejected
+            ));
+            match verdict {
+                Outcome::Exact => {
+                    report.line("- gleich: die Reihe im Chart ist exakt der Endstand des Nachbaus");
+                }
+                Outcome::Prefix { after, tail } => {
+                    report.line(format!(
+                        "- gleich dem Stand nach Nachricht {} ({} von {}); danach kamen {} Nachrichten beim Schließen nicht mehr an:",
+                        messages[after].seq,
+                        after + 1,
+                        messages.len(),
+                        tail.len()
+                    ));
+                    for r in &tail {
+                        let what = match &r.message {
+                            Message::Data { bars, .. } => format!("Daten, {} Kerzen", bars.len()),
+                            Message::Update { bar, .. } => {
+                                let t = bar.map_or("ungültig".into(), |b| fmt_ts(b.time, &tz));
+                                format!("Update {t}")
+                            }
+                            Message::End { .. } => "Ende des Snapshots".into(),
+                        };
+                        report.line(format!(
+                            "  - Nachricht {}, Sitzung {}: {what}",
+                            r.seq, r.session
+                        ));
+                    }
+                }
+                Outcome::Differs(devs) => {
+                    report.fail(format!("{} Abweichungen gegen den Nachbau", devs.len()));
+                    list_deviations(&mut report, &devs, &tz, "Chart", "Nachbau");
+                }
+            }
+        }
+    }
+
+    if let Some(path) = against {
+        report.heading("Chart gegen frische Historie");
+        match load_fixture(path) {
+            Err(e) => report.fail(format!("Historie nicht lesbar: {e}")),
+            Ok(fresh)
+                if fresh.instrument.con_id != chart.instrument.con_id
+                    || fresh.bar_size != chart.bar_size =>
+            {
+                report.fail(format!(
+                    "Historie passt nicht: {} {} statt {} {}",
+                    fresh.instrument.local_symbol,
+                    fresh.bar_size.as_str(),
+                    chart.instrument.local_symbol,
+                    chart.bar_size.as_str()
+                ));
+            }
+            Ok(fresh) => {
+                let first = |b: &[Bar]| b.first().map(|x| x.time);
+                let last = |b: &[Bar]| b.last().map(|x| x.time);
+                match (
+                    first(&chart.bars).max(first(&fresh.bars)),
+                    last(&chart.bars).min(last(&fresh.bars)),
+                ) {
+                    (Some(from), Some(to)) if from <= to => {
+                        let within = |b: &[Bar]| -> Vec<Bar> {
+                            b.iter()
+                                .filter(|x| (from..=to).contains(&x.time))
+                                .copied()
+                                .collect()
+                        };
+                        let (a, b) = (within(&chart.bars), within(&fresh.bars));
+                        report.line(format!(
+                            "- Zeitraum {} bis {}: {} Kerzen im Chart, {} in der Historie",
+                            fmt_ts(from, &tz),
+                            fmt_ts(to, &tz),
+                            a.len(),
+                            b.len()
+                        ));
+                        let devs = deviations(&a, &b);
+                        if devs.is_empty() {
+                            report.line("- keine Abweichung");
+                        } else {
+                            report.line(format!("- {} Abweichungen:", devs.len()));
+                            list_deviations(&mut report, &devs, &tz, "Chart", "Historie");
+                        }
+                    }
+                    _ => report.fail("Chart und Historie überlappen nicht"),
+                }
+            }
+        }
+    }
+
+    report.heading("Ergebnis");
+    if report.failures.is_empty() {
+        report.line("- bestanden");
+    } else {
+        for f in report.failures.clone() {
+            report.line(format!("- nicht bestanden: {f}"));
+        }
+    }
+    let saved = report.save(&report_path);
+    match &saved {
+        Ok(()) => say(format!("\nBericht: {}", report_path.display())),
+        Err(e) => warn(format!("Bericht nicht gespeichert: {e}")),
+    }
+    if report.failures.is_empty() && saved.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -1327,125 +1374,6 @@ mod tests {
             .err()
             .unwrap();
         assert!(!redact(&err.render().to_string()).contains(&ula));
-    }
-
-    fn git_in(dir: &Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "git {args:?}");
-    }
-
-    /// Kleines Repo, das wie kerzen-watch aussieht, mit der gegebenen `.gitignore`.
-    fn fake_repo(ignore: &str) -> tempfile::TempDir {
-        let fake = tempfile::tempdir().unwrap();
-        git_in(fake.path(), &["init", "-q"]);
-        let bin = fake.path().join("crates/kw-ib/src/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("kw-probe.rs"), "").unwrap();
-        std::fs::write(fake.path().join(".gitignore"), ignore).unwrap();
-        fake
-    }
-
-    const FULL_IGNORE: &str = "captures/\nrecordings/\n**/fixtures/real/\nreports/\n";
-
-    #[test]
-    fn repo_root_is_this_repo_with_ignored_output_dirs() {
-        let root = repo_root().unwrap();
-        assert!(root.join("crates/kw-ib/src/bin/kw-probe.rs").is_file());
-        let other = tempfile::tempdir().unwrap();
-        std::fs::write(other.path().join("Cargo.toml"), "[workspace]").unwrap();
-        assert!(check_repo_root(other.path()).is_err());
-        // Wirksam ist, was git ausschließt, nicht der Text der .gitignore.
-        let partial = fake_repo("target/\nreports/\n");
-        assert!(check_repo_root(&plain_path(partial.path().canonicalize().unwrap())).is_err());
-        let negated = fake_repo(&format!("{FULL_IGNORE}!recordings/\n"));
-        assert!(check_repo_root(&plain_path(negated.path().canonicalize().unwrap())).is_err());
-        let full = fake_repo(FULL_IGNORE);
-        assert!(check_repo_root(&plain_path(full.path().canonicalize().unwrap())).is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn linked_output_dirs_are_refused() {
-        let elsewhere = tempfile::tempdir().unwrap();
-        let repo = fake_repo(FULL_IGNORE);
-        let root = plain_path(repo.path().canonicalize().unwrap());
-        std::os::unix::fs::symlink(elsewhere.path(), root.join("recordings")).unwrap();
-        assert!(check_output_dirs(&root).unwrap_err().contains("Link"));
-        // Auch ein verlinkter Zwischenordner zählt.
-        let repo = fake_repo(FULL_IGNORE);
-        let root = plain_path(repo.path().canonicalize().unwrap());
-        std::os::unix::fs::symlink(elsewhere.path(), root.join("fixtures")).unwrap();
-        assert!(check_output_dirs(&root).is_err());
-    }
-
-    /// Unter Windows ist der übliche Link eine Verzeichnis-Verbindung
-    /// (Junction); `mklink /J` braucht keine Adminrechte.
-    #[cfg(windows)]
-    #[test]
-    fn junction_output_dirs_are_refused() {
-        let junction = |target: &Path, link: &Path| {
-            let ok = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "mklink /J");
-        };
-        let elsewhere = tempfile::tempdir().unwrap();
-        let repo = fake_repo(FULL_IGNORE);
-        let root = plain_path(repo.path().canonicalize().unwrap());
-        junction(elsewhere.path(), &root.join("recordings"));
-        assert!(check_output_dirs(&root).is_err());
-        let repo = fake_repo(FULL_IGNORE);
-        let root = plain_path(repo.path().canonicalize().unwrap());
-        junction(elsewhere.path(), &root.join("fixtures"));
-        assert!(check_output_dirs(&root).is_err());
-    }
-
-    #[test]
-    fn verbatim_windows_paths_lose_their_prefix() {
-        assert_eq!(
-            strip_verbatim(r"\\?\C:\Repos\kerzen-watch").as_deref(),
-            Some(r"C:\Repos\kerzen-watch")
-        );
-        assert_eq!(
-            strip_verbatim(r"\\?\UNC\srv\share\kw").as_deref(),
-            Some(r"\\srv\share\kw")
-        );
-        assert_eq!(strip_verbatim(r"\\?\Volume{1234}\kw"), None);
-        assert_eq!(strip_verbatim("/Volumes/2 TB SSD/Repos"), None);
-        assert_eq!(strip_verbatim(r"C:\Repos"), None);
-    }
-
-    #[test]
-    fn atomic_write_replaces_only_complete_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub/a.json");
-        write_atomic(&path, b"eins").unwrap();
-        write_atomic(&path, b"zwei").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"zwei");
-        let names: Vec<_> = std::fs::read_dir(dir.path().join("sub"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["a.json"], "keine Reste der Zwischendatei");
-        // Ein Ziel, das ein Ordner ist, schlägt fehl und lässt nichts liegen.
-        std::fs::create_dir_all(dir.path().join("sub/b.json")).unwrap();
-        assert!(write_atomic(&dir.path().join("sub/b.json"), b"x").is_err());
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("sub")).unwrap().count(),
-            2
-        );
     }
 
     #[test]

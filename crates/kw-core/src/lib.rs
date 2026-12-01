@@ -3,7 +3,8 @@
 //! Hier liegt alles, was ohne Grafikkarte und ohne TWS testbar sein muss:
 //! Kerzen und ihre Prüfregeln, Instrumente, Handelszeitpläne und -zeiten, die
 //! Ansicht mit der Kerzenform in physischen Pixeln, Verschieben und Zoomen
-//! ([`nav`]), Achsen und Fadenkreuz ([`chart`]) und das gemeinsame JSON-Schema der Testdateien. Kein Modul hier darf Ein- oder
+//! ([`nav`]), Achsen und Fadenkreuz ([`chart`]), die Live-Zusammenführung
+//! ([`live`]) und das gemeinsame JSON-Schema der Testdateien. Kein Modul hier darf Ein- oder
 //! Ausgabe machen, außer den ausdrücklich benannten Lese- und
 //! Schreibhilfen für Testdateien in [`fixture`].
 
@@ -16,6 +17,7 @@ pub mod fixture;
 pub mod geometry;
 pub mod hours;
 pub mod instrument;
+pub mod live;
 pub mod nav;
 pub mod price_axis;
 pub mod schedule;
@@ -31,7 +33,8 @@ pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{Column, Direction, Hint, Ink, Label, Overlay, Part, Rect, Scene, TextStyle};
 pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
-pub use nav::{Input, Navigator, Pointer};
+pub use live::{LiveSeries, Refused};
+pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use schedule::{Session, TradingSchedule};
 pub use text::TextMetrics;
 pub use time_axis::TimeIndex;

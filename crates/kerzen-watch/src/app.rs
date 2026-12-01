@@ -19,6 +19,13 @@
 //!   Mindestgröße, ab der jeder Text des Fadenkreuzes ganz zu sehen ist.
 //! - Ist die Fläche leer (Fenster kleiner als die Achsen), bleibt die
 //!   Ansicht unverändert, und das Bild ist leer (Codex S4 R1).
+//! - Unter der Mindestgröße (nur von außen erzwingbar, etwa mit
+//!   `SetWindowPos`) entfällt das Fadenkreuz; Kerzen und Achsen bleiben.
+//!   So überdeckt kein Kasten einen anderen.
+//! - Live (Plan S5): Ereignisse des Workers kommen als [`UserEvent::Live`]
+//!   und gehen durch [`Live::apply`]; danach Achsen und Mindestgröße neu,
+//!   der Zustand in den Titel und, außer bei „live“, ins Bild. Schließen
+//!   beendet den Worker, ohne zu warten.
 //! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
 //!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
@@ -35,7 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kw_core::{ChartLayout, Input, Navigator, PlotRect, Scene, chart_scene, crosshair};
+use kw_core::{ChartLayout, Decor, Input, Navigator, PlotRect, Scene, chart_scene, crosshair};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
@@ -47,12 +54,15 @@ use winit::window::{Window, WindowId};
 use crate::chart::{Axes, Chart};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
+use crate::live::Live;
 use crate::pace::{self, AutoPan};
 
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
 pub enum UserEvent {
     DeviceLost(String),
+    /// Vom Worker des Live-Charts.
+    Live(kw_ib::worker::LiveEvent),
 }
 
 /// Alles, was zum Fenster und zur GPU gehört.
@@ -123,6 +133,8 @@ pub struct App {
     frames: u64,
     /// `--auto-pan`: Verschieben in jedem Bild für die Messung des Bildtakts.
     auto_pan: Option<AutoPan>,
+    /// Live-Chart (Plan S5); `None` bei Testdatei und künstlicher Reihe.
+    live: Option<Live>,
 }
 
 impl App {
@@ -139,6 +151,21 @@ impl App {
             failure: None,
             frames: 0,
             auto_pan: None,
+            live: None,
+        }
+    }
+
+    /// Live-Chart: Der Worker liefert Kerzen und Zustand.
+    pub fn with_live(mut self, live: Live) -> App {
+        self.live = Some(live);
+        self
+    }
+
+    /// Beendet den Live-Worker ohne zu warten und speichert bei `--record`
+    /// die Reihe. Auch nach dem Ende der Schleife aufrufbar.
+    pub fn close_live(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.close();
         }
     }
 
@@ -163,7 +190,54 @@ impl App {
     /// Fadenkreuz der aktuellen Ansicht an der aktuellen Mausposition.
     fn cross_key(&self) -> CrossKey {
         let view = self.nav.view()?;
-        crosshair::cross_key(&self.chart.bars, view, self.nav.cursor())
+        crosshair::cross_key(&self.chart.bars, view, self.cursor())
+    }
+
+    /// Mausposition für das Fadenkreuz; `None` unter der Mindestgröße.
+    fn cursor(&self) -> Option<(f64, f64)> {
+        let g = self.gfx.as_ref()?;
+        if at_least_min(&self.axes, &g.window) {
+            self.nav.cursor()
+        } else {
+            None
+        }
+    }
+
+    /// Achsen nach neuen Daten, Tick oder Zeitzone; die Mindestgröße folgt.
+    /// Ist das Fenster kleiner als die neue Mindestgröße, wächst es mit.
+    fn data_changed(&mut self) {
+        self.axes = Axes::new(&self.chart, kw_render::metrics());
+        let Some(g) = self.gfx.as_ref() else { return };
+        let (min_w, min_h) = self.axes.min_window;
+        g.window
+            .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
+        let size = g
+            .window
+            .inner_size()
+            .to_logical::<f64>(g.window.scale_factor());
+        if size.width > 0.0 && (size.width < min_w || size.height < min_h) {
+            let _ = g.window.request_inner_size(LogicalSize::new(
+                size.width.max(min_w),
+                size.height.max(min_h),
+            ));
+        }
+    }
+
+    fn live_event(&mut self, event: kw_ib::worker::LiveEvent) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let applied = live.apply(event, &mut self.chart, &mut self.nav);
+        if applied.data {
+            self.data_changed();
+        }
+        let Some(g) = self.gfx.as_mut() else { return };
+        if applied.title {
+            g.window.set_title(&self.chart.title);
+        }
+        if applied.frame {
+            g.want_frame();
+        }
     }
 
     fn start(&self, event_loop: &ActiveEventLoop) -> Result<Gfx, String> {
@@ -270,9 +344,19 @@ impl App {
             // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
             let (scene, cross) = if layout.plot.is_drawable() {
                 let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
-                let cursor = self.nav.cursor();
+                let cursor = if at_least_min(&self.axes, &g.window) {
+                    self.nav.cursor()
+                } else {
+                    None
+                };
+                let status = self.live.as_ref().and_then(Live::overlay_text);
+                let decor = Decor {
+                    status: status.as_deref(),
+                    gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
+                    ..self.axes.decor()
+                };
                 (
-                    chart_scene(&self.chart.bars, &view, &layout, self.axes.decor(), cursor),
+                    chart_scene(&self.chart.bars, &view, &layout, decor, cursor),
                     crosshair::cross_key(&self.chart.bars, &view, cursor),
                 )
             } else {
@@ -383,6 +467,14 @@ impl App {
     }
 }
 
+/// `true`, wenn das Fenster mindestens die Mindestgröße hat; ein halbes
+/// logisches Pixel Spiel deckt die Rundung der physischen Größe.
+fn at_least_min(axes: &Axes, window: &Window) -> bool {
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let (min_w, min_h) = axes.min_window;
+    size.width + 0.5 >= min_w && size.height + 0.5 >= min_h
+}
+
 /// Aufteilung in der aktuellen Größe des Fensters.
 fn layout_of(axes: &Axes, window: &Window) -> ChartLayout {
     let size = window.inner_size();
@@ -458,6 +550,7 @@ impl ApplicationHandler<UserEvent> for App {
                     );
                 }
             }
+            UserEvent::Live(e) => self.live_event(e),
         }
     }
 
@@ -511,6 +604,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                self.close_live();
                 self.gfx = None;
                 event_loop.exit();
             }

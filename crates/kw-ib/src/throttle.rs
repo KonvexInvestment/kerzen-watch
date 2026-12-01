@@ -13,7 +13,7 @@ pub const MIN_GAP: Duration = Duration::from_secs(2);
 pub const IDENTICAL_GAP: Duration = Duration::from_secs(15);
 
 /// Merkt sich die letzten Abfragen.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Throttle {
     last_any: Option<Instant>,
     last_by_key: HashMap<String, Instant>,

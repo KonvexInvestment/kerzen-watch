@@ -169,9 +169,9 @@ pub const EMPTY_HINT: &str = "Keine Kerzen";
 
 /// Text, der mittig um einen Punkt in physischen Pixeln steht; gezeichnet
 /// nur innerhalb von `clip` (der Fläche, nicht über die Achsen).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hint {
-    pub text: &'static str,
+    pub text: String,
     pub center_x: f64,
     pub center_y: f64,
     pub clip: PlotRect,
@@ -232,7 +232,7 @@ pub struct Scene {
 /// leere Fläche mit [`EMPTY_HINT`] in der Mitte.
 pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
     let hint = (bars.is_empty() && view.plot.is_drawable()).then(|| Hint {
-        text: EMPTY_HINT,
+        text: EMPTY_HINT.into(),
         center_x: f64::from(view.plot.x0) + f64::from(view.plot.width) / 2.0,
         center_y: f64::from(view.plot.y0) + f64::from(view.plot.height) / 2.0,
         clip: view.plot,
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(
             empty.hint,
             Some(Hint {
-                text: EMPTY_HINT,
+                text: EMPTY_HINT.into(),
                 center_x: 50.0,
                 center_y: 50.0,
                 clip: view(0.0, 8.0, 100, 1.0).plot,

@@ -1,0 +1,566 @@
+//! Thread je Chart, der die Live-Verbindung hält (Plan S5.1).
+//!
+//! Der Thread fragt den [`Supervisor`] nach dem nächsten Schritt, führt ihn
+//! mit einer [`Session`] aus und meldet das Ergebnis zurück. Alles, was das
+//! Fenster braucht, geht als [`LiveEvent`] an den Rückruf des Aufrufers (in
+//! der App über `EventLoopProxy`); jedes Datenereignis trägt die Nummer
+//! seiner Sitzung, damit das Fenster Daten alter Sitzungen verwerfen kann.
+//!
+//! - Gelesen wird mit Fristen: das Abo höchstens [`READ_SLICE`] am Stück,
+//!   globale Meldungen ohne Warten, Befehle ohne Warten. Ein laufender
+//!   Verbindungsversuch wird in denselben kurzen Abständen abgefragt.
+//! - Abbau einer Sitzung: Abo abbrechen und trennen in einem abgelösten
+//!   Thread, ohne darauf zu warten. Die Bremse geht an die nächste Sitzung.
+//! - Schließen ([`Worker::close`] oder Drop): Der Thread endet beim
+//!   nächsten Blick auf die Befehle, auch während eines hängenden
+//!   Verbindungsversuchs; der Aufrufer wartet nicht darauf.
+//! - Ein Snapshot wird vor dem Senden als Reihe geprüft ([`Series::new`]);
+//!   ist er ungültig, gilt das als Fehler auf dem Abo (Neustart).
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ibapi::market_data::historical::HistoricalBarUpdate;
+use ibapi::subscriptions::{Subscription, SubscriptionItem};
+use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Series};
+
+use crate::classify::classify;
+use crate::ib::{Connecting, Endpoint, IbError, ResolveError, Session, default_duration, map_bars};
+use crate::live::{Fault, Input, READ_SLICE, Status, Step, Supervisor};
+use crate::select::InstrumentSpec;
+use crate::throttle::Throttle;
+
+/// Was der Chart live zeigen soll.
+#[derive(Debug, Clone)]
+pub struct LiveRequest {
+    pub endpoint: Endpoint,
+    pub spec: InstrumentSpec,
+    /// Futures: Kontraktmonat `JJJJ-MM`; sonst der nächste nicht abgelaufene.
+    pub month: Option<String>,
+    pub bar_size: BarSize,
+}
+
+/// Nur reguläre Handelszeit bei Aktien, volle Zeit bei Futures (wie
+/// `kw-probe fetch`). Die Dauer des Snapshots ist
+/// [`default_duration`](crate::ib::default_duration).
+pub fn use_rth(instrument: &Instrument) -> bool {
+    instrument.kind == InstrumentKind::Stock
+}
+
+/// Ereignis für das Fenster.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveEvent {
+    /// Das Instrument ist aufgelöst (einmal je Lauf).
+    Instrument(Box<Instrument>),
+    Status(Status),
+    /// Vollständiger, geprüfter Snapshot der Sitzung `session`;
+    /// `rejected` Kerzen verletzten eine Prüfregel und fehlen.
+    Snapshot {
+        session: u64,
+        bars: Vec<Bar>,
+        rejected: u32,
+    },
+    /// Update der laufenden Kerze.
+    Update {
+        session: u64,
+        bar: Bar,
+    },
+}
+
+enum Command {
+    Close,
+}
+
+/// Der Thread einer Live-Verbindung.
+pub struct Worker {
+    commands: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Startet den Thread. `emit` bekommt jedes Ereignis; gibt es `false`
+    /// zurück (Fenster weg), endet der Thread.
+    pub fn start(
+        request: LiveRequest,
+        emit: impl FnMut(LiveEvent) -> bool + Send + 'static,
+    ) -> std::io::Result<Worker> {
+        let (commands, rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("kw-ib-live".into())
+            .spawn(move || run(request, rx, emit))?;
+        Ok(Worker {
+            commands,
+            thread: Some(thread),
+        })
+    }
+
+    /// Beendet die Verbindung, ohne zu warten.
+    pub fn close(&mut self) {
+        let _ = self.commands.send(Command::Close);
+        self.thread.take();
+    }
+
+    /// `true`, sobald der Thread beendet ist (für Tests).
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Close);
+    }
+}
+
+/// Eine verbundene Sitzung samt Abo.
+struct Conn {
+    session: Session,
+    sub: Option<Subscription<HistoricalBarUpdate>>,
+}
+
+/// Abo abbrechen und trennen in einem abgelösten Thread.
+fn teardown(conn: Option<Conn>) {
+    let Some(c) = conn else { return };
+    let spawned = thread::Builder::new()
+        .name("kw-ib-teardown".into())
+        .spawn(move || {
+            if let Some(sub) = &c.sub {
+                sub.cancel();
+            }
+            drop(c);
+        });
+    if let Err(e) = spawned {
+        log::warn!("Abbau ohne eigenen Thread nicht möglich: {e}");
+    }
+}
+
+/// `true`, wenn das Fenster schließen will (Befehl oder Kanal zu).
+fn closing(rx: &Receiver<Command>) -> bool {
+    match rx.try_recv() {
+        Ok(Command::Close) | Err(TryRecvError::Disconnected) => true,
+        Err(TryRecvError::Empty) => false,
+    }
+}
+
+/// Wartet höchstens `wait` auf einen Befehl; `true` heißt schließen.
+fn wait_for_close(rx: &Receiver<Command>, wait: Duration) -> bool {
+    match rx.recv_timeout(wait) {
+        Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+    }
+}
+
+fn resolve_fault(e: &ResolveError) -> Fault {
+    match e {
+        ResolveError::Ib(e) => Fault::of(e.class()),
+        ResolveError::Select(_) | ResolveError::TimeZone(_) => Fault::UnknownContract,
+    }
+}
+
+/// Zustand des Threads.
+struct Run<E> {
+    request: LiveRequest,
+    emit: E,
+    sup: Supervisor,
+    conn: Option<Conn>,
+    instrument: Option<Instrument>,
+    throttle: Throttle,
+    snapshot: Vec<Bar>,
+    rejected: u32,
+    /// Das Fenster nimmt keine Ereignisse mehr an.
+    gone: bool,
+}
+
+impl<E: FnMut(LiveEvent) -> bool> Run<E> {
+    fn send(&mut self, event: LiveEvent) {
+        if !self.gone && !(self.emit)(event) {
+            self.gone = true;
+        }
+    }
+
+    fn on(&mut self, session: u64, input: Input) {
+        self.sup.on(session, input, Instant::now());
+    }
+
+    /// Verarbeitet ein Element des Abos und gibt die Eingabe für den
+    /// Supervisor zurück.
+    fn item(
+        &mut self,
+        session: u64,
+        item: Result<SubscriptionItem<HistoricalBarUpdate>, ibapi::Error>,
+    ) -> Input {
+        match item {
+            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
+                let mapped = map_bars(&h.bars);
+                self.rejected += mapped.rejected;
+                self.snapshot.extend(mapped.bars);
+                Input::Historical
+            }
+            Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { .. })) => {
+                let bars = std::mem::take(&mut self.snapshot);
+                match Series::new(self.request.bar_size, bars) {
+                    Ok(series) => {
+                        log::info!(
+                            "Sitzung {session}: Snapshot mit {} Kerzen, {} abgewiesen",
+                            series.len(),
+                            self.rejected
+                        );
+                        let rejected = std::mem::take(&mut self.rejected);
+                        self.send(LiveEvent::Snapshot {
+                            session,
+                            bars: series.bars().to_vec(),
+                            rejected,
+                        });
+                        Input::End
+                    }
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: Snapshot ungültig: {e}");
+                        Input::StreamError(Fault::Other)
+                    }
+                }
+            }
+            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
+                let mapped = map_bars(&[b]);
+                match mapped.bars.first() {
+                    Some(&bar) => self.send(LiveEvent::Update { session, bar }),
+                    None => log::warn!("Sitzung {session}: Update verletzt eine Prüfregel"),
+                }
+                Input::Update
+            }
+            Ok(SubscriptionItem::Notice(n)) => {
+                log::info!(
+                    "Sitzung {session}: Meldung auf dem Abo [{}] {:?}: {}",
+                    n.code,
+                    classify(n.code, &n.message),
+                    n.message
+                );
+                Input::Notice(n.code)
+            }
+            Err(e) => {
+                let e = IbError::from_api(e, "Stream");
+                log::warn!("Sitzung {session}: {e}");
+                Input::StreamError(Fault::of(e.class()))
+            }
+        }
+    }
+
+    /// Liest Meldungen und Abo bis höchstens `until`.
+    fn read(&mut self, session: u64, until: Instant) {
+        let Some(conn) = self.conn.take() else {
+            self.on(session, Input::StreamEnded);
+            return;
+        };
+        for n in conn.session.drain_notices() {
+            log::info!(
+                "Sitzung {session}: Meldung [{}] {:?}: {}",
+                n.code,
+                classify(n.code, &n.message),
+                n.message
+            );
+            self.on(session, Input::Notice(n.code));
+        }
+        if self.sup.teardown_pending() {
+            // Eine Meldung hat die Sitzung schon beendet.
+        } else if let Some(sub) = conn.sub.as_ref() {
+            let wait = until.saturating_duration_since(Instant::now());
+            let mut next = sub.next_timeout(wait);
+            while let Some(item) = next {
+                let input = self.item(session, item);
+                self.on(session, input);
+                // Auch bei dauernd eintreffenden Daten an der Frist aufhören,
+                // damit Befehle und Lebenszeichen drankommen.
+                if self.sup.teardown_pending() || Instant::now() >= until {
+                    break;
+                }
+                next = sub.try_next();
+            }
+            if sub.is_terminated() && !self.sup.teardown_pending() {
+                self.on(session, Input::StreamEnded);
+            }
+        } else {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        self.conn = Some(conn);
+    }
+}
+
+fn run(request: LiveRequest, rx: Receiver<Command>, emit: impl FnMut(LiveEvent) -> bool) {
+    let mut r = Run {
+        request,
+        emit,
+        sup: Supervisor::new(),
+        conn: None,
+        instrument: None,
+        throttle: Throttle::new(),
+        snapshot: Vec::new(),
+        rejected: 0,
+        gone: false,
+    };
+    let mut shown: Option<Status> = None;
+    while !r.gone && !closing(&rx) {
+        if r.sup.take_teardown() {
+            if let Some(c) = &r.conn {
+                r.throttle = c.session.throttle();
+            }
+            teardown(r.conn.take());
+            r.snapshot.clear();
+            r.rejected = 0;
+        }
+        let now = Instant::now();
+        let status = r.sup.status(now);
+        if shown != Some(status) {
+            log::info!("Status: {}", status.text());
+            r.send(LiveEvent::Status(status));
+            shown = Some(status);
+        }
+        let session = r.sup.session();
+        match r.sup.step(now) {
+            Step::Connect => {
+                let mut attempt = match Connecting::start(&r.request.endpoint, r.throttle.clone()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: {e}");
+                        r.on(session, Input::ConnectFailed(Fault::Other));
+                        continue;
+                    }
+                };
+                let result = loop {
+                    if closing(&rx) {
+                        // Der verworfene Versuch trennt eine späte Verbindung selbst.
+                        return;
+                    }
+                    if let Some(result) = attempt.poll(READ_SLICE) {
+                        break result;
+                    }
+                };
+                match result {
+                    Ok(session_ok) => {
+                        log::info!(
+                            "Sitzung {session}: verbunden, Server {}",
+                            session_ok.server_version()
+                        );
+                        r.conn = Some(Conn {
+                            session: session_ok,
+                            sub: None,
+                        });
+                        r.on(session, Input::Connected);
+                    }
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: {e}");
+                        r.on(session, Input::ConnectFailed(Fault::of(e.class())));
+                    }
+                }
+            }
+            Step::Resolve => {
+                let request = r.request.clone();
+                let resolved = match r.conn.as_mut() {
+                    Some(c) => c
+                        .session
+                        .resolve(&request.spec, request.month.as_deref(), None),
+                    None => {
+                        r.on(session, Input::ResolveFailed(Fault::Other));
+                        continue;
+                    }
+                };
+                match resolved {
+                    Ok(instrument) => {
+                        log::info!(
+                            "Sitzung {session}: {} aufgelöst (conId {})",
+                            instrument.local_symbol,
+                            instrument.con_id
+                        );
+                        r.instrument = Some(instrument.clone());
+                        r.send(LiveEvent::Instrument(Box::new(instrument)));
+                        r.on(session, Input::Resolved);
+                    }
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: {e}");
+                        r.on(session, Input::ResolveFailed(resolve_fault(&e)));
+                    }
+                }
+            }
+            Step::Stream => {
+                let bar_size = r.request.bar_size;
+                let started = match (r.conn.as_mut(), r.instrument.as_ref()) {
+                    (Some(c), Some(instrument)) => {
+                        let use_rth = use_rth(instrument);
+                        c.session
+                            .stream(instrument, bar_size, use_rth, default_duration(bar_size))
+                            .map(|sub| c.sub = Some(sub))
+                    }
+                    _ => Err(IbError::Data("keine Sitzung oder kein Instrument".into())),
+                };
+                match started {
+                    Ok(()) => {
+                        r.snapshot.clear();
+                        r.rejected = 0;
+                        r.on(session, Input::StreamStarted);
+                    }
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: {e}");
+                        r.on(session, Input::StreamFailed(Fault::of(e.class())));
+                    }
+                }
+            }
+            Step::Read { until } => r.read(session, until),
+            Step::Heartbeat => {
+                let ok = r
+                    .conn
+                    .as_mut()
+                    .is_some_and(|c| match c.session.heartbeat() {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log::warn!("Sitzung {session}: {e}");
+                            false
+                        }
+                    });
+                let input = if ok {
+                    Input::HeartbeatOk
+                } else {
+                    Input::HeartbeatFailed
+                };
+                r.on(session, input);
+            }
+            Step::Wait { until } => {
+                // Kurz genug, dass der Countdown jede Sekunde stimmt.
+                let wait = until
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(200));
+                if wait_for_close(&rx, wait) {
+                    break;
+                }
+            }
+            Step::Idle => {
+                if wait_for_close(&rx, Duration::from_secs(1)) {
+                    break;
+                }
+            }
+        }
+    }
+    teardown(r.conn.take());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn request(port: u16) -> LiveRequest {
+        LiveRequest {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port,
+                client_id: 81,
+            },
+            spec: InstrumentSpec::parse("SPY", None),
+            month: None,
+            bar_size: BarSize::M5,
+        }
+    }
+
+    fn collect() -> (
+        Arc<Mutex<Vec<LiveEvent>>>,
+        impl FnMut(LiveEvent) -> bool + Send + 'static,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        (events, move |e| {
+            sink.lock().unwrap().push(e);
+            true
+        })
+    }
+
+    fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if done() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    }
+
+    #[test]
+    fn closing_during_a_hanging_connect_ends_at_once() {
+        // Ein Server, der annimmt, aber nie antwortet (hängender Handshake).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holder = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(3));
+            drop(socket);
+        });
+        let (events, emit) = collect();
+        let mut worker = Worker::start(request(port), emit).unwrap();
+        // Der Verbindungsversuch läuft und hängt.
+        assert!(wait_until(Duration::from_secs(2), || !events
+            .lock()
+            .unwrap()
+            .is_empty()));
+        thread::sleep(Duration::from_millis(300));
+        let handle = worker.thread.take().unwrap();
+        assert!(!handle.is_finished());
+        let closed = Instant::now();
+        let _ = worker.commands.send(Command::Close);
+        assert!(
+            wait_until(Duration::from_secs(1), || handle.is_finished()),
+            "Thread endet nicht"
+        );
+        assert!(closed.elapsed() < READ_SLICE * 3, "{:?}", closed.elapsed());
+        assert_eq!(
+            events.lock().unwrap().first(),
+            Some(&LiveEvent::Status(Status::Loading))
+        );
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_refused_connection_waits_and_counts_down() {
+        // Freier Port ohne Server: Verbindung abgelehnt, dann 2 s Wartezeit.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (events, emit) = collect();
+        let mut worker = Worker::start(request(port), emit).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            events
+                .lock()
+                .unwrap()
+                .contains(&LiveEvent::Status(Status::Disconnected { retry_in: 1 }))
+        }));
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen[0], LiveEvent::Status(Status::Loading));
+        assert_eq!(
+            seen[1],
+            LiveEvent::Status(Status::Disconnected { retry_in: 2 })
+        );
+        worker.close();
+    }
+
+    #[test]
+    fn dropping_the_worker_closes_it() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (_events, emit) = collect();
+        let mut worker = Worker::start(request(port), emit).unwrap();
+        let handle = worker.thread.take().unwrap();
+        drop(worker);
+        assert!(wait_until(Duration::from_secs(1), || handle.is_finished()));
+    }
+
+    #[test]
+    fn a_closed_window_ends_the_thread() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut worker = Worker::start(request(port), |_| false).unwrap();
+        let handle = worker.thread.take().unwrap();
+        assert!(wait_until(Duration::from_secs(1), || handle.is_finished()));
+    }
+}
