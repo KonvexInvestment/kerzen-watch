@@ -38,6 +38,13 @@ impl Throttle {
         after_any.max(after_same)
     }
 
+    /// Zeit seit der letzten Abfrage; `None`, wenn es noch keine gab. Die
+    /// Watchlist sucht ihre Kontrakte nur, wenn die Bremse eine Weile frei
+    /// war, damit Charts vorgehen ([`crate::quotes`]).
+    pub fn idle(&self, now: Instant) -> Option<Duration> {
+        self.last_any.map(|t| now.saturating_duration_since(t))
+    }
+
     /// Hält fest, dass die Abfrage `key` zum Zeitpunkt `now` gesendet wurde.
     pub fn record(&mut self, now: Instant, key: &str) {
         self.last_any = Some(now);

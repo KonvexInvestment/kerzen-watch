@@ -38,6 +38,13 @@
 //!   Programm. Gespeichert werden alle Fenster mit Lage und Größe
 //!   ([`crate::zuletzt`]): bei jedem neu geladenen Chart, beim Öffnen und
 //!   Schließen eines Fensters und am Ende.
+//! - Watchlist ([`crate::watchlist`]): eine Leiste rechts in jedem
+//!   Live-Fenster ([`kw_core::sidebar`]); der Chart wird um sie schmaler.
+//!   Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters, `+` und
+//!   `-` nehmen ihn auf oder entfernen ihn, Befehl + L bzw. Strg + L blendet
+//!   die Leiste aus. Ist das Fenster zu schmal für Chart und Leiste, fehlt
+//!   die Leiste. Die Liste und ihre Kurse ([`kw_ib::quotes::QuoteWorker`])
+//!   gehören der App und gelten für alle Fenster.
 //! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
 //!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
@@ -54,14 +61,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kw_core::{ChartLayout, Decor, Input, Navigator, PlotRect, Scene, chart_scene, crosshair};
+use kw_core::{
+    ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, chart_scene, crosshair,
+    sidebar_scene,
+};
 use kw_ib::hub::Hub;
+use kw_ib::quotes::{QuoteRow, QuoteWorker};
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -73,6 +84,7 @@ use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
+use crate::watchlist::{self, Item, Watchlist};
 use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
 
 /// Ereignisse von außerhalb der Schleife.
@@ -82,6 +94,15 @@ pub enum UserEvent {
     DeviceLost { chart: u64, reason: String },
     /// Vom Worker des Live-Charts mit der Nummer `chart`.
     Live { chart: u64, event: LiveEvent },
+    /// Stand der Kurse der Watchlist.
+    Quotes(Vec<QuoteRow>),
+}
+
+/// Änderung der Watchlist aus einem Fenster; sie gilt für alle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListAction {
+    Add(Item),
+    Remove(Item),
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -168,6 +189,12 @@ struct ChartWindow {
     /// Lage und Größe für `zuletzt.txt`, nachgeführt beim Bewegen und bei
     /// jeder Größenänderung.
     frame: Option<Frame>,
+    /// Watchlist-Leiste eingeblendet.
+    list: bool,
+    /// Letzte Mausposition im Fenster, physisch; `None` draußen.
+    mouse: Option<(f64, f64)>,
+    /// Die Maus steht auf der Leiste (Pfeil statt Fadenkreuz).
+    over_list: bool,
 }
 
 impl ChartWindow {
@@ -188,7 +215,38 @@ impl ChartWindow {
             modifiers: ModifiersState::empty(),
             place,
             frame: place,
+            list: true,
+            mouse: None,
+            over_list: false,
         }
+    }
+
+    /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,
+    /// kein Wechsel möglich (Testdatei, Mitschnitt) oder das Fenster zu
+    /// schmal, damit dem Chart seine Mindestbreite bleibt.
+    fn sidebar(&self) -> Option<SidebarLayout> {
+        if !self.list || !self.live.as_ref().is_some_and(Live::can_switch) {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let l = SidebarLayout::new(size.width, size.height, scale, self.axes.metrics)?;
+        (f64::from(l.chart_width()) / scale + 0.5 >= self.axes.min_window.0).then_some(l)
+    }
+
+    /// Breite des Charts neben der Leiste, physisch.
+    fn chart_width(&self) -> Option<u32> {
+        let g = self.gfx.as_ref()?;
+        Some(
+            self.sidebar()
+                .map_or(g.window.inner_size().width, |l| l.chart_width()),
+        )
+    }
+
+    /// Das Symbol des Fensters für die Watchlist.
+    fn current_item(&self) -> Option<Item> {
+        self.live.as_ref().map(|l| Item::of(&l.chart_spec()))
     }
 
     fn is_window(&self, id: WindowId) -> bool {
@@ -205,6 +263,7 @@ impl ChartWindow {
     /// Fenster für `zuletzt.txt`; ohne Live-Chart keins.
     fn saved(&self) -> Option<Saved> {
         Some(Saved {
+            list: self.list,
             chart: self.live.as_ref()?.kept()?.clone(),
             frame: self.frame,
         })
@@ -254,15 +313,31 @@ impl ChartWindow {
         }
     }
 
-    /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste.
-    fn key(&mut self, event: &KeyEvent) {
+    /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste; ohne
+    /// laufende Eingabe auch ↑/↓, `+` und `-` für die Watchlist.
+    fn key(&mut self, event: &KeyEvent, list: &Watchlist) -> Option<ListAction> {
         if event.state != ElementState::Pressed || !self.live.as_ref().is_some_and(Live::can_switch)
         {
-            return;
+            return None;
         }
         let m = self.modifiers;
         if m.super_key() || m.control_key() || m.alt_key() {
-            return;
+            return None;
+        }
+        if !self.entry.is_active() {
+            let current = self.current_item();
+            match &event.logical_key {
+                Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                    let down = *named == NamedKey::ArrowDown;
+                    if let Some(item) = list.step(current.as_ref(), down) {
+                        self.switch(item.wish());
+                    }
+                    return None;
+                }
+                Key::Character(c) if c == "+" => return current.map(ListAction::Add),
+                Key::Character(c) if c == "-" => return current.map(ListAction::Remove),
+                _ => {}
+            }
         }
         let changed = match &event.logical_key {
             Key::Named(NamedKey::Enter) => {
@@ -280,6 +355,17 @@ impl ChartWindow {
                 .is_some_and(|t| self.entry.type_text(t)),
         };
         if changed && let Some(g) = self.gfx.as_mut() {
+            g.want_frame();
+        }
+        None
+    }
+
+    /// Ein neues Bild, falls die Leiste zu sehen ist (neue Kurse oder
+    /// Liste).
+    fn list_changed(&mut self) {
+        if self.sidebar().is_some()
+            && let Some(g) = self.gfx.as_mut()
+        {
             g.want_frame();
         }
     }
@@ -407,7 +493,9 @@ impl ChartWindow {
     }
 
     /// Zeichnet ein Bild; `Err` beendet das Programm.
-    fn redraw(&mut self) -> Result<(), String> {
+    fn redraw(&mut self, list: &Watchlist) -> Result<(), String> {
+        let sidebar = self.sidebar();
+        let shown = self.current_item();
         let Some(g) = self.gfx.as_mut() else {
             return Ok(());
         };
@@ -443,7 +531,8 @@ impl ChartWindow {
         };
         if let (true, Some(frame)) = (reaction.draw, frame) {
             let scale = g.window.scale_factor();
-            let layout = self.axes.layout(g.config.width, g.config.height, scale);
+            let chart_w = sidebar.map_or(g.config.width, |l| l.chart_width().min(g.config.width));
+            let layout = self.axes.layout(chart_w, g.config.height, scale);
             // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
             // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
             let (scene, cross) = if layout.plot.is_drawable() {
@@ -469,6 +558,17 @@ impl ChartWindow {
             } else {
                 (Scene::default(), None)
             };
+            let mut scene = scene;
+            if let Some(l) = sidebar {
+                let rows = list.rows(shown.as_ref());
+                sidebar_scene(
+                    &l,
+                    watchlist::TITLE,
+                    &rows,
+                    Some(watchlist::HINT),
+                    &mut scene,
+                );
+            }
             let mut retry = false;
             match g.renderer.prepare(
                 &g.device,
@@ -572,16 +672,72 @@ impl ChartWindow {
         Ok(())
     }
 
-    /// Ereignis dieses Fensters außer Schließen; `Err` beendet das Programm.
-    fn window_event(&mut self, event: WindowEvent) -> Result<(), String> {
+    /// Ereignis dieses Fensters außer Schließen; `Err` beendet das
+    /// Programm, `Some` ändert die Watchlist.
+    fn window_event(
+        &mut self,
+        event: WindowEvent,
+        list: &Watchlist,
+    ) -> Result<Option<ListAction>, String> {
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = Some((position.x, position.y));
+            }
+            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            _ => {}
+        }
+        let sidebar = self.sidebar();
+        let on_list = match (sidebar, self.mouse) {
+            (Some(l), Some((x, _))) => l.contains(x),
+            _ => false,
+        };
+        if on_list != self.over_list {
+            self.over_list = on_list;
+            if let Some(g) = self.gfx.as_ref() {
+                g.window.set_cursor(if on_list {
+                    winit::window::CursorIcon::Default
+                } else {
+                    winit::window::CursorIcon::Crosshair
+                });
+            }
+        }
+        if on_list {
+            match &event {
+                // Klick auf eine Zeile wechselt den Chart; er beginnt kein
+                // Ziehen.
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let item = match (sidebar, self.mouse) {
+                        (Some(l), Some((x, y))) => l
+                            .row_at(x, y, list.items().len())
+                            .and_then(|k| list.items().get(k)),
+                        _ => None,
+                    };
+                    // Die Zeile des eigenen Charts lädt ihn nicht neu.
+                    if let Some(item) = item.filter(|i| Some(*i) != self.current_item().as_ref()) {
+                        self.switch(item.wish());
+                    }
+                    return Ok(None);
+                }
+                // Rad und Pinch über der Leiste bewegen den Chart nicht.
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
         if let Some(input) = input::translate(&event) {
             // Erst die Ansicht auf die aktuelle Fenstergröße und Skalierung
             // bringen: Die Eingabe soll auf die Fläche wirken, die der
             // Nutzer gerade sieht, nicht auf die des letzten Bildes. Bei
             // Größe 0 (etwa minimiert) bleibt die Ansicht stehen; nur
             // Loslassen und Verlassen wirken.
-            if let Some(g) = self.gfx.as_ref() {
-                match plot_of(&self.axes, &g.window) {
+            let chart_w = self.chart_width();
+            if let (Some(g), Some(chart_w)) = (self.gfx.as_ref(), chart_w) {
+                match plot_of(&self.axes, &g.window, chart_w) {
                     Some(plot) => {
                         self.nav
                             .layout(&self.chart.bars, plot, g.window.scale_factor());
@@ -591,7 +747,7 @@ impl ChartWindow {
                         Input::Release | Input::CursorLeft | Input::CursorEntered
                     ) =>
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     None => {}
                 }
@@ -614,26 +770,26 @@ impl ChartWindow {
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
             let cross_moved = Some(self.cross_key()) != self.drawn_cross;
             let Some(g) = self.gfx.as_mut() else {
-                return Ok(());
+                return Ok(None);
             };
             if changed || cross_moved {
                 g.want_frame();
             } else if g.policy.external_event() {
                 g.window.request_redraw();
             }
-            return Ok(());
+            return Ok(None);
         }
         match event {
-            WindowEvent::RedrawRequested => return self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(list)?,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } => self.key(&event),
+            } => return Ok(self.key(&event, list)),
             WindowEvent::Resized(size) => {
                 let Some(g) = self.gfx.as_mut() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 g.config.width = size.width;
                 g.config.height = size.height;
@@ -647,27 +803,27 @@ impl ChartWindow {
             WindowEvent::Moved(_) => self.track_frame(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let Some(g) = self.gfx.as_mut() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 log::info!("Skalierung {scale_factor}");
                 g.want_frame();
             }
             WindowEvent::Occluded(false) => {
                 let Some(g) = self.gfx.as_mut() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 g.want_frame();
             }
             _ => {
                 let Some(g) = self.gfx.as_mut() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 if g.policy.external_event() {
                     g.window.request_redraw();
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -685,9 +841,11 @@ pub struct LiveSetup {
 pub enum Shortcut {
     NewWindow,
     CloseWindow,
+    /// Watchlist-Leiste ein- oder ausblenden.
+    ToggleList,
 }
 
-/// Befehl + N oder W am Mac, sonst Strg + N oder W; ohne Wiederholung und
+/// Befehl + N, W oder L am Mac, sonst Strg + N, W oder L; ohne Wiederholung und
 /// ohne weitere Umschalttasten.
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
@@ -714,6 +872,7 @@ fn shortcut_for(key: &Key, pressed: bool, m: ModifiersState, mac: bool) -> Optio
     match key {
         Key::Character(k) if k.eq_ignore_ascii_case("n") => Some(Shortcut::NewWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
+        Key::Character(k) if k.eq_ignore_ascii_case("l") => Some(Shortcut::ToggleList),
         _ => None,
     }
 }
@@ -727,6 +886,10 @@ pub struct App {
     failure: Option<String>,
     next_chart: u64,
     started: bool,
+    /// Watchlist aller Fenster.
+    watchlist: Watchlist,
+    /// Thread der Kurse; ohne Live-Verbindung und bei `--record` keiner.
+    quotes: Option<QuoteWorker>,
 }
 
 impl App {
@@ -738,6 +901,51 @@ impl App {
             failure: None,
             next_chart: 1,
             started: false,
+            watchlist: Watchlist::default(),
+            quotes: None,
+        }
+    }
+
+    /// Watchlist aller Fenster.
+    pub fn with_watchlist(mut self, list: Watchlist) -> App {
+        self.watchlist = list;
+        self
+    }
+
+    /// Startet den Thread der Kurse an der gemeinsamen Verbindung.
+    pub fn start_quotes(&mut self) -> Result<(), String> {
+        let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
+            return Err("Kurse ohne Verbindung".into());
+        };
+        let proxy = self.proxy.clone();
+        let worker = QuoteWorker::start(hub, self.watchlist.listed(), move |rows| {
+            proxy.send_event(UserEvent::Quotes(rows)).is_ok()
+        })
+        .map_err(|e| format!("Kurs-Thread nicht gestartet: {e}"))?;
+        self.quotes = Some(worker);
+        Ok(())
+    }
+
+    /// Übernimmt eine Änderung der Watchlist: speichern, Kurse und alle
+    /// Leisten nachziehen.
+    fn list_action(&mut self, action: ListAction) {
+        let changed = match &action {
+            ListAction::Add(item) => self.watchlist.add(item.clone()),
+            ListAction::Remove(item) => self.watchlist.remove(item),
+        };
+        log::info!(
+            "Watchlist: {action:?}{}",
+            if changed { "" } else { " (ohne Änderung)" }
+        );
+        if !changed {
+            return;
+        }
+        self.watchlist.save();
+        if let Some(q) = self.quotes.as_ref() {
+            q.set_list(self.watchlist.listed());
+        }
+        for w in &mut self.windows {
+            w.list_changed();
         }
     }
 
@@ -764,6 +972,7 @@ impl App {
         mut live: Live,
         request: LiveRequest,
         place: Option<Frame>,
+        list: bool,
     ) -> Result<(), String> {
         let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
             return Err("Live-Fenster ohne Verbindung".into());
@@ -783,8 +992,9 @@ impl App {
         .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
         live.set_worker(worker);
         let chart = live.empty_chart();
-        self.windows
-            .push(ChartWindow::new(id, chart, Some(live), place));
+        let mut w = ChartWindow::new(id, chart, Some(live), place);
+        w.list = list;
+        self.windows.push(w);
         Ok(())
     }
 
@@ -799,6 +1009,9 @@ impl App {
     /// der Schleife aufrufen. `Err`, wenn ein Speichern der Reihe scheiterte.
     pub fn close_live(&mut self) -> Result<(), String> {
         self.save();
+        if let Some(q) = self.quotes.as_mut() {
+            q.close();
+        }
         let mut result = Ok(());
         for w in &mut self.windows {
             if let Some(live) = w.live.as_mut()
@@ -883,7 +1096,7 @@ impl App {
             month,
             bar_size,
         };
-        match self.add_live(new, request, place) {
+        match self.add_live(new, request, place, source.list) {
             Ok(()) => {
                 self.open(event_loop, self.windows.len() - 1);
                 self.save();
@@ -926,17 +1139,18 @@ fn at_least_min(axes: &Axes, window: &Window) -> bool {
     size.width + 0.5 >= min_w && size.height + 0.5 >= min_h
 }
 
-/// Aufteilung in der aktuellen Größe des Fensters.
-fn layout_of(axes: &Axes, window: &Window) -> ChartLayout {
+/// Aufteilung in der aktuellen Höhe des Fensters und der Breite
+/// `chart_w` neben der Watchlist.
+fn layout_of(axes: &Axes, window: &Window, chart_w: u32) -> ChartLayout {
     let size = window.inner_size();
-    axes.layout(size.width, size.height, window.scale_factor())
+    axes.layout(chart_w, size.height, window.scale_factor())
 }
 
 /// Fläche der Kerzen in der aktuellen Größe des Fensters; `None`, wenn sie
 /// leer ist (etwa minimiert oder kleiner als die Achsen), dann bleibt die
 /// Ansicht unverändert.
-fn plot_of(axes: &Axes, window: &Window) -> Option<PlotRect> {
-    let plot = layout_of(axes, window).plot;
+fn plot_of(axes: &Axes, window: &Window, chart_w: u32) -> Option<PlotRect> {
+    let plot = layout_of(axes, window, chart_w).plot;
     plot.is_drawable().then_some(plot)
 }
 
@@ -1061,6 +1275,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.save();
                 }
             }
+            UserEvent::Quotes(rows) => {
+                self.watchlist.set_quotes(rows);
+                for w in &mut self.windows {
+                    w.list_changed();
+                }
+            }
         }
     }
 
@@ -1095,12 +1315,25 @@ impl ApplicationHandler<UserEvent> for App {
             } => match shortcut(key, self.windows[i].modifiers) {
                 Some(Shortcut::NewWindow) => return self.new_window(event_loop, i),
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
+                Some(Shortcut::ToggleList) => {
+                    let w = &mut self.windows[i];
+                    if w.live.is_some() {
+                        w.list = !w.list;
+                        if let Some(g) = w.gfx.as_mut() {
+                            g.want_frame();
+                        }
+                        self.save();
+                    }
+                    return;
+                }
                 None => {}
             },
             _ => {}
         }
-        if let Err(message) = self.windows[i].window_event(event) {
-            self.fail(event_loop, message);
+        match self.windows[i].window_event(event, &self.watchlist) {
+            Ok(Some(action)) => self.list_action(action),
+            Ok(None) => {}
+            Err(message) => self.fail(event_loop, message),
         }
     }
 }
@@ -1139,6 +1372,10 @@ mod tests {
             None
         );
         assert_eq!(shortcut_for(&key("v"), true, cmd, true), None);
+        assert_eq!(
+            shortcut_for(&key("l"), true, cmd, true),
+            Some(Shortcut::ToggleList)
+        );
         // Windows: Strg. Auf AZERTY liegt Z dort, wo sonst W ist; es zählt
         // der Buchstabe, nicht die Lage.
         assert_eq!(
@@ -1177,6 +1414,7 @@ mod tests {
         assert_eq!(
             w.saved(),
             Some(Saved {
+                list: true,
                 chart,
                 frame: Some(frame)
             })

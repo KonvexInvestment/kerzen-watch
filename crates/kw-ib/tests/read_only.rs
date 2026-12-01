@@ -71,6 +71,9 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     // liest den Zustand des Sockets.
     "notice_stream",
     "is_connected",
+    // Watchlist: laufende Kurse (`reqMktData`), nur lesend. Den
+    // Marktdatentyp umzuschalten bleibt verboten (Liste oben).
+    "market_data",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

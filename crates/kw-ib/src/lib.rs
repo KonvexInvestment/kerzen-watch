@@ -20,6 +20,7 @@ pub mod ib;
 pub mod ibtime;
 pub mod live;
 pub mod local;
+pub mod quotes;
 pub mod recording;
 pub mod replay;
 pub mod select;

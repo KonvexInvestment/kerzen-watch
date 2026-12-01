@@ -17,6 +17,7 @@ use ibapi::market_data::historical::{
     Bar as IbBar, BarSize as IbBarSize, BarTimestamp, Duration as IbDuration, HistoricalBarUpdate,
     Schedule, WhatToShow,
 };
+use ibapi::market_data::realtime::TickTypes;
 use ibapi::subscriptions::Subscription;
 use ibapi::{Error, Notice};
 use jiff::Timestamp;
@@ -268,6 +269,8 @@ pub struct SentRequests {
     pub contract_details: u32,
     /// Kennung 20 (`RequestHistoricalData`): Historie, Handelszeitplan, Stream.
     pub historical: u32,
+    /// Kennung 1 (`RequestMarketData`): Kurse der Watchlist.
+    pub market_data: u32,
 }
 
 /// Die Verbindung selbst, geteilt von allen [`Session`]s, die an ihr
@@ -383,6 +386,12 @@ impl Session {
 
     pub fn server_version(&self) -> i32 {
         self.link.client.server_version()
+    }
+
+    /// Zeit seit der letzten Abfrage über die Bremse, über alle Sessions
+    /// der Verbindung; `None`, wenn es noch keine gab.
+    pub fn idle(&self) -> Option<Duration> {
+        locked(&self.link.throttle).idle(Instant::now())
     }
 
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
@@ -561,6 +570,24 @@ impl Session {
             .duration(duration)
             .stream()
             .map_err(|e| IbError::from_api(e, "Stream"))
+    }
+
+    /// Laufende Kurse (`reqMktData`, Marktdatentyp der TWS, ohne Zusatz-
+    /// Ticks) für eine feste conId; Verwerfen des Abos beendet es. Nicht
+    /// über die Bremse: Sie gilt den Abfragen von Historie und Kontrakten
+    /// (Plan S1.5); den Abstand zwischen Abos hält der Aufrufer
+    /// ([`crate::quotes`]).
+    pub fn market_data(
+        &mut self,
+        instrument: &Instrument,
+    ) -> Result<Subscription<TickTypes>, IbError> {
+        let contract = con_id_contract(instrument, false)?;
+        self.count(|s| s.market_data += 1);
+        self.link
+            .client
+            .market_data(&contract)
+            .subscribe()
+            .map_err(|e| IbError::from_api(e, "Kurse"))
     }
 
     /// Alle bisher eingegangenen globalen Meldungen, ohne zu warten.

@@ -102,6 +102,8 @@ impl Palette {
         match style {
             TextStyle::Normal => self.text,
             TextStyle::Strong | TextStyle::Crosshair => self.text_strong,
+            TextStyle::Up => self.up,
+            TextStyle::Down => self.down,
         }
     }
 }

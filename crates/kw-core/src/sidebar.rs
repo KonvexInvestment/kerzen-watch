@@ -1,0 +1,359 @@
+//! Watchlist-Leiste rechts im Fenster (Funktion „Watchlist“).
+//!
+//! ```text
+//! ┌──────────────────────┬──────────────────────────┐
+//! │ Chart (ChartLayout)  │ Watchlist                │
+//! │                      ├──────────────────────────┤
+//! │                      │ SPY      598.12   +0.41% │
+//! │                      │▒VX▒▒▒▒▒▒▒▒17.85▒▒▒-2.10%▒│ ← aktueller Chart
+//! │                      │ RTY     2401.3    +0.05% │
+//! │                      │ …                        │
+//! │                      │ + aufnehmen  - entfernen │
+//! └──────────────────────┴──────────────────────────┘
+//! ```
+//!
+//! Die Leiste ist [`SIDEBAR_CHARS`] Zeichen breit, mit 1 px Trennlinie
+//! links. Je Symbol eine Zeile: Symbol links, Kurs und Änderung rechts
+//! bündig, die Änderung grün oder rot. Passen nicht alle Zeilen, fehlen die
+//! letzten. Treffer einer Maus: [`SidebarLayout::row_at`].
+
+use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
+use crate::geometry::{Direction, Ink, Label, Overlay, Scene, TextStyle};
+use crate::nav::normalize_scale;
+use crate::text::TextMetrics;
+use crate::view::PlotRect;
+
+/// Breite der Leiste in Zeichen.
+pub const SIDEBAR_CHARS: usize = 24;
+/// Breite der Spalte der Änderung in Zeichen, etwa `+12.34%`.
+pub const CHANGE_CHARS: usize = 7;
+
+/// Eine Zeile der Leiste, fertig formatiert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarRow {
+    pub symbol: String,
+    pub price: String,
+    pub change: String,
+    pub direction: Direction,
+    /// Der Chart des Fensters.
+    pub current: bool,
+}
+
+/// Lage der Leiste in einem Fenster, in physischen Pixeln.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarLayout {
+    /// Linker Rand mit der Trennlinie; der Chart endet davor.
+    pub x0: i64,
+    pub width: i64,
+    pub height: i64,
+    /// Höhe einer Zeile.
+    pub row_h: i64,
+    pub box_h: i64,
+    pub pad_x: i64,
+    pub pad_y: i64,
+    pub scale: f64,
+    pub metrics: TextMetrics,
+}
+
+/// Breite der Leiste in logischen Pixeln.
+pub fn sidebar_width_logical(metrics: TextMetrics) -> f64 {
+    (SIDEBAR_CHARS as f64 * metrics.advance).ceil() + 2.0 * PAD_X_LOGICAL + 1.0
+}
+
+impl SidebarLayout {
+    /// Leiste am rechten Rand eines Fensters von `width × height`
+    /// physischen Pixeln; `None`, wenn sie nicht ganz hineinpasst.
+    pub fn new(width: u32, height: u32, scale: f64, metrics: TextMetrics) -> Option<SidebarLayout> {
+        let scale = normalize_scale(scale);
+        let w = (sidebar_width_logical(metrics) * scale).ceil() as i64;
+        let (width, height) = (i64::from(width), i64::from(height));
+        let box_h = i64::from(metrics.box_height(scale));
+        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        (w < width && height > 0).then_some(SidebarLayout {
+            x0: width - w,
+            width: w,
+            height,
+            row_h: box_h + 2 * pad_y,
+            box_h,
+            pad_x: (PAD_X_LOGICAL * scale).round() as i64,
+            pad_y,
+            scale,
+            metrics,
+        })
+    }
+
+    /// Breite, die dem Chart bleibt.
+    pub fn chart_width(&self) -> u32 {
+        u32::try_from(self.x0).unwrap_or(0)
+    }
+
+    /// `true`, wenn `x` (physisch) auf der Leiste liegt.
+    pub fn contains(&self, x: f64) -> bool {
+        x >= self.x0 as f64 && x < (self.x0 + self.width) as f64
+    }
+
+    /// So viele von `rows` Zeilen passen zwischen Kopf und Hinweis.
+    pub fn visible_rows(&self, rows: usize) -> usize {
+        let room = (self.height - 2 * self.row_h).max(0) / self.row_h.max(1);
+        rows.min(usize::try_from(room).unwrap_or(0))
+    }
+
+    /// Nummer der Zeile unter der Maus bei `(x, y)` physisch; `None`
+    /// außerhalb der gezeigten Zeilen.
+    pub fn row_at(&self, x: f64, y: f64, rows: usize) -> Option<usize> {
+        if !self.contains(x) || y < self.row_h as f64 {
+            return None;
+        }
+        let k = ((y - self.row_h as f64) / self.row_h as f64).floor();
+        (k >= 0.0 && (k as usize) < self.visible_rows(rows)).then_some(k as usize)
+    }
+
+    fn text_width(&self, text: &str) -> i64 {
+        i64::from(self.metrics.box_width(text, self.scale))
+    }
+
+    fn chars_width(&self, n: usize) -> i64 {
+        (n as f64 * self.metrics.advance * self.scale).ceil() as i64
+    }
+}
+
+fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
+    PlotRect {
+        x0: i32::try_from(x0).unwrap_or(i32::MAX),
+        y0: i32::try_from(y0).unwrap_or(i32::MAX),
+        width: u32::try_from(width.max(0)).unwrap_or(0),
+        height: u32::try_from(height.max(0)).unwrap_or(0),
+    }
+}
+
+fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(Overlay {
+        x: i32::try_from(x).ok()?,
+        y: i32::try_from(y).ok()?,
+        w: u32::try_from(w).ok()?,
+        h: u32::try_from(h).ok()?,
+        ink,
+    })
+}
+
+fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
+    (!text.is_empty()).then_some(())?;
+    Some(Label {
+        text: text.to_owned(),
+        left: i32::try_from(left).ok()?,
+        top: i32::try_from(top).ok()?,
+        style,
+        clip,
+    })
+}
+
+/// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Zeilen,
+/// die passen, und unten `hint`, wenn Platz ist.
+pub fn sidebar_scene(
+    l: &SidebarLayout,
+    title: &str,
+    rows: &[SidebarRow],
+    hint: Option<&str>,
+    scene: &mut Scene,
+) {
+    let inner_x = l.x0 + 1;
+    let inner_w = l.width - 1;
+    let right = l.x0 + l.width - l.pad_x;
+    let whole = area(inner_x, 0, inner_w, l.height);
+    scene
+        .overlays
+        .extend(overlay(l.x0, 0, 1, l.height, Ink::Axis));
+    // Kopf mit Linie darunter.
+    scene.labels.extend(label(
+        title,
+        inner_x + l.pad_x,
+        l.pad_y,
+        TextStyle::Strong,
+        whole,
+    ));
+    scene
+        .overlays
+        .extend(overlay(inner_x, l.row_h - 1, inner_w, 1, Ink::Axis));
+    let change_w = l.chars_width(CHANGE_CHARS);
+    let gap = l.chars_width(1);
+    let price_right = right - change_w - gap;
+    for (k, row) in rows.iter().take(l.visible_rows(rows.len())).enumerate() {
+        let y = l.row_h * (1 + k as i64);
+        if row.current {
+            scene
+                .overlays
+                .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::LabelBack));
+        }
+        let top = y + l.pad_y;
+        let row_clip = area(inner_x, y, inner_w, l.row_h);
+        let price_left = price_right - l.text_width(&row.price);
+        // Das Symbol endet vor dem Kurs; ein langes wird abgeschnitten.
+        let symbol_clip = area(inner_x, y, price_left - gap - inner_x, l.row_h);
+        let style = if row.current {
+            TextStyle::Crosshair
+        } else {
+            TextStyle::Normal
+        };
+        scene.labels.extend(label(
+            &row.symbol,
+            inner_x + l.pad_x,
+            top,
+            style,
+            symbol_clip,
+        ));
+        scene.labels.extend(label(
+            &row.price,
+            price_left,
+            top,
+            TextStyle::Strong,
+            row_clip,
+        ));
+        let change_style = match row.direction {
+            Direction::Up => TextStyle::Up,
+            Direction::Down => TextStyle::Down,
+            Direction::Flat => TextStyle::Normal,
+        };
+        scene.labels.extend(label(
+            &row.change,
+            right - l.text_width(&row.change),
+            top,
+            change_style,
+            row_clip,
+        ));
+    }
+    if let Some(hint) = hint
+        && l.height >= 3 * l.row_h
+    {
+        let y = l.height - l.row_h;
+        scene
+            .overlays
+            .extend(overlay(inner_x, y, inner_w, 1, Ink::Axis));
+        scene.labels.extend(label(
+            hint,
+            inner_x + l.pad_x,
+            y + l.pad_y,
+            TextStyle::Normal,
+            whole,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const METRICS: TextMetrics = TextMetrics {
+        advance: 7.8,
+        line_height: 16.0,
+    };
+
+    fn row(symbol: &str, current: bool) -> SidebarRow {
+        SidebarRow {
+            symbol: symbol.into(),
+            price: "598.12".into(),
+            change: "+0.41%".into(),
+            direction: Direction::Up,
+            current,
+        }
+    }
+
+    #[test]
+    fn the_bar_sits_at_the_right_edge_and_leaves_the_rest_to_the_chart() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        // 24 Zeichen à 7,8 = 187,2 → 188, dazu 2 × 8 Rand und 1 Linie.
+        assert_eq!(l.width, 205);
+        assert_eq!(l.chart_width(), 995);
+        assert!(l.contains(995.0) && l.contains(1199.5) && !l.contains(994.9));
+        // Doppelte Skalierung: doppelt so breit.
+        let l2 = SidebarLayout::new(2400, 1400, 2.0, METRICS).unwrap();
+        assert_eq!(l2.width, 410);
+        // Zu schmales Fenster: keine Leiste.
+        assert_eq!(SidebarLayout::new(205, 700, 1.0, METRICS), None);
+    }
+
+    #[test]
+    fn clicks_hit_the_rows_below_the_header() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let h = l.row_h as f64;
+        assert_eq!(l.row_at(1000.0, h * 0.5, 3), None, "Kopf");
+        assert_eq!(l.row_at(1000.0, h * 1.5, 3), Some(0));
+        assert_eq!(l.row_at(1000.0, h * 3.99, 3), Some(2));
+        assert_eq!(l.row_at(1000.0, h * 4.5, 3), None, "unter der letzten");
+        assert_eq!(l.row_at(900.0, h * 1.5, 3), None, "im Chart");
+        // Kleines Fenster: nur so viele Zeilen, wie zwischen Kopf und
+        // Hinweis passen.
+        let small = SidebarLayout::new(1200, (l.row_h * 4) as u32, 1.0, METRICS).unwrap();
+        assert_eq!(small.visible_rows(10), 2);
+        assert_eq!(small.row_at(1000.0, h * 3.5, 10), None);
+    }
+
+    #[test]
+    fn rows_are_drawn_inside_the_bar_with_colours_and_the_current_one_marked() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        let mut down = row("VX", true);
+        down.direction = Direction::Down;
+        down.change = "-2.10%".into();
+        sidebar_scene(
+            &l,
+            "Watchlist",
+            &[row("SPY", false), down],
+            Some("+ aufnehmen  - entfernen"),
+            &mut scene,
+        );
+        let texts: Vec<(&str, TextStyle)> = scene
+            .labels
+            .iter()
+            .map(|t| (t.text.as_str(), t.style))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Watchlist", TextStyle::Strong),
+                ("SPY", TextStyle::Normal),
+                ("598.12", TextStyle::Strong),
+                ("+0.41%", TextStyle::Up),
+                ("VX", TextStyle::Crosshair),
+                ("598.12", TextStyle::Strong),
+                ("-2.10%", TextStyle::Down),
+                ("+ aufnehmen  - entfernen", TextStyle::Normal),
+            ]
+        );
+        for t in &scene.labels {
+            assert!(i64::from(t.left) > l.x0, "{}", t.text);
+            let w = i64::from(METRICS.box_width(&t.text, 1.0));
+            assert!(i64::from(t.left) + w <= l.x0 + l.width, "{}", t.text);
+        }
+        // Kurs und Änderung enden rechtsbündig.
+        let right = |text: &str| {
+            let t = scene.labels.iter().find(|t| t.text == text).unwrap();
+            i64::from(t.left) + i64::from(METRICS.box_width(text, 1.0))
+        };
+        assert_eq!(right("+0.41%"), right("-2.10%"));
+        assert_eq!(right("+0.41%"), l.x0 + l.width - l.pad_x);
+        // Der aktuelle Chart hat einen Hintergrund in seiner Zeile.
+        let back: Vec<&Overlay> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::LabelBack)
+            .collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!(i64::from(back[0].y), 2 * l.row_h);
+    }
+
+    #[test]
+    fn a_long_symbol_stops_before_the_price() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        sidebar_scene(&l, "W", &[row("BRK.B@NYSEXYZ", false)], None, &mut scene);
+        let symbol = &scene.labels[1];
+        let price = &scene.labels[2];
+        let clip_end = i64::from(symbol.clip.x0) + i64::from(symbol.clip.width);
+        assert!(clip_end < i64::from(price.left));
+        // Ohne Hinweis kein Text unten.
+        assert_eq!(scene.labels.len(), 4);
+    }
+}

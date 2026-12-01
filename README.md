@@ -31,6 +31,12 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
   - Alle Fenster teilen sich eine Verbindung zur TWS.
+- **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag.
+  - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt.
+  - `+` nimmt den Chart des Fensters in die Liste auf, `-` entfernt ihn.
+  - Befehl + L (Windows: Strg + L) blendet die Leiste ein und aus.
+  - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. Beim ersten Start enthält sie SPY, RTY und VX.
+  - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.
 

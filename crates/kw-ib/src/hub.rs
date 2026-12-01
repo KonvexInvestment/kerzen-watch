@@ -274,6 +274,21 @@ impl Hub {
         Ok(inner.link)
     }
 
+    /// Marke der stehenden Verbindung oder des laufenden Versuchs, ohne
+    /// selbst einen zu beginnen; `None`, wenn keiner läuft. Für die Kurse
+    /// der Watchlist ([`crate::quotes`]): Verbinden ist Sache der Charts und
+    /// ihrer Wartezeiten.
+    pub fn current(&self) -> Option<u64> {
+        let mut guard = self.inner();
+        let inner = &mut *guard;
+        inner.read_notices();
+        match &inner.state {
+            State::Up(s) if s.is_connected() => Some(inner.link),
+            State::Connecting(_) => Some(inner.link),
+            _ => None,
+        }
+    }
+
     /// Ergebnis für die Marke `link`, höchstens `wait` lang abgewartet;
     /// `None`: noch offen.
     pub fn poll(&self, link: u64, wait: Duration) -> Option<Result<Joined, Failure>> {
@@ -542,6 +557,13 @@ mod tests {
         let after: Timestamp = "2026-12-16T14:00:00Z".parse().unwrap();
         assert!(hub.instrument_at(&vx, None, t0, before).is_some());
         assert_eq!(hub.instrument_at(&vx, None, t0, after), None);
+    }
+
+    #[test]
+    fn without_a_connection_the_quotes_do_not_start_one() {
+        let hub = hub(1);
+        assert_eq!(hub.current(), None);
+        assert_eq!(hub.inner().link, 0, "kein Versuch");
     }
 
     #[test]

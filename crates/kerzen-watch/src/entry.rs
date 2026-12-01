@@ -18,6 +18,11 @@ pub const MAX_LEN: usize = 12;
 pub enum Wish {
     Symbol(String),
     BarSize(BarSize),
+    /// Aus der Watchlist ([`crate::watchlist`]): Symbol mit Börse.
+    Listed {
+        symbol: String,
+        exchange: Option<String>,
+    },
 }
 
 /// Liest eine fertige Eingabe; `None`, wenn sie nichts davon ist.

@@ -15,8 +15,10 @@
 //! host=127.0.0.1
 //! port=7496
 //! fenster=VX 5m 40,60 1200x700
-//! fenster=SPY@ARCA 15m
+//! fenster=SPY@ARCA 15m ohne-liste
 //! ```
+//!
+//! `ohne-liste`: Die Watchlist-Leiste des Fensters ist ausgeblendet.
 //!
 //! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
 //! `barsize=`) gilt weiter als ein Fenster.
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 use kw_core::BarSize;
 
 pub const FILE: &str = "zuletzt.txt";
+/// Merkmal eines Fensters mit ausgeblendeter Watchlist.
+const NO_LIST: &str = "ohne-liste";
 
 /// Ohne gespeicherten Chart.
 pub const DEFAULT_SYMBOL: &str = "SPY";
@@ -67,6 +71,9 @@ pub struct Frame {
 pub struct Saved {
     pub chart: ChartSpec,
     pub frame: Option<Frame>,
+    /// Watchlist-Leiste eingeblendet ([`crate::watchlist`]); gespeichert
+    /// wird nur das Ausblenden (`ohne-liste`).
+    pub list: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +90,7 @@ impl Default for Zuletzt {
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT,
             windows: vec![Saved {
+                list: true,
                 chart: ChartSpec::default(),
                 frame: None,
             }],
@@ -94,7 +102,7 @@ impl Default for Zuletzt {
 /// Buchstaben, Ziffern, Punkt und Bindestrich. Anderes (etwa ein Leerzeichen
 /// von der Kommandozeile) wird nicht gespeichert, statt beim nächsten Start
 /// die Zeile zu zerbrechen (Codex Mehrere Charts R1).
-fn plain(word: &str) -> bool {
+pub fn plain(word: &str) -> bool {
     !word.is_empty()
         && word
             .chars()
@@ -108,7 +116,7 @@ impl ChartSpec {
 }
 
 /// Symbol und Börse wie `SPY@ARCA`.
-fn chart_word(c: &ChartSpec) -> String {
+pub fn chart_word(c: &ChartSpec) -> String {
     match &c.exchange {
         Some(x) => format!("{}@{x}", c.symbol),
         None => c.symbol.clone(),
@@ -126,6 +134,9 @@ fn parse_window(value: &str) -> Option<Saved> {
         return None;
     }
     let bar_size: BarSize = words.next()?.parse().ok()?;
+    let rest: Vec<&str> = words.collect();
+    let list = !rest.contains(&NO_LIST);
+    let mut words = rest.into_iter().filter(|w| *w != NO_LIST);
     let at = words.next().and_then(|w| {
         let (x, y) = w.split_once(',')?;
         Some((x.parse::<f64>().ok()?, y.parse::<f64>().ok()?))
@@ -150,6 +161,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         _ => None,
     };
     Some(Saved {
+        list,
         chart: ChartSpec {
             symbol: symbol.to_ascii_uppercase(),
             exchange: exchange.map(str::to_ascii_uppercase),
@@ -176,6 +188,10 @@ impl Zuletzt {
                     f.width.round(),
                     f.height.round()
                 ));
+            }
+            if !w.list {
+                text.push(' ');
+                text.push_str(NO_LIST);
             }
             text.push('\n');
         }
@@ -223,6 +239,7 @@ impl Zuletzt {
         }
         if windows.is_empty() && has_old && old.is_plain() {
             windows.push(Saved {
+                list: true,
                 chart: old,
                 frame: None,
             });
@@ -303,6 +320,7 @@ mod tests {
             port: 7497,
             windows: vec![
                 Saved {
+                    list: true,
                     chart: chart("VX", None, BarSize::M15),
                     frame: Some(Frame {
                         x: -1200.0,
@@ -312,11 +330,13 @@ mod tests {
                     }),
                 },
                 Saved {
+                    list: false,
                     chart: chart("SPY", Some("ARCA"), BarSize::H1),
                     frame: None,
                 },
             ],
         };
+        assert!(z.to_text().contains("fenster=SPY@ARCA 1h ohne-liste\n"));
         let sub = dir.path().join("neu");
         z.save_to(&sub).unwrap();
         assert_eq!(Zuletzt::load_from(&sub), z);
@@ -324,6 +344,10 @@ mod tests {
         assert_eq!(partial.windows.len(), 1, "2m ist keine Kerzengröße");
         assert_eq!(partial.windows[0].chart, chart("RTY", None, BarSize::M1));
         assert_eq!(partial.port, DEFAULT_PORT);
+        // Das Merkmal darf auch vor der Lage stehen.
+        let w = &Zuletzt::parse("fenster=VX 5m ohne-liste 1,2 300x400\n").windows[0];
+        assert!(!w.list);
+        assert_eq!(w.frame.map(|f| (f.x, f.height)), Some((1.0, 400.0)));
     }
 
     #[test]
@@ -352,10 +376,12 @@ mod tests {
             port: 1,
             windows: vec![
                 Saved {
+                    list: true,
                     chart: chart("BRK B", None, BarSize::M5),
                     frame: None,
                 },
                 Saved {
+                    list: true,
                     chart: chart("BRK.B", Some("NYSE"), BarSize::M5),
                     frame: None,
                 },

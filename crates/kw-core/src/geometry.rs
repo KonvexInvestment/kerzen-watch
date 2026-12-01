@@ -206,6 +206,11 @@ pub enum TextStyle {
     Strong,
     /// Text des Fadenkreuzes auf seinem Kasten.
     Crosshair,
+    /// Gestiegen (Farbe steigender Kerzen), etwa die Änderung in der
+    /// Watchlist.
+    Up,
+    /// Gefallen (Farbe fallender Kerzen).
+    Down,
 }
 
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in

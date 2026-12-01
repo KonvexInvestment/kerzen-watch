@@ -182,6 +182,11 @@ impl Live {
                 self.series.bar_size(),
             ),
             Wish::BarSize(b) => (self.spec.clone(), self.month.clone(), b),
+            Wish::Listed { symbol, exchange } => (
+                InstrumentSpec::parse(&symbol, exchange.as_deref()),
+                None,
+                self.series.bar_size(),
+            ),
         };
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {

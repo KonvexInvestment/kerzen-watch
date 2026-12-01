@@ -33,6 +33,7 @@ mod logger;
 mod pace;
 #[cfg(test)]
 mod snapshot;
+mod watchlist;
 mod zuletzt;
 
 use std::path::PathBuf;
@@ -203,6 +204,7 @@ fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
             host: cli.host.clone().unwrap_or_else(|| last.host.clone()),
             port: cli.port.unwrap_or(last.port),
             windows: vec![Saved {
+                list: true,
                 chart: ChartSpec {
                     symbol: symbol.to_ascii_uppercase(),
                     exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
@@ -293,6 +295,7 @@ fn main() -> ExitCode {
             host: t.host.clone(),
             port: t.port,
         });
+        let recording = record.is_some();
         // Ein Mitschnitt gilt einem Chart.
         if record.is_some() {
             t.windows.truncate(1);
@@ -313,9 +316,19 @@ fn main() -> ExitCode {
                 month,
                 bar_size: w.chart.bar_size,
             };
-            if let Err(e) = app.add_live(live, request, w.frame) {
+            if let Err(e) = app.add_live(live, request, w.frame, w.list) {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
+            }
+        }
+        // Watchlist mit Kursen; nicht beim Mitschnitt, der einem Chart gilt
+        // und dort auch keinen Wechsel kennt.
+        if !recording {
+            let list = watchlist::Watchlist::load();
+            log::info!("Watchlist: {} Symbole", list.items().len());
+            app = app.with_watchlist(list);
+            if let Err(e) = app.start_quotes() {
+                log::error!("{e}");
             }
         }
     } else {
@@ -464,6 +477,7 @@ mod tests {
     #[test]
     fn without_arguments_the_last_charts_come_back() {
         let saved = |symbol: &str| Saved {
+            list: true,
             chart: ChartSpec {
                 symbol: symbol.into(),
                 exchange: None,
