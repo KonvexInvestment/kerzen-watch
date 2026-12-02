@@ -619,7 +619,7 @@ fn read(
                                 // dort prüfen (Codex Leistung R2).
                                 if matches!(e, cache::Mismatch::Changed { .. }) {
                                     log::warn!("Reihe {key}: Cache verworfen ({e}), lade voll");
-                                    *epoch = s.hub.invalidate(s.feed.id, &key);
+                                    *epoch = s.hub.invalidate(s.feed.id, &key, *epoch);
                                     s.base = None;
                                 } else {
                                     log::warn!("Reihe {key}: {e}, lade voll");
@@ -635,7 +635,7 @@ fn read(
                         // sonst ersetzt sie in den Charts alles.
                         if let Err(e) = cache::agrees(base, fresh.bars()) {
                             log::warn!("Reihe {key}: Cache verworfen ({e})");
-                            *epoch = s.hub.invalidate(s.feed.id, &key);
+                            *epoch = s.hub.invalidate(s.feed.id, &key, *epoch);
                             s.base = None;
                         }
                         None
@@ -660,8 +660,11 @@ fn read(
                 );
                 // Der Cache ist geprüft und eingeflossen.
                 s.base = None;
-                s.feed.ready(series, span, rejected, *epoch, verified);
+                // Erst das Schreibrecht, dann der Stand: Ein Speichern
+                // dazwischen (`flush`) findet ihn so schon schreibbar
+                // (Gemini Leistung R3).
                 s.hub.loaded(s.feed.id, &key, *epoch);
+                s.feed.ready(series, span, rejected, *epoch, verified);
                 rejected = 0;
                 save(s);
                 saved = Instant::now();

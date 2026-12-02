@@ -180,6 +180,14 @@ struct Inner {
     /// geändert). Ein Chart mit Daten einer älteren ersetzt beim nächsten
     /// Snapshot alles (Codex Leistung R2).
     epochs: Vec<(SeriesKey, u64)>,
+    /// Verworfene Reihen, deren Datei nicht mehr gelesen wird, bis ein
+    /// neuer Stand gespeichert ist; auch wenn das Löschen scheiterte
+    /// (Codex Leistung R3).
+    unread: Vec<SeriesKey>,
+    /// Vergessene Kontrakte (Schlüssel, Monat, conId): Steht einer noch auf
+    /// der Platte, weil das Schreiben scheiterte, kommt er nicht zurück
+    /// (Codex Leistung R3).
+    forgotten: Vec<(String, Option<String>, i64)>,
 }
 
 impl Inner {
@@ -327,6 +335,8 @@ impl Hub {
                 feeds: Vec::new(),
                 writers: Vec::new(),
                 epochs: Vec::new(),
+                unread: Vec::new(),
+                forgotten: Vec::new(),
             }),
         }
     }
@@ -537,6 +547,14 @@ impl Hub {
             .collect();
         let stored: Vec<StoredInstrument> = {
             let mut inner = self.inner();
+            let on_disk: Vec<StoredInstrument> = on_disk
+                .into_iter()
+                .filter(|st| {
+                    !inner.forgotten.iter().any(|(spec, month, con_id)| {
+                        st.is(spec, month.as_deref()) && st.instrument.con_id == *con_id
+                    })
+                })
+                .collect();
             adopt(&mut inner.instruments, on_disk);
             inner
                 .instruments
@@ -597,6 +615,9 @@ impl Hub {
         inner
             .instruments
             .retain(|k| !(k.spec == key && k.month.as_deref() == month));
+        inner
+            .forgotten
+            .retain(|f| !(f.0 == key && f.1.as_deref() == month && f.2 == instrument.con_id));
         inner.instruments.push(Known {
             spec: key,
             month: month.map(str::to_owned),
@@ -622,6 +643,11 @@ impl Hub {
             !(k.spec == key && k.month.as_deref() == month && k.instrument.con_id == con_id)
         });
         let removed = inner.instruments.len() != before;
+        if removed {
+            inner
+                .forgotten
+                .push((key.clone(), month.map(str::to_owned), con_id));
+        }
         drop(inner);
         if removed {
             log::info!("Kontrakt {key} (conId {con_id}) vergessen");
@@ -699,7 +725,13 @@ impl Hub {
         if let Some(found) = self.in_memory(key) {
             return found;
         }
-        let epoch = self.epoch(key);
+        let (epoch, unread) = {
+            let inner = self.inner();
+            (inner.epoch(key), inner.unread.contains(key))
+        };
+        if unread {
+            return (None, epoch);
+        }
         let loaded = cache.load_series(key);
         if let Some(series) = &loaded {
             self.keep_series(key, series.clone());
@@ -752,6 +784,9 @@ impl Hub {
         };
         let saved = cache.save_series(key, &series);
         self.keep_series(key, series);
+        if saved {
+            self.inner().unread.retain(|k| k != key);
+        }
         saved
     }
 
@@ -774,8 +809,10 @@ impl Hub {
         key: &SeriesKey,
         series: CachedSeries,
     ) -> bool {
+        // Ohne Schreibrecht gilt nichts als gespeichert: Der Stream kann es
+        // gleich nach dem Snapshot bekommen (Codex Leistung R3).
         if self.inner().writer(key) != Some(feed) {
-            return true;
+            return false;
         }
         self.store_series(key, series)
     }
@@ -792,6 +829,10 @@ impl Hub {
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Ohne Schreibrecht nichts kopieren (Gemini Leistung R3).
+        if self.inner().writer(&feed.key()) != Some(feed.id()) {
+            return;
+        }
         let Some((series, revision)) = feed.unsaved() else {
             return;
         };
@@ -817,22 +858,31 @@ impl Hub {
         inner.writers.push((*key, feed));
     }
 
-    /// Der Stream `by` fand die Reihe geändert (Überlapp): Cache löschen,
-    /// Epoche hochzählen und die neue zurückgeben. Andere Streams der Reihe
-    /// nehmen niemanden mehr auf; ihre Charts behalten sie bis zum nächsten
-    /// Neustart.
-    pub(crate) fn invalidate(&self, by: u64, key: &SeriesKey) -> u64 {
+    /// Der Stream `by` fand die Reihe der Epoche `seen` geändert
+    /// (Überlapp): Cache löschen, Epoche hochzählen und die neue
+    /// zurückgeben. Andere Streams der Reihe nehmen niemanden mehr auf; ihre
+    /// Charts behalten sie bis zum nächsten Neustart. Ist die Reihe seit
+    /// `seen` schon verworfen worden, galt der Vergleich einem alten Stand:
+    /// nichts tun, die laufende Epoche zurückgeben (Codex Leistung R3).
+    pub(crate) fn invalidate(&self, by: u64, key: &SeriesKey, seen: u64) -> u64 {
         let _io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let epoch = {
             let mut inner = self.inner();
-            let epoch = inner.epoch(key) + 1;
+            let current = inner.epoch(key);
+            if current != seen {
+                return current;
+            }
+            let epoch = current + 1;
             inner.epochs.retain(|e| e.0 != *key);
             inner.epochs.push((*key, epoch));
             inner.writers.retain(|w| w.0 != *key);
             inner.series.retain(|e| e.0 != *key);
+            if !inner.unread.contains(key) {
+                inner.unread.push(*key);
+            }
             for f in inner
                 .feeds
                 .iter()
@@ -891,7 +941,7 @@ impl Hub {
             log::info!("Reihe {key}: am laufenden Stream");
             return Ok(tap);
         }
-        let (base, epoch) = self.cached(&key);
+        let (mut base, mut epoch) = self.cached(&key);
         let own = session.attach()?;
         let new = Arc::new(Feed::new(key, link));
         let Some(tap) = new.subscribe() else {
@@ -902,6 +952,13 @@ impl Hub {
             // Ein anderer Chart war schneller.
             if let Some(other) = join(&mut inner) {
                 return Ok(other);
+            }
+            // Inzwischen verworfen: ohne den alten Stand und in der neuen
+            // Epoche starten (Codex Leistung R3).
+            let now = inner.epoch(&key);
+            if now != epoch {
+                base = None;
+                epoch = now;
             }
             inner.feeds.push(new.clone());
         }
@@ -1136,11 +1193,24 @@ mod tests {
         assert_eq!(hub.cached_series(&key(0)), Some((series.clone(), 0)));
         assert_eq!(
             hub_with(dir.path()).cached_series(&key(5)),
-            Some((series, 0))
+            Some((series.clone(), 0))
         );
-        assert_eq!(hub.invalidate(1, &key(5)), 1);
+        assert_eq!(hub.invalidate(1, &key(5), 0), 1);
         assert_eq!(hub.cached_series(&key(5)), None);
         assert_eq!(hub_with(dir.path()).cached_series(&key(5)), None);
+        // Codex Leistung R3: Scheitert das Löschen, liest der Hub die Datei
+        // trotzdem nicht mehr, bis ein neuer Stand gespeichert ist.
+        hub.store_series(&key(6), series.clone());
+        let path = dir
+            .path()
+            .join(crate::cache::SERIES_DIR)
+            .join("6-1m-voll.json");
+        assert!(path.exists(), "{path:?}");
+        assert_eq!(hub.invalidate(1, &key(6), 0), 1);
+        std::fs::write(&path, series.to_json("6-1m-voll")).unwrap();
+        assert_eq!(hub.cached_series(&key(6)), None, "Datei gilt nicht mehr");
+        hub.store_series(&key(6), series.clone());
+        assert_eq!(hub.cached_series(&key(6)), Some((series, 1)));
     }
 
     #[test]
@@ -1169,18 +1239,25 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(hub.store_from(1, &key, series(1.5)));
+        assert!(!hub.store_from(1, &key, series(1.5)));
         assert_eq!(hub.cached_series(&key), None, "ohne Schreibrecht nichts");
         hub.loaded(1, &key, 0);
         hub.store_from(1, &key, series(1.5));
         assert_eq!(hub.cached_series(&key), Some((series(1.5), 0)));
         // Split: Stream 2 verwirft die Reihe und lädt sie in Epoche 1.
-        assert_eq!(hub.invalidate(2, &key), 1);
+        assert_eq!(hub.invalidate(2, &key, 0), 1);
         assert_eq!(hub.epoch(&key), 1);
+        // Codex Leistung R3: Stream 4 verglich noch mit Epoche 0 und fand
+        // die Abweichung auch; die Reihe ist schon verworfen.
+        assert_eq!(hub.invalidate(4, &key, 0), 1);
         hub.store_from(1, &key, series(1.6));
         assert_eq!(hub.cached_series(&key), None);
+        assert!(
+            !hub.store_from(2, &key, series(0.75)),
+            "noch ohne Schreibrecht"
+        );
         hub.loaded(2, &key, 1);
-        hub.store_from(2, &key, series(0.75));
+        assert!(hub.store_from(2, &key, series(0.75)));
         // Stream 3 begann vor dem Split (Epoche 0) und lädt als letzter: Er
         // wird nicht Schreiber.
         hub.loaded(3, &key, 0);
@@ -1230,6 +1307,9 @@ mod tests {
         ];
         series.snapshot(1, span, bars).unwrap();
         feed.ready(series, span, 0, 0, 1_800_000_060);
+        // Codex Leistung R3: Vor dem Schreibrecht gilt nichts als gespeichert.
+        hub.flush();
+        assert!(feed.unsaved().is_some());
         hub.loaded(feed.id(), &key, 0);
         // Der Ordner der Reihen ist eine Datei: Schreiben scheitert.
         std::fs::write(dir.path().join(crate::cache::SERIES_DIR), b"x").unwrap();
@@ -1268,7 +1348,7 @@ mod tests {
         other.remember_at(&qqq_spec, None, &qqq, t0);
         a.remember_at(&spy_spec, None, &spy(), t0);
         let fresh = hub_with(dir.path());
-        assert_eq!(fresh.instrument_at(&qqq_spec, None, t0), Some(qqq));
+        assert_eq!(fresh.instrument_at(&qqq_spec, None, t0), Some(qqq.clone()));
         assert_eq!(fresh.instrument_at(&spy_spec, None, t0), Some(spy()));
         // Eine conId 0 auf der Platte gilt nicht.
         let path = dir.path().join(crate::cache::INSTRUMENTS_FILE);
@@ -1276,7 +1356,7 @@ mod tests {
         std::fs::write(&path, text.replace("\"con_id\": 2", "\"con_id\": 0")).unwrap();
         assert_eq!(hub_with(dir.path()).instrument(&spy_spec, None), None);
         // Mehrere Charts zugleich beim Start sehen alle die Datei.
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, &text).unwrap();
         let hub = Arc::new(hub_with(dir.path()));
         let seen: Vec<_> = (0..8)
             .map(|_| {
@@ -1288,6 +1368,15 @@ mod tests {
         for t in seen {
             assert_eq!(t.join().unwrap(), Some(spy()));
         }
+        // Codex Leistung R3: Ein vergessener Kontrakt kommt nicht von der
+        // Platte zurück, auch wenn das Schreiben nach dem Vergessen
+        // scheiterte und später ein anderer gespeichert wird.
+        hub.forget(&spy_spec, None, spy().con_id);
+        std::fs::write(&path, &text).unwrap();
+        hub.remember(&qqq_spec, None, &qqq);
+        assert_eq!(hub.instrument(&spy_spec, None), None);
+        assert_eq!(hub_with(dir.path()).instrument(&spy_spec, None), None);
+        assert_eq!(hub_with(dir.path()).instrument(&qqq_spec, None), Some(qqq));
     }
 
     #[test]
