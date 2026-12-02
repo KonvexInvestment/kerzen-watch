@@ -8,8 +8,10 @@
 //!   gleicher Zeit; Daten einer alten Sitzung verwirft die Reihe.
 //! - Cache (Funktion „Leistung“): Kerzen aus dem Cache
 //!   ([`LiveEvent::Cached`]) zeigt der Chart sofort, bis der erste Snapshot
-//!   sie ergänzt; sie zählen nicht als geladen ([`Live::kept`]). Ein
-//!   Snapshot mit `replace` (Cache verworfen) ersetzt die ganze Reihe.
+//!   sie ergänzt; sie zählen nicht als geladen ([`Live::kept`]). Der Chart
+//!   merkt sich die Epoche seiner Daten ([`kw_ib::Hub::epoch`]); ein
+//!   Snapshot einer anderen (Cache verworfen, etwa nach einem Split)
+//!   ersetzt die ganze Reihe.
 //! - Stand die letzte Kerze im Bild, folgt die Ansicht neuen Kerzen; sonst
 //!   bleibt sie stehen ([`Navigator::mark`], [`Navigator::restore`]).
 //! - Der Zustand steht im Fenstertitel und, außer bei „live“, im Bild. Bei
@@ -74,6 +76,8 @@ pub struct Live {
     rejected: u64,
     /// Lücken der Reihe ([`LiveSeries::gaps`]), nach jeder Änderung.
     gaps: Vec<i64>,
+    /// Epoche der gezeigten Reihe; `None`, solange sie leer ist.
+    epoch: Option<u64>,
     worker: Option<Worker>,
     /// Ordner des Mitschnitts (`--record`).
     record: Option<PathBuf>,
@@ -111,6 +115,7 @@ impl Live {
             instrument: None,
             rejected: 0,
             gaps: Vec::new(),
+            epoch: None,
             worker: None,
             record,
             stopped: None,
@@ -205,6 +210,7 @@ impl Live {
         self.instrument = None;
         self.rejected = 0;
         self.gaps.clear();
+        self.epoch = None;
         self.awaiting = Some(self.generation);
         self.spec = spec;
         self.month = month;
@@ -268,6 +274,7 @@ impl Live {
                     chart.bars.clear();
                     self.gaps.clear();
                     self.rejected = 0;
+                    self.epoch = None;
                 }
                 chart.min_tick = instrument.min_tick;
                 chart.time_zone = instrument.exchange_time_zone().unwrap_or_else(|| {
@@ -313,14 +320,17 @@ impl Live {
                     kept: false,
                 }
             }
-            LiveEvent::Cached { bars } => {
+            LiveEvent::Cached { bars, epoch } => {
                 // Nur bis zum ersten Snapshot.
                 if self.series.session() > 0 {
                     return Applied::default();
                 }
                 let mark = nav.mark(&chart.bars);
                 match LiveSeries::seeded(self.series.bar_size(), bars) {
-                    Ok(series) => self.series = series,
+                    Ok(series) => {
+                        self.series = series;
+                        self.epoch = Some(epoch);
+                    }
                     Err(e) => {
                         log::warn!("Cache verworfen: {e}");
                         return Applied::default();
@@ -341,18 +351,20 @@ impl Live {
                 span,
                 bars,
                 rejected,
-                replace,
+                epoch,
             } => {
                 let mark = nav.mark(&chart.bars);
                 // Der erste Snapshot enthält die ganze Reihe des Streams und
-                // ersetzt, was der Cache vorab zeigte; ein späterer nur auf
-                // Wunsch des Streams (Cache verworfen, Codex Leistung R1).
-                let replace = replace || self.series.session() == 0;
+                // ersetzt, was der Cache vorab zeigte; ein späterer nur, wenn
+                // die Reihe seither verworfen wurde (andere Epoche, Codex
+                // Leistung R1, R2).
+                let replace = self.series.session() == 0 || self.epoch != Some(epoch);
                 let result = if replace && session >= self.series.session() {
                     // Neue Reihe nur aus dem Snapshot.
                     let mut fresh = LiveSeries::new(self.series.bar_size());
                     fresh.snapshot(session, span, bars).map(|_| {
                         self.series = fresh;
+                        self.epoch = Some(epoch);
                         true
                     })
                 } else {
@@ -643,7 +655,7 @@ mod tests {
             span: span(300, 300 * 10),
             bars: (1..=10).map(|i| bar(300 * i, 10.0)).collect(),
             rejected: 0,
-            replace: false,
+            epoch: 0,
         };
         live.apply(snapshot(1), &mut chart, &mut nav);
         assert_eq!(chart.bars.len(), 10);
@@ -684,7 +696,7 @@ mod tests {
                 span: span(60, 600),
                 bars,
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -707,6 +719,7 @@ mod tests {
         let a = live.apply(
             LiveEvent::Cached {
                 bars: cached.clone(),
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -724,7 +737,7 @@ mod tests {
                 span: span(1200, 3000),
                 bars: merged.clone(),
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -735,7 +748,14 @@ mod tests {
         assert!(live.gaps().is_empty());
         assert_eq!(live.series(), chart.bars);
         // Nach dem Snapshot zählt der Cache nicht mehr.
-        let a = live.apply(LiveEvent::Cached { bars: cached }, &mut chart, &mut nav);
+        let a = live.apply(
+            LiveEvent::Cached {
+                bars: cached,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
         assert_eq!(a, Applied::default());
         assert_eq!(chart.bars.len(), 10);
     }
@@ -746,11 +766,13 @@ mod tests {
         live.apply(
             LiveEvent::Cached {
                 bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
         );
-        // Nach einem Split: Snapshot ab 900 ersetzt alles, auch 300 und 600.
+        // Nach einem Split (Epoche 1): Snapshot ab 900 ersetzt alles, auch
+        // 300 und 600.
         let fresh: Vec<Bar> = (3..=8).map(|i| bar(300 * i, 9.5)).collect();
         let a = live.apply(
             LiveEvent::Snapshot {
@@ -758,7 +780,7 @@ mod tests {
                 span: span(900, 2400),
                 bars: fresh.clone(),
                 rejected: 0,
-                replace: true,
+                epoch: 1,
             },
             &mut chart,
             &mut nav,
@@ -773,7 +795,7 @@ mod tests {
                 span: span(900, 2400),
                 bars: fresh.clone(),
                 rejected: 0,
-                replace: false,
+                epoch: 1,
             },
             &mut chart,
             &mut nav,
@@ -784,7 +806,7 @@ mod tests {
                 span: span(300, 300),
                 bars: vec![bar(300, 1.0)],
                 rejected: 0,
-                replace: true,
+                epoch: 2,
             },
             &mut chart,
             &mut nav,
@@ -801,6 +823,7 @@ mod tests {
         live.apply(
             LiveEvent::Cached {
                 bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -811,7 +834,7 @@ mod tests {
             span: span(from, bars.last().unwrap().time),
             bars,
             rejected: 0,
-            replace: false,
+            epoch: 0,
         };
         live.apply(snapshot(1, 1200, first.clone()), &mut chart, &mut nav);
         assert_eq!(chart.bars, first, "Vorschau ersetzt");
@@ -822,6 +845,32 @@ mod tests {
         assert_eq!(chart.bars.len(), 6);
         assert_eq!(chart.bars[0], first[0]);
         assert_eq!(live.gaps(), &[3000]);
+    }
+
+    #[test]
+    fn a_snapshot_of_a_newer_epoch_replaces_older_history() {
+        // Codex Leistung R2: Ein anderes Fenster hat die Reihe nach einem
+        // Split neu geladen, während dieses neu startete. Sein nächster
+        // Snapshot (Epoche 1) ersetzt die Historie von vor dem Split.
+        let (mut live, mut chart, mut nav) = setup();
+        let snapshot = |session, epoch, bars: Vec<Bar>| LiveEvent::Snapshot {
+            session,
+            span: span(bars[0].time, bars.last().unwrap().time),
+            bars,
+            rejected: 0,
+            epoch,
+        };
+        let before: Vec<Bar> = (1..=6).map(|i| bar(300 * i, 10.0)).collect();
+        live.apply(snapshot(1, 0, before), &mut chart, &mut nav);
+        let after: Vec<Bar> = (5..=8).map(|i| bar(300 * i, 9.5)).collect();
+        let a = live.apply(snapshot(2, 1, after.clone()), &mut chart, &mut nav);
+        assert_eq!(a.data, Some(Change::Full));
+        assert_eq!(chart.bars, after, "nichts von vor dem Split");
+        // In derselben Epoche bleibt die Historie wieder.
+        let later: Vec<Bar> = (8..=9).map(|i| bar(300 * i, 9.5)).collect();
+        live.apply(snapshot(3, 1, later), &mut chart, &mut nav);
+        assert_eq!(chart.bars.len(), 5);
+        assert_eq!(chart.bars[0], after[0]);
     }
 
     #[test]
@@ -840,7 +889,7 @@ mod tests {
                 span: span(300, 1500),
                 bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -867,7 +916,7 @@ mod tests {
                 span: span(900, 1200),
                 bars: fresh.clone(),
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -900,7 +949,7 @@ mod tests {
             span: span(3600, 3600 * 3),
             bars: (1..=3).map(|i| bar(3600 * i, 10.0)).collect(),
             rejected: 0,
-            replace: false,
+            epoch: 0,
         };
         let a = live.apply(snapshot.clone(), &mut chart, &mut nav);
         assert!(a.kept && a.data.is_some());
@@ -966,7 +1015,7 @@ mod tests {
                 span: span(300, 300 * 50),
                 bars,
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -1045,7 +1094,7 @@ mod tests {
                 span: span(300 * 40, 300 * 52),
                 bars,
                 rejected: 1,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -1074,7 +1123,7 @@ mod tests {
                 span: span(300, 600),
                 bars: vec![bar(300, 10.0)],
                 rejected: 5,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -1109,7 +1158,7 @@ mod tests {
                 span: span(300, 600),
                 bars: vec![bar(300, 10.0), bar(600, 10.25)],
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,
@@ -1138,7 +1187,7 @@ mod tests {
                 span: span(300, 600),
                 bars: vec![bar(300, 10.0), bar(600, 10.25)],
                 rejected: 0,
-                replace: false,
+                epoch: 0,
             },
             &mut chart,
             &mut nav,

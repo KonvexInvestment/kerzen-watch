@@ -77,19 +77,21 @@ pub enum LiveEvent {
     Status(Status),
     /// Kerzen der Reihe aus dem Cache, bis der Snapshot kommt; kommt
     /// höchstens einmal je Start und Wechsel, nach [`Self::Instrument`].
+    /// `epoch`: höchstens diese Epoche der Reihe ([`Hub::epoch`]).
     Cached {
         bars: Vec<Bar>,
+        epoch: u64,
     },
     /// Vollständiger, geprüfter Snapshot der Sitzung `session` über den
     /// Zeitraum `span`; `rejected` Kerzen verletzten eine Prüfregel und
-    /// fehlen. `replace`: Die bisherige Reihe gilt nicht mehr (Cache
-    /// verworfen), der Snapshot ersetzt alles.
+    /// fehlen. `epoch` der Reihe ([`Hub::epoch`]): Zeigt der Chart Daten
+    /// einer anderen, ersetzt der Snapshot alles (Cache verworfen).
     Snapshot {
         session: u64,
         span: Span,
         bars: Vec<Bar>,
         rejected: u32,
-        replace: bool,
+        epoch: u64,
     },
     /// Ab hier gehören alle Ereignisse zum Wechsel `generation`
     /// ([`Worker::switch`]).
@@ -363,10 +365,11 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         };
         self.primed = true;
         let key = Hub::series_key(instrument, self.request.bar_size);
-        if let Some(cached) = self.hub.cached_series(&key) {
+        if let Some((cached, epoch)) = self.hub.cached_series(&key) {
             log::info!("Reihe {key}: {} Kerzen aus dem Cache", cached.bars().len());
             self.send(LiveEvent::Cached {
                 bars: cached.bars().to_vec(),
+                epoch,
             });
         }
     }
@@ -375,25 +378,26 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Supervisor zurück.
     fn item(&mut self, ib: &mut Session, link: u64, session: u64, item: Tapped) -> Input {
         match item {
-            // Nach dem Rückfall auf die volle Abfrage: Frist neu.
+            // Rückfall auf die volle Abfrage: Frist ruht, bis sie gesendet
+            // ist, und beginnt dann neu.
+            Tapped::Redo => Input::StreamRedo,
             Tapped::Sent => Input::StreamStarted,
             Tapped::Snapshot {
                 span,
                 bars,
                 rejected,
-                replace,
+                epoch,
             } => {
                 log::info!(
-                    "Sitzung {session}: Snapshot mit {} Kerzen, {rejected} abgewiesen{}",
+                    "Sitzung {session}: Snapshot mit {} Kerzen, {rejected} abgewiesen, Epoche {epoch}",
                     bars.len(),
-                    if replace { ", ersetzt alles" } else { "" }
                 );
                 self.send(LiveEvent::Snapshot {
                     session,
                     span,
                     bars,
                     rejected,
-                    replace,
+                    epoch,
                 });
                 Input::End
             }
@@ -1139,8 +1143,19 @@ mod tests {
             .any(|e| matches!(e, LiveEvent::Status(_)))));
         let seen = events.lock().unwrap().clone();
         assert_eq!(seen[0], LiveEvent::Instrument(Box::new(instrument)));
-        assert_eq!(seen[1], LiveEvent::Cached { bars });
+        assert_eq!(seen[1], LiveEvent::Cached { bars, epoch: 0 });
         assert_eq!(seen[2], LiveEvent::Status(Status::Loading));
+        // Ein Wechsel gilt ab dem Ergebnis des Verbindungsversuchs; unter
+        // Windows dauert die Ablehnung auf 127.0.0.1 etwa 2 s
+        // (Windows-Prüfung Leistung). Also erst „getrennt“ abwarten.
+        assert!(wait_until(Duration::from_secs(6), || events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e,
+                LiveEvent::Status(Status::Disconnected { .. })
+            ))));
         // Wechsel auf eine Kerzengröße ohne Cache: nur das Instrument.
         worker.switch(Switch {
             generation: 1,

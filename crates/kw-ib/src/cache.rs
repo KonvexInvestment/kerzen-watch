@@ -123,10 +123,15 @@ impl DiskCache {
             .join(format!("{}.json", key.name()))
     }
 
-    fn write(&self, path: &Path, text: &str) {
+    /// `false`, wenn das Schreiben scheiterte (steht im Log).
+    fn write(&self, path: &Path, text: &str) -> bool {
         let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(e) = write_atomic(path, text.as_bytes()) {
-            log::warn!("Cache nicht gespeichert ({}): {e}", file_name(path));
+        match write_atomic(path, text.as_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("Cache nicht gespeichert ({}): {e}", file_name(path));
+                false
+            }
         }
     }
 
@@ -172,11 +177,12 @@ impl DiskCache {
         }
     }
 
-    pub fn save_series(&self, key: &SeriesKey, series: &CachedSeries) {
+    /// `false`, wenn das Schreiben scheiterte.
+    pub fn save_series(&self, key: &SeriesKey, series: &CachedSeries) -> bool {
         self.pruned.call_once(|| {
             self.prune(SystemTime::now(), SERIES_MAX_AGE);
         });
-        self.write(&self.series_path(key), &series.to_json(&key.name()));
+        self.write(&self.series_path(key), &series.to_json(&key.name()))
     }
 
     pub fn remove_series(&self, key: &SeriesKey) {
@@ -213,7 +219,9 @@ impl DiskCache {
             instruments: instruments.to_vec(),
         };
         match serde_json::to_string_pretty(&file) {
-            Ok(text) => self.write(&self.dir.join(INSTRUMENTS_FILE), &text),
+            Ok(text) => {
+                self.write(&self.dir.join(INSTRUMENTS_FILE), &text);
+            }
             Err(e) => log::warn!("Kontrakte nicht gespeichert: {e}"),
         }
     }
