@@ -48,8 +48,11 @@ use crate::live::{Fault, Notice};
 use crate::select::{InstrumentSpec, expires_at};
 
 /// So lange muss die Bremse frei sein, bevor die Watchlist einen Kontrakt
-/// sucht; länger als der Abstand zwischen zwei Abfragen eines Charts.
-pub const QUIET: Duration = Duration::from_millis(2_500);
+/// sucht oder das Vorladen eine Reihe lädt ([`crate::prefetch`]). Die
+/// Abfragen eines Charts (Auflösen, Stream) folgen ohne Pause aufeinander
+/// (Funktion „Schneller“); bis dahin waren es 2,5 s, länger als die 2 s
+/// zwischen zwei Abfragen nach der alten Bremse.
+pub const QUIET: Duration = Duration::from_secs(1);
 /// Abstand zwischen zwei Kursabos (auch beim Erneuern: Abbruch und neues
 /// Abo zusammen).
 pub const SUBSCRIBE_GAP: Duration = Duration::from_millis(250);

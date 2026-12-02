@@ -164,6 +164,9 @@ struct Cli {
     /// Wechsel-Bench: Abstand der Wechsel in ms statt jeweils bis „live“
     #[arg(long, value_name = "MS", requires = "bench_wechsel")]
     bench_takt: Option<u64>,
+    /// Wechsel-Bench: Kurse und Vorladen wie in der App, Symbole des Skripts als Watchlist
+    #[arg(long, requires = "bench_wechsel")]
+    bench_vorladen: bool,
 }
 
 /// Kontraktmonat `JJJJ-MM`, geprüft wie in `kw-probe`; weitergegeben wird
@@ -247,6 +250,7 @@ fn run_bench_switch(cli: &Cli, script: &str) -> ExitCode {
         cache: cli.bench_cache.clone(),
         rounds: cli.bench_runden,
         pace: cli.bench_takt.map(Duration::from_millis),
+        prefetch: cli.bench_vorladen,
     };
     match bench_switch::run(config, &steps) {
         Ok(report) => {

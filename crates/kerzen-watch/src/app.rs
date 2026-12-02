@@ -72,6 +72,7 @@ use kw_core::{
     ToolbarLayout, chart_scene, crosshair, sidebar_scene, toolbar_scene,
 };
 use kw_ib::hub::Hub;
+use kw_ib::prefetch::Prefetcher;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 use kw_render::gpu::{self, Configured};
@@ -1065,6 +1066,10 @@ pub struct App {
     watchlist: Watchlist,
     /// Thread der Kurse; ohne Live-Verbindung und bei `--record` keiner.
     quotes: Option<QuoteWorker>,
+    /// Vorladen der Watchlist (Funktion „Schneller“), mit den Kursen.
+    prefetch: Option<Prefetcher>,
+    /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
+    prefetch_sizes: Vec<BarSize>,
     /// Gemeinsame Grafik, ab dem ersten Fenster.
     gpu: Option<Rc<Gpu>>,
     /// Textmaße, einmal gemessen.
@@ -1082,6 +1087,8 @@ impl App {
             started: false,
             watchlist: Watchlist::default(),
             quotes: None,
+            prefetch: None,
+            prefetch_sizes: Vec::new(),
             gpu: None,
             metrics: kw_render::metrics(),
         }
@@ -1104,7 +1111,43 @@ impl App {
         })
         .map_err(|e| format!("Kurs-Thread nicht gestartet: {e}"))?;
         self.quotes = Some(worker);
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone())
+            && hub.has_cache()
+        {
+            match Prefetcher::start(hub) {
+                Ok(p) => self.prefetch = Some(p),
+                Err(e) => log::warn!("Vorladen nicht gestartet: {e}"),
+            }
+        }
+        self.sync_prefetch(true);
         Ok(())
+    }
+
+    /// Gibt dem Vorladen Watchlist und Kerzengrößen der offenen Fenster,
+    /// wenn sich etwas geändert hat (`list`: die Watchlist).
+    fn sync_prefetch(&mut self, list: bool) {
+        let Some(p) = self.prefetch.as_ref() else {
+            return;
+        };
+        let mut sizes: Vec<BarSize> = Vec::new();
+        for w in &self.windows {
+            if let Some(b) = w.bar_size()
+                && !sizes.contains(&b)
+            {
+                sizes.push(b);
+            }
+        }
+        if !list && sizes == self.prefetch_sizes {
+            return;
+        }
+        let specs = self
+            .watchlist
+            .listed()
+            .into_iter()
+            .map(|l| l.spec)
+            .collect();
+        p.set_wanted(specs, sizes.clone());
+        self.prefetch_sizes = sizes;
     }
 
     /// Übernimmt eine Änderung der Watchlist: speichern, Kurse und alle
@@ -1125,6 +1168,7 @@ impl App {
         if let Some(q) = self.quotes.as_ref() {
             q.set_list(self.watchlist.listed());
         }
+        self.sync_prefetch(true);
         for w in &mut self.windows {
             w.list_changed();
         }
@@ -1192,6 +1236,9 @@ impl App {
         self.save();
         if let Some(q) = self.quotes.as_mut() {
             q.close();
+        }
+        if let Some(p) = self.prefetch.as_mut() {
+            p.close();
         }
         let mut result = Ok(());
         for w in &mut self.windows {
@@ -1286,6 +1333,7 @@ impl App {
             Ok(()) => {
                 self.open(event_loop, self.windows.len() - 1);
                 self.save();
+                self.sync_prefetch(false);
             }
             Err(e) => log::error!("{e}"),
         }
@@ -1314,6 +1362,7 @@ impl App {
         }
         log::info!("Chart {} geschlossen", w.id);
         self.save();
+        self.sync_prefetch(false);
     }
 }
 
@@ -1531,6 +1580,8 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),
         }
+        // Ein Wechsel der Kerzengröße ändert, was vorgeladen wird.
+        self.sync_prefetch(false);
     }
 }
 
