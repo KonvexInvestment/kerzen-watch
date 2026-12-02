@@ -763,7 +763,9 @@ fn run(
                 };
                 // Die Frist für den Snapshot beginnt erst, wenn der Stream
                 // die Abfrage gesendet hat; bis dahin wartet er an der
-                // Bremse (Codex Leistung R1).
+                // Bremse (Codex Leistung R1). Meldungen der TWS und eine
+                // getrennte Verbindung zählen auch beim Warten (Gemini
+                // Leistung R2).
                 let sent = loop {
                     if inbox.closing() || r.gone {
                         break 'run;
@@ -771,9 +773,35 @@ fn run(
                     if inbox.switch.is_some() {
                         continue 'run;
                     }
+                    let (notices, connected) = match r.conn.as_ref() {
+                        Some(c) => (c.session.drain_notices(), c.session.is_connected()),
+                        None => (Vec::new(), false),
+                    };
+                    r.notices(session, notices);
+                    if r.sup.teardown_pending() {
+                        tap.abandon();
+                        continue 'run;
+                    }
+                    if !connected {
+                        let e = IbError::ConnectionLost("Stream");
+                        log::warn!("Sitzung {session}: {e}");
+                        r.probe(&e);
+                        break Err(Input::StreamError(Fault::of(e.class())));
+                    }
                     match tap.next_timeout(Duration::from_millis(200)) {
                         Some(Tapped::Sent) => break Ok(()),
-                        Some(Tapped::Failed(e)) => break Err(e),
+                        Some(Tapped::Failed(e)) => {
+                            log::warn!("Sitzung {session}: {e}");
+                            r.probe(&e);
+                            break Err(Input::StreamFailed(Fault::of(e.class())));
+                        }
+                        // Vor dem Senden aufgegeben (etwa Verbindung weg):
+                        // nichts gesendet.
+                        Some(Tapped::Error(e)) => {
+                            log::warn!("Sitzung {session}: {e}");
+                            r.probe(&e);
+                            break Err(Input::StreamError(Fault::of(e.class())));
+                        }
                         // Daten ohne „gesendet“ gibt es nicht; sicher ist
                         // sicher: aufheben, die Abfrage lief.
                         Some(other) => {
@@ -781,7 +809,9 @@ fn run(
                             break Ok(());
                         }
                         None if tap.is_terminated() => {
-                            break Err(IbError::Data("Stream endete vor der Abfrage".into()));
+                            let e = IbError::Data("Stream endete vor der Abfrage".into());
+                            log::warn!("Sitzung {session}: {e}");
+                            break Err(Input::StreamError(Fault::of(e.class())));
                         }
                         None => {}
                     }
@@ -793,10 +823,12 @@ fn run(
                         }
                         r.on(session, Input::StreamStarted);
                     }
-                    Err(e) => {
-                        log::warn!("Sitzung {session}: {e}");
-                        r.probe(&e);
-                        r.on(session, Input::StreamFailed(Fault::of(e.class())));
+                    // Ein unbekannter gemerkter Kontrakt wird auch hier neu
+                    // aufgelöst (Gemini Leistung R2).
+                    Err(input) => {
+                        if !r.reresolve(&input) {
+                            r.on(session, input);
+                        }
                     }
                 }
             }
