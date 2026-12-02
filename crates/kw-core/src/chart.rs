@@ -158,6 +158,10 @@ pub struct Decor<'a> {
     /// ([`LiveSeries::gaps`](crate::LiveSeries::gaps)), aufsteigend; je eine
     /// senkrechte Linie in Achsenfarbe vor dieser Kerze.
     pub gaps: &'a [i64],
+    /// Oben in der Fläche belegt (Leiste der Kerzengrößen,
+    /// [`crate::toolbar`]), physisch: Werte des Fadenkreuzes und Zustand
+    /// stehen darunter.
+    pub top: i64,
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -281,7 +285,7 @@ pub fn chart_scene(
         let lines: Vec<String> = if width_of(&one) + 2 * pad_x <= w {
             vec![one]
         } else {
-            decor.index.crosshair_lines(bars, first, last).to_vec()
+            decor.index.crosshair_lines(bars, first, last)
         };
         let box_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
         let box_top = (h - lines.len() as i64 * box_h - 2 * pad_y).max(0);
@@ -345,13 +349,13 @@ pub fn chart_scene(
         legend_right = legend_w.min(pw);
         scene.overlays.extend(overlay(
             0,
-            0,
+            decor.top,
             legend_w.min(pw),
-            legend_h.min(ph),
+            legend_h.min(ph - decor.top),
             Ink::LabelBack,
         ));
         for (k, text) in lines.into_iter().enumerate() {
-            let top = pad_y + k as i64 * box_h;
+            let top = decor.top + pad_y + k as i64 * box_h;
             scene
                 .labels
                 .extend(label(text, pad_x, top, TextStyle::Crosshair, p));
@@ -364,14 +368,14 @@ pub fn chart_scene(
         let box_w = width_of(status) + 2 * pad_x;
         let left = pw - box_w;
         let height = box_h + 2 * pad_y;
-        if left >= legend_right && height <= ph {
+        if left >= legend_right && decor.top + height <= ph {
             scene
                 .overlays
-                .extend(overlay(left, 0, box_w, height, Ink::LabelBack));
+                .extend(overlay(left, decor.top, box_w, height, Ink::LabelBack));
             scene.labels.extend(label(
                 status.to_owned(),
                 left + pad_x,
-                pad_y,
+                decor.top + pad_y,
                 TextStyle::Crosshair,
                 p,
             ));
@@ -568,6 +572,7 @@ mod tests {
                 metrics: METRICS,
                 status: None,
                 gaps: &[],
+                top: 0,
             };
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
@@ -676,6 +681,7 @@ mod tests {
                 metrics: METRICS,
                 status: None,
                 gaps: &[],
+                top: 0,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -734,6 +740,7 @@ mod tests {
             metrics: METRICS,
             status: Some("lädt"),
             gaps: &[],
+            top: 0,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         assert_eq!(scene.hint.map(|h| h.text).as_deref(), Some("lädt"));
@@ -751,6 +758,46 @@ mod tests {
     }
 
     #[test]
+    fn legend_and_status_move_below_the_toolbar() {
+        let data = bars(300);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let status = "lädt";
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: Some(status),
+            gaps: &[],
+            top: 40,
+        };
+        let pc = price_chars(&data, tick);
+        let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
+        let mut nav = Navigator::new(0.25);
+        let view = nav.layout(&data, layout.plot, 2.0);
+        let (pw, ph) = (layout.plot.width, f64::from(layout.plot.height));
+        let cursor = Some((f64::from(pw) / 2.0, ph / 2.0));
+        let scene = chart_scene(&data, &view, &layout, decor, cursor);
+        let s = scene.labels.iter().find(|l| l.text == status).unwrap();
+        assert_eq!(s.top, 40 + layout.pad_y as i32);
+        // Nichts in der Fläche liegt mehr unter der Leiste, außer Linien.
+        assert!(
+            scene
+                .labels
+                .iter()
+                .filter(|l| l.left < pw as i32)
+                .all(|l| l.top >= 40)
+        );
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .filter(|o| o.ink == Ink::LabelBack)
+                .all(|o| o.y >= 40)
+        );
+    }
+
+    #[test]
     fn a_status_box_sits_top_right_and_yields_to_the_legend() {
         let data = bars(300);
         let tick = Tick::of(0.25);
@@ -762,6 +809,7 @@ mod tests {
             metrics: METRICS,
             status: Some(status),
             gaps: &[],
+            top: 0,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -811,6 +859,7 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &gaps,
+            top: 0,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);

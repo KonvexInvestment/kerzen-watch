@@ -24,6 +24,7 @@ pub mod schedule;
 pub mod sidebar;
 pub mod text;
 pub mod time_axis;
+pub mod toolbar;
 pub mod tz;
 pub mod view;
 
@@ -40,4 +41,5 @@ pub use schedule::{Session, TradingSchedule};
 pub use sidebar::{SidebarLayout, SidebarRow, sidebar_scene, sidebar_width_logical};
 pub use text::TextMetrics;
 pub use time_axis::TimeIndex;
+pub use toolbar::{ToolbarLayout, toolbar_scene};
 pub use view::{PlotRect, Viewport};

@@ -2,9 +2,11 @@
 //!
 //! - Beginnt die Eingabe mit einem Buchstaben, ist sie ein Symbol (`VX`,
 //!   `RTY`, `SPY`); mit einer Ziffer eine Kerzengröße: `1`, `5`, `15`,
-//!   `60` oder mit Einheit `1m`, `5m`, `15m`, `1h`. Wie bei TradingView;
-//!   einzelne Buchstaben für Kerzengrößen gingen nicht, weil sie auch
-//!   Symbole sind (etwa `F`).
+//!   `30`, `60`, `240` (Minuten) oder mit Einheit `1m` … `30m`, `1h`,
+//!   `4h`, `1d`, `1w`. Wie bei TradingView; einzelne Buchstaben für
+//!   Kerzengrößen gingen nicht, weil sie auch Symbole sind (etwa `F`, `D`,
+//!   `W`). Die Leiste oben links im Fenster wechselt dasselbe per Klick
+//!   ([`kw_core::toolbar`]).
 //! - Escape bricht ab, die Rücktaste löscht ein Zeichen. Eine ungültige
 //!   Eingabe bleibt stehen und ist als ungültig markiert.
 
@@ -34,7 +36,11 @@ pub fn parse(text: &str) -> Option<Wish> {
             "1" | "1m" => BarSize::M1,
             "5" | "5m" => BarSize::M5,
             "15" | "15m" => BarSize::M15,
+            "30" | "30m" => BarSize::M30,
             "60" | "60m" | "1h" => BarSize::H1,
+            "240" | "240m" | "4h" => BarSize::H4,
+            "1d" => BarSize::D1,
+            "1w" => BarSize::W1,
             _ => return None,
         };
         return Some(Wish::BarSize(bar_size));
@@ -130,17 +136,22 @@ mod tests {
             ("1M", BarSize::M1),
             ("15m", BarSize::M15),
             ("1H", BarSize::H1),
+            ("30", BarSize::M30),
+            ("240", BarSize::H4),
+            ("4h", BarSize::H4),
+            ("1D", BarSize::D1),
+            ("1w", BarSize::W1),
         ] {
             assert_eq!(parse(text), Some(Wish::BarSize(bar_size)), "{text}");
         }
-        for text in ["vx", "RTY", "F", "BRK.B", "H"] {
+        for text in ["vx", "RTY", "F", "BRK.B", "H", "D", "W"] {
             assert_eq!(
                 parse(text),
                 Some(Wish::Symbol(text.to_ascii_uppercase())),
                 "{text}"
             );
         }
-        for text in ["", "2", "30", "1d", "5x", ".A", "A-B"] {
+        for text in ["", "2", "45", "2d", "1mo", "5x", ".A", "A-B"] {
             assert_eq!(parse(text), None, "{text}");
         }
     }

@@ -110,6 +110,7 @@ impl Axes {
             metrics: self.metrics,
             status: None,
             gaps: &[],
+            top: 0,
         }
     }
 }

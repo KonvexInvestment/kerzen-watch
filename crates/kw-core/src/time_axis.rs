@@ -105,6 +105,10 @@ const MONTHS: [&str; 12] = [
 
 const WEEKDAYS: [&str; 7] = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 
+/// Sekunden eines Tages; ab dieser Kerzenlänge zeigt das Fadenkreuz nur
+/// das Datum.
+const DAY_SECONDS: i64 = 24 * 60 * 60;
+
 /// Tage seit dem 1.1.1970 (proleptisch gregorianisch).
 pub fn epoch_day(d: Date) -> i64 {
     // H. Hinnant, days_from_civil.
@@ -152,10 +156,13 @@ impl Level {
         }
     }
 
-    /// Gilt für Kerzen von `bar_seconds`: Minutenstufen nur ab Kerzenlänge.
+    /// Gilt für Kerzen von `bar_seconds`: Minuten-, Tages- und
+    /// Wochenstufen nur ab Kerzenlänge.
     pub fn applies(self, bar_seconds: i64) -> bool {
         match self {
             Level::Minutes(n) => i64::from(n) * 60 >= bar_seconds,
+            Level::Days(n) => i64::from(n) * DAY_SECONDS >= bar_seconds,
+            Level::Week => 7 * DAY_SECONDS >= bar_seconds,
             _ => true,
         }
     }
@@ -207,6 +214,8 @@ pub struct TimeIndex {
     changes: [Vec<usize>; 3],
     /// Längstes Zonenkürzel der Reihe in Zeichen.
     zone_chars: usize,
+    /// Tages- oder Wochenkerzen: im Fadenkreuz nur das Datum.
+    dated: bool,
 }
 
 impl TimeIndex {
@@ -274,6 +283,7 @@ impl TimeIndex {
             levels,
             changes,
             zone_chars,
+            dated: bar_seconds >= DAY_SECONDS,
         }
     }
 
@@ -358,6 +368,14 @@ impl TimeIndex {
     /// letzten.
     pub fn crosshair_text(&self, bars: &[Bar], first: usize, last: usize) -> String {
         let (d1, t1, z1) = self.stamp(bars, first);
+        if self.dated {
+            // Tages- und Wochenkerzen: Uhrzeit und Zone sagen nichts.
+            return if first == last {
+                d1
+            } else {
+                format!("{d1} – {}", self.stamp(bars, last).0)
+            };
+        }
         if first == last {
             return format!("{d1} {t1} {z1}");
         }
@@ -371,16 +389,23 @@ impl TimeIndex {
 
     /// Dieselbe Zeit in zwei Zeilen für ein schmales Fenster: Datum über
     /// Uhrzeit, bei einem Zeitraum Beginn über Ende. Nichts fällt weg.
-    pub fn crosshair_lines(&self, bars: &[Bar], first: usize, last: usize) -> [String; 2] {
+    pub fn crosshair_lines(&self, bars: &[Bar], first: usize, last: usize) -> Vec<String> {
         let (d1, t1, z1) = self.stamp(bars, first);
+        if self.dated {
+            return if first == last {
+                vec![d1]
+            } else {
+                vec![format!("{d1} –"), self.stamp(bars, last).0]
+            };
+        }
         if first == last {
-            return [d1, format!("{t1} {z1}")];
+            return vec![d1, format!("{t1} {z1}")];
         }
         let (d2, t2, z2) = self.stamp(bars, last);
         if d1 == d2 && z1 == z2 {
-            [format!("{d1} {t1} –"), format!("{t2} {z1}")]
+            vec![format!("{d1} {t1} –"), format!("{t2} {z1}")]
         } else {
-            [format!("{d1} {t1} {z1} –"), format!("{d2} {t2} {z2}")]
+            vec![format!("{d1} {t1} {z1} –"), format!("{d2} {t2} {z2}")]
         }
     }
 
@@ -975,6 +1000,31 @@ mod tests {
                 check_no_overlap(&labels, METRICS.advance * scale * GAP_CHARS);
             }
         }
+    }
+
+    #[test]
+    fn daily_and_weekly_bars_show_only_the_date() {
+        let tz = ny();
+        let days = [date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1)];
+        let bars: Vec<Bar> = days
+            .iter()
+            .map(|d| bar(at(&tz, d.at(0, 0, 0, 0))))
+            .collect();
+        let idx = TimeIndex::new(&bars, tz.clone(), 86_400);
+        assert_eq!(idx.crosshair_text(&bars, 1, 1), "Mo 30.11.26");
+        assert_eq!(idx.crosshair_text(&bars, 0, 2), "Fr 27.11.26 – Di 01.12.26");
+        assert_eq!(idx.crosshair_lines(&bars, 1, 1), ["Mo 30.11.26"]);
+        assert_eq!(
+            idx.crosshair_lines(&bars, 0, 2),
+            ["Fr 27.11.26 –", "Di 01.12.26"]
+        );
+        assert!(idx.marks(Level::Minutes(240)).is_empty(), "keine Stunden");
+        assert_eq!(idx.marks(Level::Days(1)), [1, 2]);
+        assert_eq!(idx.label_text(2), "Dez");
+        // Wochenkerzen: keine Tagesstufe, die Woche gilt.
+        let weeks = TimeIndex::new(&bars, tz, 604_800);
+        assert!(weeks.marks(Level::Days(1)).is_empty());
+        assert_eq!(weeks.marks(Level::Week), [1]);
     }
 
     #[test]

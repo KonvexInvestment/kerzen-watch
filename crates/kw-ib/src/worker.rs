@@ -315,6 +315,14 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.sup.on(session, input, Instant::now());
     }
 
+    /// Börsenzeitzone des Instruments: Tages- und Wochenkerzen beginnen um
+    /// Mitternacht dort ([`map_bars`]).
+    fn zone(&self) -> Option<jiff::tz::TimeZone> {
+        self.instrument
+            .as_ref()
+            .and_then(Instrument::exchange_time_zone)
+    }
+
     /// Verarbeitet ein Element des Abos und gibt die Eingabe für den
     /// Supervisor zurück.
     fn item(
@@ -324,7 +332,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     ) -> Input {
         match item {
             Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
-                let mapped = map_bars(&h.bars);
+                let mapped = map_bars(&h.bars, self.zone().as_ref());
                 self.rejected += mapped.rejected;
                 self.snapshot.extend(mapped.bars);
                 Input::Historical
@@ -364,7 +372,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 }
             }
             Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
-                let mapped = map_bars(&[b]);
+                let mapped = map_bars(&[b], self.zone().as_ref());
                 match mapped.bars.first() {
                     Some(&bar) => self.send(LiveEvent::Update { session, bar }),
                     None => {

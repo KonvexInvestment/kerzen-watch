@@ -26,7 +26,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
 - **Im Fenster:**
   - Ein Symbol tippen (`SPY`, `VX`, `RTY`) und Enter drücken. Bei Futures wird der vordere Kontrakt genommen.
-  - Eine Kerzengröße tippen (`1`, `5`, `15` oder `60`) und Enter drücken.
+  - Die Kerzengröße wechselt ein Klick oben links in der Leiste `1m 5m 15m 30m 1h 4h 1D 1W`. Getippt geht es auch: `1`, `5`, `15`, `30`, `60`, `240`, `1d` oder `1w` und Enter.
+  - Tages- und Wochenkerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein.
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.

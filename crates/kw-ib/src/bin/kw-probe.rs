@@ -108,7 +108,7 @@ enum Command {
     Fetch {
         /// SPY, AAPL …, VX oder RTY.
         symbol: String,
-        /// 1m, 5m, 15m oder 1h.
+        /// 1m, 5m, 15m, 30m, 1h, 4h, 1d oder 1w.
         bar_size: BarSize,
         /// Futures-Monat JJJJ-MM; ohne Angabe der nächste nicht abgelaufene.
         #[arg(long)]
@@ -729,7 +729,7 @@ fn check_history(session: &mut Session, report: &mut Report, resolved: &[(String
     let mut notes = Vec::new();
     for (label, inst) in resolved {
         let use_rth = inst.kind == InstrumentKind::Stock;
-        for size in BarSize::ALL {
+        for size in PROBE_SIZES {
             let req = HistoryRequest {
                 instrument: inst.clone(),
                 bar_size: size,
@@ -863,7 +863,7 @@ fn check_streams(
     let duration = IbDuration::days(1);
     let mut streams: Vec<ProbeStream> = Vec::new();
     for (label, inst, use_rth, hours) in &targets {
-        for size in BarSize::ALL {
+        for size in PROBE_SIZES {
             let tag = format!("{label} {} {size}", inst.local_symbol);
             // Während die Bremse wartet, laufend die offenen Abos lesen.
             let key = Session::stream_key(inst, size, *use_rth, duration);
@@ -1107,6 +1107,10 @@ fn parse_cli() -> Result<Cli, ExitCode> {
         ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2))
     })
 }
+
+/// Kerzengrößen der Probe, wie in Meilenstein 1 geprüft. Tag, Woche, 30m
+/// und 4h kommen über die App; die Probe fragt sie nicht an.
+const PROBE_SIZES: [BarSize; 4] = [BarSize::M1, BarSize::M5, BarSize::M15, BarSize::H1];
 
 fn main() -> ExitCode {
     let cli = match parse_cli() {
@@ -1962,6 +1966,7 @@ mod tests {
             }
             _ => panic!(),
         }
-        assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "1d"]).is_err());
+        assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "1d"]).is_ok());
+        assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "2d"]).is_err());
     }
 }

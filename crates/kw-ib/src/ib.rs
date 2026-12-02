@@ -483,7 +483,8 @@ impl Session {
         let data = builder
             .fetch()
             .map_err(|e| IbError::from_api(e, "Historie"))?;
-        to_history(request.bar_size, &data.bars)
+        let zone = request.instrument.exchange_time_zone();
+        to_history(request.bar_size, &data.bars, zone.as_ref())
     }
 
     /// Handelszeitplan über `historical_schedules`.
@@ -657,7 +658,12 @@ pub fn default_duration(bar_size: BarSize) -> IbDuration {
         BarSize::M1 => IbDuration::days(2),
         BarSize::M5 => IbDuration::days(10),
         BarSize::M15 => IbDuration::days(20),
+        BarSize::M30 => IbDuration::months(2),
         BarSize::H1 => IbDuration::months(3),
+        BarSize::H4 => IbDuration::years(1),
+        // Ein Futures-Kontrakt hat oft weniger; IB liefert, was es gibt.
+        BarSize::D1 => IbDuration::years(5),
+        BarSize::W1 => IbDuration::years(10),
     }
 }
 
@@ -667,7 +673,11 @@ pub fn ib_bar_size(bar_size: BarSize) -> IbBarSize {
         BarSize::M1 => IbBarSize::Min,
         BarSize::M5 => IbBarSize::Min5,
         BarSize::M15 => IbBarSize::Min15,
+        BarSize::M30 => IbBarSize::Min30,
         BarSize::H1 => IbBarSize::Hour,
+        BarSize::H4 => IbBarSize::Hour4,
+        BarSize::D1 => IbBarSize::Day,
+        BarSize::W1 => IbBarSize::Week,
     }
 }
 
@@ -768,17 +778,22 @@ pub struct MappedBars {
 
 /// Bildet IB-Kerzen auf `kw-core` ab. Fehlende OHLC-Felder kommen von
 /// `ibapi` als 0 (`market_data/historical/common/decoders.rs:121–131`) und
-/// fallen durch die Prüfregel „> 0“. Tageskerzen (nur Datum) gibt es in M1
-/// nicht; sie werden ebenfalls abgewiesen.
-pub fn map_bars(bars: &[IbBar]) -> MappedBars {
+/// fallen durch die Prüfregel „> 0“. Tages- und Wochenkerzen tragen nur ein
+/// Datum: Ihre Zeit ist Mitternacht dieses Tages in der Börsenzeitzone
+/// `zone`; ohne Zone werden sie abgewiesen.
+pub fn map_bars(bars: &[IbBar], zone: Option<&jiff::tz::TimeZone>) -> MappedBars {
     let mut out = MappedBars::default();
     for b in bars {
-        let BarTimestamp::DateTime(t) = b.date else {
+        let time = match b.date {
+            BarTimestamp::DateTime(t) => Some(t.unix_timestamp()),
+            BarTimestamp::Date(d) => zone.and_then(|z| midnight(d, z)),
+        };
+        let Some(time) = time else {
             out.rejected += 1;
             continue;
         };
         let bar = Bar {
-            time: t.unix_timestamp(),
+            time,
             open: b.open,
             high: b.high,
             low: b.low,
@@ -793,10 +808,20 @@ pub fn map_bars(bars: &[IbBar]) -> MappedBars {
     out
 }
 
+/// Mitternacht von `d` in `zone` als Unix-Sekunden.
+fn midnight(d: time::Date, zone: &jiff::tz::TimeZone) -> Option<i64> {
+    let start = to_jiff_date(d)?.at(0, 0, 0, 0);
+    Some(zone.to_timestamp(start).ok()?.as_second())
+}
+
 /// Abbildung plus Prüfung der Reihe (streng steigende Zeiten). Eine leere
 /// Antwort ist eine gültige, leere Reihe; ob sie reicht, entscheidet der Aufrufer.
-pub fn to_history(bar_size: BarSize, bars: &[IbBar]) -> Result<History, IbError> {
-    let mapped = map_bars(bars);
+pub fn to_history(
+    bar_size: BarSize,
+    bars: &[IbBar],
+    zone: Option<&jiff::tz::TimeZone>,
+) -> Result<History, IbError> {
+    let mapped = map_bars(bars, zone);
     let series = Series::new(bar_size, mapped.bars).map_err(|e| IbError::Data(e.to_string()))?;
     Ok(History {
         series,
@@ -866,7 +891,11 @@ mod tests {
             (BarSize::M1, "1 min"),
             (BarSize::M5, "5 mins"),
             (BarSize::M15, "15 mins"),
+            (BarSize::M30, "30 mins"),
             (BarSize::H1, "1 hour"),
+            (BarSize::H4, "4 hours"),
+            (BarSize::D1, "1 day"),
+            (BarSize::W1, "1 week"),
         ];
         for (size, wire) in expected {
             assert_eq!(ib_bar_size(size).to_string(), wire, "{size}");
@@ -888,15 +917,21 @@ mod tests {
             .iter()
             .map(|&s| default_duration(s).to_string())
             .collect();
-        assert_eq!(got, ["2 D", "10 D", "20 D", "3 M"]);
+        assert_eq!(
+            got,
+            ["2 D", "10 D", "20 D", "2 M", "3 M", "1 Y", "5 Y", "10 Y"]
+        );
     }
 
     #[test]
     fn mapping_keeps_valid_bars() {
-        let m = map_bars(&[
-            ib_bar(1_800_000_000, 10.0, 11.0, 9.5, 10.5),
-            ib_bar(1_800_000_300, 10.5, 10.5, 10.5, 10.5),
-        ]);
+        let m = map_bars(
+            &[
+                ib_bar(1_800_000_000, 10.0, 11.0, 9.5, 10.5),
+                ib_bar(1_800_000_300, 10.5, 10.5, 10.5, 10.5),
+            ],
+            None,
+        );
         assert_eq!(m.rejected, 0);
         assert_eq!(
             m.bars,
@@ -922,12 +957,15 @@ mod tests {
     #[test]
     fn missing_fields_as_zero_are_rejected_and_counted() {
         // So kommt eine Kerze an, wenn TWS OHLC-Felder weglässt.
-        let m = map_bars(&[
-            ib_bar(1, 0.0, 0.0, 0.0, 0.0),
-            ib_bar(2, 10.0, 11.0, 0.0, 10.5),
-            ib_bar(3, 10.0, 11.0, 9.0, 10.5),
-            ib_bar(4, f64::NAN, 11.0, 9.0, 10.5),
-        ]);
+        let m = map_bars(
+            &[
+                ib_bar(1, 0.0, 0.0, 0.0, 0.0),
+                ib_bar(2, 10.0, 11.0, 0.0, 10.5),
+                ib_bar(3, 10.0, 11.0, 9.0, 10.5),
+                ib_bar(4, f64::NAN, 11.0, 9.0, 10.5),
+            ],
+            None,
+        );
         assert_eq!(m.rejected, 3);
         assert_eq!(m.bars.len(), 1);
         assert_eq!(m.bars[0].time, 3);
@@ -935,22 +973,35 @@ mod tests {
 
     #[test]
     fn empty_answer_maps_to_empty() {
-        assert_eq!(map_bars(&[]), MappedBars::default());
+        assert_eq!(map_bars(&[], None), MappedBars::default());
     }
 
     #[test]
-    fn date_only_bars_are_rejected() {
+    fn dated_bars_start_at_midnight_of_the_exchange() {
         let mut b = ib_bar(0, 10.0, 11.0, 9.0, 10.0);
         b.date = BarTimestamp::Date(
             time::Date::from_calendar_date(2026, time::Month::November, 27).unwrap(),
         );
+        // Ohne Zone kein Zeitpunkt.
         assert_eq!(
-            map_bars(&[b]),
+            map_bars(std::slice::from_ref(&b), None),
             MappedBars {
                 bars: vec![],
                 rejected: 1
             }
         );
+        let chicago = jiff::tz::TimeZone::get("America/Chicago").unwrap();
+        let m = map_bars(&[b], Some(&chicago));
+        assert_eq!(m.rejected, 0);
+        // 27.11.2026 00:00 CST = 06:00 UTC.
+        let want = jiff::tz::TimeZone::UTC
+            .to_timestamp(jiff::civil::date(2026, 11, 27).at(6, 0, 0, 0))
+            .unwrap()
+            .as_second();
+        assert_eq!(m.bars[0].time, want);
+        // Eine Uhrzeit bleibt, wie sie ist, auch mit Zone.
+        let t = ib_bar(1_800_000_000, 10.0, 11.0, 9.0, 10.0);
+        assert_eq!(map_bars(&[t], Some(&chicago)).bars[0].time, 1_800_000_000);
     }
 
     #[test]
@@ -1159,7 +1210,7 @@ mod tests {
             ib_bar(600, 10.0, 11.0, 9.0, 10.0),
         ];
         assert!(matches!(
-            to_history(BarSize::M5, &dup),
+            to_history(BarSize::M5, &dup, None),
             Err(IbError::Data(_))
         ));
         let h = to_history(
@@ -1168,10 +1219,16 @@ mod tests {
                 ib_bar(600, 0.0, 0.0, 0.0, 0.0),
                 ib_bar(900, 10.0, 11.0, 9.0, 10.0),
             ],
+            None,
         )
         .unwrap();
         assert_eq!((h.series.len(), h.rejected), (1, 1));
-        assert!(to_history(BarSize::M5, &[]).unwrap().series.is_empty());
+        assert!(
+            to_history(BarSize::M5, &[], None)
+                .unwrap()
+                .series
+                .is_empty()
+        );
     }
 
     #[test]

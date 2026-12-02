@@ -62,8 +62,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kw_core::{
-    ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, chart_scene, crosshair,
-    sidebar_scene,
+    BarSize, ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, ToolbarLayout,
+    chart_scene, crosshair, sidebar_scene, toolbar_scene,
 };
 use kw_ib::hub::Hub;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
@@ -195,6 +195,8 @@ struct ChartWindow {
     mouse: Option<(f64, f64)>,
     /// Die Maus steht auf der Leiste (Pfeil statt Fadenkreuz).
     over_list: bool,
+    /// Die Maus steht auf der Leiste der Kerzengrößen.
+    over_bar: bool,
     /// Erste gezeigte Zeile der Leiste (Blättern in langen Listen).
     list_first: usize,
     /// Beim nächsten Bild die Zeile des Charts in den sichtbaren Teil holen.
@@ -224,6 +226,7 @@ impl ChartWindow {
             list: true,
             mouse: None,
             over_list: false,
+            over_bar: false,
             list_first: 0,
             list_reveal: true,
             list_scroll_px: 0.0,
@@ -242,6 +245,27 @@ impl ChartWindow {
         let scale = window.scale_factor();
         let l = SidebarLayout::new(size.width, size.height, scale, self.axes.metrics)?;
         (f64::from(l.chart_width()) / scale + 0.5 >= self.axes.min_window.0).then_some(l)
+    }
+
+    /// Leiste der Kerzengrößen oben links in der Fläche; `None` ohne
+    /// Wechsel (Testdatei, Mitschnitt) oder wenn die Fläche zu klein ist.
+    fn toolbar(&self) -> Option<ToolbarLayout> {
+        if !self.live.as_ref().is_some_and(Live::can_switch) {
+            return None;
+        }
+        let g = self.gfx.as_ref()?;
+        let plot = plot_of(&self.axes, &g.window, self.chart_width()?)?;
+        ToolbarLayout::new(
+            plot.width,
+            plot.height,
+            g.window.scale_factor(),
+            self.axes.metrics,
+        )
+    }
+
+    /// Kerzengröße des Charts im Fenster.
+    fn bar_size(&self) -> Option<BarSize> {
+        self.live.as_ref().map(|l| l.request().2)
     }
 
     /// Breite des Charts neben der Leiste, physisch.
@@ -525,6 +549,7 @@ impl ChartWindow {
     /// Zeichnet ein Bild; `Err` beendet das Programm.
     fn redraw(&mut self, list: &Watchlist) -> Result<(), String> {
         let sidebar = self.sidebar();
+        let toolbar = self.toolbar().zip(self.bar_size());
         let shown = self.current_item();
         if let Some(l) = sidebar {
             let reveal = shown
@@ -588,6 +613,7 @@ impl ChartWindow {
                 let decor = Decor {
                     status: status.as_deref(),
                     gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
+                    top: toolbar.map_or(0, |(t, _)| t.height),
                     ..self.axes.decor()
                 };
                 (
@@ -598,6 +624,9 @@ impl ChartWindow {
                 (Scene::default(), None)
             };
             let mut scene = scene;
+            if let Some((t, size)) = toolbar.filter(|_| layout.plot.is_drawable()) {
+                toolbar_scene(&t, size, &mut scene);
+            }
             if let Some(l) = sidebar {
                 let rows = list.rows(shown.as_ref());
                 sidebar_scene(
@@ -731,15 +760,39 @@ impl ChartWindow {
             (Some(l), Some((x, _))) => l.contains(x),
             _ => false,
         };
-        if on_list != self.over_list {
+        let toolbar = self.toolbar();
+        let on_bar = match (toolbar, self.mouse) {
+            (Some(t), Some((x, y))) => t.contains(x, y),
+            _ => false,
+        };
+        if (on_list, on_bar) != (self.over_list, self.over_bar) {
             self.over_list = on_list;
+            self.over_bar = on_bar;
             if let Some(g) = self.gfx.as_ref() {
-                g.window.set_cursor(if on_list {
+                g.window.set_cursor(if on_list || on_bar {
                     winit::window::CursorIcon::Default
                 } else {
                     winit::window::CursorIcon::Crosshair
                 });
             }
+        }
+        // Klick auf eine Kerzengröße wechselt sie; er beginnt kein Ziehen.
+        // Rad und Pinch wirken dort weiter auf den Chart.
+        if on_bar
+            && let WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } = &event
+        {
+            let size = match (toolbar, self.mouse) {
+                (Some(t), Some((x, y))) => t.size_at(x, y),
+                _ => None,
+            };
+            if let Some(size) = size.filter(|s| Some(*s) != self.bar_size()) {
+                self.switch(Wish::BarSize(size));
+            }
+            return Ok(None);
         }
         if on_list {
             match &event {

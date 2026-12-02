@@ -61,7 +61,8 @@ const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
 
 /// Kerzen-Chart live von der TWS, aus einer Testdatei oder künstlich. Ohne
 /// Argumente der zuletzt gezeigte Live-Chart; im Fenster Symbol oder
-/// Kerzengröße (1, 5, 15, 60) tippen und Enter.
+/// Kerzengröße (1, 5, 15, 30, 60, 240, 1d, 1w) tippen und Enter oder oben
+/// links anklicken.
 #[derive(Debug, Parser)]
 #[command(name = "kerzen-watch", version)]
 #[command(group(clap::ArgGroup::new("quelle").args(["file", "synthetic"])))]
@@ -73,7 +74,7 @@ struct Cli {
         conflicts_with_all = ["file", "synthetic", "lizenzen", "bench", "auto_pan"]
     )]
     symbol: Option<String>,
-    /// Live: Kerzengröße 1m, 5m, 15m oder 1h
+    /// Live: Kerzengröße 1m, 5m, 15m, 30m, 1h, 4h, 1d oder 1w
     #[arg(value_name = "BARSIZE", requires = "symbol")]
     bar_size: Option<BarSize>,
     /// Live, Futures: Kontraktmonat JJJJ-MM; ohne Angabe der nächste nicht abgelaufene

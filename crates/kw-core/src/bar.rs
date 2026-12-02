@@ -5,7 +5,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// Kerzengröße in Meilenstein 1. Tageskerzen kommen erst mit S6.
+/// Kerzengröße. Tages- und Wochenkerzen ([`BarSize::is_dated`]) tragen bei
+/// IB nur ein Datum; ihre Zeit ist Mitternacht dieses Tages in der
+/// Börsenzeitzone. Bei Futures ist das der Tag, an dem die Sitzung endet,
+/// und der Schluss ist das Settlement, sobald die Börse es meldet (IB,
+/// „Historical Bars“).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BarSize {
     #[serde(rename = "1m")]
@@ -14,21 +18,42 @@ pub enum BarSize {
     M5,
     #[serde(rename = "15m")]
     M15,
+    #[serde(rename = "30m")]
+    M30,
     #[serde(rename = "1h")]
     H1,
+    #[serde(rename = "4h")]
+    H4,
+    #[serde(rename = "1d")]
+    D1,
+    #[serde(rename = "1w")]
+    W1,
 }
 
 impl BarSize {
     /// Alle Größen in aufsteigender Reihenfolge.
-    pub const ALL: [BarSize; 4] = [BarSize::M1, BarSize::M5, BarSize::M15, BarSize::H1];
+    pub const ALL: [BarSize; 8] = [
+        BarSize::M1,
+        BarSize::M5,
+        BarSize::M15,
+        BarSize::M30,
+        BarSize::H1,
+        BarSize::H4,
+        BarSize::D1,
+        BarSize::W1,
+    ];
 
-    /// Länge einer Kerze in Sekunden.
+    /// Länge einer Kerze in Sekunden (Tag und Woche nominell).
     pub fn seconds(self) -> i64 {
         match self {
             BarSize::M1 => 60,
             BarSize::M5 => 5 * 60,
             BarSize::M15 => 15 * 60,
+            BarSize::M30 => 30 * 60,
             BarSize::H1 => 60 * 60,
+            BarSize::H4 => 4 * 60 * 60,
+            BarSize::D1 => 24 * 60 * 60,
+            BarSize::W1 => 7 * 24 * 60 * 60,
         }
     }
 
@@ -38,8 +63,26 @@ impl BarSize {
             BarSize::M1 => "1m",
             BarSize::M5 => "5m",
             BarSize::M15 => "15m",
+            BarSize::M30 => "30m",
             BarSize::H1 => "1h",
+            BarSize::H4 => "4h",
+            BarSize::D1 => "1d",
+            BarSize::W1 => "1w",
         }
+    }
+
+    /// Aufschrift im Fenster: wie [`Self::as_str`], Tag und Woche groß.
+    pub fn label(self) -> &'static str {
+        match self {
+            BarSize::D1 => "1D",
+            BarSize::W1 => "1W",
+            other => other.as_str(),
+        }
+    }
+
+    /// Kerzen mit Datum statt Uhrzeit (Tag, Woche).
+    pub fn is_dated(self) -> bool {
+        matches!(self, BarSize::D1 | BarSize::W1)
     }
 }
 
@@ -57,7 +100,7 @@ impl fmt::Display for UnknownBarSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unbekannte Kerzengröße {:?}, erlaubt sind 1m, 5m, 15m, 1h",
+            "unbekannte Kerzengröße {:?}, erlaubt sind 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w",
             self.0
         )
     }
@@ -73,7 +116,12 @@ impl FromStr for BarSize {
             "1m" => Ok(BarSize::M1),
             "5m" => Ok(BarSize::M5),
             "15m" => Ok(BarSize::M15),
+            "30m" => Ok(BarSize::M30),
             "1h" => Ok(BarSize::H1),
+            "4h" => Ok(BarSize::H4),
+            // Groß wie im Fenster; `1M` bleibt unbekannt (Monat?).
+            "1d" | "1D" => Ok(BarSize::D1),
+            "1w" | "1W" => Ok(BarSize::W1),
             other => Err(UnknownBarSize(other.to_owned())),
         }
     }
@@ -444,9 +492,24 @@ mod tests {
         for size in BarSize::ALL {
             assert_eq!(size.as_str().parse::<BarSize>(), Ok(size));
         }
+        for size in BarSize::ALL {
+            assert_eq!(size.label().parse::<BarSize>(), Ok(size));
+        }
         assert_eq!(BarSize::M15.seconds(), 900);
         assert_eq!(BarSize::H1.seconds(), 3600);
-        assert!("1d".parse::<BarSize>().is_err());
+        assert_eq!(BarSize::H4.seconds(), 14_400);
+        assert_eq!(BarSize::W1.seconds(), 604_800);
+        assert!(
+            BarSize::ALL
+                .windows(2)
+                .all(|w| w[0].seconds() < w[1].seconds())
+        );
+        assert_eq!(
+            BarSize::ALL.iter().filter(|s| s.is_dated()).count(),
+            2,
+            "Tag und Woche"
+        );
         assert!("1M".parse::<BarSize>().is_err());
+        assert!("2h".parse::<BarSize>().is_err());
     }
 }
