@@ -470,6 +470,9 @@ impl Supervisor {
                 self.phase = Phase::Stream;
             }
             Input::StreamStarted => {
+                // „Verzögert“ gilt je Abfrage; ihre Meldung kommt danach
+                // (Codex und Gemini Leistung R2).
+                self.delayed = false;
                 self.last_stream = Some(now);
                 self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
                 self.phase = Phase::Streaming {
@@ -1027,6 +1030,18 @@ mod tests {
             s.on(2, Input::StreamStarted, t0 + secs(22.0));
             s.on(2, Input::End, t0 + secs(23.0));
             assert_eq!(s.status(t0 + secs(23.0)), Status::Live);
+            // Wiederholt der Stream die Abfrage, gilt ihr eigener Hinweis
+            // (Codex und Gemini Leistung R2).
+            let mut s = Supervisor::new();
+            s.step(t0);
+            s.on(1, Input::Connected, t0);
+            s.on(1, Input::Resolved, t0);
+            s.on(1, Input::StreamStarted, t0);
+            s.on(1, n(code), t0);
+            s.on(1, Input::StreamRedo, t0 + secs(1.0));
+            s.on(1, Input::StreamStarted, t0 + secs(3.0));
+            s.on(1, Input::End, t0 + secs(4.0));
+            assert_eq!(s.status(t0 + secs(4.0)), Status::Live, "{code}");
         }
     }
 

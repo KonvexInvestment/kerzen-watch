@@ -16,7 +16,7 @@
 //! Futures), löscht das erste Speichern eines Programmlaufs.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{Once, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use kw_core::{BarSize, CachedSeries, Instrument};
@@ -99,8 +99,10 @@ const INSTRUMENTS_VERSION: u32 = 1;
 pub struct DiskCache {
     dir: PathBuf,
     /// Ein Schreiber zugleich: `write_atomic` nimmt je Prozess denselben
-    /// Namen für die Nachbardatei.
-    writing: Mutex<()>,
+    /// Namen für die Nachbardatei. Leser teilen die Sperre, damit unter
+    /// Windows kein Löschen oder Ersetzen auf eine Datei trifft, die das
+    /// Programm gerade liest (Gemini Leistung R2).
+    writing: RwLock<()>,
     pruned: Once,
 }
 
@@ -108,7 +110,7 @@ impl DiskCache {
     pub fn new(dir: PathBuf) -> DiskCache {
         DiskCache {
             dir,
-            writing: Mutex::new(()),
+            writing: RwLock::new(()),
             pruned: Once::new(),
         }
     }
@@ -125,7 +127,7 @@ impl DiskCache {
 
     /// `false`, wenn das Schreiben scheiterte (steht im Log).
     fn write(&self, path: &Path, text: &str) -> bool {
-        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.writing.write().unwrap_or_else(PoisonError::into_inner);
         match write_atomic(path, text.as_bytes()) {
             Ok(()) => true,
             Err(e) => {
@@ -138,18 +140,20 @@ impl DiskCache {
     /// Löscht Reihen, die vor `now - max_age` zuletzt gespeichert wurden;
     /// gibt ihre Zahl zurück.
     pub fn prune(&self, now: SystemTime, max_age: Duration) -> usize {
+        // Erst sperren, dann lesen, und das Alter je Datei frisch abfragen:
+        // Unter Windows trägt ein Verzeichniseintrag den Stand vom Lesen
+        // des Ordners (Gemini Leistung R2).
+        let _guard = self.writing.write().unwrap_or_else(PoisonError::into_inner);
         let Ok(entries) = std::fs::read_dir(self.dir.join(SERIES_DIR)) else {
             return 0;
         };
-        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut removed = 0;
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            let old = entry
-                .metadata()
+            let old = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| now.duration_since(t).ok())
@@ -167,7 +171,7 @@ impl DiskCache {
     /// Kerzen der Reihe; `None` ohne Datei oder bei kaputter Datei.
     pub fn load_series(&self, key: &SeriesKey) -> Option<CachedSeries> {
         let path = self.series_path(key);
-        let text = read(&path)?;
+        let text = self.read(&path)?;
         match CachedSeries::from_json(&text, &key.name(), key.bar_size) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -187,7 +191,7 @@ impl DiskCache {
 
     pub fn remove_series(&self, key: &SeriesKey) {
         let path = self.series_path(key);
-        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.writing.write().unwrap_or_else(PoisonError::into_inner);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -197,7 +201,7 @@ impl DiskCache {
 
     /// Alle gespeicherten Kontrakte; leer ohne Datei oder bei kaputter Datei.
     pub fn load_instruments(&self) -> Vec<StoredInstrument> {
-        let Some(text) = read(&self.dir.join(INSTRUMENTS_FILE)) else {
+        let Some(text) = self.read(&self.dir.join(INSTRUMENTS_FILE)) else {
             return Vec::new();
         };
         match serde_json::from_str::<InstrumentsFile>(&text) {
@@ -211,6 +215,12 @@ impl DiskCache {
                 Vec::new()
             }
         }
+    }
+
+    /// Liest unter der geteilten Sperre.
+    fn read(&self, path: &Path) -> Option<String> {
+        let _guard = self.writing.read().unwrap_or_else(PoisonError::into_inner);
+        read_file(path)
     }
 
     pub fn save_instruments(&self, instruments: &[StoredInstrument]) {
@@ -228,7 +238,7 @@ impl DiskCache {
 }
 
 /// Inhalt einer Datei; `None`, wenn sie fehlt oder nicht lesbar ist.
-fn read(path: &Path) -> Option<String> {
+fn read_file(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

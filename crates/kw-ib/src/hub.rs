@@ -673,32 +673,57 @@ impl Hub {
 
     /// Stand der Reihe aus dem Cache: aus einem laufenden Stream, aus dem
     /// Speicher oder von der Platte, mit der Epoche ([`Self::epoch`]), zu
-    /// der er höchstens gehört. `None` ohne Cache.
+    /// der er gehört. `None` ohne Cache.
     pub fn cached_series(&self, key: &SeriesKey) -> Option<(CachedSeries, u64)> {
-        let cache = self.cache.as_ref()?;
-        // Die Epoche zuerst: Wird die Reihe dazwischen verworfen, ersetzt
-        // der nächste Snapshot den Stand im Chart.
-        let epoch = self.epoch(key);
-        {
-            let mut inner = self.inner();
-            let writer = inner.writer(key);
-            let live = inner
-                .feeds
-                .iter()
-                .filter(|f| f.key() == *key && Some(f.id()) == writer)
-                .find_map(|f| f.current())
-                .map(|c| (c, epoch));
-            if live.is_some() {
-                return live;
-            }
-            if let Some(e) = inner.series.iter_mut().find(|e| e.0 == *key) {
-                e.2 = Instant::now();
-                return Some((e.1.clone(), epoch));
-            }
+        match self.cached(key) {
+            (Some(series), epoch) => Some((series, epoch)),
+            (None, _) => None,
         }
-        let loaded = cache.load_series(key)?;
-        self.keep_series(key, loaded.clone());
-        Some((loaded, epoch))
+    }
+
+    /// Wie [`Self::cached_series`], die Epoche auch ohne Stand.
+    fn cached(&self, key: &SeriesKey) -> (Option<CachedSeries>, u64) {
+        let Some(cache) = self.cache.as_ref() else {
+            return (None, self.epoch(key));
+        };
+        if let Some(found) = self.in_memory(key) {
+            return found;
+        }
+        // Von der Platte unter `series_io`: Dazwischen verwirft niemand die
+        // Reihe und speichert niemand einen neueren Stand, den der alte von
+        // der Platte im Speicher überschriebe (Gemini Leistung R2).
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = self.in_memory(key) {
+            return found;
+        }
+        let epoch = self.epoch(key);
+        let loaded = cache.load_series(key);
+        if let Some(series) = &loaded {
+            self.keep_series(key, series.clone());
+        }
+        (loaded, epoch)
+    }
+
+    /// Stand aus dem schreibenden Stream oder dem Speicher, mit der Epoche
+    /// in einem Zug gelesen.
+    fn in_memory(&self, key: &SeriesKey) -> Option<(Option<CachedSeries>, u64)> {
+        let mut inner = self.inner();
+        let epoch = inner.epoch(key);
+        let writer = inner.writer(key);
+        let live = inner
+            .feeds
+            .iter()
+            .filter(|f| f.key() == *key && Some(f.id()) == writer)
+            .find_map(|f| f.current());
+        if live.is_some() {
+            return Some((live, epoch));
+        }
+        let e = inner.series.iter_mut().find(|e| e.0 == *key)?;
+        e.2 = Instant::now();
+        Some((Some(e.1.clone()), epoch))
     }
 
     /// Im Speicher halten, die am längsten ungenutzten fallen weg.
@@ -732,15 +757,47 @@ impl Hub {
 
     /// Wie [`Self::store_series`], aber nur vom Stream `feed`, wenn er die
     /// Reihe schreiben darf. `true`, wenn nichts mehr zu tun ist.
-    pub(crate) fn store_from(&self, feed: u64, key: &SeriesKey, series: CachedSeries) -> bool {
-        let _io = self
+    #[cfg(test)]
+    fn store_from(&self, feed: u64, key: &SeriesKey, series: CachedSeries) -> bool {
+        let io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.store_locked(&io, feed, key, series)
+    }
+
+    /// [`Self::store_from`] unter der schon gehaltenen Sperre `series_io`.
+    fn store_locked(
+        &self,
+        _io: &MutexGuard<'_, ()>,
+        feed: u64,
+        key: &SeriesKey,
+        series: CachedSeries,
+    ) -> bool {
         if self.inner().writer(key) != Some(feed) {
             return true;
         }
         self.store_series(key, series)
+    }
+
+    /// Speichert den Stand von `feed`, falls er neu ist und der Stream die
+    /// Reihe schreiben darf. Entnehmen und Schreiben unter einer Sperre:
+    /// Kein älterer Stand überholt einen neueren, und [`Self::flush`]
+    /// wartet, bis ein laufendes Speichern fertig ist (Gemini Leistung R2).
+    pub(crate) fn save_feed(&self, feed: &Feed) {
+        if self.cache.is_none() {
+            return;
+        }
+        let io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((series, revision)) = feed.unsaved() else {
+            return;
+        };
+        if self.store_locked(&io, feed.id(), &feed.key(), series) {
+            feed.mark_saved(revision);
+        }
     }
 
     /// Epoche der Reihe: zählt jeden verworfenen Cache ([`Self::invalidate`]).
@@ -800,7 +857,7 @@ impl Hub {
         }
         let feeds = self.inner().feeds.clone();
         for f in feeds {
-            feed::save_feed(self, &f);
+            self.save_feed(&f);
         }
     }
 
@@ -834,10 +891,7 @@ impl Hub {
             log::info!("Reihe {key}: am laufenden Stream");
             return Ok(tap);
         }
-        let (base, epoch) = match self.cached_series(&key) {
-            Some((base, epoch)) => (Some(base), epoch),
-            None => (None, self.epoch(&key)),
-        };
+        let (base, epoch) = self.cached(&key);
         let own = session.attach()?;
         let new = Arc::new(Feed::new(key, link));
         let Some(tap) = new.subscribe() else {

@@ -131,9 +131,9 @@ struct State {
     ended: bool,
     /// Die laufende Abfrage ist gesendet.
     sent: bool,
-    /// Meldungen auf dem Abo, je Code die letzte, etwa „verzögerte
-    /// Daten“: Ein Chart, der später dazukommt, bekommt sie auch, auch über
-    /// einen Rückfall auf voll hinweg (Codex Leistung R1, R2).
+    /// Meldungen auf der laufenden Abfrage, je Code die letzte, etwa
+    /// „verzögerte Daten“: Ein Chart, der später dazukommt, bekommt sie
+    /// auch (Codex Leistung R1, R2).
     notices: Vec<ibapi::Notice>,
     ready: Option<Ready>,
 }
@@ -256,10 +256,13 @@ impl Feed {
         Feed::send_all(&mut st, &Tapped::Sent);
     }
 
-    /// Eine neue Abfrage folgt (Rückfall auf voll).
+    /// Eine neue Abfrage folgt (Rückfall auf voll). Ihre Meldungen gelten
+    /// für sich; die Charts setzen „verzögert“ beim nächsten
+    /// [`Tapped::Sent`] zurück (Codex und Gemini Leistung R2).
     fn redo(&self) {
         let mut st = self.lock();
         st.sent = false;
+        st.notices.clear();
         Feed::send_all(&mut st, &Tapped::Redo);
     }
 
@@ -450,19 +453,9 @@ fn cancel(sub: Subscription<HistoricalBarUpdate>) {
 }
 
 /// Speichert die Reihe im Hub, falls sie sich geändert hat und der
-/// Stream sie schreiben darf ([`Hub::store_from`]).
+/// Stream sie schreiben darf ([`Hub::save_feed`]).
 fn save(s: &Start) {
-    save_feed(&s.hub, &s.feed);
-}
-
-/// Speichert den Stand von `feed`, falls er neu ist.
-pub(crate) fn save_feed(hub: &Hub, feed: &Feed) {
-    if hub.has_cache()
-        && let Some((series, revision)) = feed.unsaved()
-        && hub.store_from(feed.id, &feed.key, series)
-    {
-        feed.mark_saved(revision);
-    }
+    s.hub.save_feed(&s.feed);
 }
 
 /// Was das Lesen eines Abos beendete.
@@ -493,6 +486,13 @@ fn run(mut s: Start) {
         let paced = loop {
             s.session.drain_notices();
             if s.feed.close_if_alone() {
+                break None;
+            }
+            // Ohne Verbindung nicht weiter an der Bremse warten (Gemini
+            // Leistung R2); die Charts starten neu.
+            if !s.session.is_connected() {
+                s.feed
+                    .finish(Tapped::Error(IbError::ConnectionLost("Stream")));
                 break None;
             }
             let fetch = if full {
@@ -658,6 +658,8 @@ fn read(
                     series.bars().len(),
                     fresh.len()
                 );
+                // Der Cache ist geprüft und eingeflossen.
+                s.base = None;
                 s.feed.ready(series, span, rejected, *epoch, verified);
                 s.hub.loaded(s.feed.id, &key, *epoch);
                 rejected = 0;
@@ -832,8 +834,7 @@ mod tests {
         assert!(matches!(b.try_next(), Some(Tapped::Sent)));
         assert!(matches!(b.try_next(), Some(Tapped::Notice(n)) if n.code == 10167));
         assert!(matches!(b.try_next(), Some(Tapped::Snapshot { .. })));
-        // Rückfall auf voll: Wer da ist, erfährt es; wer jetzt kommt, wartet
-        // auf „gesendet“ und bekommt die Meldungen danach (Codex Leistung R2).
+        // Je Code die letzte Meldung, auch nach vielen (Codex Leistung R2).
         let feed = Arc::new(Feed::new(key(), 1));
         let a = feed.subscribe().unwrap();
         feed.dispatched();
@@ -841,23 +842,28 @@ mod tests {
             feed.notice(notice(2104));
         }
         feed.notice(notice(10167));
+        let codes = |tap: &Tap| -> Vec<i32> {
+            std::iter::from_fn(|| tap.try_next())
+                .filter_map(|t| match t {
+                    Tapped::Notice(n) => Some(n.code),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(codes(&feed.subscribe().unwrap()), vec![2104, 10167]);
+        // Rückfall auf voll: Wer da ist, erfährt es; wer jetzt kommt, wartet
+        // auf „gesendet“. Meldungen gelten je Abfrage (Codex und Gemini
+        // Leistung R2).
         feed.redo();
-        while let Some(item) = a.try_next() {
-            assert!(!matches!(item, Tapped::Snapshot { .. }));
-        }
+        let seen: Vec<Tapped> = std::iter::from_fn(|| a.try_next()).collect();
+        assert!(matches!(seen.last(), Some(Tapped::Redo)));
         let c = feed.subscribe().unwrap();
         assert!(c.try_next().is_none());
         feed.dispatched();
         assert!(matches!(a.try_next(), Some(Tapped::Sent)));
         assert!(matches!(c.try_next(), Some(Tapped::Sent)));
-        let d = feed.subscribe().unwrap();
-        let codes: Vec<i32> = std::iter::from_fn(|| d.try_next())
-            .filter_map(|t| match t {
-                Tapped::Notice(n) => Some(n.code),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(codes, vec![2104, 10167], "je Code eine, auch nach vielen");
+        feed.notice(notice(10167));
+        assert_eq!(codes(&feed.subscribe().unwrap()), vec![10167]);
     }
 
     #[test]
