@@ -26,6 +26,7 @@
 use std::path::{Path, PathBuf};
 
 use kw_core::BarSize;
+use kw_ib::select::parse_con_id;
 
 pub const FILE: &str = "zuletzt.txt";
 /// Merkmal eines Fensters mit ausgeblendeter Watchlist.
@@ -109,9 +110,15 @@ pub fn plain(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
+/// Ein Symbol wie `SPY` oder ein Kontrakt über seine Nummer wie `#756733`
+/// (Gruppe „Depot“, Tickersuche).
+fn plain_symbol(word: &str) -> bool {
+    plain(word) || parse_con_id(word).is_some()
+}
+
 impl ChartSpec {
     fn is_plain(&self) -> bool {
-        plain(&self.symbol) && self.exchange.as_deref().is_none_or(plain)
+        plain_symbol(&self.symbol) && self.exchange.as_deref().is_none_or(plain)
     }
 }
 
@@ -130,7 +137,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         Some((s, x)) => (s, Some(x)),
         None => (first, None),
     };
-    if !plain(symbol) || exchange.is_some_and(|x| !plain(x)) {
+    if !plain_symbol(symbol) || exchange.is_some_and(|x| !plain(x)) {
         return None;
     }
     let bar_size: BarSize = words.next()?.parse().ok()?;

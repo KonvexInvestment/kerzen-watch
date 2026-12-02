@@ -7,13 +7,105 @@
 //!   Kerzengrößen gingen nicht, weil sie auch Symbole sind (etwa `F`, `D`,
 //!   `W`). Die Leiste oben links im Fenster wechselt dasselbe per Klick
 //!   ([`kw_core::toolbar`]).
+//! - `#` und ein Name wählt die Gruppe der Watchlist, in die `+` aufnimmt,
+//!   etwa `#Ideen`; gibt es sie nicht, wird sie angelegt
+//!   ([`crate::watchlist::Watchlist::select_group`]). `#` und nur Ziffern
+//!   öffnet den Kontrakt mit dieser Nummer (conId), etwa `#756733`.
+//! - Tickersuche (Paket 2): Zu einem getippten Symbol fragt die App IB
+//!   nach passenden Kontrakten ([`kw_ib::search`]); die Treffer stehen
+//!   unter der Eingabe. ↓/↑ wählt einen, Enter öffnet ihn; ohne Auswahl
+//!   öffnet Enter das Symbol wie getippt. Treffer gelten nur für den Text,
+//!   zu dem sie gesucht wurden.
 //! - Escape bricht ab, die Rücktaste löscht ein Zeichen. Eine ungültige
 //!   Eingabe bleibt stehen und ist als ungültig markiert.
 
 use kw_core::BarSize;
+use kw_ib::ib::SymbolMatch;
+use kw_ib::select::InstrumentSpec;
 
 /// Höchstens so viele Zeichen.
 pub const MAX_LEN: usize = 12;
+/// Höchstens so viele Treffer der Suche unter der Eingabe.
+pub const MAX_CHOICES: usize = 8;
+
+/// Ein Treffer der Tickersuche.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// Eine Zeile wie `AAPL  STK NASDAQ  APPLE INC`.
+    pub text: String,
+    pub wish: Wish,
+}
+
+/// Höchstens so viele Zeichen je Trefferzeile.
+const CHOICE_WIDTH: usize = 44;
+
+/// Ein Treffer der Suche als Zeile mit Ziel; `None`, wenn der Chart die Art
+/// nicht zeigt.
+///
+/// - US-Aktie mit lesbarem Symbol: Symbol und Primärbörse wie in der
+///   Watchlist (`AAPL@NASDAQ`), damit `+` sie aufnehmen kann. Andere
+///   Währungen über die Nummer, denn die Suche nach Symbol gilt nur für USD
+///   (Codex Paket 2 R1).
+/// - Index, den die App als Symbol kennt (`SPX`), und Index, auf den sie
+///   den vorderen Future kennt (`ES`): das Symbol; die Zeile nennt dann
+///   `FUT`.
+/// - Sonst der Kontrakt über seine Nummer.
+pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
+    let by_number = m.spec()?;
+    let symbol = m.symbol.to_ascii_uppercase();
+    let listed = |exchange: Option<String>| Wish::Listed {
+        symbol: symbol.clone(),
+        exchange,
+    };
+    let readable = matches!(parse(&symbol), Some(Wish::Symbol(_)));
+    let (kind, wish) = match (m.sec_type.as_str(), InstrumentSpec::parse(&symbol, None)) {
+        ("STK", InstrumentSpec::Stock { .. }) if readable && m.currency == "USD" => {
+            let x = m.primary_exchange.to_ascii_uppercase();
+            let exchange = crate::zuletzt::plain(&x).then_some(x);
+            ("STK", listed(exchange))
+        }
+        ("IND", InstrumentSpec::Index(_)) if readable => ("IND", listed(None)),
+        ("IND", InstrumentSpec::Future(_)) if readable => ("FUT", listed(None)),
+        (kind, _) => (
+            kind,
+            Wish::Listed {
+                symbol: by_number.symbol(),
+                exchange: None,
+            },
+        ),
+    };
+    let text = format!(
+        "{:<9} {:<3} {:<8} {}",
+        m.symbol, kind, m.primary_exchange, m.description
+    );
+    Some(Choice {
+        text: cut_at_word(text.trim_end(), CHOICE_WIDTH),
+        wish,
+    })
+}
+
+/// Höchstens `max` Zeichen, gekürzt an einer Wortgrenze.
+fn cut_at_word(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max).collect();
+    let next_is_word = text.chars().nth(max).is_some_and(|c| !c.is_whitespace());
+    let cut = match head.rfind(char::is_whitespace) {
+        Some(i) if next_is_word => &head[..i],
+        _ => head.as_str(),
+    };
+    cut.trim_end().to_owned()
+}
+
+/// Treffer zu einem gesuchten Text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Found {
+    query: String,
+    choices: Vec<Choice>,
+    /// Kurzer Grund, wenn die Suche nicht ging.
+    note: Option<String>,
+}
 
 /// Was die Eingabe verlangt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,10 +117,21 @@ pub enum Wish {
         symbol: String,
         exchange: Option<String>,
     },
+    /// Gruppe der Watchlist wählen (`#Name`).
+    Group(String),
 }
 
 /// Liest eine fertige Eingabe; `None`, wenn sie nichts davon ist.
 pub fn parse(text: &str) -> Option<Wish> {
+    if let Some(con_id) = kw_ib::select::parse_con_id(text) {
+        return Some(Wish::Listed {
+            symbol: format!("#{con_id}"),
+            exchange: None,
+        });
+    }
+    if let Some(name) = text.trim().strip_prefix('#') {
+        return crate::watchlist::group_name(name).map(Wish::Group);
+    }
     let text = text.trim().to_ascii_lowercase();
     let first = text.chars().next()?;
     if first.is_ascii_digit() {
@@ -55,6 +158,9 @@ pub fn parse(text: &str) -> Option<Wish> {
 pub struct Entry {
     text: String,
     invalid: bool,
+    found: Found,
+    /// Gewählter Treffer.
+    selected: Option<usize>,
 }
 
 impl Entry {
@@ -63,18 +169,74 @@ impl Entry {
         !self.text.is_empty()
     }
 
+    /// Der getippte Text, wenn die Suche dazu passt: ein Symbol, keine
+    /// Kerzengröße und keine Gruppe.
+    pub fn query(&self) -> Option<&str> {
+        matches!(parse(&self.text), Some(Wish::Symbol(_))).then_some(self.text.as_str())
+    }
+
+    /// Treffer der Suche nach `query`; gelten nur, solange genau dieser
+    /// Text getippt ist.
+    pub fn set_choices(&mut self, query: &str, mut choices: Vec<Choice>, note: Option<String>) {
+        choices.truncate(MAX_CHOICES);
+        self.found = Found {
+            query: query.to_owned(),
+            choices,
+            note,
+        };
+        self.selected = None;
+    }
+
+    /// Treffer zum aktuellen Text.
+    fn choices(&self) -> &[Choice] {
+        if self.found.query.eq_ignore_ascii_case(&self.text) {
+            &self.found.choices
+        } else {
+            &[]
+        }
+    }
+
+    /// ↓ (`down`) oder ↑ in den Treffern; `false` ohne Treffer. ↑ über
+    /// dem ersten hebt die Auswahl auf.
+    pub fn step(&mut self, down: bool) -> bool {
+        let n = self.choices().len();
+        if n == 0 {
+            return false;
+        }
+        self.selected = match (self.selected, down) {
+            (None, true) => Some(0),
+            (None, false) => None,
+            (Some(i), true) => Some((i + 1).min(n - 1)),
+            (Some(i), false) => i.checked_sub(1),
+        };
+        true
+    }
+
     /// Hängt getippten Text an, Buchstaben als Großbuchstaben. Jedes
     /// sichtbare Zeichen bleibt stehen, auch ein unpassendes, damit `1,5`
     /// nicht still zu `15` wird (Codex Alltag R1); Enter weist es dann ab.
     /// `true`, wenn sich etwas geändert hat.
+    /// Nach `#` sind Leerzeichen und ein längerer Name erlaubt, wie in der
+    /// Datei ([`crate::watchlist::group_name`]; Codex Paket 2 R1).
     pub fn type_text(&mut self, typed: &str) -> bool {
         let mut changed = false;
         for c in typed.chars() {
-            if c.is_control() || c.is_whitespace() || self.text.chars().count() >= MAX_LEN {
+            let group = self.text.starts_with('#');
+            let limit = if group {
+                1 + crate::watchlist::MAX_GROUP_NAME
+            } else {
+                MAX_LEN
+            };
+            let space_ok = group && c == ' ' && !self.text.ends_with(' ');
+            if c.is_control()
+                || (c.is_whitespace() && !space_ok)
+                || self.text.chars().count() >= limit
+            {
                 continue;
             }
             self.text.push(c.to_ascii_uppercase());
             self.invalid = false;
+            self.selected = None;
             changed = true;
         }
         changed
@@ -82,24 +244,31 @@ impl Entry {
 
     pub fn backspace(&mut self) -> bool {
         self.invalid = false;
+        self.selected = None;
         self.text.pop().is_some()
     }
 
     pub fn cancel(&mut self) -> bool {
         self.invalid = false;
+        self.selected = None;
         !std::mem::take(&mut self.text).is_empty()
     }
 
-    /// Enter: Gültiges leert die Eingabe und kommt zurück; Ungültiges
-    /// bleibt stehen und wird markiert.
+    /// Enter: ein gewählter Treffer, sonst der Text. Gültiges leert die
+    /// Eingabe und kommt zurück; Ungültiges bleibt stehen und wird markiert.
     pub fn submit(&mut self) -> Option<Wish> {
         if self.text.is_empty() {
             return None;
         }
-        match parse(&self.text) {
+        let chosen = self
+            .selected
+            .and_then(|i| self.choices().get(i))
+            .map(|c| c.wish.clone());
+        match chosen.or_else(|| parse(&self.text)) {
             Some(wish) => {
                 self.text.clear();
                 self.invalid = false;
+                self.selected = None;
                 Some(wish)
             }
             None => {
@@ -109,16 +278,30 @@ impl Entry {
         }
     }
 
-    /// Text im Bild, solange etwas getippt ist.
+    /// Text im Bild, solange etwas getippt ist: die Eingabe, darunter die
+    /// Treffer der Suche, der gewählte mit `>`.
     pub fn overlay_text(&self) -> Option<String> {
         if !self.is_active() {
             return None;
         }
-        Some(if self.invalid {
+        let mut text = if self.invalid {
             format!("Eingabe: {} – ungültig", self.text)
         } else {
             format!("Eingabe: {}", self.text)
-        })
+        };
+        for (i, c) in self.choices().iter().enumerate() {
+            let mark = if self.selected == Some(i) { '>' } else { ' ' };
+            text.push_str(&format!("\n{mark} {}", c.text));
+        }
+        if let Some(note) = self
+            .found
+            .note
+            .as_ref()
+            .filter(|_| self.found.query.eq_ignore_ascii_case(&self.text))
+        {
+            text.push_str(&format!("\n  {note}"));
+        }
+        Some(text)
     }
 }
 
@@ -151,9 +334,19 @@ mod tests {
                 "{text}"
             );
         }
-        for text in ["", "2", "45", "2d", "1mo", "5x", ".A", "A-B"] {
+        for text in [
+            "", "2", "45", "2d", "1mo", "5x", ".A", "A-B", "#", "#Depot", "#a/b",
+        ] {
             assert_eq!(parse(text), None, "{text}");
         }
+        assert_eq!(parse("#IDEEN"), Some(Wish::Group("IDEEN".into())));
+        assert_eq!(
+            parse("#756733"),
+            Some(Wish::Listed {
+                symbol: "#756733".into(),
+                exchange: None
+            })
+        );
     }
 
     #[test]
@@ -183,6 +376,164 @@ mod tests {
         assert!(e.cancel());
         assert!(!e.cancel());
         assert_eq!(e.submit(), None);
+    }
+
+    fn choice(text: &str, symbol: &str) -> Choice {
+        Choice {
+            text: text.into(),
+            wish: Wish::Listed {
+                symbol: symbol.into(),
+                exchange: Some("NASDAQ".into()),
+            },
+        }
+    }
+
+    fn found(symbol: &str, sec_type: &str, exchange: &str) -> SymbolMatch {
+        SymbolMatch {
+            con_id: 4242,
+            symbol: symbol.into(),
+            sec_type: sec_type.into(),
+            primary_exchange: exchange.into(),
+            currency: "USD".into(),
+            description: "EIN LANGER NAME FÜR EIN ERFUNDENES UNTERNEHMEN".into(),
+            derivative_sec_types: vec!["OPT".into()],
+        }
+    }
+
+    #[test]
+    fn matches_become_choices_that_open_a_chart() {
+        let stock = choice_of(&found("AAPL", "STK", "NASDAQ")).unwrap();
+        assert_eq!(
+            stock.wish,
+            Wish::Listed {
+                symbol: "AAPL".into(),
+                exchange: Some("NASDAQ".into())
+            }
+        );
+        assert!(
+            stock.text.starts_with("AAPL      STK NASDAQ   EIN LANGER"),
+            "{}",
+            stock.text
+        );
+        assert!(stock.text.chars().count() <= CHOICE_WIDTH);
+        assert!(
+            stock.text.ends_with("NAME FÜR"),
+            "an der Wortgrenze: {}",
+            stock.text
+        );
+        // Eine Aktie, deren Symbol die App als Future liest, über die Nummer.
+        let es = choice_of(&found("ES", "STK", "NYSE")).unwrap();
+        assert_eq!(es.wish, parse("#4242").unwrap());
+        // Index als Symbol; der Index unter einem bekannten Future öffnet ihn.
+        assert_eq!(
+            choice_of(&found("SPX", "IND", "CBOE")).unwrap().wish,
+            Wish::Listed {
+                symbol: "SPX".into(),
+                exchange: None
+            }
+        );
+        let fut = choice_of(&found("ES", "IND", "CME")).unwrap();
+        assert!(fut.text.starts_with("ES        FUT"), "{}", fut.text);
+        // Unbekannter Index, Future und Leerzeichen im Symbol: Nummer.
+        assert_eq!(
+            choice_of(&found("XYZ9", "IND", "CBOE")).unwrap().wish,
+            parse("#4242").unwrap()
+        );
+        assert_eq!(
+            choice_of(&found("ZB", "FUT", "CBOT")).unwrap().wish,
+            parse("#4242").unwrap()
+        );
+        assert_eq!(
+            choice_of(&found("BRK B", "STK", "NYSE")).unwrap().wish,
+            parse("#4242").unwrap()
+        );
+        // Ohne Chart keine Zeile.
+        assert_eq!(choice_of(&found("EUR", "CASH", "IDEALPRO")), None);
+    }
+
+    #[test]
+    fn search_choices_belong_to_their_text() {
+        let mut e = Entry::default();
+        assert_eq!(e.query(), None);
+        e.type_text("aap");
+        assert_eq!(e.query(), Some("AAP"));
+        assert!(!e.step(true), "noch keine Treffer");
+        e.set_choices(
+            "AAP",
+            vec![choice("AAPL", "AAPL"), choice("AAP", "AAP")],
+            None,
+        );
+        assert_eq!(
+            e.overlay_text().as_deref(),
+            Some("Eingabe: AAP\n  AAPL\n  AAP")
+        );
+        assert!(e.step(true));
+        assert!(e.step(true));
+        assert!(e.step(true), "bleibt am Ende");
+        assert_eq!(
+            e.overlay_text().as_deref(),
+            Some("Eingabe: AAP\n  AAPL\n> AAP")
+        );
+        assert!(e.step(false));
+        assert!(e.step(false));
+        assert_eq!(
+            e.overlay_text().as_deref(),
+            Some("Eingabe: AAP\n  AAPL\n  AAP")
+        );
+        e.step(true);
+        // Enter mit Auswahl öffnet den Treffer.
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Listed {
+                symbol: "AAPL".into(),
+                exchange: Some("NASDAQ".into())
+            })
+        );
+        assert!(!e.is_active());
+        // Tippen macht die Treffer ungültig; ohne Auswahl gilt der Text.
+        e.type_text("AAP");
+        e.set_choices("AAP", vec![choice("AAPL", "AAPL")], None);
+        e.type_text("L");
+        assert_eq!(e.overlay_text().as_deref(), Some("Eingabe: AAPL"));
+        assert!(!e.step(true));
+        assert_eq!(e.submit(), Some(Wish::Symbol("AAPL".into())));
+        // Kerzengröße und Gruppe suchen nichts.
+        e.type_text("15");
+        assert_eq!(e.query(), None);
+        e.cancel();
+        e.type_text("#X");
+        assert_eq!(e.query(), None);
+        e.cancel();
+        e.type_text("ZZ");
+        e.set_choices("ZZ", Vec::new(), Some("keine Verbindung".into()));
+        assert_eq!(
+            e.overlay_text().as_deref(),
+            Some("Eingabe: ZZ\n  keine Verbindung")
+        );
+    }
+
+    #[test]
+    fn group_names_keep_spaces_and_their_length() {
+        let mut e = Entry::default();
+        e.type_text("#Global  Tech Werte 2027 und mehr");
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Group("GLOBAL TECH WERTE 20".into())),
+            "ein Leerzeichen, höchstens 20 Zeichen"
+        );
+        e.type_text("A B");
+        assert_eq!(e.overlay_text().as_deref(), Some("Eingabe: AB"));
+    }
+
+    #[test]
+    fn foreign_stocks_open_by_number_and_names_end_at_a_word() {
+        let mut m = found("SAP", "STK", "IBIS");
+        m.currency = "EUR".into();
+        assert_eq!(choice_of(&m).unwrap().wish, parse("#4242").unwrap());
+        assert_eq!(cut_at_word("AB CDEF GH", 6), "AB");
+        assert_eq!(cut_at_word("AB CDEF GH", 7), "AB CDEF");
+        assert_eq!(cut_at_word("ABCDEFGH", 4), "ABCD", "ohne Leerzeichen hart");
+        assert_eq!(cut_at_word("AB", 4), "AB");
     }
 
     #[test]

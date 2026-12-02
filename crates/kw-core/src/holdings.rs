@@ -12,6 +12,10 @@
 //!     letzten Handelstag: Ihr Preis richtet sich nach diesem Future.
 //!   - Aktien, Indizes und Futures mit der conId des Charts: eine Linie am
 //!     Einstand.
+//! - [`depot_targets`] macht aus den Positionen die Zeilen der Gruppe
+//!   „Depot“ der Watchlist. Sie zeigen wie alle Zeilen die Tagesänderung;
+//!   den Abstand zum verkauften Strike dort nahm Bennett nach dem Live-Test
+//!   wieder heraus.
 //!
 //! Texte, etwa `-2 P 540 · 19.12. · 17 T · -4.2%`: Stückzahl mit
 //! Vorzeichen, Put oder Call, Strike, Verfall, Kalendertage bis dahin und
@@ -199,6 +203,87 @@ pub fn held_symbols(holdings: &[Holding]) -> Vec<String> {
         .collect();
     out.sort();
     out.dedup();
+    out
+}
+
+/// Was eine Zeile der Gruppe „Depot“ öffnet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DepotKey {
+    /// Ein Symbol wie in der Watchlist (Aktien, Indizes, Optionen darauf),
+    /// in Großbuchstaben.
+    Symbol(String),
+    /// Genau dieser Kontrakt (Futures und der Future unter einer Option
+    /// auf Futures): Solche Optionen laufen oft auf einen anderen Monat als
+    /// den, den die App zu einem Symbol wählt.
+    Contract(i64),
+}
+
+/// Eine Zeile der Gruppe „Depot“.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepotTarget {
+    pub key: DepotKey,
+    /// Symbol in Großbuchstaben; der VX-Future heißt `VX`, wie sein Chart.
+    pub label: String,
+    /// conId des Basiswerts, soweit bekannt: bei Aktien und Indizes die
+    /// eigene, bei Optionen die des Basiswerts. Damit öffnet die App den
+    /// genauen Kontrakt, wenn das Symbol allein etwas anderes träfe (eine
+    /// Aktie `ES` statt des Futures; Codex Paket 2 R1).
+    pub con_id: Option<i64>,
+}
+
+/// Ziel und Beschriftung einer Position; `None` für Positionen ohne Zeile.
+fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
+    let symbol = h.symbol.to_ascii_uppercase();
+    let chart_name = |s: String| if s == "VIX" { "VX".to_owned() } else { s };
+    match h.kind {
+        HoldingKind::Stock | HoldingKind::Index => {
+            Some((DepotKey::Symbol(symbol.clone()), symbol, Some(h.con_id)))
+        }
+        HoldingKind::Option => Some((DepotKey::Symbol(symbol.clone()), symbol, h.underlying)),
+        HoldingKind::Future => Some((
+            DepotKey::Contract(h.con_id),
+            chart_name(symbol),
+            Some(h.con_id),
+        )),
+        HoldingKind::FutureOption => h
+            .underlying
+            .map(|u| (DepotKey::Contract(u), chart_name(symbol), Some(u))),
+        HoldingKind::Other => None,
+    }
+}
+
+/// Zeilen der Gruppe „Depot“: je Ziel eine, sortiert nach Beschriftung,
+/// dann Schlüssel.
+/// - Aktien, Indizes und Optionen darauf: [`DepotKey::Symbol`].
+/// - Futures: [`DepotKey::Contract`] mit ihrer conId.
+/// - Optionen auf Futures: [`DepotKey::Contract`] mit der conId des
+///   Futures darunter; solange die fehlt, keine Zeile.
+/// - [`HoldingKind::Other`] und geschlossene Positionen: keine Zeile.
+pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
+    let mut out: Vec<DepotTarget> = Vec::new();
+    for h in holdings {
+        if h.quantity == 0.0 || !h.quantity.is_finite() {
+            continue;
+        }
+        let Some((key, label, con_id)) = depot_key(h) else {
+            continue;
+        };
+        let k = match out.iter().position(|t| t.key == key) {
+            Some(k) => k,
+            None => {
+                out.push(DepotTarget {
+                    key,
+                    label,
+                    con_id: None,
+                });
+                out.len() - 1
+            }
+        };
+        if out[k].con_id.is_none() {
+            out[k].con_id = con_id.filter(|c| *c > 0);
+        }
+    }
+    out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.key.cmp(&b.key)));
     out
 }
 
@@ -655,6 +740,123 @@ mod tests {
         let mut unknown = option(2, "ES", Right::Put, 6000.0, e, -1.0, 2500.0, None);
         unknown.multiplier = 0.0;
         assert_eq!(unknown.unit_cost(), None);
+    }
+
+    fn plain(con_id: i64, kind: HoldingKind, symbol: &str, quantity: f64) -> Holding {
+        Holding {
+            con_id,
+            kind,
+            symbol: symbol.into(),
+            quantity,
+            avg_cost: 1.0,
+            multiplier: 1.0,
+            option: None,
+            underlying: None,
+        }
+    }
+
+    fn fop(
+        con_id: i64,
+        right: Right,
+        strike: f64,
+        quantity: f64,
+        underlying: Option<i64>,
+    ) -> Holding {
+        Holding {
+            kind: HoldingKind::FutureOption,
+            multiplier: 50.0,
+            ..option(
+                con_id,
+                "ES",
+                right,
+                strike,
+                date(2026, 12, 18),
+                quantity,
+                500.0,
+                underlying,
+            )
+        }
+    }
+
+    #[test]
+    fn depot_targets_open_the_symbol_or_the_exact_contract() {
+        let e = date(2026, 12, 19);
+        let holdings = [
+            // SPY: Aktie, zwei verkaufte Optionen, eine gekaufte.
+            plain(756_733, HoldingKind::Stock, "spy", 100.0),
+            option(10, "SPY", Right::Put, 540.0, e, -2.0, 235.0, Some(756_733)),
+            option(11, "SPY", Right::Call, 600.0, e, -1.0, 120.0, Some(756_733)),
+            option(12, "SPY", Right::Put, 500.0, e, 1.0, 80.0, Some(756_733)),
+            // Ohne bekannten Basiswert: bei Optionen auf Aktien egal.
+            option(13, "QQQ", Right::Put, 480.0, e, -1.0, 50.0, None),
+            // Index.
+            plain(416_904, HoldingKind::Index, "SPX", 1.0),
+            // Future und Option darauf; eine zweite auf einen anderen Monat,
+            // eine ohne Basiswert.
+            plain(700, HoldingKind::Future, "ES", 1.0),
+            fop(20, Right::Put, 5800.0, -1.0, Some(700)),
+            fop(21, Right::Call, 6400.0, -1.0, Some(701)),
+            fop(22, Right::Put, 5500.0, -1.0, None),
+            // Den VX-Future meldet IB als VIX; sein Chart heißt VX.
+            plain(500, HoldingKind::Future, "VIX", -1.0),
+            // Fallen weg: andere Art, geschlossen.
+            plain(900, HoldingKind::Other, "EUR", 1000.0),
+            plain(901, HoldingKind::Stock, "IWM", 0.0),
+        ];
+        let target = |key: DepotKey, label: &str, con_id: Option<i64>| DepotTarget {
+            key,
+            label: label.into(),
+            con_id,
+        };
+        assert_eq!(
+            depot_targets(&holdings),
+            [
+                target(DepotKey::Contract(700), "ES", Some(700)),
+                target(DepotKey::Contract(701), "ES", Some(701)),
+                target(DepotKey::Symbol("QQQ".into()), "QQQ", None),
+                target(DepotKey::Symbol("SPX".into()), "SPX", Some(416_904)),
+                target(DepotKey::Symbol("SPY".into()), "SPY", Some(756_733)),
+                target(DepotKey::Contract(500), "VX", Some(500)),
+            ]
+        );
+    }
+
+    #[test]
+    fn options_in_two_expiries_make_one_row() {
+        let a = option(
+            1,
+            "SPY",
+            Right::Put,
+            540.0,
+            date(2026, 12, 19),
+            -1.0,
+            1.0,
+            None,
+        );
+        let b = option(
+            2,
+            "SPY",
+            Right::Put,
+            540.0,
+            date(2027, 1, 15),
+            -1.0,
+            1.0,
+            None,
+        );
+        let c = option(
+            3,
+            "SPY",
+            Right::Put,
+            f64::NAN,
+            date(2027, 1, 15),
+            -1.0,
+            1.0,
+            None,
+        );
+        let targets = depot_targets(&[a, b, c]);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].label, "SPY");
+        assert!(depot_targets(&[]).is_empty());
     }
 
     #[test]

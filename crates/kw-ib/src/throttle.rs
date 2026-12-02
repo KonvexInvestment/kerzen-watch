@@ -14,6 +14,29 @@
 //! Schnelles Durchklicken geht ohne Warten, eine Schleife wird gebremst.
 //! Die Bremse rechnet nur; schlafen muss der Aufrufer. Die Uhr wird
 //! eingesetzt, damit die Tests ohne Warten laufen.
+//!
+//! Tickersuche (Paket „Ticker und Watchlist“, Schlüssel mit
+//! [`SEARCH_PREFIX`]): Sie zählt in der Spur der Kontraktsuche und hält
+//! dazu eine eigene Grenze von IB ein. Die TWS-API-Dokumentation zu
+//! `reqMatchingSymbols` (Abschnitt „Stock Contract Search“): „There must be
+//! an interval of at least 1 second between successive calls to
+//! reqMatchingSymbols“. Die Quellen von `ibapi` 5.8 nennen keine Grenze
+//! (`contracts/sync.rs:185–216`); also gilt [`SEARCH_GAP`] zwischen zwei
+//! Suchen, über alle Sessions einer Verbindung.
+//!
+//! Hintergrund (Paket „Ticker und Watchlist“, nach dem Live-Test): Vorladen,
+//! Angaben der Optionen und Kurse, die nur die Gruppe „Depot“ braucht,
+//! beginnen erst [`START_QUIET`] nach dem Verbinden und gehen dann
+//! höchstens einmal je [`BACKGROUND_GAP`] los, über alle Sessions einer
+//! Verbindung. Mit dem Depot stellte der Start ein Mehrfaches an
+//! Kontraktsuchen, Kursabos und Historienabfragen in rund einer Minute,
+//! alles unter den Grenzen von IB; die TWS meldete in dieser Minute
+//! dreimal eine gestörte Kursfarm (2103, gleich wieder 2104). Charts,
+//! Kurse der eigenen Gruppen und die Tickersuche gehen ohne diesen Takt.
+//! Der Takt ist eine Glättung, keine Grenze von IB: Eine Abfrage, die
+//! nach ihrem Takt noch an der Spur wartet, oder der kürzere zweite
+//! Versuch des Vorladens nach einem Zeitablauf kann ausnahmsweise näher
+//! an der nächsten liegen (Codex Review Takt, hingenommen).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -22,6 +45,14 @@ use std::time::{Duration, Instant};
 pub const WINDOW: Duration = Duration::from_secs(2);
 /// Höchstens so viele Abfragen je Spur in [`WINDOW`].
 pub const BURST: usize = 5;
+/// Anfang des Schlüssels einer Tickersuche ([`crate::ib::search_key`]).
+pub const SEARCH_PREFIX: &str = "contract:search:";
+/// Mindestabstand zwischen zwei Tickersuchen (IB, siehe oben).
+pub const SEARCH_GAP: Duration = Duration::from_secs(1);
+/// Erst so lange nach dem Verbinden beginnt der Hintergrund.
+pub const START_QUIET: Duration = Duration::from_secs(30);
+/// Mindestabstand zwischen zwei Abfragen im Hintergrund.
+pub const BACKGROUND_GAP: Duration = Duration::from_millis(2500);
 
 /// Spur einer Abfrage; die Regel gilt je Spur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +86,12 @@ impl Lane {
 pub struct Throttle {
     /// Die letzten höchstens [`BURST`] Abfragen je Spur, älteste zuerst.
     recent: [VecDeque<Instant>; 2],
+    /// Letzte Tickersuche, für [`SEARCH_GAP`].
+    last_search: Option<Instant>,
+    /// Zeitpunkt der jetzigen Verbindung, für [`START_QUIET`].
+    since: Option<Instant>,
+    /// Letzte Abfrage im Hintergrund, für [`BACKGROUND_GAP`].
+    last_background: Option<Instant>,
 }
 
 impl Throttle {
@@ -66,13 +103,21 @@ impl Throttle {
     /// werden darf; null, wenn sofort.
     pub fn wait_before(&self, now: Instant, key: &str) -> Duration {
         let recent = &self.recent[Lane::of(key).index()];
-        if recent.len() < BURST {
-            return Duration::ZERO;
-        }
-        recent
-            .front()
-            .map(|&t| (t + WINDOW).saturating_duration_since(now))
-            .unwrap_or_default()
+        let lane = if recent.len() < BURST {
+            Duration::ZERO
+        } else {
+            recent
+                .front()
+                .map(|&t| (t + WINDOW).saturating_duration_since(now))
+                .unwrap_or_default()
+        };
+        let search = match self.last_search {
+            Some(t) if key.starts_with(SEARCH_PREFIX) => {
+                (t + SEARCH_GAP).saturating_duration_since(now)
+            }
+            _ => Duration::ZERO,
+        };
+        lane.max(search)
     }
 
     /// Zeit seit der letzten Abfrage beider Spuren; `None`, wenn es noch
@@ -86,8 +131,35 @@ impl Throttle {
             .map(|&t| now.saturating_duration_since(t))
     }
 
+    /// Eine neue Verbindung steht seit `now`: Der Hintergrund wartet wieder
+    /// [`START_QUIET`].
+    pub fn connected(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    /// Wartezeit bis zur nächsten Abfrage im Hintergrund; null, wenn sofort.
+    pub fn background_wait(&self, now: Instant) -> Duration {
+        let start = self
+            .since
+            .map(|t| (t + START_QUIET).saturating_duration_since(now))
+            .unwrap_or_default();
+        let gap = self
+            .last_background
+            .map(|t| (t + BACKGROUND_GAP).saturating_duration_since(now))
+            .unwrap_or_default();
+        start.max(gap)
+    }
+
+    /// Hält eine Abfrage im Hintergrund zum Zeitpunkt `now` fest.
+    pub fn record_background(&mut self, now: Instant) {
+        self.last_background = Some(now);
+    }
+
     /// Hält fest, dass die Abfrage `key` zum Zeitpunkt `now` gesendet wurde.
     pub fn record(&mut self, now: Instant, key: &str) {
+        if key.starts_with(SEARCH_PREFIX) {
+            self.last_search = Some(now);
+        }
         let recent = &mut self.recent[Lane::of(key).index()];
         recent.push_back(now);
         while recent.len() > BURST {
@@ -158,6 +230,32 @@ mod tests {
     }
 
     #[test]
+    fn searches_keep_a_second_apart_and_count_in_the_contract_lane() {
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        let key = |text: &str| format!("{SEARCH_PREFIX}{text}");
+        assert_eq!(Lane::of(&key("AAPL")), Lane::Contract);
+        assert_eq!(th.wait_before(t0, &key("AAPL")), Duration::ZERO);
+        th.record(t0, &key("AAPL"));
+        // Auch eine andere Suche wartet die Sekunde ab, andere Abfragen nicht.
+        assert_eq!(th.wait_before(t0 + s(0.3), &key("MSFT")), s(0.7));
+        assert_eq!(
+            th.wait_before(t0 + s(0.3), "contract:SPY:STK:SMART"),
+            Duration::ZERO
+        );
+        assert_eq!(th.wait_before(t0 + s(0.3), "stream:1"), Duration::ZERO);
+        assert_eq!(th.wait_before(t0 + s(1.0), &key("MSFT")), Duration::ZERO);
+        // Ist die Spur voll, gilt die längere Wartezeit.
+        for i in 0..BURST {
+            th.record(t0 + s(1.0), &format!("contract:S{i}"));
+        }
+        assert_eq!(th.wait_before(t0 + s(1.1), &key("MSFT")), s(1.9));
+        // Die Bremse wandert mit zur nächsten Verbindung, die Suche mit.
+        let next = th.clone();
+        assert_eq!(next.wait_before(t0 + s(1.1), &key("MSFT")), s(1.9));
+    }
+
+    #[test]
     fn only_the_last_requests_are_kept() {
         let t0 = Instant::now();
         let mut th = Throttle::new();
@@ -166,5 +264,23 @@ mod tests {
         }
         assert_eq!(th.recent[1].len(), BURST);
         assert_eq!(th.wait_before(t0 + s(21.0), "a"), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_background_waits_after_connecting_and_then_keeps_a_gap() {
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        assert_eq!(th.background_wait(t0), Duration::ZERO, "ohne Verbindung");
+        th.connected(t0);
+        assert_eq!(th.background_wait(t0 + s(10.0)), s(20.0));
+        assert_eq!(th.background_wait(t0 + START_QUIET), Duration::ZERO);
+        th.record_background(t0 + s(30.0));
+        assert_eq!(th.background_wait(t0 + s(31.0)), s(1.5));
+        assert_eq!(th.background_wait(t0 + s(32.5)), Duration::ZERO);
+        // Chartabfragen ändern den Takt nicht, eine neue Verbindung schon.
+        th.record(t0 + s(32.5), "a");
+        assert_eq!(th.background_wait(t0 + s(32.5)), Duration::ZERO);
+        th.connected(t0 + s(40.0));
+        assert_eq!(th.background_wait(t0 + s(41.0)), s(29.0));
     }
 }

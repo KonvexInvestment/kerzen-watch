@@ -12,6 +12,7 @@
 //! - [`worker`]: Thread je Chart, der die Live-Verbindung hält.
 //! - [`hub`]: eine Verbindung für alle Charts, mit Cache der Kontrakte und
 //!   Reihen ([`cache`]) und einem gemeinsamen Stream je Reihe ([`feed`]).
+//! - [`search`]: Tickersuche bei IB für das Suchfeld, entprellt und gebremst.
 //!
 //! Es gibt keine Order-Funktionen; ein Quelltexttest
 //! (`tests/read_only.rs`) wacht darüber.
@@ -30,6 +31,7 @@ pub mod prefetch;
 pub mod quotes;
 pub mod recording;
 pub mod replay;
+pub mod search;
 pub mod select;
 pub mod stream_check;
 pub mod throttle;

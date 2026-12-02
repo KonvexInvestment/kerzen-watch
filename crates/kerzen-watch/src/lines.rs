@@ -5,7 +5,9 @@
 //!   jede Kerzengröße; bei Futures auch über den Wechsel des Kontrakts.
 //! - Gespeichert in `linien.txt` neben `zuletzt.txt` ([`crate::zuletzt::dir`]),
 //!   eine Linie je Zeile: Symbol, Leerzeichen, Preis, etwa `SPY 540.25`.
-//!   Zeilen mit `#` sind Kommentar. Das Programm schreibt die Datei bei
+//!   Ein Chart über die Kontraktnummer (Gruppe „Depot“) hat den Schlüssel
+//!   `#` und Nummer, etwa `#756733 540.25`. Sonst sind Zeilen mit `#`
+//!   Kommentar. Das Programm schreibt die Datei bei
 //!   jeder Änderung neu, außer sie war da, aber nicht lesbar.
 //! - Im Fenster: Alt + Klick (am Mac ⌥ + Klick) in die Fläche setzt eine
 //!   Linie auf den Preis an der Maus, gerundet auf den Tick; Alt + Klick
@@ -35,11 +37,18 @@ pub struct ManualLines {
 /// Ein Symbol in der Schreibweise der Watchlist: Buchstaben, Ziffern,
 /// Punkt und höchstens ein `@` vor der Börse.
 fn plain_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.split('@').count() <= 2
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '@')
+    kw_ib::select::parse_con_id(key).is_some()
+        || (!key.is_empty()
+            && key.split('@').count() <= 2
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '@'))
+}
+
+/// Kommentar: `#`, aber nicht `#` und Ziffer (Kontraktnummer).
+fn comment(line: &str) -> bool {
+    line.strip_prefix('#')
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 impl ManualLines {
@@ -48,7 +57,7 @@ impl ManualLines {
         let mut lines = ManualLines::default();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || comment(line) {
                 continue;
             }
             let parsed = line
@@ -194,6 +203,22 @@ mod tests {
         let text = l.to_text();
         assert!(text.contains("SPY 540.25\nSPY 512\nVX 17.5\n"), "{text}");
         assert_eq!(ManualLines::parse(&text), l);
+    }
+
+    #[test]
+    fn contract_charts_have_lines_under_their_number() {
+        let mut l = ManualLines::default();
+        assert!(l.add("#756733", 540.25));
+        let text = l.to_text();
+        assert!(text.ends_with("#756733 540.25\n"), "{text}");
+        assert_eq!(ManualLines::parse(&text).get("#756733"), [540.25]);
+        assert!(!l.add("#", 1.0));
+        assert!(!l.add("#12a", 1.0));
+        assert!(
+            ManualLines::parse("#Notiz 1\n# 5 2\n")
+                .get("#Notiz")
+                .is_empty()
+        );
     }
 
     #[test]

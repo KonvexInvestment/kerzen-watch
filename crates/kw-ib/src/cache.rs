@@ -66,6 +66,7 @@ pub fn spec_key(spec: &InstrumentSpec) -> String {
         }
         InstrumentSpec::Future(root) => format!("FUT:{root:?}"),
         InstrumentSpec::Index(root) => format!("IND:{}", root.symbol()),
+        InstrumentSpec::Contract(con_id) => format!("CON:{con_id}"),
     }
 }
 
@@ -360,5 +361,6 @@ pub(crate) mod tests {
             "STK:SPY:ARCA"
         );
         assert_eq!(spec_key(&InstrumentSpec::parse("VX", None)), "FUT:Vx");
+        assert_eq!(spec_key(&InstrumentSpec::parse("#42", None)), "CON:42");
     }
 }

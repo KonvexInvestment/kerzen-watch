@@ -77,7 +77,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kw_core::decimal::MAX_DECIMALS;
-use kw_core::holdings::{held_symbols, position_lines};
+use kw_core::holdings::{depot_targets, held_symbols, position_lines};
 use kw_core::price_lines::{HIT_LOGICAL, line_at, snap};
 use kw_core::view::Viewport;
 use kw_core::{
@@ -90,6 +90,7 @@ use kw_ib::hub::Hub;
 use kw_ib::positions::PositionWorker;
 use kw_ib::prefetch::Prefetcher;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
+use kw_ib::search::{SearchResult, SearchWorker};
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
@@ -102,14 +103,14 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::chart::{Axes, Change, Chart};
-use crate::entry::{Entry, Wish};
+use crate::entry::{Entry, Wish, choice_of};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::lines::{Drag, ManualLines};
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
 use crate::timing;
-use crate::watchlist::{self, Item, Watchlist};
+use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
 use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
 
 /// Ereignisse von außerhalb der Schleife.
@@ -126,6 +127,8 @@ pub enum UserEvent {
     Older(OlderBars),
     /// Stand der offenen Positionen (Funktion „Optionen im Chart“).
     Holdings(Vec<Holding>),
+    /// Treffer der Tickersuche (Paket 2).
+    Search(SearchResult),
 }
 
 /// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
@@ -134,6 +137,12 @@ pub enum UserEvent {
 enum ListAction {
     Add(Item),
     Remove(Item),
+    /// Gruppe aktiv machen, neu, falls es sie nicht gibt (`#Name`).
+    Group(String),
+    /// Klick auf eine Überschrift der Leiste.
+    Toggle(GroupId),
+    /// Tickersuche nach dem getippten Text; ändert die Watchlist nicht.
+    Search(String),
     /// Eigene Linien geändert: speichern, alle Fenster neu zeichnen.
     Lines,
 }
@@ -520,7 +529,7 @@ impl ChartWindow {
     /// Blättert die Leiste um `rows` Zeilen (positiv: nach unten).
     fn scroll_list(&mut self, rows: i64, list: &Watchlist) {
         let Some(l) = self.sidebar() else { return };
-        let n = list.items().len();
+        let n = list.slots().len();
         let first = i64::try_from(self.list_first).unwrap_or(0) + rows;
         let first = l.first_row(n, usize::try_from(first.max(0)).unwrap_or(0), None);
         if first != self.list_first {
@@ -610,7 +619,11 @@ impl ChartWindow {
             return None;
         }
         let m = self.modifiers;
-        if m.super_key() || m.control_key() || m.alt_key() {
+        // `#` liegt auf manchen Tastaturen hinter Option bzw. AltGr (unter
+        // Windows Strg + Alt); als Zeichen gilt es trotzdem (Codex Paket 2
+        // R1).
+        let hash = event.text.as_deref() == Some("#");
+        if m.super_key() || ((m.control_key() || m.alt_key()) && !hash) {
             return None;
         }
         // Entf oder Rücktaste entfernt die eigene Linie unter der Maus,
@@ -653,22 +666,40 @@ impl ChartWindow {
         let changed = match &event.logical_key {
             Key::Named(NamedKey::Enter) => {
                 let was = self.entry.clone();
-                if let Some(wish) = self.entry.submit() {
-                    self.switch(wish);
+                match self.entry.submit() {
+                    Some(Wish::Group(name)) => {
+                        self.want_frame();
+                        return Some(ListAction::Group(name));
+                    }
+                    Some(wish) => self.switch(wish),
+                    None => {}
                 }
                 self.entry != was
             }
             Key::Named(NamedKey::Escape) => self.entry.cancel(),
+            // ↓/↑ wählt in den Treffern der Suche.
+            Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+                if self.entry.step(*named == NamedKey::ArrowDown) {
+                    self.want_frame();
+                }
+                return None;
+            }
             Key::Named(NamedKey::Backspace) => self.entry.backspace(),
             _ => event
                 .text
                 .as_deref()
                 .is_some_and(|t| self.entry.type_text(t)),
         };
-        if changed && let Some(g) = self.gfx.as_mut() {
-            g.want_frame();
+        if !changed {
+            return None;
         }
-        None
+        self.want_frame();
+        // Jede Änderung geht an die Suche; ohne Symbol (leer, Escape, Enter,
+        // Kerzengröße) als leere Eingabe, damit keine verlassene Suche mehr
+        // läuft (Codex Paket 2 R1).
+        Some(ListAction::Search(
+            self.entry.query().unwrap_or_default().to_owned(),
+        ))
     }
 
     /// Ein neues Bild, falls die Leiste zu sehen ist (neue Kurse oder
@@ -838,8 +869,8 @@ impl ChartWindow {
             let reveal = shown
                 .as_ref()
                 .filter(|_| self.list_reveal)
-                .and_then(|c| list.items().iter().position(|i| i == c));
-            self.list_first = l.first_row(list.items().len(), self.list_first, reveal);
+                .and_then(|c| list.slot_of(c));
+            self.list_first = l.first_row(list.slots().len(), self.list_first, reveal);
             self.list_reveal = false;
         }
         let list_first = self.list_first;
@@ -912,11 +943,11 @@ impl ChartWindow {
                 toolbar_scene(&t, size, &mut scene);
             }
             if let Some(l) = sidebar {
-                let rows = list.rows(shown.as_ref());
+                let entries = list.entries(shown.as_ref());
                 sidebar_scene(
                     &l,
                     watchlist::TITLE,
-                    &rows,
+                    &entries,
                     list_first,
                     Some(watchlist::HINT),
                     &mut scene,
@@ -1115,12 +1146,18 @@ impl ChartWindow {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    let item = match (sidebar, self.mouse) {
+                    let slots = list.slots();
+                    let slot = match (sidebar, self.mouse) {
                         (Some(l), Some((x, y))) => l
-                            .row_at(x, y, list.items().len(), self.list_first)
-                            .and_then(|k| list.items().get(k)),
+                            .row_at(x, y, slots.len(), self.list_first)
+                            .and_then(|k| slots.get(k).copied()),
                         _ => None,
                     };
+                    // Überschrift: Gruppe ein- oder ausklappen.
+                    if let Some(Slot::Header(group)) = slot {
+                        return Ok(Some(ListAction::Toggle(group)));
+                    }
+                    let item = slot.and_then(|s| list.item_at(s));
                     // Die Zeile des eigenen Charts lädt ihn nicht neu.
                     if let Some(item) = item.filter(|i| Some(*i) != self.current_item().as_ref()) {
                         self.switch(item.wish());
@@ -1331,6 +1368,8 @@ pub struct App {
     holdings: Vec<Holding>,
     /// Thread der Positionen; wie die Kurse nicht bei `--record`.
     positions: Option<PositionWorker>,
+    /// Tickersuche (Paket 2); nicht beim Mitschnitt.
+    search: Option<SearchWorker>,
 }
 
 impl App {
@@ -1352,6 +1391,7 @@ impl App {
             lines: ManualLines::default(),
             holdings: Vec::new(),
             positions: None,
+            search: None,
         }
     }
 
@@ -1404,6 +1444,14 @@ impl App {
                 Err(e) => log::warn!("Positionen nicht gestartet: {e}"),
             }
         }
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match SearchWorker::start(hub, move |r| proxy.send_event(UserEvent::Search(r)).is_ok())
+            {
+                Ok(s) => self.search = Some(s),
+                Err(e) => log::warn!("Tickersuche nicht gestartet: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -1450,6 +1498,15 @@ impl App {
         let changed = match &action {
             ListAction::Add(item) => self.watchlist.add(item.clone()),
             ListAction::Remove(item) => self.watchlist.remove(item),
+            ListAction::Group(name) => self.watchlist.select_group(name),
+            ListAction::Search(text) => {
+                self.search_for(text);
+                return;
+            }
+            ListAction::Toggle(group) => {
+                self.watchlist.toggle(*group);
+                true
+            }
             ListAction::Lines => {
                 self.lines.save();
                 for w in &mut self.windows {
@@ -1472,6 +1529,14 @@ impl App {
         self.sync_prefetch(true);
         for w in &mut self.windows {
             w.list_changed();
+        }
+    }
+
+    /// Tickersuche nach `text`; der Thread entprellt und fragt nur die
+    /// jüngste Eingabe an.
+    fn search_for(&mut self, text: &str) {
+        if let Some(s) = self.search.as_ref() {
+            s.search(text);
         }
     }
 
@@ -1546,6 +1611,9 @@ impl App {
         }
         if let Some(p) = self.positions.as_mut() {
             p.close();
+        }
+        if let Some(s) = self.search.as_mut() {
+            s.close();
         }
         let mut result = Ok(());
         for w in &mut self.windows {
@@ -1838,8 +1906,34 @@ impl ApplicationHandler<UserEvent> for App {
                     w.list_changed();
                 }
             }
+            UserEvent::Search(result) => {
+                let (choices, note) = match &result.matches {
+                    Ok(m) if m.is_empty() => (Vec::new(), Some("keine Treffer".to_owned())),
+                    Ok(m) => (m.iter().filter_map(choice_of).collect(), None),
+                    Err(e) => (Vec::new(), Some(e.to_string())),
+                };
+                log::debug!("Suche: {} Treffer", choices.len());
+                for w in &mut self.windows {
+                    if w.entry
+                        .query()
+                        .is_some_and(|q| q.eq_ignore_ascii_case(&result.query))
+                    {
+                        w.entry
+                            .set_choices(&result.query, choices.clone(), note.clone());
+                        w.want_frame();
+                    }
+                }
+            }
             UserEvent::Holdings(holdings) => {
                 self.watchlist.set_held(held_symbols(&holdings));
+                // Gruppe „Depot“: neue Symbole brauchen Kurse und Vorladen.
+                if self.watchlist.set_depot(&depot_targets(&holdings)) {
+                    log::info!("Depot: {} Ziele", self.watchlist.depot().len());
+                    if let Some(q) = self.quotes.as_ref() {
+                        q.set_list(self.watchlist.listed());
+                    }
+                    self.sync_prefetch(true);
+                }
                 self.holdings = holdings;
                 for w in &mut self.windows {
                     w.want_frame();

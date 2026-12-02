@@ -77,6 +77,11 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     // Optionen im Chart: offene Positionen (`reqPositions`), nur lesend.
     // Das Konto jeder Position liest das Programm nie (Test unten).
     "positions",
+    // Ticker und Watchlist: Tickersuche (`reqMatchingSymbols`, Antwort
+    // `symbolSamples`), nur lesend: Sie liefert Kontrakte zu einem Suchtext
+    // und ändert nichts an Konto, Orders oder Einstellungen. Über die Bremse
+    // mit höchstens einer Suche je Sekunde (`throttle::SEARCH_GAP`).
+    "matching_symbols",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

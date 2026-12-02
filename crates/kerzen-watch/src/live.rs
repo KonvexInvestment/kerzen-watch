@@ -184,7 +184,9 @@ impl Live {
             symbol: spec_symbol(&self.spec),
             exchange: match &self.spec {
                 InstrumentSpec::Stock { exchange, .. } => exchange.clone(),
-                InstrumentSpec::Future(_) | InstrumentSpec::Index(_) => None,
+                InstrumentSpec::Future(_)
+                | InstrumentSpec::Index(_)
+                | InstrumentSpec::Contract(_) => None,
             },
             bar_size: self.series.bar_size(),
         }
@@ -226,6 +228,8 @@ impl Live {
                 None,
                 self.series.bar_size(),
             ),
+            // Betrifft die Watchlist, nicht den Chart.
+            Wish::Group(_) => return None,
         };
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {

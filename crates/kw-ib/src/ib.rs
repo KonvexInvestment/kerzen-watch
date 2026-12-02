@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use ibapi::accounts::{Position, PositionUpdate};
 use ibapi::client::blocking::{Client, NoticeStream};
 use ibapi::contracts::{
-    Contract, ContractDetails, Currency, Exchange, OptionRight, SecurityType, Symbol,
+    Contract, ContractDescription, ContractDetails, Currency, Exchange, OptionRight, SecurityType,
+    Symbol,
 };
 use ibapi::market_data::TradingHours;
 use ibapi::market_data::historical::{
@@ -32,10 +33,10 @@ use kw_core::{
 
 use crate::classify::{ErrorClass, classify};
 use crate::select::{
-    Candidate, ContractQuery, InstrumentSpec, SelectError, select_future, select_index,
-    select_stock,
+    Candidate, ContractQuery, InstrumentSpec, SelectError, select_contract, select_future,
+    select_index, select_stock,
 };
-use crate::throttle::Throttle;
+use crate::throttle::{SEARCH_PREFIX, Throttle};
 use kw_core::tz::{exchange_zone, normalize_time_zone};
 
 /// Frist für den Verbindungsaufbau.
@@ -278,6 +279,8 @@ pub struct SentRequests {
     pub market_data: u32,
     /// Kennung 61 (`RequestPositions`): offene Positionen.
     pub positions: u32,
+    /// Kennung 81 (`RequestMatchingSymbols`): Tickersuche.
+    pub matching_symbols: u32,
 }
 
 /// Die Verbindung selbst, geteilt von allen [`Session`]s, die an ihr
@@ -309,7 +312,8 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(client: Client, notices: NoticeStream, throttle: Throttle) -> Session {
+    fn new(client: Client, notices: NoticeStream, mut throttle: Throttle) -> Session {
+        throttle.connected(Instant::now());
         Session {
             link: Arc::new(Link {
                 client,
@@ -400,6 +404,27 @@ impl Session {
         locked(&self.link.throttle).idle(Instant::now())
     }
 
+    /// Ob jetzt eine Abfrage im Hintergrund los dürfte
+    /// ([`crate::throttle::START_QUIET`], [`crate::throttle::BACKGROUND_GAP`]),
+    /// ohne sie zu zählen.
+    pub fn background_ready(&self) -> bool {
+        locked(&self.link.throttle)
+            .background_wait(Instant::now())
+            .is_zero()
+    }
+
+    /// Wie [`Self::background_ready`], hält die Abfrage aber fest, wenn sie
+    /// los darf; unter einer Sperre, damit zwei Threads nicht zugleich gehen.
+    pub fn background_turn(&self) -> bool {
+        let mut throttle = locked(&self.link.throttle);
+        let now = Instant::now();
+        if !throttle.background_wait(now).is_zero() {
+            return false;
+        }
+        throttle.record_background(now);
+        true
+    }
+
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
     pub fn wait_before(&self, key: &str) -> Duration {
         locked(&self.link.throttle).wait_before(Instant::now(), key)
@@ -447,13 +472,16 @@ impl Session {
     /// Abos vor dem Ende schickt den Abbruch (ab Server 215). Futures werden
     /// mit `include_expired` gesucht, damit eine datierte Abfrage auch einen
     /// inzwischen abgelaufenen Kontrakt findet (IB: bis zwei Jahre zurück);
-    /// die Wahl filtert abgelaufene Kontrakte über die Bezugszeit.
+    /// die Wahl filtert abgelaufene Kontrakte über die Bezugszeit. Ein fester
+    /// Kontrakt ([`InstrumentSpec::Contract`]) wird nur mit seiner conId
+    /// gefragt ([`query_contract`]); eine ungültige conId scheitert, bevor
+    /// etwas gesendet wird.
     pub fn contract_details(
         &mut self,
         spec: &InstrumentSpec,
     ) -> Result<Vec<ContractDetails>, IbError> {
         let (symbol, query) = spec.query();
-        let contract = query_contract(&symbol, &query);
+        let contract = query_contract(&symbol, &query)?;
         self.pace(&contract_key(spec));
         self.count(|s| s.contract_details += 1);
         let subscription = self
@@ -705,20 +733,13 @@ impl Session {
         holding: &Holding,
         quiet: Option<Duration>,
     ) -> Result<Option<OptionDetails>, IbError> {
-        let contract_id = i32::try_from(holding.con_id)
-            .ok()
-            .filter(|&id| id > 0)
-            .ok_or(IbError::InvalidConId(holding.con_id))?;
-        let contract = Contract {
-            contract_id,
-            security_type: match holding.kind {
+        let contract = by_con_id(
+            holding.con_id,
+            match holding.kind {
                 HoldingKind::FutureOption => SecurityType::FuturesOption,
                 _ => SecurityType::Option,
             },
-            exchange: Exchange::from(""),
-            currency: Currency::from(""),
-            ..Default::default()
-        };
+        )?;
         let key = format!("contract:id:{}", holding.con_id);
         match quiet {
             Some(q) => {
@@ -740,15 +761,89 @@ impl Session {
         Ok(Some(option_details_of(&details)))
     }
 
+    /// Tickersuche (`reqMatchingSymbols`, nur lesend, Paket „Ticker und
+    /// Watchlist“): bis zu 16 Treffer zum Anfang eines Symbols oder zu einem
+    /// Wort aus dem Namen. Über die Spur der Kontraktsuche der Bremse, dazu
+    /// höchstens eine Suche je [`crate::throttle::SEARCH_GAP`], wie IB es
+    /// verlangt. Frist ist die für Einmalabfragen dieser Sitzung. Eine leere
+    /// Eingabe fragt nicht und ergibt keine Treffer.
+    pub fn matching_symbols(&mut self, pattern: &str) -> Result<Vec<SymbolMatch>, IbError> {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.pace(&search_key(pattern));
+        self.count(|s| s.matching_symbols += 1);
+        let found = self
+            .link
+            .client
+            .matching_symbols(pattern)
+            .map_err(|e| IbError::from_api(e, "Tickersuche"))?;
+        Ok(found.iter().map(symbol_match).collect())
+    }
+
     /// Alle bisher eingegangenen globalen Meldungen, ohne zu warten.
+    /// Meldungen mit Kontobezug verlieren ihren Text ([`without_account`]).
     pub fn drain_notices(&self) -> Vec<Notice> {
-        std::iter::from_fn(|| self.notices.try_next()).collect()
+        std::iter::from_fn(|| self.notices.try_next())
+            .map(without_account)
+            .collect()
     }
 }
 
 fn contract_key(spec: &InstrumentSpec) -> String {
     let (symbol, query) = spec.query();
-    format!("contract:{symbol}:{}:{}", query.sec_type, query.exchange)
+    match query.con_id {
+        Some(con_id) => format!("contract:id:{con_id}"),
+        None => format!("contract:{symbol}:{}:{}", query.sec_type, query.exchange),
+    }
+}
+
+/// Schlüssel der Bremse für eine Tickersuche nach `pattern`: Spur der
+/// Kontraktsuche, mit eigenem Mindestabstand ([`SEARCH_PREFIX`]).
+pub fn search_key(pattern: &str) -> String {
+    format!("{SEARCH_PREFIX}{}", pattern.trim())
+}
+
+/// Ein Treffer der Tickersuche ([`Session::matching_symbols`]), ohne
+/// ibapi-Typen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolMatch {
+    pub con_id: i64,
+    pub symbol: String,
+    /// Art wie bei IB: `STK`, `IND` …
+    pub sec_type: String,
+    pub primary_exchange: String,
+    pub currency: String,
+    /// Name, etwa des Unternehmens.
+    pub description: String,
+    /// Arten der Derivate darauf, etwa `OPT` oder `FUT`.
+    pub derivative_sec_types: Vec<String>,
+}
+
+impl SymbolMatch {
+    /// Anfrage für einen Chart genau dieses Kontrakts über seine conId;
+    /// `None`, wenn der Chart die Art nicht zeigt (nur Aktie, Index,
+    /// Future) oder die conId ungültig ist.
+    pub fn spec(&self) -> Option<InstrumentSpec> {
+        let chartable = matches!(self.sec_type.as_str(), "STK" | "IND" | "FUT");
+        let valid = (1..=i64::from(i32::MAX)).contains(&self.con_id);
+        (chartable && valid).then_some(InstrumentSpec::Contract(self.con_id))
+    }
+}
+
+/// Treffer der Tickersuche von IB → [`SymbolMatch`].
+pub fn symbol_match(d: &ContractDescription) -> SymbolMatch {
+    let c = &d.contract;
+    SymbolMatch {
+        con_id: i64::from(c.contract_id),
+        symbol: c.symbol.0.clone(),
+        sec_type: c.security_type.as_str().to_owned(),
+        primary_exchange: c.primary_exchange.0.clone(),
+        currency: c.currency.0.clone(),
+        description: c.description.clone(),
+        derivative_sec_types: d.derivative_security_types.clone(),
+    }
 }
 
 /// Wahl aus fertigen Kandidaten mit Zeitpunkt `now`; prüft danach conId
@@ -760,17 +855,20 @@ pub fn resolve_candidates(
     now: Timestamp,
 ) -> Result<Instrument, ResolveError> {
     let (chosen, kind) = match spec {
-        InstrumentSpec::Stock { exchange, .. } => (
-            select_stock(candidates, exchange.as_deref()),
-            InstrumentKind::Stock,
-        ),
-        InstrumentSpec::Future(root) => (
-            select_future(*root, candidates, month, now),
-            InstrumentKind::Future,
-        ),
-        InstrumentSpec::Index(root) => (select_index(*root, candidates), InstrumentKind::Index),
-    };
-    let mut instrument = chosen.map_err(ResolveError::Select)?.to_instrument(kind);
+        InstrumentSpec::Stock { exchange, .. } => {
+            select_stock(candidates, exchange.as_deref()).map(|c| (c, InstrumentKind::Stock))
+        }
+        InstrumentSpec::Future(root) => {
+            select_future(*root, candidates, month, now).map(|c| (c, InstrumentKind::Future))
+        }
+        InstrumentSpec::Index(root) => {
+            select_index(*root, candidates).map(|c| (c, InstrumentKind::Index))
+        }
+        // Der Monat steckt in der conId.
+        InstrumentSpec::Contract(con_id) => select_contract(*con_id, candidates, now),
+    }
+    .map_err(ResolveError::Select)?;
+    let mut instrument = chosen.to_instrument(kind);
     instrument.time_zone = normalize_time_zone(&instrument.time_zone)
         .ok_or_else(|| ResolveError::TimeZone(instrument.time_zone.clone()))?
         .to_owned();
@@ -848,8 +946,26 @@ pub fn ib_bar_size(bar_size: BarSize) -> IbBarSize {
     }
 }
 
-fn query_contract(symbol: &str, q: &ContractQuery) -> Contract {
-    Contract {
+/// Vertrag für `contract_details` aus einer Abfrage ohne ibapi-Typen.
+///
+/// Mit conId ([`InstrumentSpec::Contract`]) geht nur sie mit: Die Art des
+/// Kontrakts kennt das Programm erst aus der Antwort. Gewählt ist deshalb
+/// `SecurityType::Other(String::new())`: `ibapi` schreibt sie als leeren
+/// Text (`macros.rs:81–84`), und `encode_contract` lässt leere Felder ganz
+/// weg (`proto/encoders.rs:30, 87`). Ebenso Börse und Währung. Mit
+/// `Contract::default()` gingen dagegen STK, SMART und USD mit
+/// (`contracts/mod.rs:221–227`, `contracts/types.rs:85, 143`); das
+/// widerspräche der conId eines Futures oder Index, und die TWS fände
+/// nichts. `include_expired` bleibt aus: Einen abgelaufenen Future meldet
+/// die TWS dann als unbekannt, einen, den sie noch führt, weist die Wahl
+/// ab ([`select_contract`]). Ob die TWS eine Abfrage nur mit conId und
+/// ohne Art annimmt, bestätigt erst der Live-Test
+/// (`kw-probe resolve '#<conId>'`).
+fn query_contract(symbol: &str, q: &ContractQuery) -> Result<Contract, IbError> {
+    if let Some(con_id) = q.con_id {
+        return by_con_id(con_id, SecurityType::Other(String::new()));
+    }
+    Ok(Contract {
         symbol: Symbol::from(symbol),
         security_type: match q.sec_type {
             "FUT" => SecurityType::Future,
@@ -860,7 +976,25 @@ fn query_contract(symbol: &str, q: &ContractQuery) -> Contract {
         currency: Currency::from(q.currency),
         include_expired: q.sec_type == "FUT",
         ..Default::default()
-    }
+    })
+}
+
+/// Vertrag nur mit conId und Art, ohne Börse und Währung (sonst schickte
+/// `Contract::default()` SMART und USD mit, Codex Optionen R1). Eine conId
+/// ≤ 0 oder außerhalb von `i32` wird abgewiesen, bevor etwas gesendet wird
+/// (siehe [`con_id_contract`]).
+fn by_con_id(con_id: i64, security_type: SecurityType) -> Result<Contract, IbError> {
+    let contract_id = i32::try_from(con_id)
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or(IbError::InvalidConId(con_id))?;
+    Ok(Contract {
+        contract_id,
+        security_type,
+        exchange: Exchange::from(""),
+        currency: Currency::from(""),
+        ..Default::default()
+    })
 }
 
 /// Nach der Auflösung wird nur noch über die feste conId abgefragt. Art,
@@ -982,6 +1116,16 @@ impl PositionFeed {
 
 /// Eine TWS-Meldung ohne ihren Text, der bei Positionen ein Konto nennen
 /// könnte; Kennung und Klasse bleiben.
+/// Eine globale Meldung, deren Text ein Konto nennen könnte, geht nur mit
+/// ihrer Kennung weiter: Die Kontonummer bleibt in `ib.rs` (Codex Paket 2
+/// R1). Erkannt am Wort „account“ im Text.
+fn without_account(mut n: Notice) -> Notice {
+    if n.message.to_ascii_lowercase().contains("account") {
+        n.message = String::new();
+    }
+    n
+}
+
 fn without_text(e: IbError) -> IbError {
     match e {
         IbError::Tws { class, code, .. } => IbError::Tws {
@@ -1561,6 +1705,26 @@ mod tests {
     }
 
     #[test]
+    fn global_notices_about_accounts_lose_their_text() {
+        let n = |message: &str| Notice {
+            request_id: None,
+            code: 2100,
+            message: message.into(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        };
+        assert_eq!(
+            without_account(n("Unsubscribed from Account data X")).message,
+            ""
+        );
+        assert_eq!(
+            without_account(n("Market data farm connection is OK")).message,
+            "Market data farm connection is OK"
+        );
+        assert_eq!(without_account(n("x")).code, 2100);
+    }
+
+    #[test]
     fn tws_notices_about_positions_lose_their_text() {
         let e = IbError::Tws {
             class: ErrorClass::Contract,
@@ -1798,9 +1962,181 @@ mod tests {
     #[test]
     fn futures_lookups_include_expired_contracts() {
         let (symbol, query) = InstrumentSpec::parse("VX", None).query();
-        assert!(query_contract(&symbol, &query).include_expired);
+        assert!(query_contract(&symbol, &query).unwrap().include_expired);
         let (symbol, query) = InstrumentSpec::parse("SPY", None).query();
-        assert!(!query_contract(&symbol, &query).include_expired);
+        assert!(!query_contract(&symbol, &query).unwrap().include_expired);
+    }
+
+    #[test]
+    fn a_con_id_lookup_sends_the_con_id_alone() {
+        let spec = InstrumentSpec::parse("#495512563", None);
+        let (symbol, query) = spec.query();
+        let c = query_contract(&symbol, &query).unwrap();
+        assert_eq!(c.contract_id, 495_512_563);
+        // Art, Börse, Währung und Symbol als leerer Text: `ibapi` lässt sie
+        // auf dem Draht weg.
+        assert_eq!(c.security_type.to_string(), "");
+        assert_eq!(c.exchange.to_string(), "");
+        assert_eq!(c.currency.to_string(), "");
+        assert_eq!(c.symbol.to_string(), "");
+        assert!(!c.include_expired);
+        assert_eq!(c.primary_exchange.to_string(), "");
+        // Ungültige conIds scheitern vor dem Senden.
+        for bad in [0, -1, i64::from(i32::MAX) + 1] {
+            let (symbol, query) = InstrumentSpec::Contract(bad).query();
+            assert!(matches!(
+                query_contract(&symbol, &query),
+                Err(IbError::InvalidConId(id)) if id == bad
+            ));
+        }
+        // Eigene Spur der Bremse und eigener Schlüssel je conId.
+        assert_eq!(contract_key(&spec), "contract:id:495512563");
+        assert_eq!(
+            crate::throttle::Lane::of(&contract_key(&spec)),
+            crate::throttle::Lane::Contract
+        );
+        assert_eq!(
+            contract_key(&InstrumentSpec::parse("SPY", None)),
+            "contract:SPY:STK:SMART"
+        );
+    }
+
+    fn details(
+        con_id: i32,
+        sec_type: SecurityType,
+        exchange: &str,
+        last: &str,
+        zone: &str,
+    ) -> ContractDetails {
+        let mut d = ContractDetails::default();
+        d.contract.contract_id = con_id;
+        d.contract.security_type = sec_type;
+        d.contract.symbol = Symbol::from("XYZ");
+        d.contract.local_symbol = "XYZ".into();
+        d.contract.exchange = Exchange::from(exchange);
+        d.contract.primary_exchange = Exchange::from("");
+        d.contract.currency = Currency::from("USD");
+        d.contract.last_trade_date_or_contract_month = last.into();
+        d.min_tick = 0.01;
+        d.time_zone_id = zone.into();
+        d
+    }
+
+    #[test]
+    fn a_con_id_resolves_to_its_kind_and_trading_hours() {
+        let now: Timestamp = "2026-12-01T15:00:00Z".parse().unwrap();
+        let resolve = |d: ContractDetails| {
+            let id = i64::from(d.contract.contract_id);
+            resolve_candidates(
+                &InstrumentSpec::Contract(id),
+                &[candidate_from_details(&d)],
+                None,
+                now,
+            )
+        };
+        // Aktie: Börse aus der Antwort wird Primärbörse, gehandelt über SMART,
+        // reguläre Handelszeit.
+        let stock = resolve(details(7, SecurityType::Stock, "NASDAQ", "", "US/Eastern")).unwrap();
+        assert_eq!(stock.kind, InstrumentKind::Stock);
+        assert_eq!(stock.exchange, "SMART");
+        assert_eq!(stock.primary_exchange.as_deref(), Some("NASDAQ"));
+        assert_eq!(stock.time_zone, "America/New_York");
+        assert!(crate::worker::use_rth(&stock));
+        let index = resolve(details(8, SecurityType::Index, "CBOE", "", "US/Central")).unwrap();
+        assert_eq!(index.kind, InstrumentKind::Index);
+        assert!(crate::worker::use_rth(&index));
+        // Ein Future in Euro ohne Wurzel hier: volle Handelszeit.
+        let mut bund = details(
+            9,
+            SecurityType::Future,
+            "EUREX",
+            "20261208",
+            "Europe/Berlin",
+        );
+        bund.contract.currency = Currency::from("EUR");
+        bund.contract.multiplier = "1000".into();
+        bund.contract_month = "202612".into();
+        let future = resolve(bund.clone()).unwrap();
+        assert_eq!(future.kind, InstrumentKind::Future);
+        assert_eq!(
+            (future.exchange.as_str(), future.currency.as_str()),
+            ("EUREX", "EUR")
+        );
+        assert!(!crate::worker::use_rth(&future));
+        let request = con_id_contract(&future, false).unwrap();
+        assert_eq!(request.security_type, SecurityType::Future);
+        // Abgelaufen: Fehler, kein anderer Monat.
+        let late: Timestamp = "2026-12-09T00:00:00Z".parse().unwrap();
+        assert!(matches!(
+            resolve_candidates(
+                &InstrumentSpec::Contract(9),
+                &[candidate_from_details(&bund)],
+                None,
+                late
+            ),
+            Err(ResolveError::Select(SelectError::ContractExpired { .. }))
+        ));
+        // Optionen und Devisen zeigt der Chart nicht.
+        assert!(matches!(
+            resolve(details(10, SecurityType::Option, "SMART", "20261218", "US/Eastern")),
+            Err(ResolveError::Select(SelectError::Unsupported(t))) if t == "OPT"
+        ));
+        assert!(matches!(
+            resolve(details(11, SecurityType::ForexPair, "IDEALPRO", "", "US/Eastern")),
+            Err(ResolveError::Select(SelectError::Unsupported(t))) if t == "CASH"
+        ));
+    }
+
+    /// Treffer der Tickersuche, wie `ibapi` ihn dekodiert.
+    fn hit(con_id: i32, security_type: SecurityType) -> ContractDescription {
+        ContractDescription {
+            contract: Contract {
+                contract_id: con_id,
+                symbol: Symbol::from("XYZ"),
+                security_type,
+                primary_exchange: Exchange::from("NASDAQ"),
+                currency: Currency::from("USD"),
+                description: "XYZ INC".into(),
+                ..Default::default()
+            },
+            derivative_security_types: vec!["OPT".into(), "WAR".into()],
+        }
+    }
+
+    #[test]
+    fn search_hits_map_without_ibapi_types() {
+        let m = symbol_match(&hit(265_598, SecurityType::Stock));
+        assert_eq!(
+            m,
+            SymbolMatch {
+                con_id: 265_598,
+                symbol: "XYZ".into(),
+                sec_type: "STK".into(),
+                primary_exchange: "NASDAQ".into(),
+                currency: "USD".into(),
+                description: "XYZ INC".into(),
+                derivative_sec_types: vec!["OPT".into(), "WAR".into()],
+            }
+        );
+        assert_eq!(m.spec(), Some(InstrumentSpec::Contract(265_598)));
+        // Ohne Art (so dekodiert `ibapi` ein fehlendes Feld), als Option
+        // oder Anleihe: kein Chart. Ebenso ohne gültige conId.
+        let none = symbol_match(&hit(1, SecurityType::Other(String::new())));
+        assert_eq!((none.sec_type.as_str(), none.spec()), ("", None));
+        for (t, ok) in [
+            (SecurityType::Index, true),
+            (SecurityType::Future, true),
+            (SecurityType::Option, false),
+            (SecurityType::Bond, false),
+        ] {
+            assert_eq!(symbol_match(&hit(1, t)).spec().is_some(), ok);
+        }
+        assert_eq!(symbol_match(&hit(0, SecurityType::Stock)).spec(), None);
+        assert_eq!(search_key(" aapl "), "contract:search:aapl");
+        assert_eq!(
+            crate::throttle::Lane::of(&search_key("x")),
+            crate::throttle::Lane::Contract
+        );
     }
 
     #[test]

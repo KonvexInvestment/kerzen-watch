@@ -5,6 +5,10 @@
 //! 1. Filter je Instrument (Handelsklasse, Multiplikator, Art, Währung),
 //! 2. erst danach `--month` oder die Wahl des nächsten nicht abgelaufenen
 //!    Kontrakts.
+//!
+//! Ein fester Kontrakt über seine conId ([`InstrumentSpec::Contract`],
+//! Paket „Ticker und Watchlist“) wird ohne Filter gewählt
+//! ([`select_contract`]); seine Art steht erst in der Antwort von IB.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,6 +16,7 @@ use std::str::FromStr;
 use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
+use kw_core::tz::exchange_zone;
 use kw_core::{Instrument, InstrumentKind};
 
 /// Was auf der Kommandozeile steht.
@@ -25,6 +30,14 @@ pub enum InstrumentSpec {
     Future(FutureRoot),
     /// US-Index (Funktion „Optionen im Chart“): Basiswert von Indexoptionen.
     Index(IndexRoot),
+    /// Fester Kontrakt über seine conId (Paket „Ticker und Watchlist“):
+    /// Basiswert einer Position im Depot oder Treffer der Tickersuche, auch
+    /// ein Futures-Monat, der nicht der vordere ist, oder ein Future ohne
+    /// Wurzel hier (Währung, Anleihe …). Getippt als `#<conId>`
+    /// ([`parse_con_id`]). Art, Börse und damit die reguläre Handelszeit
+    /// ([`crate::worker::use_rth`]) sind erst nach der Auflösung bekannt
+    /// ([`select_contract`]).
+    Contract(i64),
 }
 
 /// Unterstützte Futures.
@@ -84,6 +97,24 @@ impl FutureRoot {
             .into_iter()
             .find(|r| r.symbol().eq_ignore_ascii_case(symbol))
     }
+
+    /// Wurzel, deren Regeln ein Kontrakt erfüllt (Dollar, Börse, Klasse und
+    /// Multiplikator wie [`future_filter`]); `None` für jeden anderen
+    /// Future, etwa einen auf Währung oder Anleihe.
+    pub fn matching(
+        currency: &str,
+        exchange: &str,
+        trading_class: &str,
+        multiplier: Option<f64>,
+    ) -> Option<FutureRoot> {
+        FutureRoot::ALL.into_iter().find(|r| {
+            let x = r.rules();
+            currency == "USD"
+                && exchange == x.exchange
+                && trading_class == x.trading_class
+                && multiplier == Some(x.multiplier)
+        })
+    }
 }
 
 /// Unterstützte Indizes. Die Börse liefert IB: Gesucht wird ohne Börse,
@@ -140,6 +171,8 @@ pub struct ContractQuery {
     pub sec_type: &'static str,
     pub exchange: &'static str,
     pub currency: &'static str,
+    /// Nur diese conId, alle anderen Felder leer ([`InstrumentSpec::Contract`]).
+    pub con_id: Option<i64>,
 }
 
 /// Regeln je Futures-Wurzel.
@@ -231,11 +264,14 @@ impl FutureRoot {
 }
 
 impl InstrumentSpec {
-    /// Die Wurzeln aus [`FutureRoot`] sind Futures (`VX`, `ES` …), die aus
-    /// [`IndexRoot`] Indizes (`SPX`, `VIX` …), alles andere eine Aktie.
-    /// Eine Aktie mit demselben Symbol wie ein Future (etwa `ES`) ist so
-    /// nicht erreichbar.
+    /// `#<conId>` ist ein fester Kontrakt ([`parse_con_id`]), die Wurzeln
+    /// aus [`FutureRoot`] sind Futures (`VX`, `ES` …), die aus [`IndexRoot`]
+    /// Indizes (`SPX`, `VIX` …), alles andere eine Aktie. Eine Aktie mit
+    /// demselben Symbol wie ein Future (etwa `ES`) ist so nicht erreichbar.
     pub fn parse(symbol: &str, exchange: Option<&str>) -> InstrumentSpec {
+        if let Some(con_id) = parse_con_id(symbol) {
+            return InstrumentSpec::Contract(con_id);
+        }
         if let Some(root) = FutureRoot::from_symbol(symbol) {
             return InstrumentSpec::Future(root);
         }
@@ -248,12 +284,15 @@ impl InstrumentSpec {
         }
     }
 
-    /// Symbol für Titel, Log und `zuletzt.txt`.
+    /// Symbol für Titel, Log und `zuletzt.txt`; bei [`Self::Contract`]
+    /// `#<conId>`, denn das Symbol kommt erst mit der Auflösung.
+    /// [`Self::parse`] liest es zurück.
     pub fn symbol(&self) -> String {
         match self {
             InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
             InstrumentSpec::Future(root) => root.symbol().to_owned(),
             InstrumentSpec::Index(root) => root.symbol().to_owned(),
+            InstrumentSpec::Contract(con_id) => format!("#{con_id}"),
         }
     }
 
@@ -268,6 +307,7 @@ impl InstrumentSpec {
                     sec_type: "STK",
                     exchange: "SMART",
                     currency: "USD",
+                    con_id: None,
                 },
             ),
             InstrumentSpec::Future(root) => {
@@ -279,6 +319,7 @@ impl InstrumentSpec {
                         sec_type: "FUT",
                         exchange: r.exchange,
                         currency: "USD",
+                        con_id: None,
                     },
                 )
             }
@@ -290,16 +331,58 @@ impl InstrumentSpec {
                     sec_type: "IND",
                     exchange: "",
                     currency: "USD",
+                    con_id: None,
+                },
+            ),
+            // Nur die conId; Art, Börse und Währung bleiben leer
+            // ([`crate::ib::Session::contract_details`]).
+            InstrumentSpec::Contract(con_id) => (
+                String::new(),
+                ContractQuery {
+                    symbol: "",
+                    sec_type: "",
+                    exchange: "",
+                    currency: "",
+                    con_id: Some(*con_id),
                 },
             ),
         }
     }
 
-    /// `true` = nur reguläre Handelszeit (Aktien, Indizes), `false` = volle
-    /// Zeit (Futures).
-    pub fn use_rth(&self) -> bool {
-        !matches!(self, InstrumentSpec::Future(_))
+    /// Handelsende des aufgelösten `instrument`; bis dann gilt es und darf
+    /// gewählt werden. Bei [`Self::Future`] die Schlusszeit der Wurzel, bei
+    /// [`Self::Contract`] eines Futures die nach [`contract_end`]. `None` bei
+    /// Aktien, Indizes und ohne letzten Handelstag.
+    ///
+    /// Die reguläre Handelszeit hängt nicht an der Anfrage, sondern an der
+    /// Art des aufgelösten Instruments ([`crate::worker::use_rth`]).
+    pub fn trading_end(&self, instrument: &Instrument) -> Option<Timestamp> {
+        let date = instrument.last_trade_date?;
+        match self {
+            InstrumentSpec::Future(root) => expires_at(date, root.rules().close).ok(),
+            InstrumentSpec::Contract(_) if instrument.kind == InstrumentKind::Future => {
+                let root = FutureRoot::matching(
+                    &instrument.currency,
+                    &instrument.exchange,
+                    &instrument.trading_class,
+                    instrument.multiplier,
+                );
+                contract_end(date, root, &instrument.time_zone).ok()
+            }
+            _ => None,
+        }
     }
+}
+
+/// `#<conId>` → conId: Raute und 1 bis 18 Ziffern, sonst `None`. Ob die
+/// Zahl in den IB-Bereich passt, prüft die Abfrage, bevor sie etwas sendet
+/// ([`crate::ib::IbError::InvalidConId`]).
+pub fn parse_con_id(text: &str) -> Option<i64> {
+    let digits = text.trim().strip_prefix('#')?;
+    if digits.is_empty() || digits.len() > 18 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Ein Treffer aus `contract_details`, ohne ibapi-Typen.
@@ -402,6 +485,14 @@ pub enum SelectError {
     BadMonth(String),
     /// Zeitzone der Schlusszeit unbekannt (sollte nie vorkommen).
     TimeZone(String),
+    /// Die conId gehört zu einer Art, die der Chart nicht zeigt.
+    Unsupported(String),
+    /// Der Futures-Kontrakt der conId ist abgelaufen; ein anderer Monat
+    /// wird nicht still genommen.
+    ContractExpired {
+        contract: String,
+        expired_at: Timestamp,
+    },
 }
 
 impl fmt::Display for SelectError {
@@ -430,6 +521,14 @@ impl fmt::Display for SelectError {
             SelectError::MissingLastTradeDate(c) => write!(f, "kein letzter Handelstag bei {c}"),
             SelectError::BadMonth(m) => write!(f, "--month {m:?}: erwartet JJJJ-MM"),
             SelectError::TimeZone(e) => write!(f, "Zeitzone: {e}"),
+            SelectError::Unsupported(sec_type) => write!(
+                f,
+                "Art {sec_type:?} zeigt der Chart nicht, nur Aktien (STK), Indizes (IND) und Futures (FUT)"
+            ),
+            SelectError::ContractExpired {
+                contract,
+                expired_at,
+            } => write!(f, "Kontrakt {contract} ist seit {expired_at} abgelaufen"),
         }
     }
 }
@@ -531,6 +630,93 @@ pub fn select_future(
         ]));
     }
     Ok(first.0.clone())
+}
+
+/// Handelsende eines Futures-Kontrakts mit letztem Handelstag `date`: mit
+/// bekannter Wurzel deren Schlusszeit ([`expires_at`]), sonst das Ende
+/// dieses Tages (Mitternacht danach) in der Börsenzeitzone `time_zone`
+/// (Name wie von IB). Die Schlusszeit eines anderen Futures liefert `ibapi`
+/// 5.8 nicht: `last_trade_time` füllt es nur bei Anleihen
+/// (`contracts/common/decoders.rs:243`). Das Ende des Tages liegt nie vor
+/// ihr; ein solcher Kontrakt gilt so am letzten Handelstag bis Mitternacht
+/// Börsenzeit, auch wenn sein Handel schon früher endete.
+pub fn contract_end(
+    date: Date,
+    root: Option<FutureRoot>,
+    time_zone: &str,
+) -> Result<Timestamp, SelectError> {
+    if let Some(root) = root {
+        return expires_at(date, root.rules().close);
+    }
+    let zone = exchange_zone(time_zone)
+        .ok_or_else(|| SelectError::TimeZone(format!("unbekannt: {time_zone:?}")))?;
+    let next = date
+        .tomorrow()
+        .map_err(|e| SelectError::TimeZone(e.to_string()))?;
+    zone.to_timestamp(next.to_datetime(Time::midnight()))
+        .map_err(|e| SelectError::TimeZone(e.to_string()))
+}
+
+/// Wählt den Kontrakt der conId `con_id` aus der Antwort einer Abfrage nur
+/// mit dieser conId ([`InstrumentSpec::Contract`]):
+/// - Treffer mit einer anderen conId zählen nicht.
+/// - Erlaubt sind Aktie, Index und Future; jede andere Art ist ein Fehler.
+/// - Nennt IB dieselbe conId an mehreren Börsen, gilt SMART, sonst die
+///   erste: Es ist derselbe Kontrakt.
+/// - Eine Aktie läuft über SMART wie bei der Suche nach Symbol, auch wenn IB
+///   ihre Heimatbörse nennt (die dann Primärbörse ist, falls IB keine
+///   nennt). Sonst bräuchten Kurse ein Abo der einzelnen Börse. Welche
+///   Börse IB bei einer Abfrage nur mit conId nennt, zeigt der Live-Test.
+/// - Ein Future, dessen Handel zu `now` vorbei ist ([`contract_end`]), ist
+///   ein Fehler; es gibt keinen Wechsel auf einen anderen Monat.
+pub fn select_contract(
+    con_id: i64,
+    candidates: &[Candidate],
+    now: Timestamp,
+) -> Result<(Candidate, InstrumentKind), SelectError> {
+    let hits: Vec<&Candidate> = candidates.iter().filter(|c| c.con_id == con_id).collect();
+    let first = hits.first().ok_or(SelectError::NoMatch {
+        received: candidates.len(),
+    })?;
+    let mut chosen = (*hits
+        .iter()
+        .find(|c| c.exchange.eq_ignore_ascii_case("SMART"))
+        .unwrap_or(first))
+    .clone();
+    let kind = match chosen.sec_type.as_str() {
+        "STK" => InstrumentKind::Stock,
+        "IND" => InstrumentKind::Index,
+        "FUT" => InstrumentKind::Future,
+        other => return Err(SelectError::Unsupported(other.to_owned())),
+    };
+    match kind {
+        InstrumentKind::Stock if !chosen.exchange.eq_ignore_ascii_case("SMART") => {
+            if chosen.primary_exchange.is_empty() {
+                chosen.primary_exchange = chosen.exchange.clone();
+            }
+            chosen.exchange = "SMART".into();
+        }
+        InstrumentKind::Future => {
+            let date = chosen
+                .last_trade_date
+                .ok_or_else(|| SelectError::MissingLastTradeDate(chosen.describe()))?;
+            let root = FutureRoot::matching(
+                &chosen.currency,
+                &chosen.exchange,
+                &chosen.trading_class,
+                chosen.multiplier_value(),
+            );
+            let end = contract_end(date, root, &chosen.time_zone)?;
+            if now >= end {
+                return Err(SelectError::ContractExpired {
+                    contract: chosen.local_symbol.clone(),
+                    expired_at: end,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok((chosen, kind))
 }
 
 /// Wählt einen Index: Art `IND`, Dollar, genau das Symbol. Mehrere Treffer
@@ -863,8 +1049,6 @@ mod tests {
                 exchange: Some("ARCA".into())
             }
         );
-        assert!(InstrumentSpec::parse("SPY", None).use_rth());
-        assert!(!InstrumentSpec::parse("VX", None).use_rth());
         let (sym, q) = InstrumentSpec::parse("VX", None).query();
         assert_eq!(
             (sym.as_str(), q.sec_type, q.exchange, q.currency),
@@ -891,7 +1075,6 @@ mod tests {
         for root in IndexRoot::ALL {
             let spec = InstrumentSpec::parse(root.symbol(), Some("x"));
             assert_eq!(spec, InstrumentSpec::Index(root));
-            assert!(spec.use_rth());
             assert_eq!(spec.symbol(), root.symbol());
             let (sym, q) = spec.query();
             assert_eq!(
@@ -905,7 +1088,6 @@ mod tests {
             InstrumentSpec::Index(IndexRoot::Vix)
         );
         assert_eq!(InstrumentSpec::parse("es", None).symbol(), "ES");
-        assert!(!InstrumentSpec::parse("ES", None).use_rth());
         let (sym, q) = InstrumentSpec::parse("YM", None).query();
         assert_eq!((sym.as_str(), q.exchange), ("YM", "CBOT"));
     }
@@ -974,5 +1156,190 @@ mod tests {
             select_index(IndexRoot::Xsp, &[ind("SPX", "CBOE", 1), stk("ARCA", 9)]),
             Err(SelectError::NoMatch { received: 2 })
         );
+    }
+
+    #[test]
+    fn con_id_text_parses_to_a_contract_and_back() {
+        assert_eq!(
+            InstrumentSpec::parse("#756733", None),
+            InstrumentSpec::Contract(756_733)
+        );
+        assert_eq!(
+            InstrumentSpec::parse(" #42 ", Some("ARCA")),
+            InstrumentSpec::Contract(42)
+        );
+        assert_eq!(InstrumentSpec::Contract(42).symbol(), "#42");
+        assert_eq!(
+            InstrumentSpec::parse(&InstrumentSpec::Contract(42).symbol(), None),
+            InstrumentSpec::Contract(42)
+        );
+        for not in ["#", "#12a", "# 1", "#-5", "42", "#1234567890123456789"] {
+            assert_eq!(parse_con_id(not), None, "{not}");
+        }
+        assert!(matches!(
+            InstrumentSpec::parse("42", None),
+            InstrumentSpec::Stock { .. }
+        ));
+        // Abfrage nur mit der conId, alles andere leer.
+        let (sym, q) = InstrumentSpec::Contract(42).query();
+        assert_eq!(
+            (sym.as_str(), q.symbol, q.sec_type, q.exchange, q.currency),
+            ("", "", "", "", "")
+        );
+        assert_eq!(q.con_id, Some(42));
+        assert_eq!(InstrumentSpec::parse("SPY", None).query().1.con_id, None);
+    }
+
+    #[test]
+    fn a_con_id_picks_its_own_stock_or_index() {
+        let now = at("2026-12-01T00:00:00Z");
+        // Aktie mit Heimatbörse: läuft über SMART, die Börse wird Primärbörse.
+        let mut home = stk("", 7);
+        home.exchange = "ARCA".into();
+        let (c, kind) = select_contract(7, &[stk("NYSE", 8), home.clone()], now).unwrap();
+        assert_eq!(
+            (
+                kind,
+                c.con_id,
+                c.exchange.as_str(),
+                c.primary_exchange.as_str()
+            ),
+            (InstrumentKind::Stock, 7, "SMART", "ARCA")
+        );
+        // Dieselbe conId an mehreren Börsen: SMART, unverändert.
+        let smart = stk("ARCA", 7);
+        assert_eq!(
+            select_contract(7, &[home, smart.clone()], now).unwrap(),
+            (smart, InstrumentKind::Stock)
+        );
+        // Auch eine Aktie in anderer Währung: Die conId legt sie fest.
+        let euro = Candidate {
+            currency: "EUR".into(),
+            ..stk("IBIS", 11)
+        };
+        assert_eq!(select_contract(11, &[euro], now).unwrap().0.currency, "EUR");
+        let (c, kind) = select_contract(5, &[ind("SPX", "CBOE", 5)], now).unwrap();
+        assert_eq!((kind, c.exchange.as_str()), (InstrumentKind::Index, "CBOE"));
+        // Andere conIds zählen nicht.
+        assert_eq!(
+            select_contract(9, &[ind("SPX", "CBOE", 5)], now),
+            Err(SelectError::NoMatch { received: 1 })
+        );
+    }
+
+    #[test]
+    fn a_con_id_of_another_kind_is_refused() {
+        let now = at("2026-12-01T00:00:00Z");
+        for sec_type in ["OPT", "CASH", "FOP", "BOND", "CONTFUT", ""] {
+            let c = Candidate {
+                sec_type: sec_type.into(),
+                ..stk("", 3)
+            };
+            assert_eq!(
+                select_contract(3, &[c], now),
+                Err(SelectError::Unsupported(sec_type.into()))
+            );
+        }
+        assert!(
+            SelectError::Unsupported("OPT".into())
+                .to_string()
+                .contains("\"OPT\"")
+        );
+    }
+
+    #[test]
+    fn a_con_id_takes_a_later_month_and_never_rolls() {
+        // VXF7 ist nicht der vordere Monat; die conId wählt ihn trotzdem.
+        let list = vx_list();
+        let now = at("2026-11-30T12:00:00Z");
+        let (c, kind) = select_contract(3, &list, now).unwrap();
+        assert_eq!(
+            (kind, c.local_symbol.as_str()),
+            (InstrumentKind::Future, "VXF7")
+        );
+        // Bekannte Wurzel: Schluss 08:00 Chicago am letzten Handelstag,
+        // danach ein Fehler statt des nächsten Monats.
+        assert_eq!(
+            select_contract(2, &list, at("2026-12-16T13:59:59Z"))
+                .unwrap()
+                .0
+                .local_symbol,
+            "VXZ6"
+        );
+        match select_contract(2, &list, at("2026-12-16T14:00:00Z")) {
+            Err(SelectError::ContractExpired {
+                contract,
+                expired_at,
+            }) => {
+                assert_eq!(contract, "VXZ6");
+                assert_eq!(expired_at, at("2026-12-16T14:00:00Z"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Der Wochenkontrakt hat keine Wurzel: Ende des Tages in Chicago,
+        // 9.12.2026 24:00 CST = 10.12.2026 06:00 UTC.
+        assert!(select_contract(10, &list, at("2026-12-10T05:59:59Z")).is_ok());
+        assert!(matches!(
+            select_contract(10, &list, at("2026-12-10T06:00:00Z")),
+            Err(SelectError::ContractExpired { .. })
+        ));
+        let mut broken = list.clone();
+        broken[0].last_trade_date = None;
+        assert!(matches!(
+            select_contract(3, &broken, now),
+            Err(SelectError::MissingLastTradeDate(_))
+        ));
+    }
+
+    #[test]
+    fn a_future_without_root_ends_at_midnight_of_its_last_day() {
+        assert_eq!(
+            FutureRoot::matching("USD", "CME", "6E", Some(125_000.0)),
+            None
+        );
+        assert_eq!(
+            FutureRoot::matching("USD", "CME", "ES", Some(50.0)),
+            Some(FutureRoot::Es)
+        );
+        assert_eq!(FutureRoot::matching("USD", "CME", "ES", Some(5.0)), None);
+        // 15.3.2027 24:00 CDT (UTC−5) = 16.3.2027 05:00 UTC.
+        assert_eq!(
+            contract_end(date(2027, 3, 15), None, "US/Central").unwrap(),
+            at("2027-03-16T05:00:00Z")
+        );
+        assert!(contract_end(date(2027, 3, 15), None, "Mars/Olympus").is_err());
+        // Mit Wurzel gilt ihre Schlusszeit.
+        assert_eq!(
+            contract_end(date(2026, 12, 18), Some(FutureRoot::Rty), "US/Central").unwrap(),
+            at("2026-12-18T14:30:00Z")
+        );
+    }
+
+    #[test]
+    fn trading_end_follows_the_resolved_contract() {
+        let esz6 = Candidate {
+            symbol: "ES".into(),
+            exchange: "CME".into(),
+            ..fut("ESZ6", "ES", "50", "202612", date(2026, 12, 18), 50)
+        }
+        .to_instrument(InstrumentKind::Future);
+        // Über die Wurzel oder die conId: dieselbe Schlusszeit, 09:30 New York.
+        let want = Some(at("2026-12-18T14:30:00Z"));
+        assert_eq!(
+            InstrumentSpec::Future(FutureRoot::Es).trading_end(&esz6),
+            want
+        );
+        assert_eq!(InstrumentSpec::Contract(50).trading_end(&esz6), want);
+        // Ein Future ohne Wurzel: Ende des Tages in Chicago.
+        let mut other = esz6.clone();
+        other.trading_class = "6E".into();
+        assert_eq!(
+            InstrumentSpec::Contract(50).trading_end(&other),
+            Some(at("2026-12-19T06:00:00Z"))
+        );
+        // Aktien und Indizes gelten ohne Handelsende.
+        let spy = stk("ARCA", 1).to_instrument(InstrumentKind::Stock);
+        assert_eq!(InstrumentSpec::Contract(1).trading_end(&spy), None);
+        assert_eq!(InstrumentSpec::parse("SPY", None).trading_end(&spy), None);
     }
 }

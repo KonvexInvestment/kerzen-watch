@@ -12,3 +12,7 @@ reports/
 
 # Private lokale Angaben und Konfiguration (IPs, andere Programme, Hardware)
 lokal/
+
+# Lokale Arbeitskopien der Agenten und persönliche Einstellungen von Claude Code
+.claude/worktrees/
+.claude/settings.local.json
