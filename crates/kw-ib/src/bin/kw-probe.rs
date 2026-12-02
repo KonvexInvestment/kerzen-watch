@@ -4,6 +4,12 @@
 //! - `kw-probe fetch SYMBOL BARSIZE [--month] [--exchange] [--end] [--duration] [--schedule] [--host --port --client-id] [--record]`
 //! - `kw-probe replay recordings/<lauf>/ [--against fixtures/real/<datei>.json]`
 //!   (Beweis 10, ohne TWS)
+//! - `kw-probe resolve SYMBOL… [--host --port --client-id]`: löst Symbole wie
+//!   die App auf (Aktien, Indizes, Futures) und zeigt die Kontraktdaten.
+//! - `kw-probe positions [--host --port --client-id]`: offene Positionen wie
+//!   im Chart (Funktion „Optionen im Chart“), mit Basiswert und den Linien
+//!   je gehaltenem Symbol; nur auf dem Bildschirm, ohne Mitschnitt. Das
+//!   Konto wird nicht gelesen, nur unkenntlich gemacht unterschieden.
 //!
 //! Nur lesend. Jede Ausgabe (stdout, stderr, Bericht, auch Fehler der
 //! Kommandozeile) läuft durch [`redact`], das Kontonummern und IPv4-Adressen
@@ -25,12 +31,10 @@ use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use kw_core::tz::normalize_time_zone;
-use kw_core::{
-    Bar, BarSize, Fixture, Instrument, InstrumentKind, MarketHours, MarketStatus, SCHEMA_VERSION,
-};
+use kw_core::{Bar, BarSize, Fixture, Instrument, MarketHours, MarketStatus, SCHEMA_VERSION};
 use kw_ib::classify::{ErrorClass, classify};
 use kw_ib::ib::{
-    Endpoint, HistoryRequest, IbError, SNAPSHOT_DEADLINE, SentRequests, Session,
+    Endpoint, HistoryRequest, IbError, PositionEvent, SNAPSHOT_DEADLINE, SentRequests, Session,
     candidate_from_details, default_duration, resolve_candidates,
 };
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
@@ -125,6 +129,20 @@ enum Command {
         /// Handelszeitplan für denselben Zeitraum mit abrufen.
         #[arg(long)]
         schedule: bool,
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Löst Symbole wie die App auf und zeigt die Kontraktdaten.
+    Resolve {
+        /// SPY, SPX, RUT, VIX, ES, MES, NQ, YM, M2K, VX, RTY …
+        #[arg(required = true)]
+        symbols: Vec<String>,
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Offene Positionen wie im Chart, mit Basiswert und Linien; ohne
+    /// Mitschnitt.
+    Positions {
         #[command(flatten)]
         conn: Conn,
     },
@@ -728,7 +746,7 @@ fn check_history(session: &mut Session, report: &mut Report, resolved: &[(String
     take_warnings();
     let mut notes = Vec::new();
     for (label, inst) in resolved {
-        let use_rth = inst.kind == InstrumentKind::Stock;
+        let use_rth = kw_ib::worker::use_rth(inst);
         for size in PROBE_SIZES {
             let req = HistoryRequest {
                 instrument: inst.clone(),
@@ -787,7 +805,7 @@ fn check_proof_schedules(
     let days: Vec<Date> = PROOF_DAYS.iter().map(|&(y, m, d)| date(y, m, d)).collect();
     let end = to_odt(PROOF_SCHEDULE_END.parse().expect("fester Zeitpunkt"));
     for (label, inst) in proof {
-        let use_rth = inst.kind == InstrumentKind::Stock;
+        let use_rth = kw_ib::worker::use_rth(inst);
         match session.schedule(inst, use_rth, IbDuration::days(31), Some(end)) {
             Ok(s) => {
                 report.line(format!(
@@ -839,7 +857,7 @@ fn check_streams(
             report.fail(format!("{want}: nicht aufgelöst, kein Stream"));
             continue;
         };
-        let use_rth = inst.kind == InstrumentKind::Stock;
+        let use_rth = kw_ib::worker::use_rth(inst);
         match session.hours(inst, use_rth) {
             Ok(h) => match h.status(Timestamp::now()) {
                 MarketStatus::Unknown => {
@@ -1129,6 +1147,14 @@ fn main() -> ExitCode {
     let run = format!("{}-{}", stamp(Timestamp::now()), std::process::id());
     let record = match &cli.command {
         Command::Check { conn, .. } | Command::Fetch { conn, .. } => conn.record,
+        Command::Resolve { conn, .. } | Command::Positions { conn } => {
+            // Antworten der Positionen enthalten das Konto: nie mitschneiden.
+            if conn.record {
+                warn("--record gilt nur für check und fetch");
+                return ExitCode::from(2);
+            }
+            false
+        }
         Command::Replay { .. } => false,
     };
     #[allow(unsafe_code)]
@@ -1176,7 +1202,181 @@ fn main() -> ExitCode {
             conn,
         ),
         Command::Replay { dir, against } => run_replay(&root, &run, dir, against.as_deref()),
+        Command::Resolve { symbols, conn } => run_resolve(symbols, conn),
+        Command::Positions { conn } => run_positions(conn),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Auflösen und Positionen (Funktion „Optionen im Chart“)
+
+fn open_session(conn: &Conn) -> Option<Session> {
+    match Session::open(&endpoint(conn)) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn(format!("Verbindung fehlgeschlagen: {e}"));
+            None
+        }
+    }
+}
+
+fn instrument_line(i: &Instrument) -> String {
+    format!(
+        "{:?} {} ({}) conId {} Börse {}{} Zone {} Tick {}{}{}",
+        i.kind,
+        i.symbol,
+        i.local_symbol,
+        i.con_id,
+        i.exchange,
+        i.primary_exchange
+            .as_deref()
+            .map_or(String::new(), |p| format!("/{p}")),
+        i.time_zone,
+        i.min_tick,
+        i.multiplier
+            .map_or(String::new(), |m| format!(" Faktor {m}")),
+        i.last_trade_date
+            .map_or(String::new(), |d| format!(" letzter Handelstag {d}")),
+    )
+}
+
+fn run_resolve(symbols: &[String], conn: &Conn) -> ExitCode {
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    let mut failed = 0;
+    for symbol in symbols {
+        let spec = InstrumentSpec::parse(symbol, None);
+        match session.resolve(&spec, None, None) {
+            Ok(i) => say(format!("{symbol}: {}", instrument_line(&i))),
+            Err(e) => {
+                failed += 1;
+                warn(format!("{symbol}: {e}"));
+            }
+        }
+    }
+    session.disconnect();
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Wie lange auf das Ende der Positionsliste gewartet wird.
+const POSITIONS_DEADLINE: Duration = Duration::from_secs(20);
+
+fn run_positions(conn: &Conn) -> ExitCode {
+    use kw_core::holdings::{held_symbols, position_lines};
+    use kw_ib::positions::Book;
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    let sub = match session.positions() {
+        Ok(s) => s,
+        Err(e) => {
+            warn(format!("Positionen: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+    let mut book = Book::default();
+    let deadline = Instant::now() + POSITIONS_DEADLINE;
+    let mut complete = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match sub.next_timeout(left) {
+            Some(Ok(PositionEvent::Holding { slot, holding })) => {
+                book.apply(slot, holding);
+            }
+            Some(Ok(PositionEvent::End)) => {
+                book.end();
+                complete = true;
+                break;
+            }
+            // Nur die Kennung: Der Text könnte ein Konto nennen.
+            Some(Ok(PositionEvent::Notice(code))) => say(format!("TWS {code}")),
+            Some(Err(e)) => {
+                warn(format!("Positionen: {e}"));
+                return ExitCode::from(1);
+            }
+            None => break,
+        }
+    }
+    drop(sub);
+    if !complete {
+        warn("Positionen: keine vollständige Liste in 20 s");
+        return ExitCode::from(1);
+    }
+    let mut holdings = book.holdings();
+    say(format!(
+        "{} Positionen ({})",
+        holdings.len(),
+        book.summary()
+    ));
+    for h in &mut holdings {
+        if h.needs_underlying() {
+            match session.option_details(h, None) {
+                Ok(Some(d)) => {
+                    h.underlying = d.underlying;
+                    if let (Some(o), Some(expiry)) = (h.option.as_mut(), d.expiry) {
+                        o.expiry = expiry;
+                    }
+                    if !h.knows_multiplier() {
+                        h.multiplier = d.multiplier.unwrap_or(0.0);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn(format!("{} conId {}: Basiswert: {e}", h.symbol, h.con_id)),
+            }
+        }
+        let terms = h.option.map_or(String::new(), |o| {
+            format!(" {:?} {} {}", o.right, o.strike, o.expiry)
+        });
+        say(format!(
+            "  {:?} {} {}{terms} conId {} Einstand/Stück {} Basiswert {}",
+            h.kind,
+            h.symbol,
+            h.quantity,
+            h.con_id,
+            h.unit_cost().map_or("–".to_owned(), |c| format!("{c:.4}")),
+            h.underlying.map_or("–".to_owned(), |u| u.to_string()),
+        ));
+    }
+    // Die Linien je Symbol wie im Chart, ohne Kurs (keine Abstände).
+    for symbol in held_symbols(&holdings) {
+        let spec = InstrumentSpec::parse(&symbol, None);
+        let instrument = match session.resolve(&spec, None, None) {
+            Ok(i) => i,
+            Err(e) => {
+                warn(format!("{symbol}: {e}"));
+                continue;
+            }
+        };
+        let today = instrument
+            .exchange_time_zone()
+            .map_or_else(
+                || Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC),
+                |tz| Timestamp::now().to_zoned_datetime(tz),
+            )
+            .date();
+        let decimals = kw_core::decimal::Tick::of(instrument.min_tick).map_or(2, |t| t.decimals());
+        let lines = position_lines(&instrument, &holdings, None, today, decimals);
+        say(format!(
+            "Chart {symbol} ({}, conId {}): {} Linien",
+            instrument.local_symbol,
+            instrument.con_id,
+            lines.len()
+        ));
+        for l in lines {
+            say(format!(
+                "  {:?}{} {}",
+                l.kind,
+                if l.dashed { " gestrichelt" } else { "" },
+                l.text
+            ));
+        }
+    }
+    session.disconnect();
+    ExitCode::SUCCESS
 }
 
 // ---------------------------------------------------------------------------

@@ -4,13 +4,16 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-/// Art des Instruments in Meilenstein 1.
+/// Art des Instruments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstrumentKind {
     /// US-Aktie oder ETF, reguläre Handelszeit.
     Stock,
     /// Bestimmter Futures-Kontrakt, volle Handelszeit.
     Future,
+    /// US-Index wie SPX oder VIX, reguläre Handelszeit (Funktion „Optionen
+    /// im Chart“: Basiswert von Indexoptionen).
+    Index,
 }
 
 /// Ein aufgelöstes Instrument. Die conId bleibt für eine ganze Sitzung fest.

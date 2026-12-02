@@ -30,6 +30,7 @@ mod chart;
 mod entry;
 mod frame;
 mod input;
+mod lines;
 mod live;
 mod logger;
 mod pace;
@@ -423,7 +424,9 @@ fn main() -> ExitCode {
         if !recording {
             let list = watchlist::Watchlist::load();
             log::info!("Watchlist: {} Symbole", list.items().len());
-            app = app.with_watchlist(list);
+            app = app
+                .with_watchlist(list)
+                .with_lines(lines::ManualLines::load());
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }

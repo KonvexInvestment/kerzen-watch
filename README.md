@@ -9,7 +9,7 @@ Eine native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Die Daten komm
 ## Meilenstein 1: „Ein Chart, der stimmt“
 
 - Läuft auf macOS und Windows.
-- Zeigt US-Aktien und ETFs in der regulären Handelszeit sowie VX- und RTY-Futures in der vollen Handelszeit, mit Kerzen von 1 Minute, 5 Minuten, 15 Minuten und 1 Stunde.
+- Zeigt US-Aktien und ETFs in der regulären Handelszeit sowie VX- und RTY-Futures in der vollen Handelszeit, mit Kerzen von 1 Minute, 5 Minuten, 15 Minuten und 1 Stunde. Seitdem kamen Indizes, weitere Futures, längere Kerzen und die eigenen Positionen im Chart dazu (siehe „Benutzen“).
 - Bietet Verschieben, Zoomen, Achsen, Fadenkreuz und Live-Kurse.
 - Jeder Schritt wird von außen geprüft: gegen TradingView, den TWS-Chart, die Börsenkalender, von Hand nachgerechnete Pixel und eine Messung des Bildtakts.
 
@@ -25,7 +25,10 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **macOS:** `scripts/mac-app.sh` baut das Programm und legt es nach „Programme“. Danach startet es per Doppelklick, aus Spotlight oder dem Dock.
 - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
 - **Im Fenster:**
-  - Ein Symbol tippen (`SPY`, `VX`, `RTY`) und Enter drücken. Bei Futures wird der vordere Kontrakt genommen.
+  - Ein Symbol tippen (`SPY`, `SPX`, `VX`, `ES`) und Enter drücken.
+    - Aktien und ETFs: jedes US-Symbol, in der regulären Handelszeit.
+    - Indizes: `SPX`, `XSP`, `NDX`, `RUT`, `VIX`, in der regulären Handelszeit.
+    - Futures: `VX`, `RTY`, `ES`, `MES`, `NQ`, `MNQ`, `YM`, `MYM`, `M2K`, in der vollen Handelszeit. Genommen wird der vordere Kontrakt. `ES` ist damit der Future, nicht die gleichnamige Aktie.
   - Die Kerzengröße wechselt ein Klick oben links in der Leiste `1m 5m 15m 30m 1h 4h 1D 1W`. Getippt geht es auch: `1`, `5`, `15`, `30`, `60`, `240`, `1d` oder `1w` und Enter.
   - Tageskerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Wochenkerzen stehen auf dem Montag ihrer Woche. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein. Liegt es außerhalb von Hoch und Tief des Handels, reicht der Docht bis dorthin.
   - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
@@ -40,6 +43,16 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. Beim ersten Start enthält sie SPY, RTY und VX.
   - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.
   - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile; verzögerte Kurse sind mit „verz.“ markiert. Ohne Verbindung oder bei einer Störung der Kursdaten sind die Kurse gedimmt.
+- **Positionen:** Offene Positionen aus der TWS stehen als waagrechte Linien im Chart ihres Basiswerts.
+  - Optionen: eine Linie am Strike mit Stückzahl, Verfall, Resttagen und Abstand zum letzten Kurs, etwa `-2 P 540 · 19.12. · 17 T · -4.2%`. Verkaufte Puts sind orange, verkaufte Calls violett, gekaufte Optionen hellblau.
+  - Verkaufte Optionen haben dazu eine gestrichelte Linie am Breakeven (Strike minus bzw. plus erhaltene Prämie). Steht eine gekaufte Option gleicher Art und gleichen Verfalls im selben Chart (Spread, Butterfly), fehlt sie, denn der Breakeven eines einzelnen Beins führt dort in die Irre.
+  - Aktien, Indizes und Futures: eine Linie am Einstand, etwa `+100 @ 551.20`.
+  - Optionen auf Futures stehen im Chart genau des Kontrakts, auf den sie laufen; zeigt der Chart einen anderen Monat, fehlen sie dort. Futures außerhalb der Liste oben (etwa Währungen oder Anleihen) haben noch keinen Chart. VIX-Optionen stehen im VIX-Chart und im VX-Future mit demselben Verfall.
+  - Liegt eine Linie außerhalb der Ansicht, steht ihr Text mit ▲ oder ▼ am oberen bzw. unteren Rand.
+  - Symbole mit Position haben in der Watchlist einen orangen Punkt.
+  - Die Positionen werden nur gelesen. Die Kontonummer wird nirgends gespeichert, angezeigt oder ins Log geschrieben.
+- **Eigene Linien:** Alt + Klick (Mac: ⌥ + Klick) in den Chart setzt eine waagrechte Linie auf den Preis an der Maus. Ziehen verschiebt sie, Alt + Klick auf die Linie oder Entf bzw. die Rücktaste, während die Maus auf ihr steht, entfernt sie.
+  - Die Linien gelten je Symbol, in jeder Kerzengröße und in allen Fenstern. Sie stehen in `linien.txt` neben den gespeicherten Fenstern, eine je Zeile, etwa `SPY 540.25`.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Cache:** Kerzen und aufgelöste Kontrakte liegen im Ordner `cache` neben den gespeicherten Fenstern. Beim Start und bei jedem Wechsel steht der zuletzt gesehene Chart sofort da; von der TWS kommt nur, was seitdem fehlt. Weicht eine ältere Kerze ab, etwa nach einem Split, lädt der Chart neu. Der Ordner darf jederzeit gelöscht werden. Mitschnitte mit `--record` nutzen keinen Cache.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.

@@ -62,7 +62,7 @@ impl Item {
         }
         // Futures haben ihre Börse fest; `VX@CFE` ist `VX`.
         let exchange = match InstrumentSpec::parse(&symbol, None) {
-            InstrumentSpec::Future(_) => None,
+            InstrumentSpec::Future(_) | InstrumentSpec::Index(_) => None,
             InstrumentSpec::Stock { .. } => exchange.map(str::to_ascii_uppercase),
         };
         Some(Item { symbol, exchange })
@@ -102,6 +102,8 @@ impl Item {
 pub struct Watchlist {
     items: Vec<Item>,
     quotes: Vec<QuoteRow>,
+    /// Symbole mit offener Position (Funktion „Optionen im Chart“).
+    held: Vec<String>,
     /// Die Datei war da, aber nicht lesbar: nicht überschreiben.
     keep_file: bool,
 }
@@ -240,6 +242,11 @@ impl Watchlist {
         self.quotes = rows;
     }
 
+    /// Symbole mit offener Position, bei Optionen das des Basiswerts.
+    pub fn set_held(&mut self, symbols: Vec<String>) {
+        self.held = symbols;
+    }
+
     /// Zeilen der Leiste; `current` ist der Chart des Fensters.
     pub fn rows(&self, current: Option<&Item>) -> Vec<SidebarRow> {
         self.items
@@ -255,6 +262,7 @@ impl Watchlist {
                     direction,
                     current: current == Some(item),
                     stale: quote.is_none_or(|q| q.stale),
+                    held: self.held.contains(&item.symbol),
                 }
             })
             .collect()

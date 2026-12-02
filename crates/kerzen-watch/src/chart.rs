@@ -158,6 +158,7 @@ impl Axes {
             status: None,
             gaps: &[],
             top: 0,
+            lines: &[],
         }
     }
 }

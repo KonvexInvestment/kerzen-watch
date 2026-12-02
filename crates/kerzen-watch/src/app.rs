@@ -45,6 +45,15 @@
 //!   die Leiste aus. Ist das Fenster zu schmal für Chart und Leiste, fehlt
 //!   die Leiste. Die Liste und ihre Kurse ([`kw_ib::quotes::QuoteWorker`])
 //!   gehören der App und gelten für alle Fenster.
+//! - Optionen im Chart: Der Thread der Positionen
+//!   ([`kw_ib::positions::PositionWorker`]) meldet den Stand als
+//!   [`UserEvent::Holdings`]; jedes Bild zeichnet die Positionen seines
+//!   Charts ([`kw_core::holdings::position_lines`]) und die eigenen Linien
+//!   des Symbols ([`crate::lines`]). Alt + Klick in die Fläche setzt oder
+//!   entfernt eine eigene Linie, Ziehen verschiebt sie, Entf oder die
+//!   Rücktaste entfernt die Linie unter der Maus. Die Maus zeigt über einer
+//!   eigenen Linie einen senkrechten Doppelpfeil. Positionen, Linien und
+//!   die Markierung in der Watchlist gelten für alle Fenster.
 //! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
 //!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
@@ -67,12 +76,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use kw_core::decimal::MAX_DECIMALS;
+use kw_core::holdings::{held_symbols, position_lines};
+use kw_core::price_lines::{HIT_LOGICAL, line_at, snap};
+use kw_core::view::Viewport;
 use kw_core::{
-    BarSize, ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, TextMetrics,
-    ToolbarLayout, chart_scene, crosshair, sidebar_scene, toolbar_scene,
+    BarSize, ChartLayout, Decor, Holding, Input, LineKind, Navigator, PlotRect, PriceLine, Scene,
+    SidebarLayout, TextMetrics, ToolbarLayout, chart_scene, crosshair, sidebar_scene,
+    toolbar_scene,
 };
 use kw_ib::backfill::{Backfill, OlderBars, OlderRequest};
 use kw_ib::hub::Hub;
+use kw_ib::positions::PositionWorker;
 use kw_ib::prefetch::Prefetcher;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
@@ -84,12 +99,13 @@ use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::chart::{Axes, Change, Chart};
 use crate::entry::{Entry, Wish};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
+use crate::lines::{Drag, ManualLines};
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
 use crate::timing;
@@ -108,13 +124,18 @@ pub enum UserEvent {
     Quotes(Vec<QuoteRow>),
     /// Ältere Kerzen für ein Fenster (Funktion „Schneller“).
     Older(OlderBars),
+    /// Stand der offenen Positionen (Funktion „Optionen im Chart“).
+    Holdings(Vec<Holding>),
 }
 
-/// Änderung der Watchlist aus einem Fenster; sie gilt für alle.
+/// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
+/// gilt für alle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListAction {
     Add(Item),
     Remove(Item),
+    /// Eigene Linien geändert: speichern, alle Fenster neu zeichnen.
+    Lines,
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -262,6 +283,12 @@ struct ChartWindow {
     list_reveal: bool,
     /// Angefangene Zeile beim Blättern mit dem Touchpad, physisch.
     list_scroll_px: f64,
+    /// Eigene Linie, die gerade gezogen wird.
+    drag_line: Option<Drag>,
+    /// Nummer der eigenen Linie unter der Maus.
+    hover_line: Option<usize>,
+    /// Die Maus zeigt den Doppelpfeil einer eigenen Linie.
+    over_line: bool,
 }
 
 impl ChartWindow {
@@ -295,6 +322,143 @@ impl ChartWindow {
             list_first: 0,
             list_reveal: true,
             list_scroll_px: 0.0,
+            drag_line: None,
+            hover_line: None,
+            over_line: false,
+        }
+    }
+
+    /// Ein neues Bild.
+    fn want_frame(&mut self) {
+        if let Some(g) = self.gfx.as_mut() {
+            g.want_frame();
+        }
+    }
+
+    /// Schlüssel der eigenen Linien: das Symbol in der Schreibweise der
+    /// Watchlist; ohne Wechsel (Testdatei, Mitschnitt) keiner.
+    fn line_key(&self) -> Option<String> {
+        let live = self.live.as_ref().filter(|l| l.can_switch())?;
+        Some(Item::of(&live.chart_spec()).key())
+    }
+
+    /// Ansicht der Fläche bei der aktuellen Größe des Fensters.
+    fn current_view(&mut self) -> Option<Viewport> {
+        let chart_w = self.chart_width()?;
+        let g = self.gfx.as_ref()?;
+        let plot = plot_of(&self.axes, &g.window, chart_w)?;
+        let scale = g.window.scale_factor();
+        Some(self.nav.layout(&self.chart.bars, plot, scale))
+    }
+
+    /// Eigene Linie an der Maus, wenn sie in der Fläche steht.
+    fn line_hit(&mut self, lines: &ManualLines) -> Option<usize> {
+        let key = self.line_key()?;
+        let (x, y) = self.mouse?;
+        let view = self.current_view()?;
+        if x >= f64::from(view.plot.x0) + f64::from(view.plot.width) {
+            return None;
+        }
+        let scale = self.gfx.as_ref()?.window.scale_factor();
+        line_at(lines.get(&key), &view, y, HIT_LOGICAL * scale)
+    }
+
+    /// Preislinien des Charts: Positionen ([`position_lines`]) und eigene
+    /// Linien des Symbols.
+    fn price_lines(&self, holdings: &[Holding], lines: &ManualLines) -> Vec<PriceLine> {
+        let mut out = Vec::new();
+        if let Some(instrument) = self.live.as_ref().and_then(Live::instrument) {
+            let now = jiff::Timestamp::now();
+            let today = match instrument.exchange_time_zone() {
+                Some(tz) => now.to_zoned_datetime(tz).date(),
+                None => now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+            };
+            let last = self.chart.bars.last().map(|b| b.close);
+            let decimals = self.axes.tick.map_or(2, |t| t.decimals().min(MAX_DECIMALS));
+            out = position_lines(instrument, holdings, last, today, decimals);
+        }
+        if let Some(key) = self.line_key() {
+            out.extend(lines.get(&key).iter().map(|&price| PriceLine {
+                price,
+                kind: LineKind::Manual,
+                text: String::new(),
+                dashed: false,
+            }));
+        }
+        out
+    }
+
+    /// Eigene Linien mit der Maus: Alt + Klick setzt eine Linie oder
+    /// entfernt die getroffene, Drücken auf einer Linie beginnt das Ziehen,
+    /// Loslassen beendet es. `Some`, wenn das Ereignis damit erledigt ist
+    /// (der Chart verschiebt sich dann nicht); darin die Änderung für alle
+    /// Fenster.
+    fn line_input(
+        &mut self,
+        event: &WindowEvent,
+        lines: &mut ManualLines,
+    ) -> Option<Option<ListAction>> {
+        match event {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let key = self.line_key()?;
+                let (x, y) = self.mouse?;
+                let view = self.current_view()?;
+                let plot = view.plot;
+                let inside = x < f64::from(plot.x0) + f64::from(plot.width)
+                    && y < f64::from(plot.y0) + f64::from(plot.height);
+                if !inside {
+                    return None;
+                }
+                let scale = self.gfx.as_ref()?.window.scale_factor();
+                let hit = line_at(lines.get(&key), &view, y, HIT_LOGICAL * scale);
+                if self.modifiers.alt_key() {
+                    let changed = match hit {
+                        Some(i) => lines.remove(&key, i),
+                        None => lines.add(&key, snap(view.y_to_price(y), self.chart.min_tick)),
+                    };
+                    self.hover_line = None;
+                    if changed {
+                        self.want_frame();
+                    }
+                    return Some(changed.then_some(ListAction::Lines));
+                }
+                let index = hit?;
+                let start = *lines.get(&key).get(index)?;
+                self.drag_line = Some(Drag { key, index, start });
+                Some(None)
+            }
+            WindowEvent::CursorMoved { .. } => {
+                // Das Fadenkreuz folgt der Maus weiter: nie erledigt.
+                let d = self.drag_line.clone()?;
+                let (_, y) = self.mouse?;
+                let view = self.current_view()?;
+                if lines.set(
+                    &d.key,
+                    d.index,
+                    snap(view.y_to_price(y), self.chart.min_tick),
+                ) {
+                    self.want_frame();
+                }
+                None
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            }
+            | WindowEvent::Focused(false) => {
+                let d = self.drag_line.take()?;
+                let moved = lines
+                    .get(&d.key)
+                    .get(d.index)
+                    .is_some_and(|p| *p != d.start);
+                Some(moved.then_some(ListAction::Lines))
+            }
+            _ => None,
         }
     }
 
@@ -435,13 +599,39 @@ impl ChartWindow {
 
     /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste; ohne
     /// laufende Eingabe auch ↑/↓, `+` und `-` für die Watchlist.
-    fn key(&mut self, event: &KeyEvent, list: &Watchlist) -> Option<ListAction> {
+    fn key(
+        &mut self,
+        event: &KeyEvent,
+        list: &Watchlist,
+        lines: &mut ManualLines,
+    ) -> Option<ListAction> {
         if event.state != ElementState::Pressed || !self.live.as_ref().is_some_and(Live::can_switch)
         {
             return None;
         }
         let m = self.modifiers;
         if m.super_key() || m.control_key() || m.alt_key() {
+            return None;
+        }
+        // Entf oder Rücktaste entfernt die eigene Linie unter der Maus,
+        // neu getroffen (nach Alt + Klick ist noch keine markiert, und ein
+        // anderes Fenster kann die Linien geändert haben). Nicht während
+        // eines Ziehens: Die gezogene Linie würde sonst die Nummer einer
+        // anderen tragen (Codex Optionen R1).
+        if !self.entry.is_active()
+            && self.drag_line.is_none()
+            && matches!(
+                event.logical_key,
+                Key::Named(NamedKey::Delete | NamedKey::Backspace)
+            )
+            && let Some(key) = self.line_key()
+            && let Some(index) = self.line_hit(lines)
+        {
+            self.hover_line = None;
+            if lines.remove(&key, index) {
+                self.want_frame();
+                return Some(ListAction::Lines);
+            }
             return None;
         }
         if !self.entry.is_active() {
@@ -456,6 +646,7 @@ impl ChartWindow {
                 }
                 Key::Character(c) if c == "+" => return current.map(ListAction::Add),
                 Key::Character(c) if c == "-" => return current.map(ListAction::Remove),
+                // Eigene Linie unter der Maus entfernen.
                 _ => {}
             }
         }
@@ -497,6 +688,8 @@ impl ChartWindow {
             return;
         };
         self.list_reveal = true;
+        self.drag_line = None;
+        self.hover_line = None;
         let cursor = self.nav.cursor();
         self.chart = chart;
         self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
@@ -631,7 +824,13 @@ impl ChartWindow {
     }
 
     /// Zeichnet ein Bild; `Err` beendet das Programm.
-    fn redraw(&mut self, list: &Watchlist) -> Result<(), String> {
+    fn redraw(
+        &mut self,
+        list: &Watchlist,
+        lines: &ManualLines,
+        holdings: &[Holding],
+    ) -> Result<(), String> {
+        let price_lines = self.price_lines(holdings, lines);
         let sidebar = self.sidebar();
         let toolbar = self.toolbar().zip(self.bar_size());
         let shown = self.current_item();
@@ -698,6 +897,7 @@ impl ChartWindow {
                     status: status.as_deref(),
                     gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
                     top: toolbar.map_or(0, |(t, _)| t.height),
+                    lines: &price_lines,
                     ..self.axes.decor()
                 };
                 (
@@ -842,6 +1042,8 @@ impl ChartWindow {
         &mut self,
         event: WindowEvent,
         list: &Watchlist,
+        lines: &mut ManualLines,
+        holdings: &[Holding],
     ) -> Result<Option<ListAction>, String> {
         match &event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -860,14 +1062,29 @@ impl ChartWindow {
             (Some(t), Some((x, y))) => t.contains(x, y),
             _ => false,
         };
-        if (on_list, on_bar) != (self.over_list, self.over_bar) {
+        match &event {
+            WindowEvent::CursorMoved { .. } if self.drag_line.is_none() => {
+                self.hover_line = if on_list || on_bar {
+                    None
+                } else {
+                    self.line_hit(lines)
+                };
+            }
+            WindowEvent::CursorLeft { .. } => self.hover_line = None,
+            _ => {}
+        }
+        let on_line = self.hover_line.is_some() || self.drag_line.is_some();
+        if (on_list, on_bar, on_line) != (self.over_list, self.over_bar, self.over_line) {
             self.over_list = on_list;
             self.over_bar = on_bar;
+            self.over_line = on_line;
             if let Some(g) = self.gfx.as_ref() {
                 g.window.set_cursor(if on_list || on_bar {
-                    winit::window::CursorIcon::Default
+                    CursorIcon::Default
+                } else if on_line {
+                    CursorIcon::NsResize
                 } else {
-                    winit::window::CursorIcon::Crosshair
+                    CursorIcon::Crosshair
                 });
             }
         }
@@ -930,6 +1147,13 @@ impl ChartWindow {
                 _ => {}
             }
         }
+        // Ein Ziehen endet auch, wenn die Maus über der Leiste losgelassen
+        // wird.
+        if (self.drag_line.is_some() || (!on_list && !on_bar))
+            && let Some(action) = self.line_input(&event, lines)
+        {
+            return Ok(action);
+        }
         if let Some(input) = input::translate(&event) {
             // Erst die Ansicht auf die aktuelle Fenstergröße und Skalierung
             // bringen: Die Eingabe soll auf die Fläche wirken, die der
@@ -981,13 +1205,13 @@ impl ChartWindow {
             return Ok(None);
         }
         match event {
-            WindowEvent::RedrawRequested => self.redraw(list)?,
+            WindowEvent::RedrawRequested => self.redraw(list, lines, holdings)?,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } => return Ok(self.key(&event, list)),
+            } => return Ok(self.key(&event, list, lines)),
             WindowEvent::Resized(size) => {
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
@@ -1101,6 +1325,12 @@ pub struct App {
     gpu: Option<Rc<Gpu>>,
     /// Textmaße, einmal gemessen.
     metrics: TextMetrics,
+    /// Eigene Linien aller Fenster.
+    lines: ManualLines,
+    /// Offene Positionen, zuletzt gemeldet.
+    holdings: Vec<Holding>,
+    /// Thread der Positionen; wie die Kurse nicht bei `--record`.
+    positions: Option<PositionWorker>,
 }
 
 impl App {
@@ -1119,7 +1349,16 @@ impl App {
             backfill: None,
             gpu: None,
             metrics: kw_render::metrics(),
+            lines: ManualLines::default(),
+            holdings: Vec::new(),
+            positions: None,
         }
+    }
+
+    /// Eigene Linien aller Fenster.
+    pub fn with_lines(mut self, lines: ManualLines) -> App {
+        self.lines = lines;
+        self
     }
 
     /// Watchlist aller Fenster.
@@ -1128,7 +1367,8 @@ impl App {
         self
     }
 
-    /// Startet den Thread der Kurse an der gemeinsamen Verbindung.
+    /// Startet die Threads an der gemeinsamen Verbindung: Kurse, Vorladen,
+    /// Nachladen und Positionen.
     pub fn start_quotes(&mut self) -> Result<(), String> {
         let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
             return Err("Kurse ohne Verbindung".into());
@@ -1153,6 +1393,15 @@ impl App {
             match Backfill::start(hub, move |a| proxy.send_event(UserEvent::Older(a)).is_ok()) {
                 Ok(b) => self.backfill = Some(b),
                 Err(e) => log::warn!("Nachladen nicht gestartet: {e}"),
+            }
+        }
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match PositionWorker::start(hub, move |h| {
+                proxy.send_event(UserEvent::Holdings(h)).is_ok()
+            }) {
+                Ok(p) => self.positions = Some(p),
+                Err(e) => log::warn!("Positionen nicht gestartet: {e}"),
             }
         }
         Ok(())
@@ -1201,6 +1450,13 @@ impl App {
         let changed = match &action {
             ListAction::Add(item) => self.watchlist.add(item.clone()),
             ListAction::Remove(item) => self.watchlist.remove(item),
+            ListAction::Lines => {
+                self.lines.save();
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+                return;
+            }
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1287,6 +1543,9 @@ impl App {
         }
         if let Some(b) = self.backfill.as_mut() {
             b.close();
+        }
+        if let Some(p) = self.positions.as_mut() {
+            p.close();
         }
         let mut result = Ok(());
         for w in &mut self.windows {
@@ -1579,6 +1838,13 @@ impl ApplicationHandler<UserEvent> for App {
                     w.list_changed();
                 }
             }
+            UserEvent::Holdings(holdings) => {
+                self.watchlist.set_held(held_symbols(&holdings));
+                self.holdings = holdings;
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+            }
         }
     }
 
@@ -1630,7 +1896,8 @@ impl ApplicationHandler<UserEvent> for App {
             },
             _ => {}
         }
-        match self.windows[i].window_event(event, &self.watchlist) {
+        match self.windows[i].window_event(event, &self.watchlist, &mut self.lines, &self.holdings)
+        {
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),

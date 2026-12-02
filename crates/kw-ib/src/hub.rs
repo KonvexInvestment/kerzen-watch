@@ -577,7 +577,7 @@ impl Hub {
             (InstrumentSpec::Future(root), Some(date)) => expires_at(date, root.rules().close).ok(),
             _ => None,
         };
-        let ttl = if self.cache.is_some() && instrument.kind == InstrumentKind::Stock {
+        let ttl = if self.cache.is_some() && instrument.kind != InstrumentKind::Future {
             STOCK_TTL
         } else {
             INSTRUMENT_TTL

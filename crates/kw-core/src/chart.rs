@@ -29,6 +29,7 @@ use crate::decimal::{MAX_DECIMALS, Tick, format_fixed};
 use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_axis::price_axis;
+use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
 use crate::view::{PRICE_PADDING, PlotRect, Viewport};
@@ -162,6 +163,9 @@ pub struct Decor<'a> {
     /// [`crate::toolbar`]), physisch: Werte des Fadenkreuzes und Zustand
     /// stehen darunter.
     pub top: i64,
+    /// Waagrechte Preislinien: Positionen und eigene Linien
+    /// ([`crate::price_lines`]).
+    pub lines: &'a [PriceLine],
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -195,6 +199,144 @@ fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
         width: u32::try_from(width.max(0)).unwrap_or(0),
         height: u32::try_from(height.max(0)).unwrap_or(0),
     }
+}
+
+/// Texte der Preislinien, die [`chart_scene`] noch einordnet.
+struct LineLabels {
+    /// An der Preisachse: obere Kante des Kastens und Text.
+    axis: Vec<(i64, Label)>,
+    /// In der Fläche: Hintergrund (links, oben, Breite, Höhe) und Text. Die
+    /// Hintergründe zeichnet [`chart_scene`] erst, wenn klar ist, welche
+    /// Texte dem Fadenkreuz weichen.
+    plot: Vec<((i64, i64, i64, i64), Label)>,
+}
+
+/// Überschneiden sich zwei Rechtecke (links, oben, Breite, Höhe)?
+fn intersects(a: (i64, i64, i64, i64), b: (i64, i64, i64, i64)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Schiebt Kästen mit den gewünschten oberen Kanten `tops` (aufsteigend)
+/// so, dass je zwei mindestens `step` auseinander liegen, möglichst
+/// zwischen `lo` und `hi`. Reicht der Platz nicht, überlappen sie oben.
+fn stack(tops: &mut [i64], step: i64, lo: i64, hi: i64) {
+    let mut prev: Option<i64> = None;
+    for t in tops.iter_mut() {
+        *t = (*t).max(lo);
+        if let Some(p) = prev {
+            *t = (*t).max(p + step);
+        }
+        prev = Some(*t);
+    }
+    let mut next: Option<i64> = None;
+    for t in tops.iter_mut().rev() {
+        *t = (*t).min(hi);
+        if let Some(n) = next {
+            *t = (*t).min(n - step);
+        }
+        next = Some(*t);
+    }
+}
+
+/// Preislinien ([`crate::price_lines`]): In der Ansicht eine Linie über
+/// die Fläche (gestrichelt beim Breakeven) und ein Kasten an der Achse in
+/// ihrer Farbe; Texte rechts in der Fläche auf der Höhe ihrer Linie,
+/// Linien außerhalb der Ansicht mit ▲ oben bzw. ▼ unten. Kästen, die sich
+/// überlappen würden, rücken auseinander. Texte in der Fläche beginnen
+/// nicht über `pin_top`.
+fn draw_lines(
+    scene: &mut Scene,
+    lines: &[PriceLine],
+    view: &Viewport,
+    layout: &ChartLayout,
+    metrics: TextMetrics,
+    decimals: u32,
+    pin_top: i64,
+) -> LineLabels {
+    let p = layout.plot;
+    let (pw, ph) = (i64::from(p.width), i64::from(p.height));
+    let w = i64::from(layout.width);
+    let (pad_x, box_h) = (i64::from(layout.pad_x), i64::from(layout.box_h));
+    let scale = layout.scale;
+    let price_clip = area(pw + 1, 0, w - pw - 1, ph);
+    let dash = ((DASH_LOGICAL * scale).round() as i64).max(1);
+    let gap = ((GAP_LOGICAL * scale).round() as i64).max(1);
+    // (gewünschte obere Kante, Reihenfolge, Art, Text)
+    let mut axis: Vec<(i64, usize, crate::LineKind, String)> = Vec::new();
+    let mut plot: Vec<(i64, usize, crate::LineKind, String)> = Vec::new();
+    for (k, l) in lines.iter().enumerate() {
+        if !l.price.is_finite() {
+            continue;
+        }
+        let row = view.local_row(l.price);
+        let price = price_text(l.price, decimals);
+        let text = if l.text.is_empty() {
+            price.clone()
+        } else {
+            l.text.clone()
+        };
+        if row < 0 {
+            plot.push((i64::MIN, k, l.kind, format!("▲ {text}")));
+            continue;
+        }
+        if row >= ph {
+            plot.push((i64::MAX, k, l.kind, format!("▼ {text}")));
+            continue;
+        }
+        let ink = Ink::Line(l.kind);
+        if l.dashed {
+            let mut x = 0;
+            while x < pw {
+                scene
+                    .overlays
+                    .extend(overlay(x, row, dash.min(pw - x), 1, ink));
+                x += dash + gap;
+            }
+        } else {
+            scene.overlays.extend(overlay(0, row, pw, 1, ink));
+        }
+        let top = row - (box_h - 1) / 2;
+        axis.push((top, k, l.kind, price));
+        if !l.text.is_empty() {
+            plot.push((top, k, l.kind, l.text.clone()));
+        }
+    }
+    axis.sort_by_key(|&(t, k, ..)| (t, k));
+    let mut tops: Vec<i64> = axis.iter().map(|a| a.0).collect();
+    stack(&mut tops, box_h, 0, ph - box_h);
+    let mut out = LineLabels {
+        axis: Vec::new(),
+        plot: Vec::new(),
+    };
+    for ((_, _, kind, text), top) in axis.into_iter().zip(tops) {
+        scene
+            .overlays
+            .extend(overlay(pw + 1, top, w - pw - 1, box_h, Ink::Line(kind)));
+        out.axis.extend(
+            label(text, pw + 1 + pad_x, top, TextStyle::OnLine, price_clip).map(|l| (top, l)),
+        );
+    }
+    // Ist die Fläche unter `pin_top` niedriger als ein Text, steht in ihr
+    // keiner (Codex Optionen R1: sonst `clamp` mit oberer < unterer Grenze).
+    let lowest = ph - box_h;
+    if lowest < pin_top {
+        return out;
+    }
+    plot.sort_by_key(|&(t, k, ..)| (t, k));
+    let mut tops: Vec<i64> = plot.iter().map(|a| a.0.clamp(pin_top, lowest)).collect();
+    stack(&mut tops, box_h + 1, pin_top, lowest);
+    for ((_, _, kind, text), top) in plot.into_iter().zip(tops) {
+        if top < 0 || top + box_h > ph {
+            continue;
+        }
+        let box_w = (i64::from(metrics.box_width(&text, scale)) + 2 * pad_x).min(pw);
+        let left = (pw - box_w - pad_x).max(0);
+        out.plot.extend(
+            label(text, left + pad_x, top, TextStyle::Line(kind), p)
+                .map(|l| ((left, top, box_w, box_h), l)),
+        );
+    }
+    out
 }
 
 /// Bild eines Fensters: Kerzen der Ansicht, Achsen und, wenn die Maus über
@@ -256,6 +398,31 @@ pub fn chart_scene(
             label(l.text, price_x, top, TextStyle::Normal, price_clip).map(|lab| (top, lab))
         })
         .collect();
+    // Preislinien unter dem Fadenkreuz; ihre Kästen an der Achse
+    // verdrängen die Beschriftung dort. Ihre Texte in der Fläche beginnen
+    // unter dem Zustand oben rechts.
+    let status_h = if decor.status.is_some() && !bars.is_empty() {
+        box_h + 2 * pad_y + 1
+    } else {
+        0
+    };
+    let mut line_labels = draw_lines(
+        &mut scene,
+        decor.lines,
+        view,
+        layout,
+        metrics,
+        axis.decimals,
+        decor.top + status_h,
+    );
+    for (b, _) in &line_labels.axis {
+        prices.retain(|(t, _)| *t + box_h + pad_y <= *b || *t >= *b + box_h + pad_y);
+    }
+    // Hier kommen die Hintergründe der Texte in der Fläche hinein: über die
+    // Linien, unter das Fadenkreuz.
+    let plot_backs_at = scene.overlays.len();
+    // Kästen des Fadenkreuzes in der Fläche, denen diese Texte weichen.
+    let mut cross_boxes: Vec<(i64, i64, i64, i64)> = Vec::new();
     let mut times: Vec<(i64, i64, Label)> = decor
         .index
         .labels(view, metrics, scale, w)
@@ -294,6 +461,7 @@ pub fn chart_scene(
         scene
             .overlays
             .extend(overlay(left, box_top, box_w, h - box_top, Ink::LabelBack));
+        cross_boxes.push((left, box_top, box_w, h - box_top));
         let clip = area(0, box_top, w, h - box_top);
         for (k, text) in lines.into_iter().enumerate() {
             let top = box_top + pad_y + k as i64 * box_h;
@@ -311,6 +479,7 @@ pub fn chart_scene(
         };
         if gutter_end < ph {
             prices.retain(|(t, _)| *t + box_h + pad_y <= gutter_end);
+            line_labels.axis.retain(|(t, _)| *t + box_h <= gutter_end);
         }
 
         // Preis an der Maus im Kasten auf der Preisachse, nie unter die
@@ -327,8 +496,12 @@ pub fn chart_scene(
         scene
             .labels
             .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
-        // Achsenbeschriftungen weichen dem Kasten samt Rand.
+        // Achsenbeschriftungen weichen dem Kasten samt Rand, Texte der
+        // Preislinien dem Kasten selbst.
         prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
+        line_labels
+            .axis
+            .retain(|(t, _)| *t + box_h <= top || *t >= top + box_h);
 
         // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
         // eine, zwei oder vier.
@@ -347,6 +520,7 @@ pub fn chart_scene(
         let legend_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
         let legend_h = lines.len() as i64 * box_h + 2 * pad_y;
         legend_right = legend_w.min(pw);
+        cross_boxes.push((0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)));
         scene.overlays.extend(overlay(
             0,
             decor.top,
@@ -381,9 +555,22 @@ pub fn chart_scene(
             ));
         }
     }
+    // Texte der Preislinien in der Fläche weichen den Werten und dem
+    // Zeitkasten des Fadenkreuzes (Codex Optionen R1).
+    line_labels
+        .plot
+        .retain(|(r, _)| !cross_boxes.iter().any(|c| intersects(*r, *c)));
+    let backs: Vec<Overlay> = line_labels
+        .plot
+        .iter()
+        .filter_map(|&((x, y, bw, bh), _)| overlay(x, y, bw, bh, Ink::LabelBack))
+        .collect();
+    scene.overlays.splice(plot_backs_at..plot_backs_at, backs);
     // Achsentext vor dem Text des Fadenkreuzes, damit dessen Kästen oben liegen.
     let mut labels: Vec<Label> = prices.into_iter().map(|(_, l)| l).collect();
+    labels.extend(line_labels.axis.into_iter().map(|(_, l)| l));
     labels.extend(times.into_iter().map(|(_, _, l)| l));
+    labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
     scene
@@ -573,6 +760,7 @@ mod tests {
                 status: None,
                 gaps: &[],
                 top: 0,
+                lines: &[],
             };
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
@@ -682,6 +870,7 @@ mod tests {
                 status: None,
                 gaps: &[],
                 top: 0,
+                lines: &[],
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -741,6 +930,7 @@ mod tests {
             status: Some("lädt"),
             gaps: &[],
             top: 0,
+            lines: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         assert_eq!(scene.hint.map(|h| h.text).as_deref(), Some("lädt"));
@@ -770,6 +960,7 @@ mod tests {
             status: Some(status),
             gaps: &[],
             top: 40,
+            lines: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -810,6 +1001,7 @@ mod tests {
             status: Some(status),
             gaps: &[],
             top: 0,
+            lines: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -848,6 +1040,188 @@ mod tests {
     }
 
     #[test]
+    fn line_texts_give_way_to_the_crosshair_and_short_plots_do_not_panic() {
+        use crate::price_lines::{LineKind, PriceLine};
+        let data = bars(40);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        // Über der Ansicht: Text oben, mit langem Text bis in die Werte des
+        // Fadenkreuzes links oben.
+        let long = "x".repeat(200);
+        let lines = [PriceLine {
+            price: 9000.0,
+            kind: LineKind::ShortCall,
+            text: long.clone(),
+            dashed: false,
+        }];
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &lines,
+        };
+        let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let pinned = format!("▲ {long}");
+        let without = chart_scene(&data, &view, &layout, decor, None);
+        assert!(without.labels.iter().any(|l| l.text == pinned));
+        // Auf der letzten Kerze, damit es ein Fadenkreuz gibt.
+        let last_x = view.local_column(data.len() - 1) as f64 + 0.5;
+        let cursor = Some((last_x, 300.0));
+        let with = chart_scene(&data, &view, &layout, decor, cursor);
+        assert!(with.labels.iter().any(|l| l.style == TextStyle::Crosshair));
+        assert!(!with.labels.iter().any(|l| l.text == pinned));
+        // Mit dem Text fällt auch sein Hintergrund weg.
+        let backs = |s: &Scene| {
+            s.overlays
+                .iter()
+                .filter(|o| o.ink == Ink::LabelBack)
+                .count()
+        };
+        assert_eq!(
+            backs(&with),
+            backs(&chart_scene(
+                &data,
+                &view,
+                &layout,
+                Decor {
+                    lines: &[],
+                    ..decor
+                },
+                cursor
+            ))
+        );
+        // Fläche niedriger als ein Text unter dem Zustand: kein Absturz.
+        for height in 30..80 {
+            let layout = ChartLayout::new(400, height, 1.0, METRICS, price_chars(&data, tick));
+            if !layout.plot.is_drawable() {
+                continue;
+            }
+            let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+            let decor = Decor {
+                status: Some("keine Verbindung"),
+                top: 20,
+                ..decor
+            };
+            let _ = chart_scene(&data, &view, &layout, decor, cursor);
+        }
+    }
+
+    #[test]
+    fn price_lines_draw_line_axis_box_and_text() {
+        use crate::price_lines::{LineKind, PriceLine};
+        let data = bars(40);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let line = |price: f64, kind, text: &str, dashed| PriceLine {
+            price,
+            kind,
+            text: text.into(),
+            dashed,
+        };
+        let lines = [
+            line(4005.0, LineKind::ShortPut, "-2 P 4005", false),
+            line(4002.0, LineKind::ShortPut, "BE P 4005", true),
+            line(5000.0, LineKind::Manual, "", false),
+            line(3000.0, LineKind::LongOption, "+1 P 3000", false),
+        ];
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &lines,
+        };
+        let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let (pw, ph) = (layout.plot.width as i32, layout.plot.height as i32);
+        let box_h = layout.box_h as i32;
+        let row = |p: f64| view.local_row(p) as i32;
+        let put = Ink::Line(LineKind::ShortPut);
+        // Durchgezogen über die ganze Fläche.
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == put && (o.x, o.y, o.w, o.h) == (0, row(4005.0), pw as u32, 1))
+        );
+        // Gestrichelt: Striche von 6 px im Abstand von 10 px.
+        let dashes: Vec<_> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == put && o.y == row(4002.0))
+            .collect();
+        assert_eq!(dashes.len() as i32, (pw + 9) / 10);
+        assert!(dashes.iter().all(|o| o.h == 1 && o.w <= 6 && o.x % 10 == 0));
+        // Kasten an der Achse in der Farbe der Linie, Preis darauf.
+        let axis_box = scene
+            .overlays
+            .iter()
+            .find(|o| o.ink == put && o.x == pw + 1)
+            .unwrap();
+        assert_eq!(axis_box.h as i32, box_h);
+        assert!(axis_box.y <= row(4005.0) && row(4005.0) < axis_box.y + box_h);
+        let price = scene.labels.iter().find(|l| l.text == "4005.00").unwrap();
+        assert_eq!(price.style, TextStyle::OnLine);
+        // Text in der Fläche in der Farbe der Linie.
+        let text = scene.labels.iter().find(|l| l.text == "-2 P 4005").unwrap();
+        assert_eq!(text.style, TextStyle::Line(LineKind::ShortPut));
+        assert!(text.left < pw);
+        // Außerhalb: nur Text am Rand, ohne Linie; ohne eigenen Text der Preis.
+        let up = scene.labels.iter().find(|l| l.text == "▲ 5000.00").unwrap();
+        assert_eq!((up.top, up.style), (0, TextStyle::Line(LineKind::Manual)));
+        let down = scene
+            .labels
+            .iter()
+            .find(|l| l.text == "▼ +1 P 3000")
+            .unwrap();
+        assert_eq!(down.top, ph - box_h);
+        assert!(
+            !scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == Ink::Line(LineKind::Manual))
+        );
+        // Die Achsenbeschriftung weicht den Kästen.
+        let boxes: Vec<_> = scene
+            .overlays
+            .iter()
+            .filter(|o| matches!(o.ink, Ink::Line(_)) && o.x == pw + 1)
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        for l in scene
+            .labels
+            .iter()
+            .filter(|l| l.style == TextStyle::Normal && l.left > pw)
+        {
+            for b in &boxes {
+                assert!(l.top + box_h <= b.y || l.top >= b.y + box_h, "{}", l.text);
+            }
+        }
+        // Die Kästen der beiden Linien nah beieinander überlappen nicht.
+        assert!((boxes[0].y - boxes[1].y).abs() >= box_h);
+    }
+
+    #[test]
+    fn stacking_keeps_order_and_distance() {
+        let mut t = [5, 6, 6, 100];
+        stack(&mut t, 10, 0, 200);
+        assert_eq!(t, [5, 15, 25, 100]);
+        let mut t = [195, 196];
+        stack(&mut t, 10, 0, 190);
+        assert_eq!(t, [180, 190]);
+        let mut t = [-50, 0];
+        stack(&mut t, 10, 4, 190);
+        assert_eq!(t, [4, 14]);
+    }
+
+    #[test]
     fn a_gap_gets_a_line_between_its_bars() {
         let data = bars(40);
         let tick = Tick::of(0.25);
@@ -860,6 +1234,7 @@ mod tests {
             status: None,
             gaps: &gaps,
             top: 0,
+            lines: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);

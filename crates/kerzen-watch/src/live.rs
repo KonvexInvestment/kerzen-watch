@@ -130,10 +130,7 @@ enum Source {
 
 /// Symbol einer Anfrage für Titel und `zuletzt.txt`.
 pub fn spec_symbol(spec: &InstrumentSpec) -> String {
-    match spec {
-        InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
-        InstrumentSpec::Future(root) => format!("{root:?}").to_ascii_uppercase(),
-    }
+    spec.symbol()
 }
 
 impl Live {
@@ -187,7 +184,7 @@ impl Live {
             symbol: spec_symbol(&self.spec),
             exchange: match &self.spec {
                 InstrumentSpec::Stock { exchange, .. } => exchange.clone(),
-                InstrumentSpec::Future(_) => None,
+                InstrumentSpec::Future(_) | InstrumentSpec::Index(_) => None,
             },
             bar_size: self.series.bar_size(),
         }
@@ -429,6 +426,11 @@ impl Live {
     /// Text im Bild: der Zustand, außer bei „live“.
     pub fn overlay_text(&self) -> Option<String> {
         (self.status != Status::Live).then(|| self.status.text())
+    }
+
+    /// Das aufgelöste Instrument; `None` bis zur Auflösung.
+    pub fn instrument(&self) -> Option<&kw_core::Instrument> {
+        self.instrument.as_ref()
     }
 
     pub fn gaps(&self) -> &[i64] {
