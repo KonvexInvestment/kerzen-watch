@@ -4,8 +4,7 @@
 //! Handelszeit) gibt es höchstens einen Stream. Ein eigener Thread hält das
 //! Abo, führt die Reihe und verteilt alles an die Charts, die ihn abonniert
 //! haben ([`Tap`]). Ein Chart, der dazukommt (Befehl + N), bekommt sofort
-//! den Stand als Snapshot, ohne eigene Abfrage und ohne die 15 s der Bremse
-//! für gleiche Abfragen. Jeder Chart behält seinen Supervisor, seine
+//! den Stand als Snapshot, ohne eigene Abfrage. Jeder Chart behält seinen Supervisor, seine
 //! Sitzungsnummern und seine Neustarts ([`crate::worker`]).
 //!
 //! - **Abfrage:** voll ([`default_duration`]) oder nur die Lücke seit dem

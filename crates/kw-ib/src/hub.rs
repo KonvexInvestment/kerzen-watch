@@ -32,7 +32,7 @@
 //! - Gemeinsamer Stream (Funktion „Leistung“, [`Hub::tap`]): Charts mit
 //!   derselben Reihe auf derselben Verbindung hängen an einem Abo
 //!   ([`crate::feed`]). Ein zweites Fenster mit demselben Chart fragt so
-//!   nicht noch einmal ab und wartet nicht 15 s auf die Bremse.
+//!   nicht noch einmal ab.
 //! - Aufgelöste Instrumente merkt sich der Hub, Futures höchstens bis zum
 //!   Handelsende des Kontrakts ([`Hub::instrument`]): ohne Cache
 //!   [`INSTRUMENT_TTL`] lang, mit Cache ([`Hub::with_cache`]) Aktien
