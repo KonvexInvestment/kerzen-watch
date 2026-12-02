@@ -37,11 +37,11 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use ibapi::market_data::historical::{Duration as IbDuration, HistoricalBarUpdate};
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use kw_core::cache::{self, CachedSeries, Fetch, Lookback};
@@ -196,7 +196,7 @@ impl Feed {
         if st.closed || st.ended {
             return None;
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         if st.sent {
             let _ = tx.send(Tapped::Sent);
             for n in &st.notices {
@@ -377,6 +377,27 @@ impl Tap {
             Ok(item) => Some(item),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
+                self.terminated.set(true);
+                None
+            }
+        }
+    }
+
+    /// Empfänger, damit der Worker zugleich auf Befehle warten kann
+    /// ([`crate::worker`]); danach [`Self::received`].
+    pub(crate) fn receiver(&self) -> &Receiver<Tapped> {
+        &self.rx
+    }
+
+    /// Ergebnis eines Empfangs über [`Self::receiver`]; ein geschlossener
+    /// Kanal gilt als Ende ([`Self::is_terminated`]).
+    pub(crate) fn received(
+        &self,
+        item: Result<Tapped, crossbeam_channel::RecvError>,
+    ) -> Option<Tapped> {
+        match item {
+            Ok(item) => Some(item),
+            Err(_) => {
                 self.terminated.set(true);
                 None
             }
