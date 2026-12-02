@@ -14,6 +14,9 @@ kw-core.workspace = true
 check-public.workspace = true
 ibapi.workspace = true
 jiff.workspace = true
+# Cache der Kontrakte im Benutzerordner (Funktion „Leistung“).
+serde.workspace = true
+serde_json.workspace = true
 time = { version = "0.3.47", features = ["macros", "parsing"] }
 # Zeitzonen für den Nachbau genau wie ibapi (dieselbe Version, die ibapi mitbringt).
 time-tz = "2.0.0"

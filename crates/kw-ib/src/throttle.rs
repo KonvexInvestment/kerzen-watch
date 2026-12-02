@@ -1,21 +1,53 @@
 //! Bremse für Abfragen (Plan S1.5).
 //!
-//! Regeln: mindestens 2 s zwischen zwei Abfragen und keine identische
-//! Abfrage binnen 15 s. Die Bremse rechnet nur; schlafen muss der Aufrufer.
+//! Regeln: mindestens 2 s zwischen zwei Abfragen derselben Spur und keine
+//! identische Abfrage binnen 15 s. Spuren ([`Lane`], Funktion „Leistung“):
+//! Kontraktsuchen (`contract:`, `hours:`) und Historie (Historie,
+//! Handelszeitplan, Stream). Die Regeln der TWS zum Tempo gelten der
+//! Historie; ein Wechsel des Symbols wartet so nach dem Auflösen nicht noch
+//! 2 s auf den Stream. Die Bremse rechnet nur; schlafen muss der Aufrufer.
 //! Die Uhr wird eingesetzt, damit die Tests ohne Warten laufen.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Mindestabstand zwischen zwei beliebigen Abfragen.
+/// Mindestabstand zwischen zwei Abfragen derselben Spur.
 pub const MIN_GAP: Duration = Duration::from_secs(2);
 /// Mindestabstand zwischen zwei identischen Abfragen.
 pub const IDENTICAL_GAP: Duration = Duration::from_secs(15);
 
+/// Spur einer Abfrage; der Mindestabstand gilt je Spur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// Kontraktsuche und Handelszeiten (`contract_details`).
+    Contract,
+    /// Historie, Handelszeitplan und Stream (`historical_data`).
+    History,
+}
+
+impl Lane {
+    /// Spur nach dem Schlüssel der Abfrage ([`crate::ib::Session`]).
+    pub fn of(key: &str) -> Lane {
+        if key.starts_with("contract:") || key.starts_with("hours:") {
+            Lane::Contract
+        } else {
+            Lane::History
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Lane::Contract => 0,
+            Lane::History => 1,
+        }
+    }
+}
+
 /// Merkt sich die letzten Abfragen.
 #[derive(Debug, Clone, Default)]
 pub struct Throttle {
-    last_any: Option<Instant>,
+    /// Letzte Abfrage je Spur.
+    last: [Option<Instant>; 2],
     last_by_key: HashMap<String, Instant>,
 }
 
@@ -26,8 +58,7 @@ impl Throttle {
 
     /// Wie lange vor einer Abfrage mit Schlüssel `key` noch zu warten ist.
     pub fn wait_before(&self, now: Instant, key: &str) -> Duration {
-        let after_any = self
-            .last_any
+        let after_any = self.last[Lane::of(key).index()]
             .map(|t| (t + MIN_GAP).saturating_duration_since(now))
             .unwrap_or_default();
         let after_same = self
@@ -38,16 +69,20 @@ impl Throttle {
         after_any.max(after_same)
     }
 
-    /// Zeit seit der letzten Abfrage; `None`, wenn es noch keine gab. Die
-    /// Watchlist sucht ihre Kontrakte nur, wenn die Bremse eine Weile frei
-    /// war, damit Charts vorgehen ([`crate::quotes`]).
+    /// Zeit seit der letzten Abfrage beider Spuren; `None`, wenn es noch
+    /// keine gab. Die Watchlist sucht ihre Kontrakte nur, wenn die Bremse
+    /// eine Weile frei war, damit Charts vorgehen ([`crate::quotes`]).
     pub fn idle(&self, now: Instant) -> Option<Duration> {
-        self.last_any.map(|t| now.saturating_duration_since(t))
+        self.last
+            .iter()
+            .flatten()
+            .max()
+            .map(|&t| now.saturating_duration_since(t))
     }
 
     /// Hält fest, dass die Abfrage `key` zum Zeitpunkt `now` gesendet wurde.
     pub fn record(&mut self, now: Instant, key: &str) {
-        self.last_any = Some(now);
+        self.last[Lane::of(key).index()] = Some(now);
         self.last_by_key.insert(key.to_owned(), now);
         // Alte Einträge verwerfen, damit die Tabelle nicht wächst.
         self.last_by_key
@@ -100,6 +135,26 @@ mod tests {
         assert_eq!(th.wait_before(t0 + s(11.0), "a"), s(4.0));
         // „c“ ist neu: nur die 2-s-Regel.
         assert_eq!(th.wait_before(t0 + s(11.0), "c"), s(1.0));
+    }
+
+    #[test]
+    fn contract_and_history_wait_only_for_their_own_lane() {
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        assert_eq!(Lane::of("contract:SPY:STK:SMART"), Lane::Contract);
+        assert_eq!(Lane::of("hours:1"), Lane::Contract);
+        assert_eq!(Lane::of("stream:1:1m:false:2 D"), Lane::History);
+        assert_eq!(Lane::of("schedule:1"), Lane::History);
+        // Auflösen, gleich danach der Stream: kein Warten.
+        th.record(t0, "contract:SPY:STK:SMART");
+        assert_eq!(th.wait_before(t0 + s(0.1), "stream:1"), Duration::ZERO);
+        assert_eq!(th.wait_before(t0 + s(0.1), "contract:QQQ"), s(1.9));
+        th.record(t0 + s(0.1), "stream:1");
+        assert_eq!(th.wait_before(t0 + s(0.5), "history:2"), s(1.6));
+        assert_eq!(th.wait_before(t0 + s(2.0), "contract:QQQ"), Duration::ZERO);
+        // Ruhe zählt über beide Spuren.
+        assert_eq!(th.idle(t0 + s(1.0)), Some(s(0.9)));
+        assert_eq!(Throttle::new().idle(t0), None);
     }
 
     #[test]

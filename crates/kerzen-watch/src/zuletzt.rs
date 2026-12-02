@@ -282,6 +282,12 @@ impl Zuletzt {
     }
 }
 
+/// Ordner des Caches (Kontrakte und Kerzen, Funktion „Leistung“) im
+/// Benutzerordner, nie im Repo.
+pub fn cache_dir() -> Option<PathBuf> {
+    dir().map(|d| d.join("cache"))
+}
+
 /// Ordner von kerzen-watch im Benutzerverzeichnis.
 pub fn dir() -> Option<PathBuf> {
     let env = |k: &str| {

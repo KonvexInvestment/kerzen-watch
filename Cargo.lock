@@ -1110,6 +1110,8 @@ dependencies = [
  "log",
  "prost",
  "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "time",
  "time-tz",

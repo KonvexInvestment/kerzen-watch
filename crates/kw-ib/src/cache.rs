@@ -1,0 +1,264 @@
+//! Ablage des Caches auf der Platte (Funktion „Leistung“): aufgelöste
+//! Kontrakte und die Kerzen je Reihe, im Benutzerordner neben
+//! `zuletzt.txt`, nie im Repo. Den Ordner gibt das Programm vor
+//! ([`crate::hub::Hub::with_cache`]); mit `--record` gibt es keinen.
+//!
+//! - `kontrakte.json`: je Anfrage (Symbol, Börse, Kontraktmonat) das
+//!   Instrument und bis wann es gilt ([`StoredInstrument`]).
+//! - `kerzen/<conId>-<Größe>-<rth|voll>.json`: Kerzen einer Reihe
+//!   ([`kw_core::cache`]).
+//!
+//! Geschrieben wird atomar ([`crate::local::write_atomic`]) und nur von
+//! einem Thread zugleich. Eine kaputte oder fremde Datei zählt, als gäbe es
+//! keinen Cache; sie steht im Log und wird beim nächsten Speichern ersetzt.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use kw_core::{BarSize, CachedSeries, Instrument};
+use serde::{Deserialize, Serialize};
+
+use crate::local::write_atomic;
+use crate::select::InstrumentSpec;
+
+/// Datei der Kontrakte.
+pub const INSTRUMENTS_FILE: &str = "kontrakte.json";
+/// Ordner der Reihen.
+pub const SERIES_DIR: &str = "kerzen";
+
+/// Eine Reihe: Kontrakt, Kerzengröße, nur reguläre Handelszeit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeriesKey {
+    pub con_id: i64,
+    pub bar_size: BarSize,
+    pub use_rth: bool,
+}
+
+impl SeriesKey {
+    /// Name der Datei ohne Endung, zugleich Schlüssel im Dateiinhalt.
+    pub fn name(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            self.con_id,
+            self.bar_size.as_str(),
+            if self.use_rth { "rth" } else { "voll" }
+        )
+    }
+}
+
+impl std::fmt::Display for SeriesKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+/// Schlüssel einer Anfrage im Cache der Kontrakte.
+pub fn spec_key(spec: &InstrumentSpec) -> String {
+    match spec {
+        InstrumentSpec::Stock { symbol, exchange } => {
+            format!("STK:{symbol}:{}", exchange.as_deref().unwrap_or(""))
+        }
+        InstrumentSpec::Future(root) => format!("FUT:{root:?}"),
+    }
+}
+
+/// Ein aufgelöstes Instrument mit seiner Gültigkeit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredInstrument {
+    /// [`spec_key`] der Anfrage.
+    pub spec: String,
+    pub month: Option<String>,
+    /// Gilt bis zu dieser Zeit (Unix-Sekunden).
+    pub until: i64,
+    pub instrument: Instrument,
+}
+
+#[derive(Serialize, Deserialize)]
+struct InstrumentsFile {
+    version: u32,
+    instruments: Vec<StoredInstrument>,
+}
+
+const INSTRUMENTS_VERSION: u32 = 1;
+
+/// Der Ordner des Caches.
+#[derive(Debug)]
+pub struct DiskCache {
+    dir: PathBuf,
+    /// Ein Schreiber zugleich: `write_atomic` nimmt je Prozess denselben
+    /// Namen für die Nachbardatei.
+    writing: Mutex<()>,
+}
+
+impl DiskCache {
+    pub fn new(dir: PathBuf) -> DiskCache {
+        DiskCache {
+            dir,
+            writing: Mutex::new(()),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn series_path(&self, key: &SeriesKey) -> PathBuf {
+        self.dir
+            .join(SERIES_DIR)
+            .join(format!("{}.json", key.name()))
+    }
+
+    fn write(&self, path: &Path, text: &str) {
+        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = write_atomic(path, text.as_bytes()) {
+            log::warn!("Cache nicht gespeichert ({}): {e}", path.display());
+        }
+    }
+
+    /// Kerzen der Reihe; `None` ohne Datei oder bei kaputter Datei.
+    pub fn load_series(&self, key: &SeriesKey) -> Option<CachedSeries> {
+        let path = self.series_path(key);
+        let text = read(&path)?;
+        match CachedSeries::from_json(&text, &key.name(), key.bar_size) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::warn!("Cache {key} verworfen: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn save_series(&self, key: &SeriesKey, series: &CachedSeries) {
+        self.write(&self.series_path(key), &series.to_json(&key.name()));
+    }
+
+    pub fn remove_series(&self, key: &SeriesKey) {
+        let path = self.series_path(key);
+        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("Cache {key} nicht gelöscht: {e}"),
+        }
+    }
+
+    /// Alle gespeicherten Kontrakte; leer ohne Datei oder bei kaputter Datei.
+    pub fn load_instruments(&self) -> Vec<StoredInstrument> {
+        let Some(text) = read(&self.dir.join(INSTRUMENTS_FILE)) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<InstrumentsFile>(&text) {
+            Ok(f) if f.version == INSTRUMENTS_VERSION => f.instruments,
+            Ok(f) => {
+                log::warn!("Kontrakte im Cache verworfen: Version {}", f.version);
+                Vec::new()
+            }
+            Err(e) => {
+                log::warn!("Kontrakte im Cache verworfen: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn save_instruments(&self, instruments: &[StoredInstrument]) {
+        let file = InstrumentsFile {
+            version: INSTRUMENTS_VERSION,
+            instruments: instruments.to_vec(),
+        };
+        match serde_json::to_string_pretty(&file) {
+            Ok(text) => self.write(&self.dir.join(INSTRUMENTS_FILE), &text),
+            Err(e) => log::warn!("Kontrakte nicht gespeichert: {e}"),
+        }
+    }
+}
+
+/// Inhalt einer Datei; `None`, wenn sie fehlt oder nicht lesbar ist.
+fn read(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            log::warn!("Cache nicht lesbar ({}): {e}", path.display());
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use kw_core::{Bar, InstrumentKind};
+
+    pub(crate) fn instrument() -> Instrument {
+        Instrument {
+            con_id: 756_733,
+            kind: InstrumentKind::Stock,
+            symbol: "SPY".into(),
+            local_symbol: "SPY".into(),
+            exchange: "SMART".into(),
+            primary_exchange: Some("ARCA".into()),
+            trading_class: "SPY".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+        }
+    }
+
+    #[test]
+    fn series_and_instruments_survive_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().join("cache"));
+        let key = SeriesKey {
+            con_id: 756_733,
+            bar_size: BarSize::M5,
+            use_rth: true,
+        };
+        assert_eq!(key.name(), "756733-5m-rth");
+        assert_eq!(cache.load_series(&key), None);
+        let bars = vec![Bar {
+            time: 1_800_000_000,
+            open: 1.5,
+            high: 2.0,
+            low: 1.0,
+            close: 1.25,
+        }];
+        let series = CachedSeries::new(BarSize::M5, bars, 0).unwrap();
+        cache.save_series(&key, &series);
+        assert_eq!(cache.load_series(&key), Some(series.clone()));
+        // Eine Datei unter falschem Namen gilt nicht.
+        let other = SeriesKey {
+            use_rth: false,
+            ..key
+        };
+        std::fs::copy(cache.series_path(&key), cache.series_path(&other)).unwrap();
+        assert_eq!(cache.load_series(&other), None);
+        cache.remove_series(&key);
+        assert_eq!(cache.load_series(&key), None);
+        cache.remove_series(&key);
+
+        assert!(cache.load_instruments().is_empty());
+        let stored = StoredInstrument {
+            spec: spec_key(&InstrumentSpec::parse("SPY", None)),
+            month: None,
+            until: 1_800_000_000,
+            instrument: instrument(),
+        };
+        cache.save_instruments(std::slice::from_ref(&stored));
+        assert_eq!(cache.load_instruments(), vec![stored]);
+        std::fs::write(dir.path().join("cache").join(INSTRUMENTS_FILE), "{").unwrap();
+        assert!(cache.load_instruments().is_empty());
+    }
+
+    #[test]
+    fn spec_keys_tell_requests_apart() {
+        assert_eq!(spec_key(&InstrumentSpec::parse("SPY", None)), "STK:SPY:");
+        assert_eq!(
+            spec_key(&InstrumentSpec::parse("SPY", Some("ARCA"))),
+            "STK:SPY:ARCA"
+        );
+        assert_eq!(spec_key(&InstrumentSpec::parse("VX", None)), "FUT:Vx");
+    }
+}
