@@ -24,7 +24,7 @@
 //! Ausschnitt (Codex S4 R1).
 
 use crate::bar::Bar;
-use crate::crosshair::{self, legend_parts, price_text};
+use crate::crosshair::{self, PriceStats, legend_parts, price_text};
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed};
 use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
@@ -100,13 +100,13 @@ impl ChartLayout {
 /// unter 0 reichen kann (Codex S4 R2). Nicht begrenzt; mehr als
 /// [`MAX_PRICE_CHARS`] weist die Prüfung beim Laden ab.
 pub fn price_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
+    price_chars_of(&PriceStats::of(bars, tick), tick)
+}
+
+/// Wie [`price_chars`], aus den Kennzahlen der Reihe.
+pub fn price_chars_of(stats: &PriceStats, tick: Option<Tick>) -> usize {
     let decimals = tick.map_or(MAX_DECIMALS, |t| t.decimals());
-    let (lo, hi) = bars
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), b| {
-            (lo.min(b.low), hi.max(b.high))
-        });
-    let (lo, hi) = if lo <= hi { (lo, hi) } else { (0.0, 1.0) };
+    let (lo, hi) = stats.range().unwrap_or((0.0, 1.0));
     let tick_f = tick.map_or(0.0, |t| t.value());
     // Rand wie in `fit_prices`; dazu 4 statt 2 Ticks und ein relativer
     // Spielraum weit über jedem Rundungsfehler.

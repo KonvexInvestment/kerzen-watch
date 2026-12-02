@@ -46,7 +46,8 @@
 //!
 //! Die Börsenzeit jeder Kerze und die Grenzen jeder Stufe werden einmal je
 //! Reihe berechnet ([`TimeIndex::new`]); ein Bild sucht nur noch per
-//! Binärsuche.
+//! Binärsuche. Kommt live eine Kerze am Ende dazu, wird nur sie
+//! nachgetragen ([`TimeIndex::push`], Funktion „Leistung“).
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -168,6 +169,17 @@ impl Level {
     }
 }
 
+/// Größte Einheit, die von `prev` zu `t` wechselt; die erste Kerze hat `Time`.
+fn rank_of(t: DateTime, prev: Option<DateTime>) -> Unit {
+    match prev {
+        None => Unit::Time,
+        Some(p) if t.year() != p.year() => Unit::Year,
+        Some(p) if t.month() != p.month() => Unit::Month,
+        Some(p) if t.date() != p.date() => Unit::Day,
+        Some(_) => Unit::Time,
+    }
+}
+
 /// Zeitpunkt einer Kerze; außerhalb des Bereichs von `jiff` geklemmt.
 fn timestamp(seconds: i64) -> Timestamp {
     Timestamp::from_second(seconds).unwrap_or(if seconds < 0 {
@@ -193,7 +205,7 @@ pub struct TimeLabel {
 }
 
 /// Grenzen einer Stufe.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct LevelMarks {
     level: Level,
     /// Alle Grenzen, aufsteigend.
@@ -203,7 +215,7 @@ struct LevelMarks {
 }
 
 /// Börsenzeiten und Grenzen einer Reihe.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TimeIndex {
     tz: TimeZone,
     civil: Vec<DateTime>,
@@ -238,21 +250,7 @@ impl TimeIndex {
             _ => 0,
         };
         let rank = (0..civil.len())
-            .map(|i| match i.checked_sub(1).map(|p| civil[p]) {
-                None => Unit::Time,
-                Some(p) => {
-                    let t = civil[i];
-                    if t.year() != p.year() {
-                        Unit::Year
-                    } else if t.month() != p.month() {
-                        Unit::Month
-                    } else if t.date() != p.date() {
-                        Unit::Day
-                    } else {
-                        Unit::Time
-                    }
-                }
-            })
+            .map(|i| rank_of(civil[i], i.checked_sub(1).map(|p| civil[p])))
             .collect::<Vec<Unit>>();
         let levels = LEVELS
             .iter()
@@ -285,6 +283,59 @@ impl TimeIndex {
             zone_chars,
             dated: bar_seconds >= DAY_SECONDS,
         }
+    }
+
+    /// Trägt die letzte Kerze von `bars` nach; alle davor stehen schon im
+    /// Index, und ihre Zeit liegt nach der vorigen. Gleich [`Self::new`]
+    /// über die ganze Reihe, nur ohne die Kerzen davor neu zu rechnen.
+    pub fn push(&mut self, bars: &[Bar]) {
+        let n = self.civil.len();
+        debug_assert_eq!(bars.len(), n + 1, "genau eine neue Kerze");
+        let Some(bar) = bars.get(n) else { return };
+        let stamp = timestamp(bar.time);
+        let civil = self.tz.to_datetime(stamp);
+        let prev = n
+            .checked_sub(1)
+            .map(|p| (self.civil[p], timestamp(bars[p].time)));
+        let rank = rank_of(civil, prev.map(|(c, _)| c));
+        match prev {
+            None => {
+                self.zone_chars = self.tz.to_offset_info(stamp).abbreviation().chars().count();
+            }
+            Some((before, prev_stamp)) => {
+                // Übergänge der Zone seit der vorigen Kerze, wie in `new`.
+                self.zone_chars = self
+                    .tz
+                    .following(prev_stamp)
+                    .take_while(|t| t.timestamp() <= stamp)
+                    .map(|t| t.abbreviation().chars().count())
+                    .fold(self.zone_chars, usize::max);
+                let offset_changed =
+                    self.tz.to_offset(stamp).seconds() != self.tz.to_offset(prev_stamp).seconds();
+                for lm in &mut self.levels {
+                    let offset_counts = matches!(lm.level, Level::Minutes(m) if m <= 60);
+                    if lm.level.key(civil) != lm.level.key(before)
+                        || (offset_counts && offset_changed)
+                    {
+                        lm.marks.push(n);
+                        if rank == lm.level.unit() {
+                            lm.same.push(n);
+                        }
+                    }
+                }
+                for (changes, unit) in
+                    self.changes
+                        .iter_mut()
+                        .zip([Unit::Day, Unit::Month, Unit::Year])
+                {
+                    if rank >= unit {
+                        changes.push(n);
+                    }
+                }
+            }
+        }
+        self.civil.push(civil);
+        self.rank.push(rank);
     }
 
     /// Wechsel größerer Einheiten als `unit`, aufsteigend.
@@ -1061,6 +1112,31 @@ mod tests {
                 p.text,
                 n.text
             );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+
+        /// Kerze für Kerze angehängt ergibt denselben Index wie der Neuaufbau,
+        /// auch über Wechsel der Sommerzeit, Jahre und Zonenkürzel hinweg.
+        #[test]
+        fn pushing_bar_by_bar_equals_building_at_once(
+            start in 1_700_000_000i64..1_900_000_000,
+            gaps in prop::collection::vec(prop::sample::select(vec![60i64, 300, 900, 3600, 4 * 3600, 17 * 3600, 86_400, 3 * 86_400, 40 * 86_400]), 0..300),
+            bar_seconds in prop::sample::select(vec![60i64, 300, 900, 1800, 3600, 4 * 3600, 86_400, 604_800]),
+            zone in prop::sample::select(vec!["America/New_York", "America/Chicago", "Europe/Lisbon", "UTC"]),
+        ) {
+            let tz = TimeZone::get(zone).unwrap();
+            let mut t = start;
+            let bars: Vec<Bar> = std::iter::once(bar(t))
+                .chain(gaps.iter().map(|g| { t += g; bar(t) }))
+                .collect();
+            let mut idx = TimeIndex::new(&[], tz.clone(), bar_seconds);
+            for n in 1..=bars.len() {
+                idx.push(&bars[..n]);
+            }
+            prop_assert_eq!(idx, TimeIndex::new(&bars, tz, bar_seconds));
         }
     }
 

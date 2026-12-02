@@ -50,6 +50,11 @@
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
 //! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
 //!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
+//! - Instanz, Adapter, Gerät und Warteschlange entstehen mit dem ersten
+//!   Fenster und gelten für alle weiteren ([`Gpu`], Funktion „Leistung“);
+//!   jedes Fenster hat nur seine Oberfläche und seinen Renderer. Kann der
+//!   Adapter die Oberfläche eines Fensters nicht bedienen, bekommt dieses
+//!   eine eigene Grafik. Die Textmaße misst die App einmal.
 //! - Fehler des Geräts landen im Log statt im Abbruch
 //!   (`on_uncaptured_error`, vor dem ersten Bild gesetzt). Ein verlorenes
 //!   Gerät beendet das Programm mit klarer Meldung. wgpu meldet den Verlust
@@ -57,13 +62,14 @@
 //!   der Rückruf setzt deshalb sofort eine Marke, die vor jedem Holen einer
 //!   Textur geprüft wird.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kw_core::{
-    BarSize, ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, ToolbarLayout,
-    chart_scene, crosshair, sidebar_scene, toolbar_scene,
+    BarSize, ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, TextMetrics,
+    ToolbarLayout, chart_scene, crosshair, sidebar_scene, toolbar_scene,
 };
 use kw_ib::hub::Hub;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
@@ -78,7 +84,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-use crate::chart::{Axes, Chart};
+use crate::chart::{Axes, Change, Chart};
 use crate::entry::{Entry, Wish};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
@@ -90,8 +96,9 @@ use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
 pub enum UserEvent {
-    /// Das Grafikgerät des Fensters mit dem Chart `chart` ist verloren.
-    DeviceLost { chart: u64, reason: String },
+    /// Das Grafikgerät ist verloren: das gemeinsame (`None`) oder das
+    /// eigene des Fensters mit dem Chart `chart`.
+    DeviceLost { chart: Option<u64>, reason: String },
     /// Vom Worker des Live-Charts mit der Nummer `chart`.
     Live { chart: u64, event: LiveEvent },
     /// Stand der Kurse der Watchlist.
@@ -110,29 +117,76 @@ pub const CASCADE: f64 = 30.0;
 /// Größe eines Fensters ohne gespeicherte Größe.
 pub const DEFAULT_SIZE: (f64, f64) = (1200.0, 700.0);
 
-/// Alles, was zum Fenster und zur GPU gehört.
-struct Gfx {
-    window: Arc<Window>,
+/// Instanz, Adapter, Gerät und Warteschlange, geteilt von allen Fenstern,
+/// deren Oberfläche der Adapter bedienen kann.
+struct Gpu {
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    configured: bool,
-    renderer: Renderer,
-    policy: FramePolicy,
     /// Vom Rückruf des Geräts gesetzt, sobald es verloren ist.
     lost: Arc<AtomicBool>,
 }
 
+impl Gpu {
+    /// Adapter passend zu `surface`, Gerät und Rückrufe. `owner`: das
+    /// Fenster, dem das Gerät allein gehört; `None` für das gemeinsame.
+    fn new(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        proxy: &EventLoopProxy<UserEvent>,
+        owner: Option<u64>,
+    ) -> Result<Gpu, String> {
+        let adapter = gpu::adapter(&instance, Some(surface)).map_err(|e| e.to_string())?;
+        let info = adapter.get_info();
+        log::info!("{}", gpu::describe_kind(&info));
+        log::debug!("{}", gpu::describe(&info));
+        if info.device_type == wgpu::DeviceType::Cpu {
+            log::warn!("Software-Adapter: Bild und Tempo entsprechen nicht der Grafikkarte");
+        }
+        let (device, queue) = gpu::device(&adapter).map_err(|e| e.to_string())?;
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+            log::error!("Grafikfehler, Bild ausgelassen: {e}");
+        }));
+        let proxy = proxy.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mark = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            mark.store(true, Ordering::SeqCst);
+            let _ = proxy.send_event(UserEvent::DeviceLost {
+                chart: owner,
+                reason: format!("{reason:?} {message}"),
+            });
+        });
+        Ok(Gpu {
+            instance,
+            adapter,
+            device,
+            queue,
+            lost,
+        })
+    }
+}
+
+/// Alles, was zum Fenster und zur GPU gehört.
+struct Gfx {
+    window: Arc<Window>,
+    gpu: Rc<Gpu>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    configured: bool,
+    renderer: Renderer,
+    policy: FramePolicy,
+}
+
 impl Gfx {
     fn device_lost(&self) -> bool {
-        self.lost.load(Ordering::SeqCst)
+        self.gpu.lost.load(Ordering::SeqCst)
     }
 
     /// Geprüfte Konfiguration mit der aktuellen Größe; merkt sich das Ergebnis.
     fn configure(&mut self) -> bool {
-        let result = gpu::configure_surface(&self.device, &self.surface, &self.config);
+        let result = gpu::configure_surface(&self.gpu.device, &self.surface, &self.config);
         if self.device_lost() {
             // Die Fehlerbereiche melden dann nichts; die Oberfläche gilt als
             // nicht konfiguriert, `redraw` beendet das Programm.
@@ -206,8 +260,14 @@ struct ChartWindow {
 }
 
 impl ChartWindow {
-    fn new(id: u64, chart: Chart, live: Option<Live>, place: Option<Frame>) -> ChartWindow {
-        let axes = Axes::new(&chart, kw_render::metrics());
+    fn new(
+        id: u64,
+        chart: Chart,
+        live: Option<Live>,
+        place: Option<Frame>,
+        metrics: TextMetrics,
+    ) -> ChartWindow {
+        let axes = Axes::new(&chart, metrics);
         ChartWindow {
             id,
             nav: Navigator::with_pointer(chart.min_tick, input::pointer()),
@@ -340,11 +400,13 @@ impl ChartWindow {
 
     /// Achsen nach neuen Daten, Tick oder Zeitzone; die Mindestgröße folgt.
     /// Die Schriftmaße bleiben (Codex und Gemini S5 R1: kein neues
-    /// `FontSystem` je Update). Nur wenn sich die Mindestgröße ändert, geht
-    /// sie ans Fenster; ist es dann kleiner, wächst es mit.
-    fn data_changed(&mut self) {
+    /// `FontSystem` je Update). Ein Update der laufenden Kerze oder eine
+    /// neue am Ende rechnet nur diese nach ([`Axes::update`]). Nur wenn
+    /// sich die Mindestgröße ändert, geht sie ans Fenster; ist es dann
+    /// kleiner, wächst es mit.
+    fn data_changed(&mut self, change: Change) {
         let before = self.axes.min_window;
-        self.axes = Axes::new(&self.chart, self.axes.metrics);
+        self.axes.update(&self.chart, change);
         let Some(g) = self.gfx.as_ref() else { return };
         let (min_w, min_h) = self.axes.min_window;
         if (min_w, min_h) == before {
@@ -438,7 +500,7 @@ impl ChartWindow {
                 .input(&self.chart.bars, Input::CursorMoved { x, y });
         }
         self.drawn_cross = None;
-        self.data_changed();
+        self.data_changed(Change::Full);
         if let Some(g) = self.gfx.as_mut() {
             g.window.set_title(&self.chart.title);
             g.want_frame();
@@ -451,8 +513,8 @@ impl ChartWindow {
             return false;
         };
         let applied = live.apply(event, &mut self.chart, &mut self.nav);
-        if applied.data {
-            self.data_changed();
+        if let Some(change) = applied.data {
+            self.data_changed(change);
         }
         if let Some(g) = self.gfx.as_mut() {
             if applied.title {
@@ -465,10 +527,13 @@ impl ChartWindow {
         applied.kept
     }
 
+    /// Fenster und Grafik; das gemeinsame Gerät `shared` entsteht mit dem
+    /// ersten Fenster.
     fn start(
         &self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<UserEvent>,
+        shared: &mut Option<Rc<Gpu>>,
     ) -> Result<Gfx, String> {
         let (min_w, min_h) = self.axes.min_window;
         let (width, height) = self.place.map_or(DEFAULT_SIZE, |f| (f.width, f.height));
@@ -492,33 +557,28 @@ impl ChartWindow {
                 .map_err(|e| format!("Fenster nicht erzeugt: {e}"))?,
         );
         window.set_cursor(winit::window::CursorIcon::Crosshair);
-        let instance = gpu::instance();
+        let instance = shared
+            .as_ref()
+            .map_or_else(gpu::instance, |g| g.instance.clone());
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("Oberfläche nicht erzeugt: {e}"))?;
-        let adapter = gpu::adapter(&instance, Some(&surface)).map_err(|e| e.to_string())?;
-        let info = adapter.get_info();
-        log::info!("{}", gpu::describe_kind(&info));
-        log::debug!("{}", gpu::describe(&info));
-        if info.device_type == wgpu::DeviceType::Cpu {
-            log::warn!("Software-Adapter: Bild und Tempo entsprechen nicht der Grafikkarte");
-        }
-        let (device, queue) = gpu::device(&adapter).map_err(|e| e.to_string())?;
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
-            log::error!("Grafikfehler, Bild ausgelassen: {e}");
-        }));
-        let proxy = proxy.clone();
-        let lost = Arc::new(AtomicBool::new(false));
-        let mark = lost.clone();
-        let chart = self.id;
-        device.set_device_lost_callback(move |reason, message| {
-            mark.store(true, Ordering::SeqCst);
-            let _ = proxy.send_event(UserEvent::DeviceLost {
-                chart,
-                reason: format!("{reason:?} {message}"),
-            });
-        });
-        let config = surface_config(&surface, &adapter, window.inner_size())?;
+        let gpu = match shared.as_ref() {
+            Some(g) if g.adapter.is_surface_supported(&surface) => g.clone(),
+            Some(_) => {
+                log::warn!(
+                    "Chart {}: Oberfläche passt nicht zum gemeinsamen Adapter, eigene Grafik",
+                    self.id
+                );
+                Rc::new(Gpu::new(instance, &surface, proxy, Some(self.id))?)
+            }
+            None => {
+                let g = Rc::new(Gpu::new(instance, &surface, proxy, None)?);
+                *shared = Some(g.clone());
+                g
+            }
+        };
+        let config = surface_config(&surface, &gpu.adapter, window.inner_size())?;
         log::info!(
             "Oberfläche {:?}, {:?}, {:?}, Skalierung {}, Innenfläche {}×{} px bei {:?}",
             config.format,
@@ -529,18 +589,15 @@ impl ChartWindow {
             config.height,
             window.inner_position().ok()
         );
-        let renderer = Renderer::new(&device, &queue, config.format, Palette::default());
+        let renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, Palette::default());
         let mut g = Gfx {
             window,
-            instance,
+            gpu,
             surface,
-            device,
-            queue,
             config,
             configured: false,
             renderer,
             policy: FramePolicy::default(),
-            lost,
         };
         g.configure();
         Ok(g)
@@ -640,8 +697,8 @@ impl ChartWindow {
             }
             let mut retry = false;
             match g.renderer.prepare(
-                &g.device,
-                &g.queue,
+                &g.gpu.device,
+                &g.gpu.queue,
                 g.config.width,
                 g.config.height,
                 scale,
@@ -661,17 +718,18 @@ impl ChartWindow {
             let target = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut encoder = g
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("bild"),
-                });
+            let mut encoder =
+                g.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bild"),
+                    });
             if let Err(e) = g.renderer.render(&mut encoder, &target) {
                 log::error!("{e}");
             }
-            g.queue.submit(Some(encoder.finish()));
+            g.gpu.queue.submit(Some(encoder.finish()));
             g.window.pre_present_notify();
-            g.queue.present(frame);
+            g.gpu.queue.present(frame);
             g.renderer.after_frame();
             g.policy.presented(reaction.request_redraw);
             self.frames += 1;
@@ -719,7 +777,7 @@ impl ChartWindow {
         }
         // Die Textur ist gezeigt oder verworfen; erst jetzt neu erzeugen und konfigurieren.
         if reaction.recreate {
-            match g.instance.create_surface(g.window.clone()) {
+            match g.gpu.instance.create_surface(g.window.clone()) {
                 Ok(s) => {
                     g.surface = s;
                     g.configured = false;
@@ -996,6 +1054,10 @@ pub struct App {
     watchlist: Watchlist,
     /// Thread der Kurse; ohne Live-Verbindung und bei `--record` keiner.
     quotes: Option<QuoteWorker>,
+    /// Gemeinsame Grafik, ab dem ersten Fenster.
+    gpu: Option<Rc<Gpu>>,
+    /// Textmaße, einmal gemessen.
+    metrics: TextMetrics,
 }
 
 impl App {
@@ -1009,6 +1071,8 @@ impl App {
             started: false,
             watchlist: Watchlist::default(),
             quotes: None,
+            gpu: None,
+            metrics: kw_render::metrics(),
         }
     }
 
@@ -1065,7 +1129,7 @@ impl App {
     /// (Beweis 7).
     pub fn add_chart(&mut self, chart: Chart, auto_pan: Option<Duration>) {
         let id = self.next_id();
-        let mut w = ChartWindow::new(id, chart, None, None);
+        let mut w = ChartWindow::new(id, chart, None, None, self.metrics);
         w.auto_pan = auto_pan.map(AutoPan::new);
         self.windows.push(w);
     }
@@ -1098,7 +1162,7 @@ impl App {
         .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
         live.set_worker(worker);
         let chart = live.empty_chart();
-        let mut w = ChartWindow::new(id, chart, Some(live), place);
+        let mut w = ChartWindow::new(id, chart, Some(live), place, self.metrics);
         w.list = list;
         self.windows.push(w);
         Ok(())
@@ -1164,7 +1228,7 @@ impl App {
     /// Erzeugt Fenster und Grafik des Charts an der Stelle `i`.
     fn open(&mut self, event_loop: &ActiveEventLoop, i: usize) {
         let w = &mut self.windows[i];
-        match w.start(event_loop, &self.proxy) {
+        match w.start(event_loop, &self.proxy, &mut self.gpu) {
             Ok(mut g) => {
                 g.want_frame();
                 w.gfx = Some(g);
@@ -1357,13 +1421,13 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::DeviceLost { chart, reason } => {
-                // Nur, wenn das Fenster noch zeichnet; ein schon
-                // geschlossenes beendet die anderen nicht (Codex Mehrere
-                // Charts R1).
+                // Nur, wenn ein Fenster mit diesem Gerät noch zeichnet; ein
+                // schon geschlossenes beendet die anderen nicht (Codex
+                // Mehrere Charts R1). Das gemeinsame Gerät trifft alle.
                 if self
                     .windows
                     .iter()
-                    .any(|w| w.id == chart && w.gfx.is_some())
+                    .any(|w| chart.is_none_or(|c| w.id == c) && w.gfx.is_some())
                 {
                     self.fail(
                         event_loop,
@@ -1495,6 +1559,11 @@ mod tests {
         assert_eq!(shortcut_for(&key("n"), true, cmd | ctrl, false), None);
     }
 
+    const METRICS: TextMetrics = TextMetrics {
+        advance: 7.0,
+        line_height: 14.0,
+    };
+
     #[test]
     fn only_live_windows_are_saved_with_their_frame() {
         let frame = Frame {
@@ -1503,7 +1572,7 @@ mod tests {
             width: 800.0,
             height: 500.0,
         };
-        let plain = ChartWindow::new(1, Chart::synthetic(), None, Some(frame));
+        let plain = ChartWindow::new(1, Chart::synthetic(), None, Some(frame), METRICS);
         assert_eq!(plain.saved(), None);
         let chart = ChartSpec {
             symbol: "VX".into(),
@@ -1511,14 +1580,14 @@ mod tests {
             bar_size: BarSize::M5,
         };
         let live = Live::new("VX", BarSize::M5, None);
-        let unknown = ChartWindow::new(2, live.empty_chart(), Some(live), Some(frame));
+        let unknown = ChartWindow::new(2, live.empty_chart(), Some(live), Some(frame), METRICS);
         assert_eq!(
             unknown.saved(),
             None,
             "von der Kommandozeile, noch kein Snapshot"
         );
         let live = Live::new("VX", BarSize::M5, None).with_kept(Some(chart.clone()));
-        let w = ChartWindow::new(3, live.empty_chart(), Some(live), Some(frame));
+        let w = ChartWindow::new(3, live.empty_chart(), Some(live), Some(frame), METRICS);
         assert_eq!(
             w.saved(),
             Some(Saved {

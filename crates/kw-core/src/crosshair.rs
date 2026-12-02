@@ -192,28 +192,77 @@ pub fn legend(column: &Column, tick: Option<Tick>) -> String {
 /// Kerzen und keine Stellen dazu. Ein Zeichen Reserve für einen Übertrag
 /// beim Runden auf [`MAX_DECIMALS`] Stellen.
 pub fn legend_part_chars(bars: &[Bar], tick: Option<Tick>) -> usize {
-    let d = bars
-        .iter()
-        .map(|b| {
-            let one = Column {
-                x: 0,
-                first: 0,
-                last: 0,
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-            };
-            ohlc_decimals(&one, tick)
+    PriceStats::of(bars, tick).legend_part_chars()
+}
+
+/// Kennzahlen der Preise einer Reihe für die Breite der Preisachse
+/// ([`crate::chart::price_chars`]) und der Werte ([`legend_part_chars`]).
+/// Zwei Teile einer Reihe ergeben zusammen ([`Self::join`]) genau die
+/// Kennzahlen der ganzen; so rechnet ein Update der laufenden Kerze nur
+/// diese neu (Funktion „Leistung“). Gilt für einen Tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceStats {
+    lo: f64,
+    hi: f64,
+    /// Meiste Stellen einer Kerze ([`ohlc_decimals`]); `None` ohne Kerzen.
+    decimals: Option<u32>,
+    /// Größter Betrag von High und Low.
+    top: f64,
+}
+
+impl PriceStats {
+    /// Ohne Kerzen.
+    pub const EMPTY: PriceStats = PriceStats {
+        lo: f64::INFINITY,
+        hi: f64::NEG_INFINITY,
+        decimals: None,
+        top: 0.0,
+    };
+
+    pub fn of(bars: &[Bar], tick: Option<Tick>) -> PriceStats {
+        bars.iter().fold(PriceStats::EMPTY, |s, b| s.with(b, tick))
+    }
+
+    /// Mit einer weiteren Kerze.
+    pub fn with(self, b: &Bar, tick: Option<Tick>) -> PriceStats {
+        let one = Column {
+            x: 0,
+            first: 0,
+            last: 0,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+        };
+        self.join(PriceStats {
+            lo: b.low,
+            hi: b.high,
+            decimals: Some(ohlc_decimals(&one, tick)),
+            top: b.high.abs().max(b.low.abs()),
         })
-        .max()
-        .unwrap_or(MAX_DECIMALS) as usize;
-    let top = bars
-        .iter()
-        .map(|b| b.high.abs().max(b.low.abs()))
-        .fold(0.0, f64::max);
-    let int = format_fixed(top.trunc(), 0).len();
-    2 + int + if d > 0 { 1 + d } else { 0 } + 1
+    }
+
+    /// Beide Teile zusammen.
+    pub fn join(self, other: PriceStats) -> PriceStats {
+        PriceStats {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+            decimals: self.decimals.max(other.decimals),
+            top: self.top.max(other.top),
+        }
+    }
+
+    /// Kleinstes Low und größtes High; `None` ohne Kerzen.
+    pub fn range(&self) -> Option<(f64, f64)> {
+        (self.lo <= self.hi).then_some((self.lo, self.hi))
+    }
+
+    /// Wie [`legend_part_chars`].
+    pub fn legend_part_chars(&self) -> usize {
+        let d = self.decimals.unwrap_or(MAX_DECIMALS) as usize;
+        let int = format_fixed(self.top.trunc(), 0).len();
+        2 + int + if d > 0 { 1 + d } else { 0 } + 1
+    }
 }
 
 /// Preis an der Maus mit den Stellen der Preisachse; nie `-0.00`. Derselbe
