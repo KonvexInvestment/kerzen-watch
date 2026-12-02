@@ -331,6 +331,24 @@ impl Feed {
         Feed::send_all(&mut st, &Tapped::Update(bar));
     }
 
+    /// Ältere Kerzen vor den Anfang der Reihe ([`crate::backfill`]); sie
+    /// kommen mit dem nächsten Speichern in den Cache und mit dem Snapshot
+    /// zu später dazukommenden Charts. Zahl der neuen Kerzen; vor dem
+    /// Snapshot keine.
+    pub(crate) fn prepend(&self, bars: &[Bar]) -> usize {
+        let mut st = self.lock();
+        let Some(r) = st.ready.as_mut() else {
+            return 0;
+        };
+        match r.series.prepend(bars.to_vec()) {
+            Ok(0) | Err(_) => 0,
+            Ok(n) => {
+                r.revision += 1;
+                n
+            }
+        }
+    }
+
     /// Stand der Reihe für den Cache; `None` vor dem Snapshot.
     pub(crate) fn current(&self) -> Option<CachedSeries> {
         let st = self.lock();

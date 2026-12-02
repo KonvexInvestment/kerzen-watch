@@ -550,6 +550,17 @@ impl Navigator {
         }
     }
 
+    /// `true`, wenn die Ansicht höchstens eine Bildbreite vom Anfang der
+    /// Reihe entfernt ist: Zeit, ältere Kerzen nachzuladen, bevor der
+    /// Anfang ins Bild kommt (Funktion „Schneller“).
+    pub fn near_start(&self, bars: &[Bar]) -> bool {
+        let Some(v) = self.active(bars) else {
+            return false;
+        };
+        let drawn = v.drawn_range(bars.len());
+        drawn.start <= drawn.len().max(1)
+    }
+
     /// Ansicht, auf die eine Eingabe wirken kann (als Kopie).
     fn active(&self, bars: &[Bar]) -> Option<Viewport> {
         self.view
@@ -745,6 +756,42 @@ mod tests {
                 ..all[t as usize]
             })
             .collect()
+    }
+
+    #[test]
+    fn older_bars_are_wanted_one_screen_before_the_start() {
+        let b = bars(1000);
+        let (mut n, v) = nav(&b, 1200, 1.0);
+        let shown = v.drawn_range(b.len()).len();
+        assert!(shown > 10 && shown < 500, "{shown}");
+        assert!(!n.near_start(&b), "Start rechts am Ende");
+        assert!(!n.near_start(&[]));
+        // Nach links verschieben, bis der Anfang eine Bildbreite entfernt ist.
+        let mut steps = 0;
+        while !n.near_start(&b) {
+            assert!(n.input(&b, Input::Pixels { x: 100.0, y: 0.0 }));
+            steps += 1;
+        }
+        let v = *n.view().unwrap();
+        let first = v.drawn_range(b.len()).start;
+        assert!(first > 0 && first <= shown, "{first} {shown} nach {steps}");
+        // Ältere Kerzen davor: die Ansicht bleibt bei denselben Kerzen und
+        // ist nicht mehr nah am Anfang.
+        let older = bars_at(0..2000);
+        let shifted: Vec<Bar> = older
+            .iter()
+            .map(|x| Bar {
+                time: x.time - 1000 * 60,
+                ..*x
+            })
+            .collect();
+        let mark = n.mark(&b);
+        n.restore(&shifted, mark);
+        assert_eq!(
+            n.view().unwrap().drawn_range(shifted.len()).start,
+            first + 1000
+        );
+        assert!(!n.near_start(&shifted));
     }
 
     #[test]

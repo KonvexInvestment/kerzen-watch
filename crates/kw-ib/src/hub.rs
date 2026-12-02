@@ -54,7 +54,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
-use kw_core::{BarSize, CachedSeries, Instrument, InstrumentKind};
+use kw_core::{Bar, BarSize, CachedSeries, Instrument, InstrumentKind};
 
 use crate::cache::{DiskCache, SeriesKey, StoredInstrument, spec_key};
 use crate::feed::{self, Feed, Tap};
@@ -830,6 +830,54 @@ impl Hub {
         self.store_series(key, series)
     }
 
+    /// Ältere Kerzen ([`crate::backfill`]) in den Cache der Reihe: in jeden
+    /// Stream der Reihe mit Snapshot (der schreibende speichert sie mit),
+    /// sonst in den gespeicherten Stand. Unter `series_io` wie jedes
+    /// Speichern. Zahl der neuen Kerzen im Cache.
+    pub fn extend_older(&self, key: &SeriesKey, bars: &[Bar]) -> usize {
+        let Some(cache) = self.cache.as_ref() else {
+            return 0;
+        };
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (feeds, writer, stored, unread) = {
+            let inner = self.inner();
+            let feeds: Vec<Arc<Feed>> = inner
+                .feeds
+                .iter()
+                .filter(|f| f.key() == *key)
+                .cloned()
+                .collect();
+            let stored = inner
+                .series
+                .iter()
+                .find(|e| e.0 == *key)
+                .map(|e| e.1.clone());
+            (feeds, inner.writer(key), stored, inner.unread.contains(key))
+        };
+        let mut added = 0;
+        for f in &feeds {
+            let n = f.prepend(bars);
+            if Some(f.id()) == writer {
+                added = n;
+            }
+        }
+        if writer.is_some_and(|w| feeds.iter().any(|f| f.id() == w)) {
+            return added;
+        }
+        let stored = stored.or_else(|| (!unread).then(|| cache.load_series(key)).flatten());
+        let Some(mut series) = stored else {
+            return 0;
+        };
+        let n = series.prepend(bars);
+        if n > 0 {
+            self.store_series(key, series);
+        }
+        n
+    }
+
     /// Wie [`Self::store_series`], aber nur vom Stream `feed`, wenn er die
     /// Reihe schreiben darf. `true`, wenn nichts mehr zu tun ist.
     #[cfg(test)]
@@ -1299,6 +1347,67 @@ mod tests {
         assert!(hub.has_series(&key(2)));
         assert!(!hub.adopt_series(&key(2), series, 0));
         assert_eq!(hub.cached_series(&key(2)), None);
+    }
+
+    #[test]
+    fn older_bars_extend_the_stored_series_or_the_writing_feed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SeriesKey {
+            con_id: 1,
+            bar_size: BarSize::H1,
+            use_rth: true,
+        };
+        let bar = |time: i64| kw_core::Bar {
+            time,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+        };
+        let h = 3_600;
+        let t0 = 1_800_000_000 - 1_800_000_000 % h;
+        let series = CachedSeries::new(BarSize::H1, vec![bar(t0)], t0).unwrap();
+        let older = [bar(t0 - 2 * h), bar(t0 - h), bar(t0)];
+        // Ohne Cache und ohne Stand nichts.
+        assert_eq!(hub(1).extend_older(&key, &older), 0);
+        let hub = hub_with(dir.path());
+        assert_eq!(hub.extend_older(&key, &older), 0);
+        // Gespeicherter Stand, auch nur auf der Platte.
+        hub.store_series(&key, series.clone());
+        let fresh = hub_with(dir.path());
+        assert_eq!(fresh.extend_older(&key, &older), 2);
+        let (stored, _) = hub_with(dir.path()).cached_series(&key).unwrap();
+        assert_eq!(stored.bars().len(), 3);
+        assert_eq!(fresh.extend_older(&key, &older), 0);
+        // Ein schreibender Stream nimmt sie selbst und speichert sie mit.
+        let feed = Arc::new(crate::feed::Feed::new(key, 1));
+        let mut live = kw_core::LiveSeries::new(BarSize::H1);
+        live.snapshot(
+            1,
+            kw_core::Span {
+                from: t0,
+                to: t0 + h,
+            },
+            vec![bar(t0)],
+        )
+        .unwrap();
+        feed.ready(
+            live,
+            kw_core::Span {
+                from: t0,
+                to: t0 + h,
+            },
+            0,
+            0,
+            t0,
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        let other = hub_with(dir2.path());
+        other.inner().feeds.push(feed.clone());
+        other.loaded(feed.id(), &key, 0);
+        assert_eq!(other.extend_older(&key, &older), 2);
+        assert_eq!(feed.current().unwrap().bars().len(), 3);
+        assert!(feed.unsaved().is_some());
     }
 
     #[test]

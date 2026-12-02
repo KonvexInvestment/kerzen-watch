@@ -16,6 +16,7 @@
 //! Es gibt keine Order-Funktionen; ein Quelltexttest
 //! (`tests/read_only.rs`) wacht darüber.
 
+pub mod backfill;
 pub mod cache;
 pub mod classify;
 pub mod feed;

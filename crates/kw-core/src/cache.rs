@@ -172,6 +172,24 @@ impl CachedSeries {
         self.bars.partition_point(|b| b.time < self.verified)
     }
 
+    /// Ältere Kerzen vor den Anfang (Funktion „Schneller“), wie
+    /// [`LiveSeries::prepend`]; danach wieder höchstens
+    /// [`MAX_CACHED_BARS`]. Zahl der neuen Kerzen, die bleiben.
+    pub fn prepend(&mut self, bars: &[Bar]) -> usize {
+        let Some(first) = self.bars.first().map(|b| b.time) else {
+            return 0;
+        };
+        let older: Vec<Bar> = bars.iter().copied().filter(|b| b.time < first).collect();
+        let Ok(older) = Series::new(self.bar_size, older) else {
+            return 0;
+        };
+        let room = MAX_CACHED_BARS.saturating_sub(self.bars.len());
+        let older = older.bars();
+        let keep = &older[older.len().saturating_sub(room)..];
+        self.bars.splice(0..0, keep.iter().copied());
+        keep.len()
+    }
+
     /// Höchstens [`MAX_CACHED_BARS`] Kerzen, die neuesten.
     pub fn trimmed(mut self) -> CachedSeries {
         let over = self.bars.len().saturating_sub(MAX_CACHED_BARS);
@@ -398,6 +416,22 @@ mod tests {
             low: 9.0,
             close,
         }
+    }
+
+    #[test]
+    fn older_bars_extend_the_cache_up_to_its_limit() {
+        let mut c = CachedSeries::new(BarSize::M1, vec![bar(10 * M1, 11.0)], 11 * M1).unwrap();
+        assert_eq!(c.prepend(&[bar(8 * M1, 12.0), bar(10 * M1, 13.0)]), 1);
+        assert_eq!(c.bars().len(), 2);
+        assert_eq!(c.bars()[1].close, 11.0);
+        let many: Vec<Bar> = (0..MAX_CACHED_BARS as i64)
+            .map(|i| bar((i - MAX_CACHED_BARS as i64) * M1, 11.0))
+            .collect();
+        // Nur bis zur Grenze, die jüngsten der älteren.
+        assert_eq!(c.prepend(&many), MAX_CACHED_BARS - 2);
+        assert_eq!(c.bars().len(), MAX_CACHED_BARS);
+        assert_eq!(c.bars()[0].time, -(MAX_CACHED_BARS as i64 - 2) * M1);
+        assert_eq!(c.prepend(&[bar(-1_000_000 * M1, 11.0)]), 0);
     }
 
     /// `n` Minutenkerzen ab 0; bestätigt alle außer der letzten.
