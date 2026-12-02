@@ -353,8 +353,8 @@ impl Session {
     }
 
     /// Wartezeit der Bremse vor dem Auflösen von `spec`. Der Worker wartet
-    /// sie vorher unterbrechbar ab, sonst schliefe [`Self::resolve`] bis zu
-    /// 15 s am Stück (Gemini S5 R1).
+    /// sie vorher unterbrechbar ab, sonst schliefe [`Self::resolve`] am
+    /// Stück (Gemini S5 R1).
     pub fn wait_before_resolve(&self, spec: &InstrumentSpec) -> Duration {
         locked(&self.link.throttle).wait_before(Instant::now(), &contract_key(spec))
     }
@@ -374,8 +374,7 @@ impl Session {
     /// Lebenszeichen: fragt die Serverzeit ab (`server_time()`), mit der
     /// Frist für Einmalabfragen dieser Sitzung ([`HEARTBEAT_DEADLINE`] bei
     /// [`Connecting`]). Es ist keine Datenabfrage und läuft nicht über die
-    /// Bremse: Deren 15 s für gleiche Abfragen widersprächen dem Takt von
-    /// 10 s aus dem Plan.
+    /// Bremse.
     pub fn heartbeat(&mut self) -> Result<(), IbError> {
         self.link
             .client

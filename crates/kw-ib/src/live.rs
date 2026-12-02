@@ -49,7 +49,6 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::classify::ErrorClass;
-use crate::throttle::IDENTICAL_GAP;
 
 /// Wartezeiten vor dem n-ten Neustart in Folge; danach gilt die letzte.
 pub const BACKOFF: [Duration; 4] = [
@@ -72,6 +71,11 @@ pub const ID_GRACE: Duration = Duration::from_secs(15 * 60);
 /// [`crate::ib::HEARTBEAT_DEADLINE`] (5 s) fällt ein stiller Abriss nach
 /// höchstens 13 s auf (Beweis 11: „getrennt“ ≤ 15 s). Die 10 s aus dem Plan
 /// ließen dafür keine Reserve (Codex und Gemini S5 R1).
+/// Ein Neustart nach einem Fehler kommt frühestens so lange nach der
+/// letzten Stream-Abfrage (Plan S5: 15 s wie die alte Regel für identische
+/// Abfragen). Ein Wechsel aus dem laufenden Stream ist kein Neustart.
+pub const RESTART_AFTER_STREAM: Duration = Duration::from_secs(15);
+
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(8);
 /// Frist für den Snapshot bis `End`.
 pub const SNAPSHOT_DEADLINE: Duration = crate::ib::SNAPSHOT_DEADLINE;
@@ -630,7 +634,7 @@ impl Supervisor {
             now + BACKOFF[self.failures.min(BACKOFF.len() - 1)]
         };
         if let Some(t) = self.last_stream {
-            until = until.max(t + IDENTICAL_GAP);
+            until = until.max(t + RESTART_AFTER_STREAM);
         }
         self.failures += 1;
         self.restarts += 1;
