@@ -74,6 +74,9 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     // Watchlist: laufende Kurse (`reqMktData`), nur lesend. Den
     // Marktdatentyp umzuschalten bleibt verboten (Liste oben).
     "market_data",
+    // Optionen im Chart: offene Positionen (`reqPositions`), nur lesend.
+    // Das Konto jeder Position liest das Programm nie (Test unten).
+    "positions",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -204,6 +207,73 @@ fn no_order_settings_or_account_calls_anywhere() {
         }
     }
     assert!(hits.is_empty(), "verbotene Aufrufe:\n{}", hits.join("\n"));
+}
+
+/// Optionen im Chart: Positionen kommen mit der Kontonummer. Kein
+/// Quelltext liest sie, auch nicht über ein Muster wie `Position { account,
+/// .. }`; übernommen werden nur Kontrakt, Stückzahl und Einstand
+/// (`ib::holding_of`). Einzige Ausnahme ist genau eine Stelle in `ib.rs`,
+/// die daraus einen Hash mit zufälligem Schlüssel macht (`AccountKeys`,
+/// privat in `ib.rs`).
+#[test]
+fn the_account_of_a_position_is_never_read() {
+    let field = ["acc", "ount"].concat();
+    let access = Regex::new(&format!(r"\.\s*{field}\b")).unwrap();
+    let pattern = Regex::new(&format!(r"\b{field}\s*[,:}}]")).unwrap();
+    assert!(access.is_match(&format!("p . {field};")));
+    assert!(pattern.is_match(&format!("Position {{ {field}, .. }}")));
+    assert!(!access.is_match(&format!("{field}_at(x)")));
+    let mut hits = Vec::new();
+    let allowed = format!("self.0.hash_one(p.{field}.as_str())");
+    for (file, mut text) in all_sources() {
+        if file.ends_with(Path::new("kw-ib/tests/read_only.rs")) {
+            continue;
+        }
+        if is_ib_adapter(&file) {
+            assert_eq!(text.matches(&allowed).count(), 1, "Hash des Kontos");
+            text = text.replacen(&allowed, "", 1);
+        }
+        for m in access.find_iter(&text).chain(pattern.find_iter(&text)) {
+            hits.push(format!("{}:{}", file.display(), line_of(&text, m.start())));
+        }
+    }
+    assert!(hits.is_empty(), "Konto gelesen:\n{}", hits.join("\n"));
+}
+
+/// Optionen im Chart: Rohdaten der Positionen (mit Konto, `Debug` und
+/// `Serialize`) verlassen `ib.rs` nicht. Außerhalb nennt kein Quelltext
+/// das Modul `ibapi::accounts` oder den Typ der Abo-Meldungen; in `ib.rs`
+/// steht der Typ einer Position in keiner öffentlichen Zeile. Nach außen
+/// gibt es nur `PositionFeed` und `PositionEvent` (Codex Optionen R1).
+#[test]
+fn raw_positions_stay_in_the_adapter() {
+    let module = Regex::new(&format!(r"\bibapi\s*::\s*{}\b", ["acc", "ounts"].concat())).unwrap();
+    let update = Regex::new(&format!(r"\b{}\b", ["Position", "Update"].concat())).unwrap();
+    let public = Regex::new(&format!(r"(?m)^\s*pub\b.*\b{}(Update)?\b", "Position")).unwrap();
+    assert!(module.is_match(&format!("use ibapi::{}::X;", ["acc", "ounts"].concat())));
+    assert!(public.is_match("    pub fn key(p: &Position) -> u64 {"));
+    assert!(!public.is_match("pub enum PositionEvent {"));
+    let mut hits = Vec::new();
+    for (file, text) in all_sources() {
+        if file.ends_with(Path::new("kw-ib/tests/read_only.rs")) {
+            continue;
+        }
+        let rules: Vec<&Regex> = if is_ib_adapter(&file) {
+            vec![&public]
+        } else {
+            vec![&module, &update]
+        };
+        for re in rules {
+            for m in re.find_iter(&text) {
+                hits.push(format!("{}:{}", file.display(), line_of(&text, m.start())));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "rohe Positionen außerhalb von ib.rs:\n{}",
+        hits.join("\n")
+    );
 }
 
 #[test]

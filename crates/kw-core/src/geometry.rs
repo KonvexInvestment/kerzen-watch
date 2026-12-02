@@ -30,6 +30,7 @@
 //! wenn es keine Kerzen gibt, einen Hinweis mittig in der Fläche.
 
 use crate::bar::Bar;
+use crate::price_lines::LineKind;
 use crate::view::{PlotRect, Viewport};
 
 /// Richtung einer Kerze oder Spalte, bestimmt die Farbe.
@@ -186,6 +187,8 @@ pub enum Ink {
     Crosshair,
     /// Hintergrund eines Kastens mit Text des Fadenkreuzes.
     LabelBack,
+    /// Preislinie und ihr Kasten an der Achse ([`crate::price_lines`]).
+    Line(LineKind),
 }
 
 /// Zusatzrechteck in physischen Pixeln, über den Kerzen gezeichnet.
@@ -211,6 +214,11 @@ pub enum TextStyle {
     Up,
     /// Gefallen (Farbe fallender Kerzen).
     Down,
+    /// Text in der Farbe einer Preislinie.
+    Line(LineKind),
+    /// Text auf einem Kasten in der Farbe einer Preislinie (Farbe des
+    /// Hintergrunds).
+    OnLine,
 }
 
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in

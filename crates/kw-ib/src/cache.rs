@@ -65,6 +65,7 @@ pub fn spec_key(spec: &InstrumentSpec) -> String {
             format!("STK:{symbol}:{}", exchange.as_deref().unwrap_or(""))
         }
         InstrumentSpec::Future(root) => format!("FUT:{root:?}"),
+        InstrumentSpec::Index(root) => format!("IND:{}", root.symbol()),
     }
 }
 

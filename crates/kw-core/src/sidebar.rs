@@ -22,6 +22,7 @@
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{Direction, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
+use crate::price_lines::LineKind;
 use crate::text::TextMetrics;
 use crate::view::PlotRect;
 
@@ -29,6 +30,8 @@ use crate::view::PlotRect;
 pub const SIDEBAR_CHARS: usize = 24;
 /// Breite der Spalte der Änderung in Zeichen, etwa `+12.34%`.
 pub const CHANGE_CHARS: usize = 7;
+/// Markierung eines Symbols mit offener Position.
+pub const HELD_MARK: &str = "●";
 
 /// Eine Zeile der Leiste, fertig formatiert.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +44,9 @@ pub struct SidebarRow {
     pub current: bool,
     /// Der Kurs kann alt sein: Kurs und Änderung in gedimmter Farbe.
     pub stale: bool,
+    /// Es gibt eine offene Position (Funktion „Optionen im Chart“): ein
+    /// Punkt in der Farbe verkaufter Puts hinter dem Symbol.
+    pub held: bool,
 }
 
 /// Lage der Leiste in einem Fenster, in physischen Pixeln.
@@ -228,6 +234,15 @@ pub fn sidebar_scene(
             style,
             symbol_clip,
         ));
+        if row.held {
+            scene.labels.extend(label(
+                HELD_MARK,
+                inner_x + l.pad_x + l.text_width(&row.symbol) + l.chars_width(1) / 2,
+                top,
+                TextStyle::Line(LineKind::ShortPut),
+                symbol_clip,
+            ));
+        }
         let price_style = if row.stale {
             TextStyle::Normal
         } else {
@@ -284,6 +299,7 @@ mod tests {
             direction: Direction::Up,
             current,
             stale: false,
+            held: false,
         }
     }
 
@@ -356,6 +372,7 @@ mod tests {
         down.change = "-2.10%".into();
         let mut stale = row("RTY", false);
         stale.stale = true;
+        stale.held = true;
         sidebar_scene(
             &l,
             "Watchlist",
@@ -380,6 +397,7 @@ mod tests {
                 ("598.12", TextStyle::Strong),
                 ("-2.10%", TextStyle::Down),
                 ("RTY", TextStyle::Normal),
+                (HELD_MARK, TextStyle::Line(LineKind::ShortPut)),
                 ("598.12", TextStyle::Normal),
                 ("+0.41%", TextStyle::Normal),
                 ("+ aufnehmen  - entfernen", TextStyle::Normal),
@@ -397,6 +415,13 @@ mod tests {
         };
         assert_eq!(right("+0.41%"), right("-2.10%"));
         assert_eq!(right("+0.41%"), l.x0 + l.width - l.pad_x);
+        // Der Punkt einer Position steht hinter dem Symbol, vor dem Kurs.
+        let mark = scene.labels.iter().find(|t| t.text == HELD_MARK).unwrap();
+        assert!(i64::from(mark.left) >= l.x0 + l.pad_x + l.text_width("RTY"));
+        assert!(
+            i64::from(mark.left) + i64::from(METRICS.box_width(HELD_MARK, 1.0))
+                <= mark.clip.x0 as i64 + i64::from(mark.clip.width)
+        );
         // Der aktuelle Chart hat einen Hintergrund in seiner Zeile.
         let back: Vec<&Overlay> = scene
             .overlays

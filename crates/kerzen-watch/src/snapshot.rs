@@ -76,3 +76,88 @@ fn snapshot() {
         }
     }
 }
+
+/// Preislinien (Funktion „Optionen im Chart“) auf der künstlichen Reihe:
+/// `cargo test -p kerzen-watch -- --ignored snapshot_lines` legt Bilder
+/// unter `captures/optionen/` ab. Keine echten Positionen.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/optionen/ ab"]
+fn snapshot_lines() {
+    use kw_core::{Decor, LineKind, PriceLine};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/optionen");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let chart = Chart::synthetic();
+    let axes = Axes::new(&chart, kw_render::metrics());
+    let (w, h, scale) = (2400u32, 1400u32, 2.0f64);
+    let layout = axes.layout(w, h, scale);
+    let mut nav = Navigator::new(chart.min_tick);
+    let view = nav.layout(&chart.bars, layout.plot, scale);
+    let (lo, hi) = (
+        view.y_to_price(f64::from(layout.plot.height)),
+        view.y_to_price(0.0),
+    );
+    let at = |t: f64| lo + (hi - lo) * t;
+    let line = |price: f64, kind, text: &str, dashed| PriceLine {
+        price,
+        kind,
+        text: text.into(),
+        dashed,
+    };
+    let lines = [
+        line(
+            at(0.3),
+            LineKind::ShortPut,
+            "-2 P 540 · 19.12. · 17 T · -4.2%",
+            false,
+        ),
+        line(at(0.24), LineKind::ShortPut, "BE P 540 · -4.6%", true),
+        line(
+            at(0.31),
+            LineKind::ShortPut,
+            "-1 P 541 · 16.01.27 · 45 T · -4.0%",
+            false,
+        ),
+        line(at(0.7), LineKind::Manual, "", false),
+        line(at(0.55), LineKind::Entry, "+100 @ 551.20", false),
+        line(
+            at(0.85),
+            LineKind::LongOption,
+            "+1 C 600 · 19.12. · 17 T · +6.4%",
+            false,
+        ),
+        line(
+            hi * 1.5,
+            LineKind::ShortCall,
+            "-1 C 700 · 16.01.27 · 45 T · +24.2%",
+            false,
+        ),
+        line(
+            lo * 0.5,
+            LineKind::LongOption,
+            "+1 P 400 · 20.03.27 · 108 T · -29.0%",
+            false,
+        ),
+    ];
+    let decor = Decor {
+        lines: &lines,
+        ..axes.decor()
+    };
+    let cursor = (
+        f64::from(layout.plot.width) * 0.5,
+        view.price_to_y(at(0.3)) + 2.0,
+    );
+    for (name, cur) in [("leer", None), ("kreuz", Some(cursor))] {
+        let scene = chart_scene(&chart.bars, &view, &layout, decor, cur);
+        let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, Palette::default());
+        r.prepare(&g.device, &g.queue, w, h, scale, &scene).unwrap();
+        let target = Offscreen::new(&g.device, w, h, TARGET_FORMAT);
+        let mut encoder = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        r.render(&mut encoder, target.view()).unwrap();
+        let image = target.read(&g.device, &g.queue, encoder).unwrap();
+        write_ppm(&out.join(format!("linien-{name}.ppm")), &image);
+    }
+}

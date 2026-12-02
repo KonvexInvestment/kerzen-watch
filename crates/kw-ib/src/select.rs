@@ -23,6 +23,8 @@ pub enum InstrumentSpec {
         exchange: Option<String>,
     },
     Future(FutureRoot),
+    /// US-Index (Funktion „Optionen im Chart“): Basiswert von Indexoptionen.
+    Index(IndexRoot),
 }
 
 /// Unterstützte Futures.
@@ -32,6 +34,103 @@ pub enum FutureRoot {
     Vx,
     /// CME E-mini Russell 2000.
     Rty,
+    /// CME E-mini S&P 500.
+    Es,
+    /// CME Micro E-mini S&P 500.
+    Mes,
+    /// CME E-mini Nasdaq-100.
+    Nq,
+    /// CME Micro E-mini Nasdaq-100.
+    Mnq,
+    /// CBOT E-mini Dow ($5).
+    Ym,
+    /// CBOT Micro E-mini Dow.
+    Mym,
+    /// CME Micro E-mini Russell 2000.
+    M2k,
+}
+
+impl FutureRoot {
+    pub const ALL: [FutureRoot; 9] = [
+        FutureRoot::Vx,
+        FutureRoot::Rty,
+        FutureRoot::Es,
+        FutureRoot::Mes,
+        FutureRoot::Nq,
+        FutureRoot::Mnq,
+        FutureRoot::Ym,
+        FutureRoot::Mym,
+        FutureRoot::M2k,
+    ];
+
+    /// Symbol, wie es im Fenster getippt wird und in der Watchlist steht.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            FutureRoot::Vx => "VX",
+            FutureRoot::Rty => "RTY",
+            FutureRoot::Es => "ES",
+            FutureRoot::Mes => "MES",
+            FutureRoot::Nq => "NQ",
+            FutureRoot::Mnq => "MNQ",
+            FutureRoot::Ym => "YM",
+            FutureRoot::Mym => "MYM",
+            FutureRoot::M2k => "M2K",
+        }
+    }
+
+    /// Wurzel zu einem getippten Symbol, Groß- und Kleinschreibung egal.
+    pub fn from_symbol(symbol: &str) -> Option<FutureRoot> {
+        FutureRoot::ALL
+            .into_iter()
+            .find(|r| r.symbol().eq_ignore_ascii_case(symbol))
+    }
+}
+
+/// Unterstützte Indizes. Die Börse liefert IB: Gesucht wird ohne Börse,
+/// bei mehreren Treffern entscheidet [`IndexRoot::exchange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexRoot {
+    Spx,
+    /// Mini-SPX (ein Zehntel von SPX).
+    Xsp,
+    Ndx,
+    Rut,
+    Vix,
+}
+
+impl IndexRoot {
+    pub const ALL: [IndexRoot; 5] = [
+        IndexRoot::Spx,
+        IndexRoot::Xsp,
+        IndexRoot::Ndx,
+        IndexRoot::Rut,
+        IndexRoot::Vix,
+    ];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            IndexRoot::Spx => "SPX",
+            IndexRoot::Xsp => "XSP",
+            IndexRoot::Ndx => "NDX",
+            IndexRoot::Rut => "RUT",
+            IndexRoot::Vix => "VIX",
+        }
+    }
+
+    /// Börse, die bei mehreren Treffern gilt.
+    pub fn exchange(self) -> &'static str {
+        match self {
+            IndexRoot::Spx | IndexRoot::Xsp | IndexRoot::Vix => "CBOE",
+            IndexRoot::Ndx => "NASDAQ",
+            IndexRoot::Rut => "RUSSELL",
+        }
+    }
+
+    pub fn from_symbol(symbol: &str) -> Option<IndexRoot> {
+        IndexRoot::ALL
+            .into_iter()
+            .find(|r| r.symbol().eq_ignore_ascii_case(symbol))
+    }
 }
 
 /// Abfrage an `contract_details`, ohne ibapi-Typen.
@@ -60,6 +159,28 @@ pub struct CloseTime {
     pub hour: i8,
     pub minute: i8,
     pub source: &'static str,
+}
+
+/// Regel der CME für Aktienindex-Futures mit Quartalsmonaten: „Trading
+/// terminates at 9:30 a.m. ET on the 3rd Friday of the contract month.“
+/// Gleich für E-mini und Micro E-mini auf S&P 500, Nasdaq-100, Dow und
+/// Russell 2000.
+const CME_EQUITY_CLOSE: CloseTime = CloseTime {
+    time_zone: "America/New_York",
+    hour: 9,
+    minute: 30,
+    source: "https://www.cmegroup.com/markets/equities/russell/e-mini-russell-2000.contractSpecs.html",
+};
+
+/// Aktienindex-Future der CME-Gruppe: Klasse wie das Symbol.
+const fn cme_equity(symbol: &'static str, exchange: &'static str, multiplier: f64) -> FutureRules {
+    FutureRules {
+        query_symbol: symbol,
+        exchange,
+        trading_class: symbol,
+        multiplier,
+        close: CME_EQUITY_CLOSE,
+    }
 }
 
 impl FutureRoot {
@@ -96,20 +217,43 @@ impl FutureRoot {
                     source: "https://www.cmegroup.com/markets/equities/russell/e-mini-russell-2000.contractSpecs.html",
                 },
             },
+            // Multiplikatoren nach den Kontraktdaten der CME-Gruppe; die
+            // Prüfung `kw-probe check` zeigt, ob IB dieselben meldet.
+            FutureRoot::Es => cme_equity("ES", "CME", 50.0),
+            FutureRoot::Mes => cme_equity("MES", "CME", 5.0),
+            FutureRoot::Nq => cme_equity("NQ", "CME", 20.0),
+            FutureRoot::Mnq => cme_equity("MNQ", "CME", 2.0),
+            FutureRoot::Ym => cme_equity("YM", "CBOT", 5.0),
+            FutureRoot::Mym => cme_equity("MYM", "CBOT", 0.5),
+            FutureRoot::M2k => cme_equity("M2K", "CME", 5.0),
         }
     }
 }
 
 impl InstrumentSpec {
-    /// `VX` und `RTY` sind Futures, alles andere eine Aktie.
+    /// Die Wurzeln aus [`FutureRoot`] sind Futures (`VX`, `ES` …), die aus
+    /// [`IndexRoot`] Indizes (`SPX`, `VIX` …), alles andere eine Aktie.
+    /// Eine Aktie mit demselben Symbol wie ein Future (etwa `ES`) ist so
+    /// nicht erreichbar.
     pub fn parse(symbol: &str, exchange: Option<&str>) -> InstrumentSpec {
-        match symbol.to_ascii_uppercase().as_str() {
-            "VX" => InstrumentSpec::Future(FutureRoot::Vx),
-            "RTY" => InstrumentSpec::Future(FutureRoot::Rty),
-            other => InstrumentSpec::Stock {
-                symbol: other.to_owned(),
-                exchange: exchange.map(str::to_ascii_uppercase),
-            },
+        if let Some(root) = FutureRoot::from_symbol(symbol) {
+            return InstrumentSpec::Future(root);
+        }
+        if let Some(root) = IndexRoot::from_symbol(symbol) {
+            return InstrumentSpec::Index(root);
+        }
+        InstrumentSpec::Stock {
+            symbol: symbol.to_ascii_uppercase(),
+            exchange: exchange.map(str::to_ascii_uppercase),
+        }
+    }
+
+    /// Symbol für Titel, Log und `zuletzt.txt`.
+    pub fn symbol(&self) -> String {
+        match self {
+            InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
+            InstrumentSpec::Future(root) => root.symbol().to_owned(),
+            InstrumentSpec::Index(root) => root.symbol().to_owned(),
         }
     }
 
@@ -138,12 +282,23 @@ impl InstrumentSpec {
                     },
                 )
             }
+            // Ohne Börse: IB nennt die eigene, die Wahl prüft sie.
+            InstrumentSpec::Index(root) => (
+                root.symbol().to_owned(),
+                ContractQuery {
+                    symbol: root.symbol(),
+                    sec_type: "IND",
+                    exchange: "",
+                    currency: "USD",
+                },
+            ),
         }
     }
 
-    /// `true` = nur reguläre Handelszeit (Aktien), `false` = volle Zeit (Futures).
+    /// `true` = nur reguläre Handelszeit (Aktien, Indizes), `false` = volle
+    /// Zeit (Futures).
     pub fn use_rth(&self) -> bool {
-        matches!(self, InstrumentSpec::Stock { .. })
+        !matches!(self, InstrumentSpec::Future(_))
     }
 }
 
@@ -376,6 +531,40 @@ pub fn select_future(
         ]));
     }
     Ok(first.0.clone())
+}
+
+/// Wählt einen Index: Art `IND`, Dollar, genau das Symbol. Mehrere Treffer
+/// entscheidet die Börse aus [`IndexRoot::exchange`].
+pub fn select_index(root: IndexRoot, candidates: &[Candidate]) -> Result<Candidate, SelectError> {
+    let filtered: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.sec_type == "IND"
+                && c.currency == "USD"
+                && c.symbol.eq_ignore_ascii_case(root.symbol())
+        })
+        .collect();
+    let chosen: Vec<&Candidate> = if filtered.len() > 1 {
+        filtered
+            .iter()
+            .copied()
+            .filter(|c| c.exchange.eq_ignore_ascii_case(root.exchange()))
+            .collect()
+    } else {
+        filtered.clone()
+    };
+    match chosen.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] if filtered.is_empty() => Err(SelectError::NoMatch {
+            received: candidates.len(),
+        }),
+        [] => Err(SelectError::Ambiguous(
+            filtered.iter().map(|c| c.describe()).collect(),
+        )),
+        many => Err(SelectError::Ambiguous(
+            many.iter().map(|c| c.describe()).collect(),
+        )),
+    }
 }
 
 /// Wählt eine Aktie. Mehrere Treffer werden mit Liste abgewiesen, außer
@@ -685,8 +874,105 @@ mod tests {
 
     #[test]
     fn close_time_sources_are_recorded() {
-        for root in [FutureRoot::Vx, FutureRoot::Rty] {
+        for root in FutureRoot::ALL {
             assert!(root.rules().close.source.starts_with("https://"));
         }
+    }
+
+    #[test]
+    fn futures_and_indices_parse_by_symbol() {
+        for root in FutureRoot::ALL {
+            assert_eq!(
+                InstrumentSpec::parse(&root.symbol().to_ascii_lowercase(), None),
+                InstrumentSpec::Future(root)
+            );
+            assert_eq!(FutureRoot::from_symbol(root.symbol()), Some(root));
+        }
+        for root in IndexRoot::ALL {
+            let spec = InstrumentSpec::parse(root.symbol(), Some("x"));
+            assert_eq!(spec, InstrumentSpec::Index(root));
+            assert!(spec.use_rth());
+            assert_eq!(spec.symbol(), root.symbol());
+            let (sym, q) = spec.query();
+            assert_eq!(
+                (sym.as_str(), q.sec_type, q.exchange, q.currency),
+                (root.symbol(), "IND", "", "USD")
+            );
+        }
+        // VX ist der Future, VIX der Index.
+        assert_eq!(
+            InstrumentSpec::parse("VIX", None),
+            InstrumentSpec::Index(IndexRoot::Vix)
+        );
+        assert_eq!(InstrumentSpec::parse("es", None).symbol(), "ES");
+        assert!(!InstrumentSpec::parse("ES", None).use_rth());
+        let (sym, q) = InstrumentSpec::parse("YM", None).query();
+        assert_eq!((sym.as_str(), q.exchange), ("YM", "CBOT"));
+    }
+
+    #[test]
+    fn es_rolls_like_rty_and_skips_the_micro() {
+        let mk = |local: &str, class: &str, mult: &str, month: &str, last, id| Candidate {
+            symbol: "ES".into(),
+            exchange: "CME".into(),
+            min_tick: 0.25,
+            ..fut(local, class, mult, month, last, id)
+        };
+        let list = [
+            mk("ESH7", "ES", "50", "202703", date(2027, 3, 19), 51),
+            mk("ESZ6", "ES", "50", "202612", date(2026, 12, 18), 50),
+            mk("MESZ6", "MES", "5", "202612", date(2026, 12, 18), 60),
+        ];
+        let pick = |now| {
+            select_future(FutureRoot::Es, &list, None, at(now))
+                .unwrap()
+                .local_symbol
+        };
+        assert_eq!(pick("2026-12-18T14:29:59Z"), "ESZ6");
+        assert_eq!(pick("2026-12-18T14:30:00Z"), "ESH7");
+        assert!(!future_filter(FutureRoot::Es, &list[2]));
+        assert!(future_filter(FutureRoot::Mes, &list[2]));
+    }
+
+    fn ind(symbol: &str, exchange: &str, id: i64) -> Candidate {
+        Candidate {
+            sec_type: "IND".into(),
+            symbol: symbol.into(),
+            local_symbol: symbol.into(),
+            exchange: exchange.into(),
+            primary_exchange: String::new(),
+            trading_class: String::new(),
+            min_tick: 0.01,
+            ..stk("", id)
+        }
+    }
+
+    #[test]
+    fn index_takes_the_single_hit_or_the_known_exchange() {
+        assert_eq!(
+            select_index(IndexRoot::Spx, &[ind("SPX", "CBOE", 1)])
+                .unwrap()
+                .con_id,
+            1
+        );
+        // Eine andere Börse gilt, wenn sie die einzige ist.
+        assert_eq!(
+            select_index(IndexRoot::Rut, &[ind("RUT", "OTHER", 2)])
+                .unwrap()
+                .con_id,
+            2
+        );
+        let two = [ind("VIX", "CBOE", 3), ind("VIX", "OTHER", 4)];
+        assert_eq!(select_index(IndexRoot::Vix, &two).unwrap().con_id, 3);
+        let neither = [ind("NDX", "A", 5), ind("NDX", "B", 6)];
+        assert!(matches!(
+            select_index(IndexRoot::Ndx, &neither),
+            Err(SelectError::Ambiguous(l)) if l.len() == 2
+        ));
+        // Anderes Symbol oder andere Art zählt nicht.
+        assert_eq!(
+            select_index(IndexRoot::Xsp, &[ind("SPX", "CBOE", 1), stk("ARCA", 9)]),
+            Err(SelectError::NoMatch { received: 2 })
+        );
     }
 }

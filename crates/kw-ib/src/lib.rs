@@ -25,6 +25,7 @@ pub mod ib;
 pub mod ibtime;
 pub mod live;
 pub mod local;
+pub mod positions;
 pub mod prefetch;
 pub mod quotes;
 pub mod recording;

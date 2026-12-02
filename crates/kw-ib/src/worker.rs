@@ -62,11 +62,11 @@ pub struct LiveRequest {
     pub bar_size: BarSize,
 }
 
-/// Nur reguläre Handelszeit bei Aktien, volle Zeit bei Futures (wie
-/// `kw-probe fetch`). Die Dauer des Snapshots ist
+/// Nur reguläre Handelszeit bei Aktien und Indizes, volle Zeit bei
+/// Futures (wie `kw-probe fetch`). Die Dauer des Snapshots ist
 /// [`default_duration`](crate::ib::default_duration).
 pub fn use_rth(instrument: &Instrument) -> bool {
-    instrument.kind == InstrumentKind::Stock
+    instrument.kind != InstrumentKind::Future
 }
 
 /// Ereignis für das Fenster.
@@ -358,10 +358,7 @@ fn probe(hub: &Hub, ib: &mut Session, link: u64, e: &IbError) {
 
 /// Symbol für das Log.
 fn describe(spec: &InstrumentSpec) -> String {
-    match spec {
-        InstrumentSpec::Stock { symbol, .. } => symbol.clone(),
-        InstrumentSpec::Future(root) => format!("{root:?}").to_ascii_uppercase(),
-    }
+    spec.symbol()
 }
 
 fn resolve_fault(e: &ResolveError) -> Fault {

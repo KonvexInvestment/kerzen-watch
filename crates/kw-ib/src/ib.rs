@@ -6,29 +6,34 @@
 //! andere Methode aufrufen kann; der Quelltexttest `tests/read_only.rs`
 //! prüft die erlaubten Aufrufe hier.
 
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ibapi::accounts::{Position, PositionUpdate};
 use ibapi::client::blocking::{Client, NoticeStream};
-use ibapi::contracts::{Contract, ContractDetails, Currency, Exchange, SecurityType, Symbol};
+use ibapi::contracts::{
+    Contract, ContractDetails, Currency, Exchange, OptionRight, SecurityType, Symbol,
+};
 use ibapi::market_data::TradingHours;
 use ibapi::market_data::historical::{
     Bar as IbBar, BarSize as IbBarSize, BarTimestamp, Duration as IbDuration, HistoricalBarUpdate,
     Schedule, WhatToShow,
 };
 use ibapi::market_data::realtime::TickTypes;
-use ibapi::subscriptions::Subscription;
+use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use ibapi::{Error, Notice};
 use jiff::Timestamp;
 use kw_core::{
-    Bar, BarSize, Instrument, InstrumentKind, MarketHours, Series, Session as KwSession,
-    TradingSchedule,
+    Bar, BarSize, Holding, HoldingKind, Instrument, InstrumentKind, MarketHours, OptionTerms,
+    Right, Series, Session as KwSession, TradingSchedule,
 };
 
 use crate::classify::{ErrorClass, classify};
 use crate::select::{
-    Candidate, ContractQuery, InstrumentSpec, SelectError, select_future, select_stock,
+    Candidate, ContractQuery, InstrumentSpec, SelectError, select_future, select_index,
+    select_stock,
 };
 use crate::throttle::Throttle;
 use kw_core::tz::{exchange_zone, normalize_time_zone};
@@ -271,6 +276,8 @@ pub struct SentRequests {
     pub historical: u32,
     /// Kennung 1 (`RequestMarketData`): Kurse der Watchlist.
     pub market_data: u32,
+    /// Kennung 61 (`RequestPositions`): offene Positionen.
+    pub positions: u32,
 }
 
 /// Die Verbindung selbst, geteilt von allen [`Session`]s, die an ihr
@@ -396,6 +403,22 @@ impl Session {
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
     pub fn wait_before(&self, key: &str) -> Duration {
         locked(&self.link.throttle).wait_before(Instant::now(), key)
+    }
+
+    /// Hält die Abfrage `key` fest, wenn die Bremse mindestens `quiet` lang
+    /// frei war und sie sofort erlaubt; beides unter derselben Sperre, damit
+    /// kein Chart dazwischen kommt (Codex Optionen R1). `false`: nichts
+    /// festgehalten.
+    fn pace_when_quiet(&mut self, key: &str, quiet: Duration) -> bool {
+        let mut throttle = locked(&self.link.throttle);
+        let now = Instant::now();
+        if throttle.idle(now).is_some_and(|d| d < quiet)
+            || !throttle.wait_before(now, key).is_zero()
+        {
+            return false;
+        }
+        throttle.record(now, key);
+        true
     }
 
     /// Wartet, bis die Bremse die Abfrage `key` erlaubt, und hält sie fest.
@@ -651,6 +674,72 @@ impl Session {
             .map_err(|e| IbError::from_api(e, "Kurse"))
     }
 
+    /// Laufende Positionen aller Konten (`reqPositions`, nur lesend):
+    /// zuerst der ganze Stand bis `PositionEnd`, danach jede Änderung.
+    /// Nicht über die Bremse; es gibt höchstens ein solches Abo je
+    /// Verbindung ([`crate::positions`]). Die Kontonummer liest das Programm
+    /// nie: [`PositionFeed`] gibt nur Kontrakt, Stückzahl und Einstand
+    /// weiter, das Konto nur als unkenntliche Kennung.
+    pub fn positions(&mut self) -> Result<PositionFeed, IbError> {
+        self.count(|s| s.positions += 1);
+        let sub = self
+            .link
+            .client
+            .positions()
+            .map_err(|e| without_text(IbError::from_api(e, "Positionen")))?;
+        Ok(PositionFeed {
+            sub,
+            keys: AccountKeys::new(),
+        })
+    }
+
+    /// Angaben einer Option aus den Kontraktdetails ihrer conId: Basiswert
+    /// (`underConId`), tatsächlicher Verfall und Multiplikator; über die
+    /// Spur der Kontraktsuche der Bremse. Gefragt wird nur mit der conId,
+    /// ohne Börse und Währung (sonst schickte `Contract::default()` SMART
+    /// und USD mit, Codex Optionen R1). Mit `quiet` nur, wenn die Bremse so
+    /// lang frei war, geprüft und reserviert unter einer Sperre; sonst
+    /// `Ok(None)` ohne Anfrage.
+    pub fn option_details(
+        &mut self,
+        holding: &Holding,
+        quiet: Option<Duration>,
+    ) -> Result<Option<OptionDetails>, IbError> {
+        let contract_id = i32::try_from(holding.con_id)
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or(IbError::InvalidConId(holding.con_id))?;
+        let contract = Contract {
+            contract_id,
+            security_type: match holding.kind {
+                HoldingKind::FutureOption => SecurityType::FuturesOption,
+                _ => SecurityType::Option,
+            },
+            exchange: Exchange::from(""),
+            currency: Currency::from(""),
+            ..Default::default()
+        };
+        let key = format!("contract:id:{}", holding.con_id);
+        match quiet {
+            Some(q) => {
+                if !self.pace_when_quiet(&key, q) {
+                    return Ok(None);
+                }
+            }
+            None => self.pace(&key),
+        }
+        self.count(|s| s.contract_details += 1);
+        let details = self
+            .link
+            .client
+            .contract_details_stream(&contract)
+            .subscribe()
+            .map_err(|e| IbError::from_api(e, "Basiswert"))?
+            .collect_to_end_within(CONTRACT_DEADLINE)
+            .map_err(|e| IbError::from_api(e, "Basiswert"))?;
+        Ok(Some(option_details_of(&details)))
+    }
+
     /// Alle bisher eingegangenen globalen Meldungen, ohne zu warten.
     pub fn drain_notices(&self) -> Vec<Notice> {
         std::iter::from_fn(|| self.notices.try_next()).collect()
@@ -679,6 +768,7 @@ pub fn resolve_candidates(
             select_future(*root, candidates, month, now),
             InstrumentKind::Future,
         ),
+        InstrumentSpec::Index(root) => (select_index(*root, candidates), InstrumentKind::Index),
     };
     let mut instrument = chosen.map_err(ResolveError::Select)?.to_instrument(kind);
     instrument.time_zone = normalize_time_zone(&instrument.time_zone)
@@ -763,6 +853,7 @@ fn query_contract(symbol: &str, q: &ContractQuery) -> Contract {
         symbol: Symbol::from(symbol),
         security_type: match q.sec_type {
             "FUT" => SecurityType::Future,
+            "IND" => SecurityType::Index,
             _ => SecurityType::Stock,
         },
         exchange: Exchange::from(q.exchange),
@@ -790,6 +881,7 @@ pub fn con_id_contract(instrument: &Instrument, dated: bool) -> Result<Contract,
         security_type: match instrument.kind {
             InstrumentKind::Stock => SecurityType::Stock,
             InstrumentKind::Future => SecurityType::Future,
+            InstrumentKind::Index => SecurityType::Index,
         },
         exchange: Exchange::from(instrument.exchange.as_str()),
         currency: Currency::from(instrument.currency.as_str()),
@@ -813,16 +905,7 @@ fn last_trade_date(contract: &Contract) -> Option<jiff::civil::Date> {
     if let Some(d) = contract.last_trade_date {
         return to_jiff_date(d);
     }
-    let raw = contract.last_trade_date_or_contract_month.get(..8)?;
-    if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let (y, m, d) = (
-        raw[..4].parse().ok()?,
-        raw[4..6].parse().ok()?,
-        raw[6..8].parse().ok()?,
-    );
-    jiff::civil::Date::new(y, m, d).ok()
+    yyyymmdd(&contract.last_trade_date_or_contract_month)
 }
 
 /// `ContractDetails` → [`Candidate`].
@@ -842,6 +925,187 @@ pub fn candidate_from_details(d: &ContractDetails) -> Candidate {
         last_trade_date: last_trade_date(c),
         min_tick: d.min_tick,
         time_zone: d.time_zone_id.clone(),
+    }
+}
+
+/// Meldung des Positions-Abos, ohne Konto (Funktion „Optionen im Chart“).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PositionEvent {
+    /// Stand einer Position. `slot` trennt die Konten: ein Hash mit
+    /// zufälligem Schlüssel je Abo, aus dem die Nummer nicht folgt.
+    Holding { slot: u64, holding: Holding },
+    /// Der Stand des Abos ist vollständig.
+    End,
+    /// Meldung der TWS zum Abo; nur ihre Kennung, denn ihr Text könnte ein
+    /// Konto nennen.
+    Notice(i32),
+}
+
+/// Abo der Positionen ([`Session::positions`]). Rohdaten von IB, auch das
+/// Konto und ganze `Position`-Werte, verlassen dieses Modul nicht (Codex
+/// Optionen R1; Test `read_only.rs`).
+pub struct PositionFeed {
+    sub: Subscription<PositionUpdate>,
+    keys: AccountKeys,
+}
+
+impl PositionFeed {
+    /// Nächste Meldung, ohne zu warten.
+    pub fn try_next(&self) -> Option<Result<PositionEvent, IbError>> {
+        self.sub.try_next().map(|item| self.event(item))
+    }
+
+    /// Nächste Meldung, höchstens `wait` lang gewartet.
+    pub fn next_timeout(&self, wait: Duration) -> Option<Result<PositionEvent, IbError>> {
+        self.sub.next_timeout(wait).map(|item| self.event(item))
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.sub.is_terminated()
+    }
+
+    fn event(
+        &self,
+        item: Result<SubscriptionItem<PositionUpdate>, Error>,
+    ) -> Result<PositionEvent, IbError> {
+        match item {
+            Ok(SubscriptionItem::Data(PositionUpdate::Position(p))) => Ok(PositionEvent::Holding {
+                slot: self.keys.key(&p),
+                holding: holding_of(&p),
+            }),
+            Ok(SubscriptionItem::Data(PositionUpdate::PositionEnd)) => Ok(PositionEvent::End),
+            Ok(SubscriptionItem::Notice(n)) => Ok(PositionEvent::Notice(n.code)),
+            Err(e) => Err(without_text(IbError::from_api(e, "Positionen"))),
+        }
+    }
+}
+
+/// Eine TWS-Meldung ohne ihren Text, der bei Positionen ein Konto nennen
+/// könnte; Kennung und Klasse bleiben.
+fn without_text(e: IbError) -> IbError {
+    match e {
+        IbError::Tws { class, code, .. } => IbError::Tws {
+            class,
+            code,
+            message: String::new(),
+        },
+        other => other,
+    }
+}
+
+/// Angaben einer Option aus ihren Kontraktdetails
+/// ([`Session::option_details`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OptionDetails {
+    /// conId des Basiswerts; `None`, wenn IB keinen nennt.
+    pub underlying: Option<i64>,
+    /// Tatsächlicher Verfall (`realExpirationDate`); er kann einen Tag nach
+    /// dem letzten Handelstag liegen, etwa bei VIX-Optionen (Codex Optionen
+    /// R1).
+    pub expiry: Option<jiff::civil::Date>,
+    /// Multiplikator laut Kontraktdetails.
+    pub multiplier: Option<f64>,
+}
+
+fn option_details_of(details: &[ContractDetails]) -> OptionDetails {
+    let first = details.first();
+    OptionDetails {
+        underlying: details
+            .iter()
+            .map(|d| i64::from(d.under_contract_id))
+            .find(|&id| id > 0),
+        expiry: first.and_then(|d| yyyymmdd(&d.real_expiration_date)),
+        multiplier: first.and_then(|d| positive(&d.contract.multiplier)),
+    }
+}
+
+/// Datum im Format `JJJJMMTT` (weitere Zeichen danach werden übergangen).
+fn yyyymmdd(text: &str) -> Option<jiff::civil::Date> {
+    let raw = text.trim().get(..8)?;
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    jiff::civil::Date::new(
+        raw[..4].parse().ok()?,
+        raw[4..6].parse().ok()?,
+        raw[6..8].parse().ok()?,
+    )
+    .ok()
+}
+
+/// Positive Zahl aus einem Textfeld von IB.
+fn positive(text: &str) -> Option<f64> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|m: &f64| m.is_finite() && *m > 0.0)
+}
+
+/// Kennung des Kontos einer Position, die nichts über die Nummer verrät:
+/// Hash mit zufälligem Schlüssel je Abo. Sie trennt die Konten, solange das
+/// Abo läuft ([`PositionFeed`]); die Nummer selbst wird nirgends
+/// gespeichert oder geloggt und verlässt dieses Modul nicht (Test
+/// `read_only.rs`).
+struct AccountKeys(RandomState);
+
+impl AccountKeys {
+    fn new() -> AccountKeys {
+        AccountKeys(RandomState::new())
+    }
+
+    fn key(&self, p: &Position) -> u64 {
+        self.0.hash_one(p.account.as_str())
+    }
+}
+
+/// Position aus IB → [`Holding`]. Übernommen werden nur Kontrakt,
+/// Stückzahl und Einstand; das Konto bleibt in `ibapi` (Funktion „Optionen
+/// im Chart“, Datenschutz). Der Basiswert einer Option fehlt noch
+/// ([`Session::option_details`]). Fehlt bei einem Derivat der
+/// Multiplikator, bleibt er unbekannt (0) statt 1, damit kein Einstand
+/// erfunden wird (Codex Optionen R1).
+fn holding_of(p: &Position) -> Holding {
+    let c = &p.contract;
+    let kind = match c.security_type {
+        SecurityType::Stock => HoldingKind::Stock,
+        SecurityType::Future => HoldingKind::Future,
+        SecurityType::Index => HoldingKind::Index,
+        SecurityType::Option => HoldingKind::Option,
+        SecurityType::FuturesOption => HoldingKind::FutureOption,
+        _ => HoldingKind::Other,
+    };
+    let option = match (kind, c.right, last_trade_date(c)) {
+        (HoldingKind::Option | HoldingKind::FutureOption, Some(right), Some(expiry)) => {
+            Some(OptionTerms {
+                right: match right {
+                    OptionRight::Put => Right::Put,
+                    OptionRight::Call => Right::Call,
+                },
+                strike: c.strike,
+                expiry,
+            })
+        }
+        _ => None,
+    };
+    // Eine Option ohne lesbare Bedingungen ist nicht zu zeichnen.
+    let kind =
+        if matches!(kind, HoldingKind::Option | HoldingKind::FutureOption) && option.is_none() {
+            HoldingKind::Other
+        } else {
+            kind
+        };
+    Holding {
+        con_id: i64::from(c.contract_id),
+        kind,
+        symbol: c.symbol.0.to_ascii_uppercase(),
+        quantity: p.position,
+        avg_cost: p.average_cost,
+        multiplier: positive(&c.multiplier).unwrap_or(match kind {
+            HoldingKind::Stock | HoldingKind::Index => 1.0,
+            _ => 0.0,
+        }),
+        option,
+        underlying: None,
     }
 }
 
@@ -1203,6 +1467,107 @@ mod tests {
         assert_eq!(last_trade_date(&c), Some(jiff::civil::date(2026, 12, 18)));
         c.last_trade_date_or_contract_month = "202612".into();
         assert_eq!(last_trade_date(&c), None);
+    }
+
+    #[test]
+    fn positions_keep_contract_quantity_and_cost_only() {
+        let contract = Contract {
+            contract_id: 123,
+            symbol: Symbol::from("spy"),
+            security_type: SecurityType::Option,
+            last_trade_date_or_contract_month: "20261219".into(),
+            strike: 540.0,
+            right: Some(OptionRight::Put),
+            multiplier: "100".into(),
+            ..Default::default()
+        };
+        let p = Position {
+            contract,
+            position: -2.0,
+            average_cost: 235.0,
+            ..Default::default()
+        };
+        let h = holding_of(&p);
+        assert_eq!(h.con_id, 123);
+        assert_eq!(h.kind, HoldingKind::Option);
+        assert_eq!(h.symbol, "SPY");
+        assert_eq!((h.quantity, h.avg_cost, h.multiplier), (-2.0, 235.0, 100.0));
+        assert_eq!(
+            h.option,
+            Some(OptionTerms {
+                right: Right::Put,
+                strike: 540.0,
+                expiry: jiff::civil::date(2026, 12, 19),
+            })
+        );
+        assert_eq!(h.underlying, None);
+        // Kennung des Kontos: gleich je Lauf, nicht die Nummer selbst.
+        let keys = AccountKeys::new();
+        assert_eq!(keys.key(&p), keys.key(&p));
+        // Option ohne Verfall: nicht zu zeichnen. Aktie: Multiplikator 1.
+        let mut broken = p.clone();
+        broken.contract.last_trade_date_or_contract_month.clear();
+        assert_eq!(holding_of(&broken).kind, HoldingKind::Other);
+        let mut stock = p.clone();
+        stock.contract.security_type = SecurityType::Stock;
+        stock.contract.multiplier.clear();
+        let s = holding_of(&stock);
+        assert_eq!(
+            (s.kind, s.multiplier, s.option),
+            (HoldingKind::Stock, 1.0, None)
+        );
+        let mut fop = p.clone();
+        fop.contract.security_type = SecurityType::FuturesOption;
+        assert_eq!(holding_of(&fop).kind, HoldingKind::FutureOption);
+        // Derivat ohne Multiplikator: unbekannt, kein erfundener Einstand.
+        let mut future = p;
+        future.contract.security_type = SecurityType::Future;
+        future.contract.multiplier.clear();
+        let f = holding_of(&future);
+        assert_eq!(
+            (f.kind, f.multiplier, f.unit_cost()),
+            (HoldingKind::Future, 0.0, None)
+        );
+    }
+
+    #[test]
+    fn option_details_take_underlying_real_expiry_and_multiplier() {
+        let d = ContractDetails::default();
+        let mut e = ContractDetails {
+            under_contract_id: 13_455_763,
+            real_expiration_date: "20261216".into(),
+            ..Default::default()
+        };
+        e.contract.multiplier = "100".into();
+        let first_without = option_details_of(&[d, e.clone()]);
+        assert_eq!(first_without.underlying, Some(13_455_763));
+        let details = option_details_of(&[e]);
+        assert_eq!(
+            details,
+            OptionDetails {
+                underlying: Some(13_455_763),
+                expiry: Some(jiff::civil::date(2026, 12, 16)),
+                multiplier: Some(100.0),
+            }
+        );
+        assert_eq!(option_details_of(&[]), OptionDetails::default());
+        assert_eq!(yyyymmdd("2026121"), None);
+        assert_eq!(
+            yyyymmdd("20261219 16:00 US/Eastern"),
+            Some(jiff::civil::date(2026, 12, 19))
+        );
+        assert_eq!(positive("0"), None);
+        assert_eq!(positive(" 50 "), Some(50.0));
+    }
+
+    #[test]
+    fn tws_notices_about_positions_lose_their_text() {
+        let e = IbError::Tws {
+            class: ErrorClass::Contract,
+            code: 321,
+            message: "Text mit Konto".into(),
+        };
+        assert!(!without_text(e).to_string().contains("Konto"));
     }
 
     #[test]

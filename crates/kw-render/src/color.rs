@@ -4,7 +4,7 @@
 //! (`wgpu-30.0.2/src/lib.rs:161-166`). Die Umrechnung nach linear rechnet die
 //! CPU in `f64`, damit der Rückweg genau das Ausgangsbyte trifft.
 
-use kw_core::{Direction, Ink, TextStyle};
+use kw_core::{Direction, Ink, LineKind, TextStyle};
 
 /// Farbe in sRGB, 8 Bit je Kanal, deckend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +60,13 @@ pub struct Palette {
     pub crosshair: Srgb8,
     /// Hintergrund der Kästen des Fadenkreuzes.
     pub label_back: Srgb8,
+    /// Preislinien: verkaufte Puts, verkaufte Calls, gekaufte Optionen,
+    /// Einstand, eigene Linien.
+    pub short_put: Srgb8,
+    pub short_call: Srgb8,
+    pub long_option: Srgb8,
+    pub entry: Srgb8,
+    pub manual: Srgb8,
 }
 
 impl Default for Palette {
@@ -74,6 +81,11 @@ impl Default for Palette {
             axis: Srgb8::new(0x2a, 0x2e, 0x39),
             crosshair: Srgb8::new(0x75, 0x86, 0x96),
             label_back: Srgb8::new(0x36, 0x3a, 0x45),
+            short_put: Srgb8::new(0xff, 0xb7, 0x4d),
+            short_call: Srgb8::new(0xb3, 0x9d, 0xdb),
+            long_option: Srgb8::new(0x81, 0xd4, 0xfa),
+            entry: Srgb8::new(0xe0, 0xe0, 0xe0),
+            manual: Srgb8::new(0x5c, 0x8d, 0xff),
         }
     }
 }
@@ -94,6 +106,18 @@ impl Palette {
             Ink::Axis => self.axis,
             Ink::Crosshair => self.crosshair,
             Ink::LabelBack => self.label_back,
+            Ink::Line(kind) => self.line(kind),
+        }
+    }
+
+    /// Farbe einer Preislinie.
+    pub fn line(&self, kind: LineKind) -> Srgb8 {
+        match kind {
+            LineKind::ShortPut => self.short_put,
+            LineKind::ShortCall => self.short_call,
+            LineKind::LongOption => self.long_option,
+            LineKind::Entry => self.entry,
+            LineKind::Manual => self.manual,
         }
     }
 
@@ -104,6 +128,8 @@ impl Palette {
             TextStyle::Strong | TextStyle::Crosshair => self.text_strong,
             TextStyle::Up => self.up,
             TextStyle::Down => self.down,
+            TextStyle::Line(kind) => self.line(kind),
+            TextStyle::OnLine => self.background,
         }
     }
 }
@@ -144,6 +170,22 @@ mod tests {
         let candles = [p.background, p.up, p.down, p.flat];
         for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack] {
             assert!(!candles.contains(&p.ink(ink)), "{ink:?}");
+        }
+        // Preislinien: unterscheidbar von Kerzen, Achsen und voneinander.
+        let mut seen = vec![
+            p.background,
+            p.up,
+            p.down,
+            p.flat,
+            p.axis,
+            p.crosshair,
+            p.label_back,
+        ];
+        for kind in LineKind::ALL {
+            let c = p.ink(Ink::Line(kind));
+            assert!(!seen.contains(&c), "{kind:?}");
+            assert_eq!(p.text_of(TextStyle::Line(kind)), c);
+            seen.push(c);
         }
         for style in [TextStyle::Normal, TextStyle::Strong, TextStyle::Crosshair] {
             assert!(!candles.contains(&p.text_of(style)), "{style:?}");
