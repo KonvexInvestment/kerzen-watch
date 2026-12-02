@@ -30,6 +30,10 @@
 //!   das einen Fehler („unbekannt“), keinen anderen Monat.
 //! - Die Liste geht höchstens alle [`EMIT_EVERY`] an die Fenster, als
 //!   ganzer Stand in der Reihenfolge der Watchlist.
+//! - Symbole nur aus der Gruppe „Depot“ ([`Listed::background`]) gehören
+//!   zum Hintergrund: Suche und Abo erst, wenn er dran ist
+//!   ([`Session::background_turn`]: 30 s nach dem Verbinden, dann höchstens
+//!   alle 2,5 s, geteilt mit Vorladen und Positionen).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -155,6 +159,9 @@ pub struct QuoteRow {
     pub stale: bool,
     /// Die TWS liefert verzögerte Kurse.
     pub delayed: bool,
+    /// Name des Kontrakts bei IB (`localSymbol`), etwa `ESZ6`; erst nach
+    /// dem Auflösen.
+    pub name: Option<String>,
 }
 
 /// Ein Symbol der Watchlist.
@@ -162,6 +169,8 @@ pub struct QuoteRow {
 pub struct Listed {
     pub key: String,
     pub spec: InstrumentSpec,
+    /// Nur für die Gruppe „Depot“: Suche und Abo im Takt des Hintergrunds.
+    pub background: bool,
 }
 
 /// Kurzer Grund für die Liste.
@@ -196,6 +205,20 @@ pub fn reconcile<T>(
         }
     }
     out
+}
+
+/// Suche und Abo im Hintergrund wechseln sich ab, wenn beide warten
+/// (Codex Review Takt); sonst darf, wer wartet. `(Suche, Abo)`.
+pub fn background_share(
+    lookup_waits: bool,
+    subscribe_waits: bool,
+    last_was_lookup: bool,
+) -> (bool, bool) {
+    if lookup_waits && subscribe_waits {
+        (!last_was_lookup, last_was_lookup)
+    } else {
+        (lookup_waits, subscribe_waits)
+    }
 }
 
 /// Erster Index ab `cursor` (reihum), für den `pick` gilt.
@@ -303,6 +326,8 @@ struct Entry {
     /// Die TWS kennt den Kontrakt mit dieser conId nicht (mehr): im Hub
     /// vergessen und neu suchen (Codex Leistung R1).
     forget: Option<i64>,
+    /// Wie [`Listed::background`].
+    background: bool,
 }
 
 impl Entry {
@@ -319,11 +344,17 @@ impl Entry {
             status: QuoteStatus::Waiting,
             retry_at: None,
             forget: None,
+            background: l.background,
         }
     }
 
     fn due(&self, now: Instant) -> bool {
         self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// Kontrakt bekannt, aber (noch) kein gültiges Abo.
+    fn wants_subscription(&self, now: Instant) -> bool {
+        self.instrument.is_some() && (self.sub.is_none() || self.renew) && self.due(now)
     }
 
     fn set_instrument(&mut self, instrument: Instrument) {
@@ -353,8 +384,11 @@ impl Entry {
             quote: self.quote,
             min_tick: self.instrument.as_ref().map(|i| i.min_tick),
             status: self.status.clone(),
-            stale: stale || self.sub.is_none(),
+            // Nach 1101 gilt das alte Abo erst nach der Erneuerung wieder
+            // (Codex Review Takt): Depot-Zeilen warten darauf im Takt.
+            stale: stale || self.sub.is_none() || self.renew,
             delayed: self.delayed,
+            name: self.instrument.as_ref().map(|i| i.local_symbol.clone()),
         }
     }
 
@@ -453,6 +487,8 @@ fn run(
     let mut lookup: Option<Lookup> = None;
     let mut cursor = 0usize;
     let mut last_subscribe: Option<Instant> = None;
+    // Hat zuletzt eine Suche im Hintergrund den Takt genommen?
+    let mut last_bg_lookup = false;
     let mut last_emit: Option<Instant> = None;
     let mut dirty = true;
     'run: loop {
@@ -466,6 +502,12 @@ fn run(
                 Command::Close => break 'run,
                 Command::List(list) => {
                     entries = reconcile(entries, &list, |e: &Entry| &e.key, Entry::new);
+                    for e in &mut entries {
+                        e.background = list
+                            .iter()
+                            .find(|l| l.key == e.key)
+                            .is_some_and(|l| l.background);
+                    }
                     dirty = true;
                 }
             }
@@ -575,6 +617,7 @@ fn run(
                     *e = Entry::new(&Listed {
                         key: e.key.clone(),
                         spec: e.spec.clone(),
+                        background: e.background,
                     });
                     dirty = true;
                 }
@@ -586,16 +629,36 @@ fn run(
                     dirty = true;
                 }
             }
+            let quiet = session.idle().is_none_or(|d| d >= QUIET);
+            let gap_over = last_subscribe.is_none_or(|t| Instant::now() >= t + SUBSCRIBE_GAP);
+            let (bg_lookup, bg_subscribe) = background_share(
+                lookup.is_none()
+                    && quiet
+                    && entries
+                        .iter()
+                        .any(|e| e.background && e.instrument.is_none() && e.due(now)),
+                gap_over
+                    && entries
+                        .iter()
+                        .any(|e| e.background && e.wants_subscription(now)),
+                last_bg_lookup,
+            );
+            let ready = session.background_ready();
             if lookup.is_none()
-                && session.idle().is_none_or(|d| d >= QUIET)
+                && quiet
                 && let Some(i) = rotate(entries.len(), cursor, |i| {
                     let e = &entries[i];
                     e.instrument.is_none()
                         && e.due(now)
+                        && (!e.background || (ready && bg_lookup))
                         && session.wait_before_resolve(&e.spec).is_zero()
                 })
+                && (!entries[i].background || session.background_turn())
             {
                 cursor = i + 1;
+                if entries[i].background {
+                    last_bg_lookup = true;
+                }
                 let e = &mut entries[i];
                 if hub.claim(&e.spec, None) {
                     match start_lookup(session, &e.key, &e.spec) {
@@ -608,13 +671,17 @@ fn run(
                     }
                 }
             }
-            let gap_over = last_subscribe.is_none_or(|t| Instant::now() >= t + SUBSCRIBE_GAP);
+            let ready = session.background_ready();
             if gap_over
-                && let Some(e) = entries
-                    .iter_mut()
-                    .find(|e| e.instrument.is_some() && (e.sub.is_none() || e.renew) && e.due(now))
+                && let Some(e) = entries.iter_mut().find(|e| {
+                    e.wants_subscription(now) && (!e.background || (ready && bg_subscribe))
+                })
+                && (!e.background || session.background_turn())
                 && let Some(instrument) = e.instrument.clone()
             {
+                if e.background {
+                    last_bg_lookup = false;
+                }
                 // Erst das alte Abo beenden, dann ohne alte Werte neu.
                 e.sub = None;
                 e.renew = false;
@@ -711,10 +778,21 @@ mod tests {
     }
 
     #[test]
+    fn lookups_and_subscriptions_take_turns_in_the_background() {
+        assert_eq!(background_share(true, true, false), (true, false));
+        assert_eq!(background_share(true, true, true), (false, true));
+        // Wartet nur eines, darf es, auch zweimal hintereinander.
+        assert_eq!(background_share(true, false, true), (true, false));
+        assert_eq!(background_share(false, true, false), (false, true));
+        assert_eq!(background_share(false, false, true), (false, false));
+    }
+
+    #[test]
     fn a_new_list_keeps_existing_entries_in_the_new_order() {
         let listed = |k: &str| Listed {
             key: k.into(),
             spec: InstrumentSpec::parse(k, None),
+            background: false,
         };
         // (Schlüssel, Nummer des Anlegens): Bleibende behalten ihre Nummer.
         let make = |l: &Listed| (l.key.clone(), 2);

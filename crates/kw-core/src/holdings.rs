@@ -13,9 +13,9 @@
 //!   - Aktien, Indizes und Futures mit der conId des Charts: eine Linie am
 //!     Einstand.
 //! - [`depot_targets`] macht aus den Positionen die Zeilen der Gruppe
-//!   „Depot“ der Watchlist; [`nearest_short`] den Abstand des nächsten
-//!   verkauften Strikes, etwa `P -4.2%`, der dort statt der Tagesänderung
-//!   steht, hervorgehoben ab [`ALERT_DISTANCE`].
+//!   „Depot“ der Watchlist. Sie zeigen wie alle Zeilen die Tagesänderung;
+//!   den Abstand zum verkauften Strike dort nahm Bennett nach dem Live-Test
+//!   wieder heraus.
 //!
 //! Texte, etwa `-2 P 540 · 19.12. · 17 T · -4.2%`: Stückzahl mit
 //! Vorzeichen, Put oder Call, Strike, Verfall, Kalendertage bis dahin und
@@ -206,10 +206,6 @@ pub fn held_symbols(holdings: &[Holding]) -> Vec<String> {
     out
 }
 
-/// Ab diesem Abstand vom Kurs (Anteil, 0,03 = 3 %) ist ein verkaufter
-/// Strike hervorgehoben ([`ShortDistance::alert`]).
-pub const ALERT_DISTANCE: f64 = 0.03;
-
 /// Was eine Zeile der Gruppe „Depot“ öffnet.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DepotKey {
@@ -233,21 +229,6 @@ pub struct DepotTarget {
     /// genauen Kontrakt, wenn das Symbol allein etwas anderes träfe (eine
     /// Aktie `ES` statt des Futures; Codex Paket 2 R1).
     pub con_id: Option<i64>,
-    /// Strikes verkaufter Optionen dieses Ziels: Puts vor Calls, je
-    /// aufsteigend, jeder einmal.
-    pub shorts: Vec<(Right, f64)>,
-}
-
-/// Abstand des nächsten verkauften Strikes vom Kurs ([`nearest_short`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShortDistance {
-    pub right: Right,
-    /// (Strike − Kurs) / Kurs, ungerundet.
-    pub distance: f64,
-    /// `P -4.2%`, `C +3.1%`; am Strike `P 0.0%`.
-    pub text: String,
-    /// Der Strike ist nah ([`ALERT_DISTANCE`]) oder im Geld.
-    pub alert: bool,
 }
 
 /// Ziel und Beschriftung einer Position; `None` für Positionen ohne Zeile.
@@ -294,7 +275,6 @@ pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
                     key,
                     label,
                     con_id: None,
-                    shorts: Vec::new(),
                 });
                 out.len() - 1
             }
@@ -302,81 +282,9 @@ pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
         if out[k].con_id.is_none() {
             out[k].con_id = con_id.filter(|c| *c > 0);
         }
-        if let Some(o) = h
-            .option
-            .filter(|o| h.quantity < 0.0 && o.strike.is_finite() && o.strike > 0.0)
-        {
-            out[k].shorts.push((o.right, o.strike));
-        }
-    }
-    // Puts vor Calls.
-    let rank = |r: Right| match r {
-        Right::Put => 0,
-        Right::Call => 1,
-    };
-    for t in &mut out {
-        t.shorts
-            .sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then(a.1.total_cmp(&b.1)));
-        t.shorts.dedup();
     }
     out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.key.cmp(&b.key)));
     out
-}
-
-/// Der verkaufte Strike, der dem Kurs `last` am nächsten ist, mit seinem
-/// Abstand; `None` ohne gültigen Kurs oder Strike.
-///
-/// - Der nächste ist der mit dem kleinsten Betrag des Abstands. Liegt ein
-///   Strike im Geld, geht er allen außerhalb vor (der am tiefsten im Geld
-///   zuerst): Sonst verdeckte ein näherer Strike außerhalb einen im Geld.
-///   Gemessen wird dazu der Puffer bis zum Strike, beim Put Kurs minus
-///   Strike, beim Call Strike minus Kurs, je durch den Kurs; im Geld ist er
-///   negativ. Bei gleichem Puffer gilt der erste in `shorts`.
-/// - Hervorgehoben ist er, wenn der Puffer höchstens [`ALERT_DISTANCE`]
-///   beträgt, gemessen am gezeigten, auf 0,1 % gerundeten Wert: So steht
-///   `P -3.0%` immer hervorgehoben, `P -3.1%` nie.
-pub fn nearest_short(shorts: &[(Right, f64)], last: f64) -> Option<ShortDistance> {
-    if !(last.is_finite() && last > 0.0) {
-        return None;
-    }
-    let cushion = |right: Right, d: f64| match right {
-        Right::Put => -d,
-        Right::Call => d,
-    };
-    let mut best: Option<(Right, f64)> = None;
-    for &(right, strike) in shorts {
-        let d = (strike - last) / last;
-        if !(strike.is_finite() && strike > 0.0 && d.is_finite()) {
-            continue;
-        }
-        if best.is_none_or(|(r, b)| cushion(right, d) < cushion(r, b)) {
-            best = Some((right, d));
-        }
-    }
-    let (right, distance) = best?;
-    // Zehntel Prozent, wie gezeigt.
-    let tenths = (distance * 1000.0).round() as i64;
-    let limit = (ALERT_DISTANCE * 1000.0).round() as i64;
-    let alert = match right {
-        Right::Put => -tenths <= limit,
-        Right::Call => tenths <= limit,
-    };
-    let letter = match right {
-        Right::Put => "P",
-        Right::Call => "C",
-    };
-    let a = tenths.unsigned_abs();
-    let sign = match tenths.signum() {
-        -1 => "-",
-        1 => "+",
-        _ => "",
-    };
-    Some(ShortDistance {
-        right,
-        distance,
-        text: format!("{letter} {sign}{}.{}%", a / 10, a % 10),
-        alert,
-    })
 }
 
 /// Stückzahl mit Vorzeichen, ganze Zahlen ohne Stellen: `-2`, `+100`,
@@ -895,49 +803,26 @@ mod tests {
             plain(900, HoldingKind::Other, "EUR", 1000.0),
             plain(901, HoldingKind::Stock, "IWM", 0.0),
         ];
-        let target = |key: DepotKey, label: &str, con_id: Option<i64>, shorts: &[(Right, f64)]| {
-            DepotTarget {
-                key,
-                label: label.into(),
-                con_id,
-                shorts: shorts.to_vec(),
-            }
+        let target = |key: DepotKey, label: &str, con_id: Option<i64>| DepotTarget {
+            key,
+            label: label.into(),
+            con_id,
         };
         assert_eq!(
             depot_targets(&holdings),
             [
-                target(
-                    DepotKey::Contract(700),
-                    "ES",
-                    Some(700),
-                    &[(Right::Put, 5800.0)]
-                ),
-                target(
-                    DepotKey::Contract(701),
-                    "ES",
-                    Some(701),
-                    &[(Right::Call, 6400.0)]
-                ),
-                target(
-                    DepotKey::Symbol("QQQ".into()),
-                    "QQQ",
-                    None,
-                    &[(Right::Put, 480.0)]
-                ),
-                target(DepotKey::Symbol("SPX".into()), "SPX", Some(416_904), &[]),
-                target(
-                    DepotKey::Symbol("SPY".into()),
-                    "SPY",
-                    Some(756_733),
-                    &[(Right::Put, 540.0), (Right::Call, 600.0)]
-                ),
-                target(DepotKey::Contract(500), "VX", Some(500), &[]),
+                target(DepotKey::Contract(700), "ES", Some(700)),
+                target(DepotKey::Contract(701), "ES", Some(701)),
+                target(DepotKey::Symbol("QQQ".into()), "QQQ", None),
+                target(DepotKey::Symbol("SPX".into()), "SPX", Some(416_904)),
+                target(DepotKey::Symbol("SPY".into()), "SPY", Some(756_733)),
+                target(DepotKey::Contract(500), "VX", Some(500)),
             ]
         );
     }
 
     #[test]
-    fn the_same_short_strike_in_two_expiries_counts_once() {
+    fn options_in_two_expiries_make_one_row() {
         let a = option(
             1,
             "SPY",
@@ -970,68 +855,8 @@ mod tests {
         );
         let targets = depot_targets(&[a, b, c]);
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].shorts, [(Right::Put, 540.0)]);
+        assert_eq!(targets[0].label, "SPY");
         assert!(depot_targets(&[]).is_empty());
-    }
-
-    #[test]
-    fn the_nearest_short_strike_and_its_distance() {
-        // Wie im Chart: Put 540 bei 563,70 ist 4,2 % darunter.
-        let shorts = [(Right::Put, 540.0), (Right::Call, 600.0)];
-        let d = nearest_short(&shorts, 563.7).unwrap();
-        assert_eq!(d.right, Right::Put);
-        assert!((d.distance - (540.0 - 563.7) / 563.7).abs() < 1e-12);
-        assert_eq!(d.text, "P -4.2%");
-        assert!(!d.alert);
-        // Der Kurs steigt: Jetzt ist der Call näher.
-        let d = nearest_short(&shorts, 582.0).unwrap();
-        assert_eq!(
-            (d.right, d.text.as_str(), d.alert),
-            (Right::Call, "C +3.1%", false)
-        );
-        // Ohne gültigen Kurs oder ohne Strikes nichts.
-        for last in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(nearest_short(&shorts, last), None, "{last}");
-        }
-        assert_eq!(nearest_short(&[], 100.0), None);
-        assert_eq!(nearest_short(&[(Right::Put, f64::NAN)], 100.0), None);
-    }
-
-    #[test]
-    fn short_strikes_close_to_the_price_or_in_the_money_alert() {
-        let one = |right, strike| {
-            let d = nearest_short(&[(right, strike)], 100.0).unwrap();
-            (d.text, d.alert)
-        };
-        // Put: höchstens 3 % unter dem Kurs oder darüber.
-        assert_eq!(one(Right::Put, 96.9), ("P -3.1%".to_owned(), false));
-        assert_eq!(one(Right::Put, 97.0), ("P -3.0%".to_owned(), true));
-        assert_eq!(one(Right::Put, 99.0), ("P -1.0%".to_owned(), true));
-        assert_eq!(one(Right::Put, 100.0), ("P 0.0%".to_owned(), true));
-        assert_eq!(one(Right::Put, 105.0), ("P +5.0%".to_owned(), true));
-        // Call spiegelbildlich.
-        assert_eq!(one(Right::Call, 103.1), ("C +3.1%".to_owned(), false));
-        assert_eq!(one(Right::Call, 103.0), ("C +3.0%".to_owned(), true));
-        assert_eq!(one(Right::Call, 95.0), ("C -5.0%".to_owned(), true));
-        // Text und Hervorhebung passen zusammen: 3,04 % zeigt „-3.0%“ und
-        // ist hervorgehoben, 3,05 % zeigt „-3.1%“ und ist es nicht.
-        assert_eq!(one(Right::Put, 96.96), ("P -3.0%".to_owned(), true));
-        assert_eq!(one(Right::Put, 96.94), ("P -3.1%".to_owned(), false));
-        assert_eq!(ALERT_DISTANCE, 0.03);
-    }
-
-    #[test]
-    fn a_short_in_the_money_wins_over_a_nearer_one_outside() {
-        // Put 105 liegt 5 % im Geld, Call 104 4 % außerhalb: Dem Betrag
-        // nach ist der Call näher, gefährlich ist der Put.
-        let d = nearest_short(&[(Right::Call, 104.0), (Right::Put, 105.0)], 100.0).unwrap();
-        assert_eq!(
-            (d.right, d.text.as_str(), d.alert),
-            (Right::Put, "P +5.0%", true)
-        );
-        // Gleich weit: der erste.
-        let d = nearest_short(&[(Right::Put, 98.0), (Right::Call, 102.0)], 100.0).unwrap();
-        assert_eq!(d.right, Right::Put);
     }
 
     #[test]

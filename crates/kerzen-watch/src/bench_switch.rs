@@ -486,6 +486,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
                                 .map(|(key, spec)| Listed {
                                     key: key.clone(),
                                     spec: spec.clone(),
+                                    background: false,
                                 })
                                 .collect();
                             let quotes = QuoteWorker::start(hub.clone(), listed, |_| true)

@@ -12,7 +12,9 @@
 //! - Bei Optionen fehlen Basiswert, tatsächlicher Verfall und manchmal der
 //!   Multiplikator. Sie kommen aus den Kontraktdetails der Option
 //!   ([`Session::option_details`]), einmal je conId und nur, wenn die
-//!   Bremse [`QUIET`] lang frei war, in einem Hilfsthread an einer eigenen
+//!   Bremse [`QUIET`] lang frei war und der Hintergrund dran ist
+//!   ([`Session::background_turn`]: erst 30 s nach dem Verbinden, dann
+//!   höchstens alle 2,5 s), in einem Hilfsthread an einer eigenen
 //!   Session. Gemerkt werden sie für die Laufzeit des Programms.
 //! - Nach dem Verlust der Verbindung bleibt der letzte Stand stehen; an der
 //!   nächsten Verbindung kommt ein neues Abo, und sein Stand ersetzt den
@@ -311,6 +313,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, mut emit: impl FnMut(Vec<Holding>) 
             if lookup.is_none()
                 && session.idle().is_none_or(|d| d >= QUIET)
                 && let Some(h) = book.next_lookup(now)
+                && session.background_turn()
             {
                 let con_id = h.con_id;
                 match start_lookup(session, h) {

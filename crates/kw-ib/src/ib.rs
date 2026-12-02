@@ -312,7 +312,8 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(client: Client, notices: NoticeStream, throttle: Throttle) -> Session {
+    fn new(client: Client, notices: NoticeStream, mut throttle: Throttle) -> Session {
+        throttle.connected(Instant::now());
         Session {
             link: Arc::new(Link {
                 client,
@@ -401,6 +402,27 @@ impl Session {
     /// der Verbindung; `None`, wenn es noch keine gab.
     pub fn idle(&self) -> Option<Duration> {
         locked(&self.link.throttle).idle(Instant::now())
+    }
+
+    /// Ob jetzt eine Abfrage im Hintergrund los dürfte
+    /// ([`crate::throttle::START_QUIET`], [`crate::throttle::BACKGROUND_GAP`]),
+    /// ohne sie zu zählen.
+    pub fn background_ready(&self) -> bool {
+        locked(&self.link.throttle)
+            .background_wait(Instant::now())
+            .is_zero()
+    }
+
+    /// Wie [`Self::background_ready`], hält die Abfrage aber fest, wenn sie
+    /// los darf; unter einer Sperre, damit zwei Threads nicht zugleich gehen.
+    pub fn background_turn(&self) -> bool {
+        let mut throttle = locked(&self.link.throttle);
+        let now = Instant::now();
+        if !throttle.background_wait(now).is_zero() {
+            return false;
+        }
+        throttle.record_background(now);
+        true
     }
 
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.

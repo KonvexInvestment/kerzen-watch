@@ -198,22 +198,17 @@ fn snapshot_watchlist() {
         current: false,
         stale: false,
         held: false,
-        alert: false,
     };
     let entries = vec![
-        // Gruppe „Depot“: Abstand zum verkauften Strike statt Änderung,
-        // nie aktiv, kein Punkt.
+        // Gruppe „Depot“: Tagesänderung wie überall, nie aktiv, kein
+        // Punkt; Futures mit Monat.
         header("Depot", 4, false, false),
-        SidebarEntry::Row(SidebarRow {
-            alert: true,
-            ..row("ABCD", "101.25", "P -3.0%", Direction::Flat)
-        }),
-        SidebarEntry::Row(row("EFG", "2405.50", "P -12.3%", Direction::Flat)),
+        SidebarEntry::Row(row("ABCD", "101.25", "-3.02%", Direction::Down)),
+        SidebarEntry::Row(row("EFGZ6", "2405.50", "+0.12%", Direction::Up)),
         SidebarEntry::Row(row("HIJ", "48.07", "+1.25%", Direction::Up)),
         SidebarEntry::Row(SidebarRow {
-            alert: true,
             stale: true,
-            ..row("KLMN@ARCA", "6012.25", "C +1.0%", Direction::Flat)
+            ..row("KLMN@ARCA", "6012.25", "+0.98%", Direction::Up)
         }),
         // Aktive Gruppe mit dem Chart des Fensters.
         header("Indizes", 5, false, true),

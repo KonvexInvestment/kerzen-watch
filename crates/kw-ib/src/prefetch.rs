@@ -12,7 +12,9 @@
 //!   ([`Hub::streaming`]) eine einmalige Abfrage der Historie über die
 //!   volle Länge ([`default_duration`], nach einem Zeitablauf kürzer:
 //!   [`Session::history_or_shorter`]), eine zur Zeit und nur, wenn die
-//!   Bremse [`QUIET`] lang frei war: Charts gehen vor. Die Abfrage ist
+//!   Bremse [`QUIET`] lang frei war und der Hintergrund dran ist
+//!   ([`Session::background_turn`]: erst 30 s nach dem Verbinden, dann
+//!   höchstens alle 2,5 s): Charts gehen vor. Die Abfrage ist
 //!   dieselbe wie die volle eines Charts, nur ohne `keepUpToDate`; IB nur
 //!   lesend. Als erledigt gilt eine Reihe mit Stand je Epoche; verwirft der
 //!   Hub sie, kommt sie wieder dran.
@@ -239,6 +241,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>) {
         let Some((instrument, key)) = job else {
             continue;
         };
+        if !session.background_turn() {
+            continue;
+        }
         let epoch = hub.epoch(&key);
         if fetch(&hub, session, instrument, key) {
             done.insert(key, epoch);

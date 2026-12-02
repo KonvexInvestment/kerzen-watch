@@ -23,6 +23,20 @@
 //! reqMatchingSymbols“. Die Quellen von `ibapi` 5.8 nennen keine Grenze
 //! (`contracts/sync.rs:185–216`); also gilt [`SEARCH_GAP`] zwischen zwei
 //! Suchen, über alle Sessions einer Verbindung.
+//!
+//! Hintergrund (Paket „Ticker und Watchlist“, nach dem Live-Test): Vorladen,
+//! Angaben der Optionen und Kurse, die nur die Gruppe „Depot“ braucht,
+//! beginnen erst [`START_QUIET`] nach dem Verbinden und gehen dann
+//! höchstens einmal je [`BACKGROUND_GAP`] los, über alle Sessions einer
+//! Verbindung. Mit dem Depot stellte der Start ein Mehrfaches an
+//! Kontraktsuchen, Kursabos und Historienabfragen in rund einer Minute,
+//! alles unter den Grenzen von IB; die TWS meldete in dieser Minute
+//! dreimal eine gestörte Kursfarm (2103, gleich wieder 2104). Charts,
+//! Kurse der eigenen Gruppen und die Tickersuche gehen ohne diesen Takt.
+//! Der Takt ist eine Glättung, keine Grenze von IB: Eine Abfrage, die
+//! nach ihrem Takt noch an der Spur wartet, oder der kürzere zweite
+//! Versuch des Vorladens nach einem Zeitablauf kann ausnahmsweise näher
+//! an der nächsten liegen (Codex Review Takt, hingenommen).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -35,6 +49,10 @@ pub const BURST: usize = 5;
 pub const SEARCH_PREFIX: &str = "contract:search:";
 /// Mindestabstand zwischen zwei Tickersuchen (IB, siehe oben).
 pub const SEARCH_GAP: Duration = Duration::from_secs(1);
+/// Erst so lange nach dem Verbinden beginnt der Hintergrund.
+pub const START_QUIET: Duration = Duration::from_secs(30);
+/// Mindestabstand zwischen zwei Abfragen im Hintergrund.
+pub const BACKGROUND_GAP: Duration = Duration::from_millis(2500);
 
 /// Spur einer Abfrage; die Regel gilt je Spur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +88,10 @@ pub struct Throttle {
     recent: [VecDeque<Instant>; 2],
     /// Letzte Tickersuche, für [`SEARCH_GAP`].
     last_search: Option<Instant>,
+    /// Zeitpunkt der jetzigen Verbindung, für [`START_QUIET`].
+    since: Option<Instant>,
+    /// Letzte Abfrage im Hintergrund, für [`BACKGROUND_GAP`].
+    last_background: Option<Instant>,
 }
 
 impl Throttle {
@@ -107,6 +129,30 @@ impl Throttle {
             .filter_map(|r| r.back())
             .max()
             .map(|&t| now.saturating_duration_since(t))
+    }
+
+    /// Eine neue Verbindung steht seit `now`: Der Hintergrund wartet wieder
+    /// [`START_QUIET`].
+    pub fn connected(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    /// Wartezeit bis zur nächsten Abfrage im Hintergrund; null, wenn sofort.
+    pub fn background_wait(&self, now: Instant) -> Duration {
+        let start = self
+            .since
+            .map(|t| (t + START_QUIET).saturating_duration_since(now))
+            .unwrap_or_default();
+        let gap = self
+            .last_background
+            .map(|t| (t + BACKGROUND_GAP).saturating_duration_since(now))
+            .unwrap_or_default();
+        start.max(gap)
+    }
+
+    /// Hält eine Abfrage im Hintergrund zum Zeitpunkt `now` fest.
+    pub fn record_background(&mut self, now: Instant) {
+        self.last_background = Some(now);
     }
 
     /// Hält fest, dass die Abfrage `key` zum Zeitpunkt `now` gesendet wurde.
@@ -218,5 +264,23 @@ mod tests {
         }
         assert_eq!(th.recent[1].len(), BURST);
         assert_eq!(th.wait_before(t0 + s(21.0), "a"), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_background_waits_after_connecting_and_then_keeps_a_gap() {
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        assert_eq!(th.background_wait(t0), Duration::ZERO, "ohne Verbindung");
+        th.connected(t0);
+        assert_eq!(th.background_wait(t0 + s(10.0)), s(20.0));
+        assert_eq!(th.background_wait(t0 + START_QUIET), Duration::ZERO);
+        th.record_background(t0 + s(30.0));
+        assert_eq!(th.background_wait(t0 + s(31.0)), s(1.5));
+        assert_eq!(th.background_wait(t0 + s(32.5)), Duration::ZERO);
+        // Chartabfragen ändern den Takt nicht, eine neue Verbindung schon.
+        th.record(t0 + s(32.5), "a");
+        assert_eq!(th.background_wait(t0 + s(32.5)), Duration::ZERO);
+        th.connected(t0 + s(40.0));
+        assert_eq!(th.background_wait(t0 + s(41.0)), s(29.0));
     }
 }

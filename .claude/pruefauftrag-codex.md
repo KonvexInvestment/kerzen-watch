@@ -1,6 +1,6 @@
 # Fester Prüfauftrag für Codex (kerzen-watch)
 
-Vorlage für die eine Prüfrunde je Paket (nur Codex). Die koordinierende Sitzung setzt die Teile in spitzen Klammern ein und übergibt den Text an den Codex-Subagenten (`codex:codex-rescue`).
+Vorlage für die eine Prüfrunde je Paket (nur Codex). Die Runde läuft über den Review-Befehl des Codex-Plugins, nicht über `rescue` (Bennett, 2026-12-02): `node <Plugin-Ordner>/scripts/codex-companion.mjs review --wait --scope working-tree` (offene Änderungen) bzw. `--scope branch --base main` (ganzer Zweig), aus dem Arbeitsordner. Der Review nimmt keinen eigenen Text; die koordinierende Sitzung legt die Invarianten unten bei der Auswertung an. Braucht eine Runde einen Schwerpunkt, geht derselbe Weg mit `adversarial-review` und dem Text unten als Fokus.
 
 ---
 

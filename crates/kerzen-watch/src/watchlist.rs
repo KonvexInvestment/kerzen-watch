@@ -30,7 +30,7 @@
 use std::path::Path;
 
 use kw_core::decimal::{MAX_DECIMALS, format_fixed};
-use kw_core::holdings::{DepotKey, DepotTarget, Right, nearest_short};
+use kw_core::holdings::{DepotKey, DepotTarget};
 use kw_core::{Direction, SidebarEntry, SidebarHeader, SidebarRow, Tick};
 use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus};
 use kw_ib::select::InstrumentSpec;
@@ -77,14 +77,12 @@ impl Group {
     }
 }
 
-/// Ein Ziel der Gruppe „Depot“: Basiswert der Positionen und die
-/// verkauften Strikes darauf.
+/// Ein Ziel der Gruppe „Depot“: Basiswert der Positionen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepotRow {
     pub item: Item,
     /// Text der Zeile, auch bei einem Kontrakt über seine Nummer das Symbol.
     pub label: String,
-    pub shorts: Vec<(Right, f64)>,
 }
 
 /// Welche Gruppe.
@@ -407,7 +405,6 @@ impl Watchlist {
                 Some(DepotRow {
                     item: depot_item(t)?,
                     label: t.label.clone(),
-                    shorts: t.shorts.clone(),
                 })
             })
             .collect();
@@ -608,6 +605,8 @@ impl Watchlist {
     /// Für den Thread der Kurse: jedes Symbol einmal, höchstens
     /// [`MAX_ITEMS`], die Gruppe „Depot“ zuerst. Weitere Symbole stehen in
     /// der Leiste ohne Kurs (Codex Paket 2 R1).
+    /// Symbole für den Kurs-Thread; die nur im Depot stehen, laufen im
+    /// Takt des Hintergrunds ([`Listed::background`]).
     pub fn listed(&self) -> Vec<Listed> {
         self.items()
             .into_iter()
@@ -615,6 +614,7 @@ impl Watchlist {
             .map(|i| Listed {
                 key: i.key(),
                 spec: i.spec(),
+                background: !self.groups.iter().any(|g| g.items.contains(i)),
             })
             .collect()
     }
@@ -629,9 +629,8 @@ impl Watchlist {
     }
 
     /// Einträge der Leiste, Zeile für Zeile wie [`Self::slots`]; `current`
-    /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen statt
-    /// der Tagesänderung den Abstand zum nächsten verkauften Strike
-    /// ([`nearest_short`]), ohne verkaufte Option die Tagesänderung.
+    /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen wie alle
+    /// die Tagesänderung, nur ohne Punkt für die Position.
     pub fn entries(&self, current: Option<&Item>) -> Vec<SidebarEntry> {
         self.slots()
             .into_iter()
@@ -655,53 +654,45 @@ impl Watchlist {
                 }
                 Slot::Item(GroupId::Depot, k) => {
                     let d = self.depot.get(k)?;
-                    let mut row = self.row(&d.item, current, Some(&d.shorts));
-                    row.symbol = d.label.clone();
+                    let mut row = self.row(&d.item, current, true);
+                    row.symbol = self.depot_label(d);
                     Some(SidebarEntry::Row(row))
                 }
                 Slot::Item(..) => {
                     let item = self.item_at(slot)?;
-                    Some(SidebarEntry::Row(self.row(item, current, None)))
+                    Some(SidebarEntry::Row(self.row(item, current, false)))
                 }
             })
             .collect()
     }
 
-    fn row(
-        &self,
-        item: &Item,
-        current: Option<&Item>,
-        shorts: Option<&[(Right, f64)]>,
-    ) -> SidebarRow {
+    /// Beschriftung einer Zeile der Gruppe „Depot“: bei einem Kontrakt über
+    /// seine Nummer der Name bei IB mit Monat, etwa `ESZ6` und `ESH7` statt
+    /// zweimal `ES`, sobald der Kurs-Thread ihn kennt; sonst das Symbol.
+    fn depot_label(&self, d: &DepotRow) -> String {
+        let key = d.item.key();
+        d.item
+            .is_contract()
+            .then(|| self.quotes.iter().find(|q| q.key == key))
+            .flatten()
+            .and_then(|q| q.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| d.label.clone())
+    }
+
+    fn row(&self, item: &Item, current: Option<&Item>, depot: bool) -> SidebarRow {
         let key = item.key();
         let quote = self.quotes.iter().find(|q| q.key == key);
-        let (price, mut change, mut direction) = quote_texts(quote);
-        let mut alert = false;
-        let mut stale = quote.is_none_or(|q| q.stale);
-        let last = quote
-            .filter(|q| !matches!(q.status, QuoteStatus::Failed(_)))
-            .and_then(|q| q.quote.last.or(q.quote.close));
-        if let (Some(shorts), Some(last)) = (shorts, last)
-            && let Some(d) = nearest_short(shorts, last)
-        {
-            change = d.text;
-            direction = Direction::Flat;
-            alert = d.alert;
-            // Der Abstand ersetzt „verz.“; ein verzögerter Kurs bleibt
-            // gedimmt, damit er nicht wie ein Live-Kurs aussieht (Codex
-            // Paket 2 R1).
-            stale |= quote.is_some_and(|q| q.delayed);
-        }
+        let (price, change, direction) = quote_texts(quote);
         SidebarRow {
             symbol: key,
             price,
             change,
             direction,
             current: current == Some(item),
-            stale,
+            stale: quote.is_none_or(|q| q.stale),
             // In der Gruppe „Depot“ sagt der Punkt nichts Neues.
-            held: shorts.is_none() && self.held.contains(&item.symbol),
-            alert,
+            held: !depot && self.held.contains(&item.symbol),
         }
     }
 }
@@ -793,6 +784,7 @@ mod tests {
             status: QuoteStatus::Live,
             stale: false,
             delayed: false,
+            name: None,
         }
     }
 
@@ -887,6 +879,7 @@ mod tests {
                 status: QuoteStatus::Failed("kein Abo"),
                 stale: true,
                 delayed: false,
+                name: None,
             },
         ]);
         let rows = row_list(&list, Some(&item("RTY")));
@@ -962,12 +955,11 @@ mod tests {
             .collect()
     }
 
-    fn target(symbol: &str, shorts: &[(Right, f64)]) -> DepotTarget {
+    fn target(symbol: &str) -> DepotTarget {
         DepotTarget {
             key: DepotKey::Symbol(symbol.into()),
             label: symbol.into(),
             con_id: Some(4242),
-            shorts: shorts.to_vec(),
         }
     }
 
@@ -984,40 +976,58 @@ mod tests {
             key: DepotKey::Contract(123456789),
             label: "ZB".into(),
             con_id: Some(123456789),
-            shorts: vec![(Right::Call, 111.0)],
         };
         assert!(list.set_depot(&[target]));
         assert_eq!(list.slot_of(&c), Some(1));
         list.set_quotes(vec![quote(
             "#123456789",
-            Some(110.0),
+            Some(111.0),
             Some(110.0),
             0.015625,
         )]);
         let r = &row_list(&list, Some(&c))[0];
         assert_eq!(r.symbol, "ZB", "Symbol statt Nummer");
-        assert_eq!(r.change, "C +0.9%");
-        assert!(r.alert && r.current);
-        assert!(
-            list.listed()
-                .iter()
-                .any(|l| l.key == "#123456789" && l.spec == InstrumentSpec::Contract(123456789))
-        );
+        assert_eq!((r.change.as_str(), r.direction), ("+0.91%", Direction::Up));
+        assert!(r.current);
+        // Kennt der Kurs-Thread den Kontrakt, steht sein Name mit Monat da.
+        let mut named = quote("#123456789", Some(110.0), Some(110.0), 0.015625);
+        named.name = Some("ZBH7".into());
+        list.set_quotes(vec![named]);
+        assert_eq!(row_list(&list, Some(&c))[0].symbol, "ZBH7");
+        assert!(list.listed().iter().any(|l| l.key == "#123456789"
+            && l.spec == InstrumentSpec::Contract(123456789)
+            && l.background));
     }
 
     #[test]
-    fn depot_rows_show_the_distance_to_the_nearest_short_strike() {
+    fn only_symbols_just_in_the_depot_run_in_the_background() {
+        let mut list = Watchlist::standard();
+        assert!(list.set_depot(&[target("XYZ"), target("SPY")]));
+        let flags: Vec<(String, bool)> = list
+            .listed()
+            .into_iter()
+            .map(|l| (l.key, l.background))
+            .collect();
+        assert!(flags.contains(&("XYZ".into(), true)), "{flags:?}");
+        assert!(
+            flags.contains(&("SPY".into(), false)),
+            "auch in einer Gruppe"
+        );
+        // Ein Aktiensymbol bleibt beschriftet wie im Depot, auch mit Namen.
+        let mut q = quote("XYZ", Some(10.0), Some(10.0), 0.01);
+        q.name = Some("XYZ.OLD".into());
+        list.set_quotes(vec![q]);
+        assert_eq!(row_list(&list, None)[0].symbol, "XYZ");
+    }
+
+    #[test]
+    fn depot_rows_show_the_daily_change_like_all_rows() {
         let mut list = Watchlist::parse("[A]\nSPY\n[B]\nQQQ\n");
         list.set_held(vec!["SPY".into()]);
-        assert!(list.set_depot(&[target("XYZ", &[(Right::Put, 138.0)]), target("SPY", &[]),]));
+        assert!(list.set_depot(&[target("XYZ"), target("SPY")]));
         assert!(
-            !list.set_depot(&[target("XYZ", &[(Right::Put, 130.0)]), target("SPY", &[])]),
+            !list.set_depot(&[target("XYZ"), target("SPY")]),
             "gleiche Symbole: Kurse brauchen keine neue Liste"
-        );
-        assert_eq!(
-            list.depot()[0].shorts,
-            [(Right::Put, 130.0)],
-            "neue Strikes gelten"
         );
         list.set_quotes(vec![
             quote("XYZ", Some(134.0), Some(140.0), 0.01),
@@ -1042,30 +1052,30 @@ mod tests {
         assert!(!b.active);
         let r = row_list(&list, Some(&item("SPY")));
         assert_eq!(r[0].symbol, "XYZ");
-        assert_eq!(r[0].change, "P -3.0%");
-        assert!(r[0].alert && r[0].direction == Direction::Flat);
+        assert_eq!(
+            (r[0].change.as_str(), r[0].direction),
+            ("-4.29%", Direction::Down)
+        );
         assert!(!r[0].held, "im Depot kein Punkt");
-        // Ohne verkaufte Option die Tagesänderung.
-        assert_eq!((r[1].change.as_str(), r[1].alert), ("+1.69%", false));
+        assert_eq!(
+            (r[1].change.as_str(), r[1].direction),
+            ("+1.69%", Direction::Up)
+        );
         assert!(r[1].current && !r[1].held);
         // In der eigenen Gruppe wie bisher, mit Punkt.
         assert_eq!(r[2].symbol, "SPY");
-        assert!(r[2].held && r[2].current && !r[2].alert);
-        // Verzögert: Abstand bleibt, aber gedimmt.
+        assert!(r[2].held && r[2].current);
+        // Verzögert wie überall.
         let mut q = quote("XYZ", Some(134.0), Some(140.0), 0.01);
         q.delayed = true;
         list.set_quotes(vec![q]);
-        let r = &row_list(&list, None)[0];
-        assert_eq!((r.change.as_str(), r.stale), ("P -3.0%", true));
-        // Ohne Kurs kein Abstand.
-        list.set_quotes(Vec::new());
-        assert_eq!(row_list(&list, None)[0].change, "");
+        assert_eq!(row_list(&list, None)[0].change, "verz.");
         // Eine Option auf die Aktie ES: als Symbol träfe sie den Future,
         // also über die conId des Basiswerts; ohne sie keine Zeile.
-        list.set_depot(&[target("ES", &[(Right::Put, 40.0)])]);
+        list.set_depot(&[target("ES")]);
         assert_eq!(list.depot()[0].item, item("#4242"));
         assert_eq!(list.depot()[0].label, "ES");
-        let mut es = target("ES", &[]);
+        let mut es = target("ES");
         es.con_id = None;
         list.set_depot(&[es]);
         assert!(list.depot().is_empty());
@@ -1158,7 +1168,7 @@ mod tests {
         for i in 0..MAX_ITEMS {
             assert!(list.add(item(&format!("S{i}"))));
         }
-        list.set_depot(&[target("XYZ", &[])]);
+        list.set_depot(&[target("XYZ")]);
         let listed = list.listed();
         assert_eq!(listed.len(), MAX_ITEMS);
         assert_eq!(listed[0].key, "XYZ");
@@ -1189,9 +1199,9 @@ mod tests {
                 Slot::Header(b)
             ]
         );
-        assert!(list.set_depot(&[target("XYZ", &[]), target("SPY", &[])]));
+        assert!(list.set_depot(&[target("XYZ"), target("SPY")]));
         assert!(
-            !list.set_depot(&[target("XYZ", &[]), target("SPY", &[])]),
+            !list.set_depot(&[target("XYZ"), target("SPY")]),
             "unverändert"
         );
         let d = GroupId::Depot;

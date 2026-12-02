@@ -69,10 +69,6 @@ pub struct SidebarRow {
     /// Es gibt eine offene Position (Funktion „Optionen im Chart“): ein
     /// Punkt in der Farbe verkaufter Puts hinter dem Symbol.
     pub held: bool,
-    /// Die Änderung ist eine Warnung, etwa ein naher verkaufter Strike
-    /// (Gruppe „Depot“): Text in der Farbe des Hintergrunds auf einem
-    /// Kasten in der Farbe verkaufter Puts, auch bei altem Kurs.
-    pub alert: bool,
 }
 
 /// Kopfzeile einer Gruppe, fertig zum Zeichnen.
@@ -391,25 +387,11 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, scene: &mut Scene) {
         .labels
         .extend(label(&row.price, price_left, top, price_style, row_clip));
     let change_left = right - change_width;
-    let change_style = if row.alert && !row.change.is_empty() {
-        // Kasten um den Text mit einem halben Rand links und rechts; er
-        // bleibt vor dem Rand der Leiste und hinter der Lücke zum Kurs.
-        let pad = (l.pad_x / 2).min(gap - 1).max(0);
-        scene.overlays.extend(overlay(
-            change_left - pad,
-            top,
-            change_width + 2 * pad,
-            l.box_h,
-            Ink::Line(LineKind::ShortPut),
-        ));
-        TextStyle::OnLine
-    } else {
-        match row.direction {
-            _ if row.stale => TextStyle::Normal,
-            Direction::Up => TextStyle::Up,
-            Direction::Down => TextStyle::Down,
-            Direction::Flat => TextStyle::Normal,
-        }
+    let change_style = match row.direction {
+        _ if row.stale => TextStyle::Normal,
+        Direction::Up => TextStyle::Up,
+        Direction::Down => TextStyle::Down,
+        Direction::Flat => TextStyle::Normal,
     };
     scene
         .labels
@@ -434,7 +416,6 @@ mod tests {
             current,
             stale: false,
             held: false,
-            alert: false,
         }
     }
 
@@ -561,62 +542,11 @@ mod tests {
     }
 
     #[test]
-    fn a_near_short_strike_stands_on_a_box_in_the_colour_of_short_puts() {
-        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
-        let mut scene = Scene::default();
-        let mut near = row("SPY", false);
-        near.change = "P -2.1%".into();
-        near.direction = Direction::Down;
-        near.alert = true;
-        let mut far = row("QQQ", false);
-        far.change = "P -8.4%".into();
-        far.direction = Direction::Flat;
-        // Auch bei altem Kurs und im aktuellen Chart bleibt die Warnung.
-        let mut stale = row("RTY", true);
-        stale.change = "C +1.0%".into();
-        stale.stale = true;
-        stale.alert = true;
-        sidebar_scene(&l, "W", &entries([near, far, stale]), 0, None, &mut scene);
-        assert_eq!(find(&scene, "P -2.1%").style, TextStyle::OnLine);
-        assert_eq!(find(&scene, "P -8.4%").style, TextStyle::Normal);
-        assert_eq!(find(&scene, "C +1.0%").style, TextStyle::OnLine);
-        let boxes: Vec<(usize, &Overlay)> = scene
-            .overlays
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.ink == Ink::Line(LineKind::ShortPut))
-            .collect();
-        assert_eq!(boxes.len(), 2);
-        let prices: Vec<&Label> = scene.labels.iter().filter(|t| t.text == "598.12").collect();
-        for ((_, b), (text, price)) in boxes
-            .iter()
-            .zip([("P -2.1%", prices[0]), ("C +1.0%", prices[2])])
-        {
-            let t = find(&scene, text);
-            let (x, y) = (i64::from(b.x), i64::from(b.y));
-            let (w, h) = (i64::from(b.w), i64::from(b.h));
-            // Der Kasten umschließt den Text, mit Rand links und rechts …
-            assert!(x < i64::from(t.left) && x + w > end(t), "{text}");
-            assert_eq!((y, h), (i64::from(t.top), l.box_h), "{text}");
-            // … bleibt in der Leiste und lässt den Kurs frei.
-            assert!(x + w <= l.x0 + l.width, "{text}");
-            assert!(end(price) < x, "{text}");
-        }
-        // Er liegt über dem Hintergrund des aktuellen Charts.
-        let back = scene
-            .overlays
-            .iter()
-            .position(|o| o.ink == Ink::LabelBack)
-            .unwrap();
-        assert!(back < boxes[1].0);
-    }
-
-    #[test]
-    fn a_wide_distance_pushes_the_price_left_instead_of_covering_it() {
+    fn a_wide_change_pushes_the_price_left_instead_of_covering_it() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let mut scene = Scene::default();
         let mut wide = row("SPY", false);
-        wide.change = "P -12.3%".into();
+        wide.change = "+123.45%".into();
         sidebar_scene(
             &l,
             "W",
@@ -626,7 +556,7 @@ mod tests {
             &mut scene,
         );
         let prices: Vec<&Label> = scene.labels.iter().filter(|t| t.text == "598.12").collect();
-        let change = find(&scene, "P -12.3%");
+        let change = find(&scene, "+123.45%");
         assert_eq!(end(change), l.x0 + l.width - l.pad_x);
         assert!(end(prices[0]) + l.chars_width(1) <= i64::from(change.left));
         // Die übrigen Zeilen behalten ihre Spalte.

@@ -37,9 +37,7 @@ pub use chart::{ChartLayout, Decor, chart_scene};
 pub use decimal::Tick;
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{Column, Direction, Hint, Ink, Label, Overlay, Part, Rect, Scene, TextStyle};
-pub use holdings::{
-    DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right, ShortDistance,
-};
+pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
 pub use live::{Edit, LiveSeries, Refused, Span};
