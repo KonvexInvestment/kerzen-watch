@@ -172,13 +172,14 @@ struct Inner {
     /// Laufende Streams.
     feeds: Vec<Arc<Feed>>,
     /// Je Reihe der Stream, der den Cache schreiben darf: der zuletzt
-    /// geladene. Ein älterer, der noch andere Charts bedient, überschreibt
-    /// so keinen berichtigten Stand (Codex Leistung R1).
+    /// geladene der laufenden Epoche. Ein älterer, der noch andere Charts
+    /// bedient, überschreibt so keinen berichtigten Stand (Codex Leistung
+    /// R1, R2).
     writers: Vec<(SeriesKey, u64)>,
-    /// Reihen, deren Cache verworfen wurde (Überlapp geändert), bis ein
-    /// Stream sie neu geladen hat: Jeder neue Stream ersetzt dann in den
-    /// Charts alles (Codex Leistung R1).
-    invalid: Vec<SeriesKey>,
+    /// Epoche je Reihe, hochgezählt bei jedem verworfenen Cache (Überlapp
+    /// geändert). Ein Chart mit Daten einer älteren ersetzt beim nächsten
+    /// Snapshot alles (Codex Leistung R2).
+    epochs: Vec<(SeriesKey, u64)>,
 }
 
 impl Inner {
@@ -256,6 +257,10 @@ impl Inner {
     fn writer(&self, key: &SeriesKey) -> Option<u64> {
         self.writers.iter().find(|w| w.0 == *key).map(|w| w.1)
     }
+
+    fn epoch(&self, key: &SeriesKey) -> u64 {
+        self.epochs.iter().find(|e| e.0 == *key).map_or(0, |e| e.1)
+    }
 }
 
 /// Nimmt gespeicherte Kontrakte auf, die gültig sind und noch fehlen; ein
@@ -321,7 +326,7 @@ impl Hub {
                 series: Vec::new(),
                 feeds: Vec::new(),
                 writers: Vec::new(),
-                invalid: Vec::new(),
+                epochs: Vec::new(),
             }),
         }
     }
@@ -512,13 +517,19 @@ impl Hub {
         inner.instruments_loaded = true;
     }
 
-    /// Schreibt die Kontrakte, die bei `now` gelten, auf die Platte. Was ein
-    /// anderes Programm inzwischen dort ablegte, bleibt (außer `removed`).
-    fn persist(&self, removed: Option<(&str, Option<&str>)>, now: Timestamp) {
+    /// Schreibt die Kontrakte, die bei `now` gelten, auf die Platte; der
+    /// Aufrufer hält die Sperre `disk` seit seiner Änderung, damit niemand
+    /// dazwischen den alten Stand von der Platte zurückholt (Codex Leistung
+    /// R2). Was dort sonst liegt, bleibt (außer `removed`).
+    fn persist(
+        &self,
+        _disk: &MutexGuard<'_, ()>,
+        removed: Option<(&str, Option<&str>)>,
+        now: Timestamp,
+    ) {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
         let on_disk: Vec<StoredInstrument> = cache
             .load_instruments()
             .into_iter()
@@ -581,6 +592,7 @@ impl Hub {
         self.load_instruments();
         let until = self.valid_until(spec, instrument, now);
         let key = spec_key(spec);
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
         let mut inner = self.inner();
         inner
             .instruments
@@ -592,8 +604,9 @@ impl Hub {
             instrument: instrument.clone(),
         });
         drop(inner);
+        self.persist(&disk, None, now);
+        drop(disk);
         self.release(spec, month);
-        self.persist(None, now);
     }
 
     /// Vergisst ein Instrument mit der conId `con_id`, etwa wenn die TWS
@@ -602,6 +615,7 @@ impl Hub {
     pub fn forget(&self, spec: &InstrumentSpec, month: Option<&str>, con_id: i64) {
         self.load_instruments();
         let key = spec_key(spec);
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
         let mut inner = self.inner();
         let before = inner.instruments.len();
         inner.instruments.retain(|k| {
@@ -611,7 +625,7 @@ impl Hub {
         drop(inner);
         if removed {
             log::info!("Kontrakt {key} (conId {con_id}) vergessen");
-            self.persist(Some((&key, month)), Timestamp::now());
+            self.persist(&disk, Some((&key, month)), Timestamp::now());
         }
     }
 
@@ -658,31 +672,33 @@ impl Hub {
     }
 
     /// Stand der Reihe aus dem Cache: aus einem laufenden Stream, aus dem
-    /// Speicher oder von der Platte. `None` ohne Cache.
-    pub fn cached_series(&self, key: &SeriesKey) -> Option<CachedSeries> {
+    /// Speicher oder von der Platte, mit der Epoche ([`Self::epoch`]), zu
+    /// der er höchstens gehört. `None` ohne Cache.
+    pub fn cached_series(&self, key: &SeriesKey) -> Option<(CachedSeries, u64)> {
         let cache = self.cache.as_ref()?;
+        // Die Epoche zuerst: Wird die Reihe dazwischen verworfen, ersetzt
+        // der nächste Snapshot den Stand im Chart.
+        let epoch = self.epoch(key);
         {
             let mut inner = self.inner();
-            if inner.invalid.contains(key) {
-                return None;
-            }
             let writer = inner.writer(key);
             let live = inner
                 .feeds
                 .iter()
                 .filter(|f| f.key() == *key && Some(f.id()) == writer)
-                .find_map(|f| f.current(false));
+                .find_map(|f| f.current())
+                .map(|c| (c, epoch));
             if live.is_some() {
                 return live;
             }
             if let Some(e) = inner.series.iter_mut().find(|e| e.0 == *key) {
                 e.2 = Instant::now();
-                return Some(e.1.clone());
+                return Some((e.1.clone(), epoch));
             }
         }
         let loaded = cache.load_series(key)?;
         self.keep_series(key, loaded.clone());
-        Some(loaded)
+        Some((loaded, epoch))
     }
 
     /// Im Speicher halten, die am längsten ungenutzten fallen weg.
@@ -703,73 +719,88 @@ impl Hub {
         }
     }
 
-    /// Neuer Stand einer Reihe: Speicher und Platte.
-    pub fn store_series(&self, key: &SeriesKey, series: CachedSeries) {
+    /// Neuer Stand einer Reihe: Speicher und Platte. `false`, wenn die
+    /// Platte ihn nicht nahm.
+    pub fn store_series(&self, key: &SeriesKey, series: CachedSeries) -> bool {
         let Some(cache) = self.cache.as_ref() else {
-            return;
+            return true;
         };
-        cache.save_series(key, &series);
+        let saved = cache.save_series(key, &series);
         self.keep_series(key, series);
+        saved
     }
 
     /// Wie [`Self::store_series`], aber nur vom Stream `feed`, wenn er die
-    /// Reihe schreiben darf und sie gilt.
-    pub(crate) fn store_from(&self, feed: u64, key: &SeriesKey, series: CachedSeries) {
+    /// Reihe schreiben darf. `true`, wenn nichts mehr zu tun ist.
+    pub(crate) fn store_from(&self, feed: u64, key: &SeriesKey, series: CachedSeries) -> bool {
         let _io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        {
-            let inner = self.inner();
-            if inner.writer(key) != Some(feed) || inner.invalid.contains(key) {
-                return;
-            }
+        if self.inner().writer(key) != Some(feed) {
+            return true;
         }
-        self.store_series(key, series);
+        self.store_series(key, series)
     }
 
-    /// Der Stream `feed` hat die Reihe geladen: Er schreibt ab jetzt ihren
-    /// Cache; mit `replaced` gilt sie wieder.
-    pub(crate) fn loaded(&self, feed: u64, key: &SeriesKey, replaced: bool) {
+    /// Epoche der Reihe: zählt jeden verworfenen Cache ([`Self::invalidate`]).
+    pub fn epoch(&self, key: &SeriesKey) -> u64 {
+        self.inner().epoch(key)
+    }
+
+    /// Der Stream `feed` hat die Reihe in der Epoche `epoch` geladen: Er
+    /// schreibt ab jetzt ihren Cache, wenn das die laufende ist; ein Stream
+    /// einer älteren schreibt nie mehr (Codex Leistung R2).
+    pub(crate) fn loaded(&self, feed: u64, key: &SeriesKey, epoch: u64) {
         let mut inner = self.inner();
+        if inner.epoch(key) != epoch {
+            return;
+        }
         inner.writers.retain(|w| w.0 != *key);
         inner.writers.push((*key, feed));
-        if replaced {
-            inner.invalid.retain(|k| k != key);
-        }
     }
 
-    /// Die Reihe gilt nicht mehr (Überlapp geändert): löschen; bis ein
-    /// Stream sie neu geladen hat, ersetzt jeder neue in den Charts alles.
-    pub fn invalidate(&self, key: &SeriesKey) {
+    /// Der Stream `by` fand die Reihe geändert (Überlapp): Cache löschen,
+    /// Epoche hochzählen und die neue zurückgeben. Andere Streams der Reihe
+    /// nehmen niemanden mehr auf; ihre Charts behalten sie bis zum nächsten
+    /// Neustart.
+    pub(crate) fn invalidate(&self, by: u64, key: &SeriesKey) -> u64 {
         let _io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        {
+        let epoch = {
             let mut inner = self.inner();
-            if !inner.invalid.contains(key) {
-                inner.invalid.push(*key);
-            }
+            let epoch = inner.epoch(key) + 1;
+            inner.epochs.retain(|e| e.0 != *key);
+            inner.epochs.push((*key, epoch));
             inner.writers.retain(|w| w.0 != *key);
             inner.series.retain(|e| e.0 != *key);
-        }
+            for f in inner
+                .feeds
+                .iter()
+                .filter(|f| f.key() == *key && f.id() != by)
+            {
+                f.close();
+            }
+            epoch
+        };
         if let Some(cache) = self.cache.as_ref() {
             cache.remove_series(key);
         }
+        epoch
     }
 
     /// Speichert jede geänderte laufende Reihe, etwa vor dem Programmende;
-    /// die Threads der Streams wartet das Programm nicht ab.
+    /// die Threads der Streams wartet das Programm nicht ab. Ein Stream
+    /// meldet sich erst nach seinem letzten Speichern ab (Codex Leistung R2).
     pub fn flush(&self) {
         if self.cache.is_none() {
             return;
         }
         let feeds = self.inner().feeds.clone();
         for f in feeds {
-            if let Some(series) = f.current(true) {
-                self.store_from(f.id(), &f.key(), series);
-            }
+            feed::save_feed(self, &f);
         }
     }
 
@@ -790,8 +821,9 @@ impl Hub {
         bar_size: BarSize,
     ) -> Result<Tap, IbError> {
         let key = Hub::series_key(instrument, bar_size);
+        // Beendete Streams bleiben in der Liste, bis sie sich nach ihrem
+        // letzten Speichern abmelden ([`Self::flush`]).
         let join = |inner: &mut Inner| {
-            inner.feeds.retain(|f| f.is_alive());
             inner
                 .feeds
                 .iter()
@@ -802,15 +834,10 @@ impl Hub {
             log::info!("Reihe {key}: am laufenden Stream");
             return Ok(tap);
         }
-        let base = self.cached_series(&key);
-        let fetch = kw_core::cache::plan(
-            base.as_ref(),
-            Timestamp::now().as_second(),
-            feed::seconds_allowed(),
-        );
-        // Nach einem verworfenen Cache ersetzt der Snapshot in den Charts
-        // alles, bis ein Stream die Reihe neu geladen hat.
-        let replace = self.inner().invalid.contains(&key);
+        let (base, epoch) = match self.cached_series(&key) {
+            Some((base, epoch)) => (Some(base), epoch),
+            None => (None, self.epoch(&key)),
+        };
         let own = session.attach()?;
         let new = Arc::new(Feed::new(key, link));
         let Some(tap) = new.subscribe() else {
@@ -830,8 +857,7 @@ impl Hub {
             session: own,
             instrument: instrument.clone(),
             base,
-            fetch,
-            replace,
+            epoch,
         });
         if let Err(e) = started {
             // Wer inzwischen beitrat, erfährt das Ende (Gemini Leistung R1).
@@ -1053,17 +1079,21 @@ mod tests {
         assert_eq!(hub.inner().series.len(), RAM_SERIES);
         assert!(!hub.inner().series.iter().any(|e| e.0 == key(0)));
         // Aus dem Speicher gefallen, aber auf der Platte.
-        assert_eq!(hub.cached_series(&key(0)), Some(series.clone()));
-        assert_eq!(hub_with(dir.path()).cached_series(&key(5)), Some(series));
-        hub.invalidate(&key(5));
+        assert_eq!(hub.cached_series(&key(0)), Some((series.clone(), 0)));
+        assert_eq!(
+            hub_with(dir.path()).cached_series(&key(5)),
+            Some((series, 0))
+        );
+        assert_eq!(hub.invalidate(1, &key(5)), 1);
         assert_eq!(hub.cached_series(&key(5)), None);
         assert_eq!(hub_with(dir.path()).cached_series(&key(5)), None);
     }
 
     #[test]
-    fn only_the_latest_loaded_feed_writes_and_an_invalid_series_waits_for_it() {
-        // Codex Leistung R1: Ein älterer Stream, der noch ein Fenster
-        // bedient, überschreibt den berichtigten Cache nicht.
+    fn only_the_latest_loaded_feed_of_the_current_epoch_writes() {
+        // Codex Leistung R1, R2: Ein älterer Stream, der noch ein Fenster
+        // bedient, überschreibt den berichtigten Cache nicht, auch wenn er
+        // nach der Berichtigung als letzter lädt.
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_with(dir.path());
         let key = SeriesKey {
@@ -1085,22 +1115,84 @@ mod tests {
             )
             .unwrap()
         };
-        hub.store_from(1, &key, series(1.5));
+        assert!(hub.store_from(1, &key, series(1.5)));
         assert_eq!(hub.cached_series(&key), None, "ohne Schreibrecht nichts");
-        hub.loaded(1, &key, false);
+        hub.loaded(1, &key, 0);
         hub.store_from(1, &key, series(1.5));
-        assert_eq!(hub.cached_series(&key), Some(series(1.5)));
-        // Split: verworfen, bis Stream 2 neu geladen hat.
-        hub.invalidate(&key);
-        assert!(hub.inner().invalid.contains(&key));
+        assert_eq!(hub.cached_series(&key), Some((series(1.5), 0)));
+        // Split: Stream 2 verwirft die Reihe und lädt sie in Epoche 1.
+        assert_eq!(hub.invalidate(2, &key), 1);
+        assert_eq!(hub.epoch(&key), 1);
         hub.store_from(1, &key, series(1.6));
         assert_eq!(hub.cached_series(&key), None);
-        hub.loaded(2, &key, true);
-        assert!(!hub.inner().invalid.contains(&key));
+        hub.loaded(2, &key, 1);
         hub.store_from(2, &key, series(0.75));
+        // Stream 3 begann vor dem Split (Epoche 0) und lädt als letzter: Er
+        // wird nicht Schreiber.
+        hub.loaded(3, &key, 0);
+        hub.store_from(3, &key, series(1.8));
         hub.store_from(1, &key, series(1.7));
-        assert_eq!(hub.cached_series(&key), Some(series(0.75)));
-        assert_eq!(hub_with(dir.path()).cached_series(&key), Some(series(0.75)));
+        assert_eq!(hub.cached_series(&key), Some((series(0.75), 1)));
+        assert_eq!(
+            hub_with(dir.path()).cached_series(&key),
+            Some((series(0.75), 0)),
+            "ein neuer Lauf zählt von vorn; die Platte hat nur den berichtigten Stand"
+        );
+    }
+
+    #[test]
+    fn flush_saves_running_feeds_and_counts_only_what_reached_the_disk() {
+        // Codex Leistung R2: Ein Stand gilt erst als gespeichert, wenn die
+        // Platte ihn nahm; sonst versucht es das nächste Speichern wieder.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let key = SeriesKey {
+            con_id: 9,
+            bar_size: BarSize::M1,
+            use_rth: false,
+        };
+        let feed = Arc::new(Feed::new(key, 1));
+        hub.inner().feeds.push(feed.clone());
+        let mut series = kw_core::LiveSeries::new(BarSize::M1);
+        let span = kw_core::Span {
+            from: 1_800_000_000,
+            to: 1_800_000_090,
+        };
+        let bars = vec![
+            kw_core::Bar {
+                time: 1_800_000_000,
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+            },
+            kw_core::Bar {
+                time: 1_800_000_060,
+                open: 1.5,
+                high: 2.0,
+                low: 0.5,
+                close: 1.0,
+            },
+        ];
+        series.snapshot(1, span, bars).unwrap();
+        feed.ready(series, span, 0, 0, 1_800_000_060);
+        hub.loaded(feed.id(), &key, 0);
+        // Der Ordner der Reihen ist eine Datei: Schreiben scheitert.
+        std::fs::write(dir.path().join(crate::cache::SERIES_DIR), b"x").unwrap();
+        hub.flush();
+        assert!(
+            feed.unsaved().is_some(),
+            "nicht auf der Platte, nicht gesichert"
+        );
+        std::fs::remove_file(dir.path().join(crate::cache::SERIES_DIR)).unwrap();
+        hub.flush();
+        assert!(feed.unsaved().is_none());
+        assert_eq!(
+            hub_with(dir.path())
+                .cached_series(&key)
+                .map(|c| c.0.bars().len()),
+            Some(2)
+        );
     }
 
     #[test]

@@ -9,16 +9,19 @@
 //! Sitzungsnummern und seine Neustarts ([`crate::worker`]).
 //!
 //! - **Abfrage:** voll ([`default_duration`]) oder nur die Lücke seit dem
-//!   Cache ([`kw_core::cache::plan`]); die Bremse wird unterbrechbar
-//!   abgewartet. Lehnt die TWS die kurze Abfrage ab, wird einmal voll
-//!   abgefragt; eine abgelehnte Dauer in Sekunden gilt für den Rest des
-//!   Programms als nicht nutzbar.
+//!   Cache ([`kw_core::cache::plan`], erst beim Belegen der Bremse
+//!   gerechnet); die Bremse wird unterbrechbar abgewartet. Lehnt die TWS
+//!   die kurze Abfrage ab, wird einmal voll abgefragt ([`Tapped::Redo`]);
+//!   eine abgelehnte Dauer in Sekunden gilt für den Rest des Programms als
+//!   nicht nutzbar.
 //! - **Snapshot:** Kerzen bis `End` wie bisher geprüft ([`Series::new`]).
 //!   Nach einer kurzen Abfrage prüft [`kw_core::cache::merge`] den Überlapp
-//!   und führt Cache und Antwort zusammen. Weicht eine bestätigte Kerze ab
-//!   (etwa Split), gilt der Cache der Reihe nicht mehr: löschen, voll
-//!   abfragen, und der Snapshot ersetzt in den Charts alles
-//!   ([`Tapped::Snapshot`] mit `replace`).
+//!   und führt Cache und Antwort zusammen, nach einer vollen
+//!   [`kw_core::cache::agrees`]. Weicht eine bestätigte Kerze ab (etwa
+//!   Split), gilt der Cache der Reihe nicht mehr: Der Hub zählt ihre
+//!   Epoche hoch ([`Hub::invalidate`]), nach einer kurzen Abfrage wird
+//!   voll nachgeladen. Jeder Snapshot trägt die Epoche; ein Chart mit
+//!   Daten einer älteren ersetzt alles.
 //! - **Verteilen:** Snapshot, Updates, abgewiesene Updates, Meldungen und
 //!   Fehler des Abos gehen an jeden Abonnenten. Ein Fehler oder das Ende des
 //!   Abos beendet den Stream; die Charts starten neu.
@@ -83,13 +86,17 @@ pub enum Tapped {
     /// für den Snapshot (Codex Leistung R1). Kommt nach einem Rückfall auf
     /// die volle Abfrage noch einmal.
     Sent,
-    /// Ganze Reihe bis zur Abfragezeit; `replace`: alles Bisherige gilt
-    /// nicht mehr (Cache verworfen).
+    /// Die Abfrage wird voll wiederholt; die Frist beginnt neu, bis
+    /// [`Self::Sent`] wieder kommt (Codex Leistung R2).
+    Redo,
+    /// Ganze Reihe bis zur Abfragezeit; `epoch` der Reihe im Hub
+    /// ([`Hub::epoch`]): Zeigt ein Chart Daten einer anderen, gilt
+    /// dort alles Bisherige nicht mehr.
     Snapshot {
         span: Span,
         bars: Vec<Bar>,
         rejected: u32,
-        replace: bool,
+        epoch: u64,
     },
     Update(Bar),
     /// Ein Update verletzte eine Prüfregel.
@@ -106,13 +113,14 @@ pub enum Tapped {
 struct Ready {
     series: LiveSeries,
     span: Span,
-    replace: bool,
+    epoch: u64,
     verified: i64,
-    /// Seit dem letzten Speichern geändert.
-    changed: bool,
+    /// Zählt jede Änderung; `saved` ist der zuletzt sicher gespeicherte.
+    revision: u64,
+    saved: u64,
 }
 
-/// So viele Meldungen eines Abos hebt der Stream für spätere Charts auf.
+/// So viele verschiedene Meldungen hebt der Stream für spätere Charts auf.
 const KEPT_NOTICES: usize = 32;
 
 struct State {
@@ -123,8 +131,9 @@ struct State {
     ended: bool,
     /// Die laufende Abfrage ist gesendet.
     sent: bool,
-    /// Meldungen auf dem laufenden Abo, etwa „verzögerte Daten“: Ein Chart,
-    /// der später dazukommt, bekommt sie auch (Codex Leistung R1).
+    /// Meldungen auf dem Abo, je Code die letzte, etwa „verzögerte
+    /// Daten“: Ein Chart, der später dazukommt, bekommt sie auch, auch über
+    /// einen Rückfall auf voll hinweg (Codex Leistung R1, R2).
     notices: Vec<ibapi::Notice>,
     ready: Option<Ready>,
 }
@@ -174,6 +183,7 @@ impl Feed {
     }
 
     /// `false`, sobald der Stream endete.
+    #[cfg(test)]
     pub(crate) fn is_alive(&self) -> bool {
         !self.lock().ended
     }
@@ -203,7 +213,7 @@ impl Feed {
                 },
                 bars,
                 rejected: 0,
-                replace: r.replace,
+                epoch: r.epoch,
             });
         }
         let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
@@ -243,7 +253,6 @@ impl Feed {
     fn dispatched(&self) {
         let mut st = self.lock();
         st.sent = true;
-        st.notices.clear();
         Feed::send_all(&mut st, &Tapped::Sent);
     }
 
@@ -251,12 +260,19 @@ impl Feed {
     fn redo(&self) {
         let mut st = self.lock();
         st.sent = false;
-        st.notices.clear();
+        Feed::send_all(&mut st, &Tapped::Redo);
     }
 
-    /// Meldung auf dem Abo: verteilen und für spätere Charts merken.
+    /// Keine neuen Abonnenten mehr (Abo zu Ende, Reihe verworfen).
+    pub(crate) fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    /// Meldung auf dem Abo: verteilen und für spätere Charts merken, je
+    /// Code die letzte.
     fn notice(&self, n: ibapi::Notice) {
         let mut st = self.lock();
+        st.notices.retain(|k| k.code != n.code);
         if st.notices.len() < KEPT_NOTICES {
             st.notices.push(n.clone());
         }
@@ -277,20 +293,28 @@ impl Feed {
     }
 
     /// Der Snapshot ist da: merken und verteilen.
-    fn ready(&self, series: LiveSeries, span: Span, rejected: u32, replace: bool, verified: i64) {
+    pub(crate) fn ready(
+        &self,
+        series: LiveSeries,
+        span: Span,
+        rejected: u32,
+        epoch: u64,
+        verified: i64,
+    ) {
         let mut st = self.lock();
         let item = Tapped::Snapshot {
             span,
             bars: series.bars().to_vec(),
             rejected,
-            replace,
+            epoch,
         };
         st.ready = Some(Ready {
             series,
             span,
-            replace,
+            epoch,
             verified,
-            changed: true,
+            revision: 1,
+            saved: 0,
         });
         Feed::send_all(&mut st, &item);
     }
@@ -300,20 +324,31 @@ impl Feed {
         if let Some(r) = st.ready.as_mut()
             && r.series.update(1, bar) == Ok(true)
         {
-            r.changed = true;
+            r.revision += 1;
         }
         Feed::send_all(&mut st, &Tapped::Update(bar));
     }
 
-    /// Stand der Reihe für den Cache; `None` vor dem Snapshot. Mit
-    /// `take_changed` nur, wenn er sich seit dem letzten Mal geändert hat.
-    pub(crate) fn current(&self, take_changed: bool) -> Option<CachedSeries> {
-        let mut st = self.lock();
-        let r = st.ready.as_mut()?;
-        if take_changed && !std::mem::take(&mut r.changed) {
-            return None;
-        }
+    /// Stand der Reihe für den Cache; `None` vor dem Snapshot.
+    pub(crate) fn current(&self) -> Option<CachedSeries> {
+        let st = self.lock();
+        let r = st.ready.as_ref()?;
         Some(CachedSeries::of(&r.series, r.verified))
+    }
+
+    /// Stand mit seiner Nummer, wenn er noch nicht gespeichert ist.
+    pub(crate) fn unsaved(&self) -> Option<(CachedSeries, u64)> {
+        let st = self.lock();
+        let r = st.ready.as_ref()?;
+        (r.revision != r.saved).then(|| (CachedSeries::of(&r.series, r.verified), r.revision))
+    }
+
+    /// Der Stand `revision` ist gespeichert; erst nach Erfolg (Codex
+    /// Leistung R2).
+    pub(crate) fn mark_saved(&self, revision: u64) {
+        if let Some(r) = self.lock().ready.as_mut() {
+            r.saved = r.saved.max(revision);
+        }
     }
 
     pub(crate) fn end(&self) {
@@ -387,11 +422,11 @@ pub(crate) struct Start {
     /// Eigene Session an der Verbindung.
     pub session: Session,
     pub instrument: Instrument,
-    /// Cache der Reihe, falls `fetch` die Lücke abfragt.
+    /// Cache der Reihe: Grundlage der kurzen Abfrage und Prüfung der
+    /// vollen.
     pub base: Option<CachedSeries>,
-    pub fetch: Fetch,
-    /// Der Snapshot ersetzt in den Charts alles (Cache zu alt).
-    pub replace: bool,
+    /// Epoche der Reihe im Hub beim Start.
+    pub epoch: u64,
 }
 
 pub(crate) fn spawn(start: Start) -> std::io::Result<()> {
@@ -417,10 +452,16 @@ fn cancel(sub: Subscription<HistoricalBarUpdate>) {
 /// Speichert die Reihe im Hub, falls sie sich geändert hat und der
 /// Stream sie schreiben darf ([`Hub::store_from`]).
 fn save(s: &Start) {
-    if s.hub.has_cache()
-        && let Some(series) = s.feed.current(true)
+    save_feed(&s.hub, &s.feed);
+}
+
+/// Speichert den Stand von `feed`, falls er neu ist.
+pub(crate) fn save_feed(hub: &Hub, feed: &Feed) {
+    if hub.has_cache()
+        && let Some((series, revision)) = feed.unsaved()
+        && hub.store_from(feed.id, &feed.key, series)
     {
-        s.hub.store_from(s.feed.id, &s.feed.key, series);
+        feed.mark_saved(revision);
     }
 }
 
@@ -428,8 +469,8 @@ fn save(s: &Start) {
 enum Next {
     /// Alles vorbei; der Stream endet.
     Stop,
-    /// Neu abfragen mit `fetch`.
-    Again(Fetch),
+    /// Voll neu abfragen.
+    Again,
 }
 
 fn describe(fetch: Fetch, duration: IbDuration) -> String {
@@ -441,29 +482,40 @@ fn describe(fetch: Fetch, duration: IbDuration) -> String {
 
 fn run(mut s: Start) {
     let key = s.feed.key;
-    let mut fetch = s.fetch;
-    let mut replace = s.replace;
+    let mut full = false;
     let mut fell_back = false;
+    let mut epoch = s.epoch;
     loop {
-        let duration = ib_duration(fetch, key.bar_size);
         // Die Bremse unterbrechbar abwarten und den Platz in einem Schritt
-        // belegen: Gehen alle Charts, fragt der Stream nicht mehr.
+        // belegen: Gehen alle Charts, fragt der Stream nicht mehr. Die Lücke
+        // wird erst hier gerechnet, damit sie nach langem Warten noch bis
+        // zum Anker reicht (Codex Leistung R2).
         let paced = loop {
             s.session.drain_notices();
             if s.feed.close_if_alone() {
-                break false;
+                break None;
             }
+            let fetch = if full {
+                Fetch::Full
+            } else {
+                cache::plan(
+                    s.base.as_ref(),
+                    jiff::Timestamp::now().as_second(),
+                    seconds_allowed(),
+                )
+            };
+            let duration = ib_duration(fetch, key.bar_size);
             match s
                 .session
                 .reserve_stream(&s.instrument, key.bar_size, key.use_rth, duration)
             {
-                Ok(()) => break true,
+                Ok(()) => break Some((fetch, duration)),
                 Err(wait) => thread::sleep(wait.min(SLICE)),
             }
         };
-        if !paced {
+        let Some((fetch, duration)) = paced else {
             break;
-        }
+        };
         let sub =
             match s
                 .session
@@ -478,14 +530,16 @@ fn run(mut s: Start) {
             };
         s.feed.dispatched();
         log::info!("Reihe {key}: Stream {}", describe(fetch, duration));
-        match read(&mut s, sub, fetch, &mut replace, &mut fell_back) {
+        match read(&mut s, sub, fetch, &mut epoch, &mut fell_back) {
             Next::Stop => break,
-            Next::Again(next) => fetch = next,
+            Next::Again => full = true,
         }
     }
+    // Erst speichern, dann abmelden: Das Programmende ([`Hub::flush`])
+    // sieht den Stream, bis sein letzter Stand sicher ist (Codex Leistung R2).
     s.feed.end();
-    s.hub.feed_ended(&s.feed);
     save(&s);
+    s.hub.feed_ended(&s.feed);
 }
 
 /// Liest ein Abo bis zu seinem Ende, einem Fehler oder dem letzten
@@ -494,7 +548,7 @@ fn read(
     s: &mut Start,
     sub: Subscription<HistoricalBarUpdate>,
     fetch: Fetch,
-    replace: &mut bool,
+    epoch: &mut u64,
     fell_back: &mut bool,
 ) -> Next {
     let key = s.feed.key;
@@ -514,6 +568,7 @@ fn read(
             Some(item) => item,
             None if sub.is_terminated() => {
                 log::info!("Reihe {key}: Abo beendet");
+                s.feed.close();
                 return Next::Stop;
             }
             None => {
@@ -559,15 +614,31 @@ fn read(
                         match cache::merge(base, anchor, span, fresh.bars()) {
                             Ok(m) => Some(m),
                             Err(e) => {
-                                log::warn!("Reihe {key}: Cache verworfen ({e}), lade voll");
-                                s.hub.invalidate(&key);
-                                s.base = None;
-                                *replace = true;
+                                // Nur eine geänderte Kerze belegt, dass der
+                                // Cache falsch ist; sonst voll laden und
+                                // dort prüfen (Codex Leistung R2).
+                                if matches!(e, cache::Mismatch::Changed { .. }) {
+                                    log::warn!("Reihe {key}: Cache verworfen ({e}), lade voll");
+                                    *epoch = s.hub.invalidate(s.feed.id, &key);
+                                    s.base = None;
+                                } else {
+                                    log::warn!("Reihe {key}: {e}, lade voll");
+                                }
                                 s.feed.redo();
                                 cancel(sub);
-                                return Next::Again(Fetch::Full);
+                                return Next::Again;
                             }
                         }
+                    }
+                    (Fetch::Full, Some(base)) => {
+                        // Auch eine volle Antwort muss zum Cache passen;
+                        // sonst ersetzt sie in den Charts alles.
+                        if let Err(e) = cache::agrees(base, fresh.bars()) {
+                            log::warn!("Reihe {key}: Cache verworfen ({e})");
+                            *epoch = s.hub.invalidate(s.feed.id, &key);
+                            s.base = None;
+                        }
+                        None
                     }
                     _ => None,
                 };
@@ -587,8 +658,8 @@ fn read(
                     series.bars().len(),
                     fresh.len()
                 );
-                s.feed.ready(series, span, rejected, *replace, verified);
-                s.hub.loaded(s.feed.id, &key, *replace);
+                s.feed.ready(series, span, rejected, *epoch, verified);
+                s.hub.loaded(s.feed.id, &key, *epoch);
                 rejected = 0;
                 save(s);
                 saved = Instant::now();
@@ -631,10 +702,9 @@ fn read(
                         SECONDS_REFUSED.store(true, Ordering::Relaxed);
                     }
                     *fell_back = true;
-                    s.base = None;
                     s.feed.redo();
                     cancel(sub);
-                    return Next::Again(Fetch::Full);
+                    return Next::Again;
                 }
                 log::warn!("Reihe {key}: {e}");
                 s.feed.finish(Tapped::Error(e));
@@ -668,14 +738,11 @@ mod tests {
         }
     }
 
-    fn snapshot(tap: &Tap) -> Option<(Span, Vec<Bar>, bool)> {
+    fn snapshot(tap: &Tap) -> Option<(Span, Vec<Bar>, u64)> {
         match tap.next_timeout(Duration::from_millis(50))? {
             Tapped::Snapshot {
-                span,
-                bars,
-                replace,
-                ..
-            } => Some((span, bars, replace)),
+                span, bars, epoch, ..
+            } => Some((span, bars, epoch)),
             other => panic!("Snapshot erwartet: {other:?}"),
         }
     }
@@ -690,25 +757,28 @@ mod tests {
         series
             .snapshot(1, span, vec![bar(0, 10.0), bar(60, 11.0)])
             .unwrap();
-        feed.ready(series, span, 2, false, 60);
+        feed.ready(series, span, 2, 3, 60);
         assert_eq!(snapshot(&a).unwrap().1.len(), 2);
         feed.update(bar(120, 12.0));
         assert!(matches!(a.try_next(), Some(Tapped::Update(_))));
         // Der zweite Chart sieht die Kerze aus dem Update gleich mit.
         let b = feed.subscribe().unwrap();
-        let (span, bars, replace) = snapshot(&b).unwrap();
+        let (span, bars, epoch) = snapshot(&b).unwrap();
         assert_eq!(bars.len(), 3);
         assert_eq!(span, Span { from: 0, to: 125 });
-        assert!(!replace);
+        assert_eq!(epoch, 3);
         // Beide bekommen das nächste Update.
         feed.update(bar(120, 12.5));
         assert!(matches!(a.try_next(), Some(Tapped::Update(_))));
         assert!(matches!(b.try_next(), Some(Tapped::Update(_))));
-        let cached = feed.current(true).unwrap();
+        let (cached, revision) = feed.unsaved().unwrap();
         assert_eq!(cached.bars().len(), 3);
         assert_eq!(cached.verified(), 60);
-        assert_eq!(feed.current(true), None, "unverändert seit dem Speichern");
-        assert!(feed.current(false).is_some());
+        // Erst nach dem Speichern gilt der Stand als gesichert.
+        assert!(feed.unsaved().is_some());
+        feed.mark_saved(revision);
+        assert_eq!(feed.unsaved(), None, "unverändert seit dem Speichern");
+        assert!(feed.current().is_some());
     }
 
     #[test]
@@ -757,18 +827,37 @@ mod tests {
         let mut series = LiveSeries::new(BarSize::M1);
         let span = Span { from: 0, to: 65 };
         series.snapshot(1, span, vec![bar(0, 10.0)]).unwrap();
-        feed.ready(series, span, 0, false, 0);
+        feed.ready(series, span, 0, 0, 0);
         let b = feed.subscribe().unwrap();
         assert!(matches!(b.try_next(), Some(Tapped::Sent)));
         assert!(matches!(b.try_next(), Some(Tapped::Notice(n)) if n.code == 10167));
         assert!(matches!(b.try_next(), Some(Tapped::Snapshot { .. })));
-        // Rückfall auf voll: Was zur alten Abfrage gehörte, gilt nicht mehr.
+        // Rückfall auf voll: Wer da ist, erfährt es; wer jetzt kommt, wartet
+        // auf „gesendet“ und bekommt die Meldungen danach (Codex Leistung R2).
         let feed = Arc::new(Feed::new(key(), 1));
+        let a = feed.subscribe().unwrap();
         feed.dispatched();
+        for _ in 0..40 {
+            feed.notice(notice(2104));
+        }
         feed.notice(notice(10167));
         feed.redo();
+        while let Some(item) = a.try_next() {
+            assert!(!matches!(item, Tapped::Snapshot { .. }));
+        }
         let c = feed.subscribe().unwrap();
         assert!(c.try_next().is_none());
+        feed.dispatched();
+        assert!(matches!(a.try_next(), Some(Tapped::Sent)));
+        assert!(matches!(c.try_next(), Some(Tapped::Sent)));
+        let d = feed.subscribe().unwrap();
+        let codes: Vec<i32> = std::iter::from_fn(|| d.try_next())
+            .filter_map(|t| match t {
+                Tapped::Notice(n) => Some(n.code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, vec![2104, 10167], "je Code eine, auch nach vielen");
     }
 
     #[test]

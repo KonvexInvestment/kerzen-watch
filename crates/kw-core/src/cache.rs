@@ -307,21 +307,9 @@ pub struct Merged {
     pub verified: i64,
 }
 
-/// Prüft die Antwort `fresh` (geprüfte Reihe, Zeitraum `span`) einer
-/// Nachladeabfrage ab `anchor` gegen den Cache und führt beide zusammen.
-pub fn merge(
-    cached: &CachedSeries,
-    anchor: i64,
-    span: Span,
-    fresh: &[Bar],
-) -> Result<Merged, Mismatch> {
-    let fresh = &fresh[fresh.partition_point(|b| b.time < anchor)..];
-    let first = cached.bars.partition_point(|b| b.time < anchor);
-    let end = cached.verified_count().saturating_sub(SETTLE_BARS);
-    if end <= first {
-        return Err(Mismatch::NothingToCheck);
-    }
-    for b in &cached.bars[first..end] {
+/// Jede Kerze aus `cached` muss in `fresh` gleich vorkommen.
+fn same(cached: &[Bar], fresh: &[Bar]) -> Result<(), Mismatch> {
+    for b in cached {
         match fresh.binary_search_by_key(&b.time, |x| x.time) {
             Ok(i) if fresh[i] == *b => {}
             Ok(i) => {
@@ -338,6 +326,31 @@ pub fn merge(
             }
         }
     }
+    Ok(())
+}
+
+/// Prüft die Antwort `fresh` (geprüfte Reihe, Zeitraum `span`) einer
+/// Nachladeabfrage ab `anchor` gegen den Cache und führt beide zusammen.
+/// Reicht die Antwort nicht bis zum Anker zurück (etwa weil sie nach
+/// langem Warten an der Bremse später beginnt), gibt es nichts zu prüfen;
+/// das ist kein Beleg für geänderte Kerzen (Codex Leistung R2).
+pub fn merge(
+    cached: &CachedSeries,
+    anchor: i64,
+    span: Span,
+    fresh: &[Bar],
+) -> Result<Merged, Mismatch> {
+    let covered_from = fresh.first().map_or(span.from, |b| b.time.min(span.from));
+    if covered_from > anchor {
+        return Err(Mismatch::NothingToCheck);
+    }
+    let fresh = &fresh[fresh.partition_point(|b| b.time < anchor)..];
+    let first = cached.bars.partition_point(|b| b.time < anchor);
+    let end = cached.verified_count().saturating_sub(SETTLE_BARS);
+    if end <= first {
+        return Err(Mismatch::NothingToCheck);
+    }
+    same(&cached.bars[first..end], fresh)?;
     let mut series = LiveSeries::seeded(cached.bar_size, cached.bars.clone())
         .map_err(|e| Mismatch::Refused(Refused::InvalidSnapshot(e)))?;
     let to = span.to.max(anchor);
@@ -351,6 +364,24 @@ pub fn merge(
         span: Span { from, to },
         verified,
     })
+}
+
+/// Prüft eine volle Antwort `fresh` gegen den Cache: Jede bestätigte
+/// Kerze (ohne die letzten [`SETTLE_BARS`]) nach der ersten Kerze der
+/// Antwort und bis zu ihrer letzten muss gleich vorkommen. Die erste kann
+/// angeschnitten sein und zählt nicht. `Ok` auch ohne Überlapp.
+pub fn agrees(cached: &CachedSeries, fresh: &[Bar]) -> Result<(), Mismatch> {
+    let (Some(first), Some(last)) = (fresh.first(), fresh.last()) else {
+        return Ok(());
+    };
+    let end = cached.verified_count().saturating_sub(SETTLE_BARS);
+    let checked = &cached.bars[..end];
+    let from = checked.partition_point(|b| b.time <= first.time);
+    let to = checked.partition_point(|b| b.time <= last.time);
+    if from >= to {
+        return Ok(());
+    }
+    same(&checked[from..to], fresh)
 }
 
 #[cfg(test)]
@@ -543,6 +574,45 @@ mod tests {
             merge(&c, 18 * M1, span, c.bars()),
             Err(Mismatch::NothingToCheck)
         );
+    }
+
+    #[test]
+    fn an_answer_that_starts_after_the_anchor_proves_nothing() {
+        // Codex Leistung R2: Nach langem Warten an der Bremse beginnt die
+        // Antwort erst nach dem Anker; die fehlenden Kerzen sind kein Split.
+        let c = cached(20);
+        let anchor = 14 * M1;
+        let late = c.bars()[16..].to_vec();
+        let span = Span {
+            from: 16 * M1,
+            to: 20 * M1,
+        };
+        assert_eq!(
+            merge(&c, anchor, span, &late),
+            Err(Mismatch::NothingToCheck)
+        );
+    }
+
+    #[test]
+    fn a_full_answer_is_checked_where_it_overlaps_the_cache() {
+        let c = cached(20);
+        // Volle Antwort ab 10: gleich, nur die angeschnittene erste und die
+        // letzten zwei bestätigten (17, 18) weichen ab.
+        let mut full: Vec<Bar> = c.bars()[10..].to_vec();
+        full[0].close = 50.0;
+        full[7].close = 50.0;
+        full[8].close = 50.0;
+        full.push(bar(20 * M1, 12.0));
+        assert_eq!(agrees(&c, &full), Ok(()));
+        // Split in Kerze 12.
+        full[2].close = 5.0;
+        assert!(matches!(
+            agrees(&c, &full),
+            Err(Mismatch::Changed { fresh: Some(_), .. })
+        ));
+        // Kein Überlapp: nichts zu prüfen.
+        assert_eq!(agrees(&c, &[bar(30 * M1, 12.0)]), Ok(()));
+        assert_eq!(agrees(&c, &[]), Ok(()));
     }
 
     #[test]

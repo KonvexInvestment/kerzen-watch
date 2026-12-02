@@ -233,6 +233,10 @@ pub enum Input {
     ResolveFailed(Fault),
     /// Die Stream-Abfrage ist gesendet.
     StreamStarted,
+    /// Die Abfrage wird voll wiederholt, bevor der Snapshot da war: Die
+    /// Frist ruht bis zum nächsten [`Self::StreamStarted`], denn bis dahin
+    /// wartet der Stream an der Bremse (Codex Leistung R2).
+    StreamRedo,
     StreamFailed(Fault),
     /// Teil des Snapshots ist da.
     Historical,
@@ -287,6 +291,9 @@ enum Phase {
         started: Instant,
         end: bool,
     },
+    /// Wie `Streaming` vor dem Snapshot, aber ohne Frist: Die Abfrage
+    /// wird wiederholt ([`Input::StreamRedo`]).
+    Resending,
     Waiting {
         until: Instant,
         why: Why,
@@ -374,7 +381,11 @@ impl Supervisor {
                     Why::ClientId => Status::ClientIdWait { retry_in },
                 }
             }
-            Phase::Streaming { .. } if self.lost || !self.broken_farms.is_empty() => Status::Stale,
+            Phase::Streaming { .. } | Phase::Resending
+                if self.lost || !self.broken_farms.is_empty() =>
+            {
+                Status::Stale
+            }
             Phase::Streaming { end: true, .. } if self.delayed => Status::Delayed,
             Phase::Streaming { end: true, .. } => Status::Live,
             _ => Status::Loading,
@@ -409,6 +420,17 @@ impl Supervisor {
                 }
                 if !end {
                     until = until.min(started + SNAPSHOT_DEADLINE);
+                }
+                Step::Read { until }
+            }
+            Phase::Resending => {
+                if self.next_heartbeat.is_some_and(|t| now >= t) {
+                    self.next_heartbeat = Some(now + HEARTBEAT_EVERY);
+                    return Step::Heartbeat;
+                }
+                let mut until = now + READ_SLICE;
+                if let Some(t) = self.next_heartbeat {
+                    until = until.min(t);
                 }
                 Step::Read { until }
             }
@@ -454,6 +476,11 @@ impl Supervisor {
                     started: now,
                     end: false,
                 };
+            }
+            Input::StreamRedo => {
+                if let Phase::Streaming { end: false, .. } = self.phase {
+                    self.phase = Phase::Resending;
+                }
             }
             Input::StreamFailed(f) => {
                 // Die Abfrage kann schon gesendet sein (Bremse in `Session`).
@@ -558,7 +585,7 @@ impl Supervisor {
         self.delayed = false;
         match self.phase {
             Phase::Connect | Phase::Connecting | Phase::Waiting { .. } => {}
-            Phase::Resolve | Phase::Stream | Phase::Streaming { .. } => {
+            Phase::Resolve | Phase::Stream | Phase::Streaming { .. } | Phase::Resending => {
                 self.session += 1;
                 self.next_heartbeat = None;
                 self.phase = if self.resolved {
@@ -744,6 +771,51 @@ mod tests {
         s.on(1, Input::End, t0 + secs(7.9));
         assert!(matches!(s.step(t0 + secs(7.95)), Step::Read { .. }));
         assert_eq!(s.step(t0 + secs(8.0)), Step::Heartbeat);
+    }
+
+    #[test]
+    fn the_deadline_rests_while_the_request_is_repeated() {
+        // Codex Leistung R2: Lehnt die TWS die kurze Abfrage ab, wartet der
+        // Stream für die volle an der Bremse; die Frist beginnt neu, wenn
+        // sie gesendet ist.
+        let t0 = Instant::now();
+        let mut s = Supervisor::new();
+        s.step(t0);
+        s.on(1, Input::Connected, t0);
+        s.on(1, Input::Resolved, t0);
+        s.on(1, Input::StreamStarted, t0);
+        s.on(1, Input::StreamRedo, t0 + secs(20.0));
+        assert_eq!(s.status(t0 + secs(20.0)), Status::Loading);
+        for t in [8.0, 16.0] {
+            assert_eq!(s.step(t0 + secs(t)), Step::Heartbeat, "{t}");
+            s.on(1, Input::HeartbeatOk, t0 + secs(t));
+        }
+        for t in [24.0, 32.0, 40.0] {
+            assert_eq!(s.step(t0 + secs(t)), Step::Heartbeat, "{t}");
+            s.on(1, Input::HeartbeatOk, t0 + secs(t));
+            assert!(matches!(s.step(t0 + secs(t + 0.1)), Step::Read { .. }));
+        }
+        assert!(!s.take_teardown(), "keine Frist beim Warten");
+        s.on(1, Input::StreamStarted, t0 + secs(45.0));
+        // Jetzt läuft die Frist wieder, ab 45 s.
+        let mut again = s.clone();
+        for t in [53.0, 61.0, 69.0] {
+            assert_eq!(again.step(t0 + secs(t)), Step::Heartbeat, "{t}");
+            again.on(1, Input::HeartbeatOk, t0 + secs(t));
+        }
+        assert_eq!(
+            again.step(t0 + secs(74.9)),
+            Step::Read {
+                until: t0 + secs(75.0)
+            }
+        );
+        again.step(t0 + secs(75.0));
+        assert!(again.take_teardown(), "Frist ab dem zweiten Senden");
+        s.on(1, Input::End, t0 + secs(50.0));
+        assert_eq!(s.status(t0 + secs(50.0)), Status::Live);
+        // Nach dem Snapshot ändert eine späte Wiederholung nichts.
+        s.on(1, Input::StreamRedo, t0 + secs(51.0));
+        assert_eq!(s.status(t0 + secs(51.0)), Status::Live);
     }
 
     #[test]
