@@ -26,6 +26,9 @@ prost = "0.14"
 clap.workspace = true
 # Fängt Warnungen von ibapi für den Bericht (ibapi loggt über `log`).
 log = "0.4"
+# Der Worker wartet auf Befehl und Stream zugleich (Funktion „Schneller“;
+# dieselbe Version, die ibapi schon mitbringt).
+crossbeam-channel = "0.5.17"
 
 [dev-dependencies]
 regex.workspace = true

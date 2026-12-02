@@ -40,10 +40,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Span};
 
 use crate::classify::classify;
@@ -141,7 +141,7 @@ impl Worker {
         request: LiveRequest,
         emit: impl FnMut(LiveEvent) -> bool + Send + 'static,
     ) -> std::io::Result<Worker> {
-        let (commands, rx) = mpsc::channel();
+        let (commands, rx) = crossbeam_channel::unbounded();
         let thread = thread::Builder::new()
             .name("kw-ib-live".into())
             .spawn(move || run(hub, request, rx, emit))?;
@@ -205,9 +205,24 @@ fn teardown(conn: Option<Conn>, abandon: bool) {
 
 /// Befehle des Fensters. Ein Wechsel wird gemerkt und zwischen zwei
 /// Schritten übernommen; mehrere in Folge zählen nur mit dem letzten.
+/// Wartet der Worker auf Daten, wartet er zugleich auf Befehle
+/// ([`Self::next`]): Ein Wechsel wirkt sofort, nicht erst nach dem
+/// Leseschritt (Funktion „Schneller“).
 struct Inbox {
     rx: Receiver<Command>,
     switch: Option<Switch>,
+    /// Schließen kam beim Warten auf Daten; gilt für [`Self::closing`].
+    closed: bool,
+}
+
+/// Ergebnis von [`Inbox::next`].
+#[derive(Debug)]
+enum Next {
+    Item(Tapped),
+    /// Frist um oder Stream zu ([`Tap::is_terminated`]).
+    Idle,
+    /// Ein Befehl ist gemerkt ([`Inbox::closing`], [`Inbox::switch`]).
+    Command,
 }
 
 /// Warum ein Warten endete.
@@ -220,9 +235,20 @@ enum Woke {
 }
 
 impl Inbox {
+    fn new(rx: Receiver<Command>) -> Inbox {
+        Inbox {
+            rx,
+            switch: None,
+            closed: false,
+        }
+    }
+
     fn take(&mut self, command: Command) -> Woke {
         match command {
-            Command::Close => Woke::Close,
+            Command::Close => {
+                self.closed = true;
+                Woke::Close
+            }
             Command::Switch(s) => {
                 self.switch = Some(s);
                 Woke::Switch
@@ -233,6 +259,9 @@ impl Inbox {
     /// `true`, wenn das Fenster schließen will (Befehl oder Kanal zu).
     /// Wechsel werden dabei gemerkt.
     fn closing(&mut self) -> bool {
+        if self.closed {
+            return true;
+        }
         loop {
             match self.rx.try_recv() {
                 Ok(c) => {
@@ -240,7 +269,10 @@ impl Inbox {
                         return true;
                     }
                 }
-                Err(TryRecvError::Disconnected) => return true,
+                Err(TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    return true;
+                }
                 Err(TryRecvError::Empty) => return false,
             }
         }
@@ -256,8 +288,40 @@ impl Inbox {
         }
         match self.rx.recv_timeout(wait) {
             Ok(c) => self.take(c),
-            Err(RecvTimeoutError::Disconnected) => Woke::Close,
+            Err(RecvTimeoutError::Disconnected) => {
+                self.closed = true;
+                Woke::Close
+            }
             Err(RecvTimeoutError::Timeout) => Woke::Timeout,
+        }
+    }
+
+    /// `true`, wenn ein Befehl wartet oder gemerkt ist.
+    fn pending(&self) -> bool {
+        self.closed || self.switch.is_some() || !self.rx.is_empty()
+    }
+
+    /// Nächstes Element von `tap`, höchstens `wait` abgewartet; ein Befehl
+    /// beendet das Warten sofort.
+    fn next(&mut self, tap: &Tap, wait: Duration) -> Next {
+        if self.closing() || self.switch.is_some() {
+            return Next::Command;
+        }
+        crossbeam_channel::select! {
+            recv(self.rx) -> c => {
+                match c {
+                    Ok(c) => {
+                        self.take(c);
+                    }
+                    Err(_) => self.closed = true,
+                }
+                Next::Command
+            },
+            recv(tap.receiver()) -> item => match tap.received(item) {
+                Some(item) => Next::Item(item),
+                None => Next::Idle,
+            },
+            default(wait) => Next::Idle,
         }
     }
 
@@ -527,8 +591,9 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
     }
 
-    /// Liest Meldungen und Abo bis höchstens `until`.
-    fn read(&mut self, session: u64, until: Instant) {
+    /// Liest Meldungen und Abo bis höchstens `until`; ein Befehl in
+    /// `inbox` beendet das Lesen sofort.
+    fn read(&mut self, inbox: &mut Inbox, session: u64, until: Instant) {
         let Some(mut conn) = self.conn.take() else {
             self.on(session, Input::StreamEnded);
             return;
@@ -540,7 +605,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             let wait = until.saturating_duration_since(Instant::now());
             let mut next = match self.pending.pop_front() {
                 Some(item) => Some(item),
-                None => sub.next_timeout(wait),
+                None => match inbox.next(sub, wait) {
+                    Next::Item(item) => Some(item),
+                    Next::Idle | Next::Command => None,
+                },
             };
             while let Some(item) = next {
                 let input = self.item(&mut conn.session, conn.link, session, item);
@@ -548,9 +616,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                     break;
                 }
                 self.on(session, input);
-                // Auch bei dauernd eintreffenden Daten an der Frist aufhören,
-                // damit Befehle und Lebenszeichen drankommen.
-                if self.sup.teardown_pending() || Instant::now() >= until {
+                // Auch bei dauernd eintreffenden Daten an der Frist oder bei
+                // einem Befehl aufhören, damit Befehle und Lebenszeichen
+                // drankommen.
+                if self.sup.teardown_pending() || Instant::now() >= until || inbox.pending() {
                     break;
                 }
                 next = match self.pending.pop_front() {
@@ -563,7 +632,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 self.on(session, Input::StreamEnded);
             }
         } else {
-            thread::sleep(until.saturating_duration_since(Instant::now()));
+            inbox.wait(until.saturating_duration_since(Instant::now()));
         }
         // Neu auflösen ([`Self::reresolve`]): den alten Stream verlassen.
         if session != self.sup.session()
@@ -581,7 +650,7 @@ fn run(
     rx: Receiver<Command>,
     emit: impl FnMut(LiveEvent) -> bool,
 ) {
-    let mut inbox = Inbox { rx, switch: None };
+    let mut inbox = Inbox::new(rx);
     let mut r = Run {
         hub,
         request,
@@ -783,7 +852,13 @@ fn run(
                         tap.abandon();
                         continue 'run;
                     }
-                    match tap.next_timeout(Duration::from_millis(200)) {
+                    let item = match inbox.next(&tap, Duration::from_millis(200)) {
+                        Next::Item(item) => Some(item),
+                        Next::Idle => None,
+                        // Oben in der Schleife übernommen.
+                        Next::Command => continue,
+                    };
+                    match item {
                         Some(Tapped::Sent) => break Ok(()),
                         Some(Tapped::Failed(e)) => {
                             log::warn!("Sitzung {session}: {e}");
@@ -836,7 +911,7 @@ fn run(
                     }
                 }
             }
-            Step::Read { until } => r.read(session, until),
+            Step::Read { until } => r.read(&mut inbox, session, until),
             Step::Heartbeat => {
                 let input = match r.conn.as_mut().map(|c| c.session.heartbeat()) {
                     Some(Ok(())) => Input::HeartbeatOk,
@@ -949,8 +1024,8 @@ mod tests {
 
     #[test]
     fn the_inbox_keeps_the_last_switch_and_wakes_for_it() {
-        let (tx, rx) = mpsc::channel();
-        let mut inbox = Inbox { rx, switch: None };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut inbox = Inbox::new(rx);
         tx.send(Command::Switch(switch(1, "VX"))).unwrap();
         tx.send(Command::Switch(switch(2, "RTY"))).unwrap();
         assert!(!inbox.closing());
@@ -974,6 +1049,60 @@ mod tests {
         drop(tx);
         inbox.switch = None;
         assert_eq!(inbox.wait(Duration::from_secs(5)), Woke::Close);
+    }
+
+    #[test]
+    fn a_command_ends_the_wait_for_stream_data_at_once() {
+        let feed = Arc::new(crate::feed::Feed::new(
+            crate::cache::SeriesKey {
+                con_id: 1,
+                bar_size: BarSize::M1,
+                use_rth: false,
+            },
+            1,
+        ));
+        let tap = feed.subscribe().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut inbox = Inbox::new(rx);
+        // Ohne Befehl kommen die Daten des Streams.
+        let mut series = kw_core::LiveSeries::new(BarSize::M1);
+        let span = Span { from: 0, to: 65 };
+        let bar = Bar {
+            time: 0,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+        };
+        series.snapshot(1, span, vec![bar]).unwrap();
+        feed.ready(series, span, 0, 0, 0);
+        assert!(matches!(
+            inbox.next(&tap, Duration::from_secs(1)),
+            Next::Item(Tapped::Snapshot { .. })
+        ));
+        // Ein Wechsel beendet das Warten sofort, nicht erst nach der Frist.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            tx.send(Command::Switch(switch(2, "QQQ"))).unwrap();
+            tx
+        });
+        let t = Instant::now();
+        assert!(matches!(
+            inbox.next(&tap, Duration::from_secs(5)),
+            Next::Command
+        ));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(inbox.switch.as_ref().map(|s| s.generation), Some(2));
+        assert!(inbox.pending());
+        // Ein Schließen beim Warten bleibt gemerkt.
+        let tx = sender.join().unwrap();
+        inbox.switch = None;
+        tx.send(Command::Close).unwrap();
+        assert!(matches!(
+            inbox.next(&tap, Duration::from_secs(5)),
+            Next::Command
+        ));
+        assert!(inbox.closing());
     }
 
     #[test]
