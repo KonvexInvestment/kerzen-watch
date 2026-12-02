@@ -1,12 +1,23 @@
-//! Watchlist (Funktion „Watchlist“): eine Liste von Symbolen für alle
-//! Fenster, mit letztem Kurs und Änderung zum Vortag, zum Durchklicken.
+//! Watchlist (Funktion „Watchlist“): Symbole in Gruppen für alle Fenster,
+//! mit letztem Kurs und Änderung zum Vortag, zum Durchklicken.
 //!
 //! - Gespeichert in `watchlist.txt` neben `zuletzt.txt`
 //!   ([`crate::zuletzt::dir`]), ein Symbol je Zeile wie `VX` oder
-//!   `SPY@ARCA`; Zeilen mit `#` sind Kommentar. Fehlt die Datei, gilt
-//!   [`DEFAULT`]. Das Programm schreibt sie bei jeder Änderung neu, außer
-//!   sie war da, aber nicht lesbar (etwa andere Kodierung): Dann bleibt sie,
-//!   wie sie ist (Codex Watchlist R1).
+//!   `SPY@ARCA`; Zeilen mit `#` sind Kommentar. Eine Zeile `[Name]` beginnt
+//!   eine Gruppe, dahinter `zu` (eingeklappt) und `aktiv` (dorthin nimmt
+//!   `+` auf). Symbole vor der ersten Gruppe gehören zur Gruppe
+//!   „Watchlist“, so bleibt eine Datei ohne Gruppen gültig. `[Depot]` ist
+//!   die automatische Gruppe der Positionen; in der Datei steht nur, ob sie
+//!   eingeklappt ist. Fehlt die Datei, gilt [`DEFAULT`]. Das Programm
+//!   schreibt sie bei jeder Änderung neu, außer sie war da, aber nicht
+//!   lesbar (etwa andere Kodierung): Dann bleibt sie, wie sie ist (Codex
+//!   Watchlist R1).
+//! - Gruppen (Paket 2): Ein Symbol darf in mehreren stehen. `#Name` und
+//!   Enter im Fenster macht die Gruppe aktiv, neu angelegt, wenn es sie
+//!   nicht gibt. `-` entfernt den Chart aus der aktiven Gruppe (steht er
+//!   dort nicht, aus der ersten, in der er steht); eine leere Gruppe
+//!   verschwindet, solange eine andere bleibt. Klick auf eine Überschrift
+//!   klappt die Gruppe ein oder aus und macht sie aktiv.
 //! - Futures (`VX`, `RTY`) stehen ohne Börse in der Liste; ein Chart mit
 //!   festem Kontraktmonat (`--month`) ist keine Zeile der Liste.
 //! - Im Fenster: Klick auf eine Zeile oder ↑/↓ wechselt den Chart des
@@ -19,7 +30,8 @@
 use std::path::Path;
 
 use kw_core::decimal::{MAX_DECIMALS, format_fixed};
-use kw_core::{Direction, SidebarRow, Tick};
+use kw_core::holdings::{DepotKey, DepotTarget, Right, nearest_short};
+use kw_core::{Direction, SidebarEntry, SidebarHeader, SidebarRow, Tick};
 use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus};
 use kw_ib::select::InstrumentSpec;
 
@@ -27,9 +39,16 @@ use crate::entry::{self, Wish};
 use crate::zuletzt::{ChartSpec, dir, plain};
 
 pub const FILE: &str = "watchlist.txt";
+/// Name der automatischen Gruppe der Positionen.
+pub const DEPOT: &str = "Depot";
+/// Höchstens so viele eigene Gruppen.
+pub const MAX_GROUPS: usize = 12;
+/// Höchstens so viele Zeichen im Namen einer Gruppe.
+pub const MAX_GROUP_NAME: usize = 20;
 /// Ohne Datei.
 pub const DEFAULT: [&str; 3] = ["SPY", "RTY", "VX"];
-/// Höchstens so viele Symbole.
+/// Höchstens so viele verschiedene Symbole über alle Gruppen (je eines
+/// belegt eine Kurszeile bei IB).
 pub const MAX_ITEMS: usize = 50;
 /// Kopf der Leiste.
 pub const TITLE: &str = "Watchlist";
@@ -37,7 +56,83 @@ pub const TITLE: &str = "Watchlist";
 pub const HINT: &str = "+ aufnehmen  - entfernen";
 
 const HEADER: &str = "# kerzen-watch Watchlist: ein Symbol je Zeile, etwa VX oder SPY@ARCA.\n\
+                      # [Name] beginnt eine Gruppe; dahinter zu (eingeklappt) und aktiv.\n\
                       # Das Programm schreibt diese Datei bei jeder Änderung neu.\n";
+
+/// Eine eigene Gruppe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub name: String,
+    pub items: Vec<Item>,
+    pub collapsed: bool,
+}
+
+impl Group {
+    fn new(name: &str) -> Group {
+        Group {
+            name: name.to_owned(),
+            items: Vec::new(),
+            collapsed: false,
+        }
+    }
+}
+
+/// Ein Ziel der Gruppe „Depot“: Basiswert der Positionen und die
+/// verkauften Strikes darauf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepotRow {
+    pub item: Item,
+    /// Text der Zeile, auch bei einem Kontrakt über seine Nummer das Symbol.
+    pub label: String,
+    pub shorts: Vec<(Right, f64)>,
+}
+
+/// Welche Gruppe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupId {
+    /// Die automatische Gruppe der Positionen.
+    Depot,
+    /// Eine eigene Gruppe, Nummer in [`Watchlist::groups`].
+    User(usize),
+}
+
+/// Eine Zeile der Leiste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Header(GroupId),
+    /// Symbol Nummer `usize` der Gruppe.
+    Item(GroupId, usize),
+}
+
+/// Ein Name für eine Gruppe: Buchstaben, Ziffern, Leerzeichen, `-`, `_`
+/// und `.`, höchstens [`MAX_GROUP_NAME`] Zeichen, nicht leer, nicht nur
+/// Ziffern (`#756733` öffnet einen Kontrakt) und nicht [`DEPOT`].
+pub fn group_name(text: &str) -> Option<String> {
+    let name = text.trim();
+    let ok = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.');
+    (!name.is_empty()
+        && name.chars().count() <= MAX_GROUP_NAME
+        && name.chars().all(ok)
+        && !name.chars().all(|c| c.is_ascii_digit())
+        && !name.eq_ignore_ascii_case(DEPOT))
+    .then(|| name.to_owned())
+}
+
+/// Zeile `[Name] zu aktiv`: Name und Merkmale.
+fn header_line(line: &str) -> Option<(&str, bool, bool)> {
+    let rest = line.strip_prefix('[')?;
+    let (name, flags) = rest.split_once(']')?;
+    let mut collapsed = false;
+    let mut active = false;
+    for flag in flags.split_whitespace() {
+        match flag.to_lowercase().as_str() {
+            "zu" => collapsed = true,
+            "aktiv" => active = true,
+            _ => {}
+        }
+    }
+    Some((name.trim(), collapsed, active))
+}
 
 /// Ein Symbol der Watchlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +145,13 @@ impl Item {
     /// `VX`, `spy@arca`; ein Symbol wie im Fenster getippt
     /// ([`entry::parse`]), die Börse aus Buchstaben und Ziffern.
     pub fn parse(word: &str) -> Option<Item> {
+        // Kontrakt über seine Nummer (Gruppe „Depot“, Tickersuche).
+        if let Some(con_id) = kw_ib::select::parse_con_id(word) {
+            return Some(Item {
+                symbol: format!("#{con_id}"),
+                exchange: None,
+            });
+        }
         let (symbol, exchange) = match word.split_once('@') {
             Some((s, x)) => (s, Some(x)),
             None => (word, None),
@@ -62,7 +164,9 @@ impl Item {
         }
         // Futures haben ihre Börse fest; `VX@CFE` ist `VX`.
         let exchange = match InstrumentSpec::parse(&symbol, None) {
-            InstrumentSpec::Future(_) | InstrumentSpec::Index(_) => None,
+            InstrumentSpec::Future(_) | InstrumentSpec::Index(_) | InstrumentSpec::Contract(_) => {
+                None
+            }
             InstrumentSpec::Stock { .. } => exchange.map(str::to_ascii_uppercase),
         };
         Some(Item { symbol, exchange })
@@ -74,6 +178,11 @@ impl Item {
             symbol: chart.symbol.clone(),
             exchange: chart.exchange.clone(),
         }
+    }
+
+    /// Ein Kontrakt über seine Nummer (`#756733`).
+    pub fn is_contract(&self) -> bool {
+        self.symbol.starts_with('#')
     }
 
     /// Wie in der Datei und in der Leiste.
@@ -100,7 +209,14 @@ impl Item {
 /// Die Liste samt letztem Stand der Kurse.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Watchlist {
-    items: Vec<Item>,
+    /// Eigene Gruppen; leer nur vor dem ersten Lesen.
+    groups: Vec<Group>,
+    /// Gruppe, in die `+` aufnimmt.
+    active: usize,
+    /// Die Gruppe „Depot“ ist eingeklappt.
+    depot_collapsed: bool,
+    /// Ziele der Gruppe „Depot“, aus den Positionen.
+    depot: Vec<DepotRow>,
     quotes: Vec<QuoteRow>,
     /// Symbole mit offener Position (Funktion „Optionen im Chart“).
     held: Vec<String>,
@@ -109,40 +225,107 @@ pub struct Watchlist {
 }
 
 impl Watchlist {
-    /// [`DEFAULT`].
+    /// [`DEFAULT`] in der Gruppe „Watchlist“.
     pub fn standard() -> Watchlist {
+        let mut group = Group::new(TITLE);
+        group.items = DEFAULT.iter().filter_map(|w| Item::parse(w)).collect();
         Watchlist {
-            items: DEFAULT.iter().filter_map(|w| Item::parse(w)).collect(),
+            groups: vec![group],
             ..Watchlist::default()
         }
     }
 
-    /// Liest den Text; unlesbare und doppelte Zeilen fallen weg.
+    /// Liest den Text; unlesbare und doppelte Zeilen fallen weg. Ohne
+    /// Gruppe gibt es eine leere Gruppe „Watchlist“.
     pub fn parse(text: &str) -> Watchlist {
         let mut list = Watchlist::default();
+        // Ziel der folgenden Symbole; `None` in `[Depot]`.
+        let mut target: Option<usize> = None;
+        // Symbole vor jeder Überschrift gehören zur Gruppe „Watchlist“, nach
+        // `[Depot]` zu keiner (Codex Paket 2 R1).
+        let mut seen_header = false;
+        let mut active: Option<usize> = None;
         for (n, line) in text.lines().enumerate() {
             let word = line.trim();
             if word.is_empty() || word.starts_with('#') {
                 continue;
             }
+            if let Some((name, collapsed, is_active)) = header_line(word) {
+                seen_header = true;
+                if name.eq_ignore_ascii_case(DEPOT) {
+                    list.depot_collapsed = collapsed;
+                    target = None;
+                    continue;
+                }
+                let Some(name) = group_name(name) else {
+                    log::warn!(
+                        "Watchlist: Zeile {} ist kein Gruppenname, übergangen",
+                        n + 1
+                    );
+                    target = None;
+                    continue;
+                };
+                let g = list.group_index(&name).or_else(|| {
+                    (list.groups.len() < MAX_GROUPS).then(|| {
+                        list.groups.push(Group::new(&name));
+                        list.groups.len() - 1
+                    })
+                });
+                if let Some(g) = g {
+                    list.groups[g].collapsed |= collapsed;
+                    if is_active {
+                        active = Some(g);
+                    }
+                }
+                target = g;
+                continue;
+            }
+            // Symbole vor der ersten Gruppe: Gruppe „Watchlist“.
+            if !seen_header && list.groups.is_empty() {
+                list.groups.push(Group::new(TITLE));
+                target = Some(0);
+            }
+            let Some(g) = target else {
+                log::info!("Watchlist: Zeile {} gehört zu keiner eigenen Gruppe", n + 1);
+                continue;
+            };
             // Nur die Nummer ins Log: Die Zeile könnte eine Notiz sein.
             match Item::parse(word) {
                 Some(item) => {
-                    if !list.add(item) {
+                    if !list.add_to(g, item) {
                         log::info!("Watchlist: Zeile {} doppelt oder zu viele", n + 1);
                     }
                 }
                 None => log::warn!("Watchlist: Zeile {} ist kein Symbol, übergangen", n + 1),
             }
         }
+        if list.groups.is_empty() {
+            list.groups.push(Group::new(TITLE));
+        }
+        list.active = active.unwrap_or(0);
         list
     }
 
     pub fn to_text(&self) -> String {
         let mut text = HEADER.to_owned();
-        for item in &self.items {
-            text.push_str(&item.key());
+        for (g, group) in self.groups.iter().enumerate() {
+            text.push('[');
+            text.push_str(&group.name);
+            text.push(']');
+            if group.collapsed {
+                text.push_str(" zu");
+            }
+            if g == self.active && self.groups.len() > 1 {
+                text.push_str(" aktiv");
+            }
             text.push('\n');
+            for item in &group.items {
+                text.push_str(&item.key());
+                text.push('\n');
+            }
+        }
+        if self.depot_collapsed {
+            text.push_str(&format!("[{DEPOT}] zu\n"));
         }
         text
     }
@@ -192,45 +375,243 @@ impl Watchlist {
         }
     }
 
-    pub fn items(&self) -> &[Item] {
-        &self.items
+    #[cfg(test)]
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
     }
 
-    /// Hängt `item` an; `false`, wenn es schon drin ist, die Liste voll
-    /// ist oder es sich nicht so speichern lässt, dass es wieder gelesen
-    /// wird (etwa `BRK B` von der Kommandozeile).
-    pub fn add(&mut self, item: Item) -> bool {
-        let readable = Item::parse(&item.key()).as_ref() == Some(&item);
-        if !readable || self.items.len() >= MAX_ITEMS || self.items.contains(&item) {
+    #[cfg(test)]
+    /// Die aktive Gruppe, in die `+` aufnimmt.
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    #[cfg(test)]
+    pub fn depot_collapsed(&self) -> bool {
+        self.depot_collapsed
+    }
+
+    /// Ziele der Gruppe „Depot“.
+    pub fn depot(&self) -> &[DepotRow] {
+        &self.depot
+    }
+
+    /// Neue Ziele der Gruppe „Depot“ aus den Positionen
+    /// ([`kw_core::holdings::depot_targets`]); `true`, wenn sich dadurch die
+    /// Symbole geändert haben (dann braucht der Thread der Kurse die neue
+    /// Liste).
+    pub fn set_depot(&mut self, targets: &[DepotTarget]) -> bool {
+        let rows: Vec<DepotRow> = targets
+            .iter()
+            .filter_map(|t| {
+                Some(DepotRow {
+                    item: depot_item(t)?,
+                    label: t.label.clone(),
+                    shorts: t.shorts.clone(),
+                })
+            })
+            .collect();
+        let same_items = rows.len() == self.depot.len()
+            && rows.iter().zip(&self.depot).all(|(a, b)| a.item == b.item);
+        self.depot = rows;
+        !same_items
+    }
+
+    /// Alle Symbole ohne Doppelte, in der Reihenfolge der Leiste: Depot,
+    /// dann die eigenen Gruppen.
+    pub fn items(&self) -> Vec<&Item> {
+        let mut out: Vec<&Item> = Vec::new();
+        for item in self
+            .depot
+            .iter()
+            .map(|d| &d.item)
+            .chain(self.groups.iter().flat_map(|g| &g.items))
+        {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn group_index(&self, name: &str) -> Option<usize> {
+        self.groups
+            .iter()
+            .position(|g| g.name.to_lowercase() == name.to_lowercase())
+    }
+
+    /// Zahl der verschiedenen Symbole der eigenen Gruppen.
+    fn distinct(&self) -> usize {
+        let mut seen: Vec<&Item> = Vec::new();
+        for item in self.groups.iter().flat_map(|g| &g.items) {
+            if !seen.contains(&item) {
+                seen.push(item);
+            }
+        }
+        seen.len()
+    }
+
+    fn add_to(&mut self, g: usize, item: Item) -> bool {
+        // Ein Kontrakt über seine Nummer gehört nur ins Depot: In der Datei
+        // stünde `#756733`, ohne lesbaren Namen, und ein Futures-Monat läuft
+        // ab.
+        let readable = Item::parse(&item.key()).as_ref() == Some(&item) && !item.is_contract();
+        let new = !self.groups.iter().any(|x| x.items.contains(&item));
+        let Some(group) = self.groups.get(g) else {
+            return false;
+        };
+        if !readable || group.items.contains(&item) || (new && self.distinct() >= MAX_ITEMS) {
             return false;
         }
-        self.items.push(item);
+        self.groups[g].items.push(item);
         true
     }
 
-    /// `false`, wenn `item` nicht drin war.
-    pub fn remove(&mut self, item: &Item) -> bool {
-        let before = self.items.len();
-        self.items.retain(|i| i != item);
-        self.items.len() != before
+    /// Hängt `item` an die aktive Gruppe an; `false`, wenn es dort schon
+    /// steht, die Liste voll ist oder es sich nicht so speichern lässt,
+    /// dass es wieder gelesen wird (etwa `BRK B` von der Kommandozeile).
+    pub fn add(&mut self, item: Item) -> bool {
+        if self.groups.is_empty() {
+            self.groups.push(Group::new(TITLE));
+        }
+        let g = self.active.min(self.groups.len() - 1);
+        self.add_to(g, item)
     }
 
-    /// Nächstes (`down`) oder voriges Symbol nach `current`; steht es nicht
-    /// in der Liste, das erste bzw. letzte. `None` am Ende der Liste.
-    pub fn step(&self, current: Option<&Item>, down: bool) -> Option<&Item> {
-        let at = current.and_then(|c| self.items.iter().position(|i| i == c));
-        match (at, down) {
-            (None, true) => self.items.first(),
-            (None, false) => self.items.last(),
-            (Some(i), true) => self.items.get(i + 1),
-            (Some(i), false) => i.checked_sub(1).and_then(|i| self.items.get(i)),
+    /// Entfernt `item` aus der aktiven Gruppe, steht es dort nicht, aus der
+    /// ersten, in der es steht. Eine leere Gruppe verschwindet, solange eine
+    /// andere bleibt. `false`, wenn `item` in keiner Gruppe war.
+    pub fn remove(&mut self, item: &Item) -> bool {
+        let in_active = self
+            .groups
+            .get(self.active)
+            .is_some_and(|g| g.items.contains(item));
+        let g = if in_active {
+            self.active
+        } else {
+            match self.groups.iter().position(|g| g.items.contains(item)) {
+                Some(g) => g,
+                None => return false,
+            }
+        };
+        self.groups[g].items.retain(|i| i != item);
+        if self.groups[g].items.is_empty() && self.groups.len() > 1 {
+            self.groups.remove(g);
+            if self.active > g || self.active >= self.groups.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Macht die Gruppe `name` aktiv und klappt sie aus; gibt es sie nicht,
+    /// wird sie angelegt (Großschreibung wie „Ideen“). `false` bei einem
+    /// ungültigen Namen oder zu vielen Gruppen.
+    pub fn select_group(&mut self, name: &str) -> bool {
+        let Some(name) = group_name(name) else {
+            return false;
+        };
+        let g = match self.group_index(&name) {
+            Some(g) => g,
+            None => {
+                if self.groups.len() >= MAX_GROUPS {
+                    return false;
+                }
+                let mut chars = name.chars();
+                let pretty: String = chars
+                    .next()
+                    .map(|c| {
+                        c.to_uppercase()
+                            .chain(chars.flat_map(char::to_lowercase))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.groups.push(Group::new(&pretty));
+                self.groups.len() - 1
+            }
+        };
+        self.active = g;
+        self.groups[g].collapsed = false;
+        true
+    }
+
+    /// Klick auf eine Überschrift: klappt ein oder aus; eine eigene Gruppe
+    /// wird dabei aktiv.
+    pub fn toggle(&mut self, group: GroupId) {
+        match group {
+            GroupId::Depot => self.depot_collapsed = !self.depot_collapsed,
+            GroupId::User(g) => {
+                if let Some(x) = self.groups.get_mut(g) {
+                    x.collapsed = !x.collapsed;
+                    self.active = g;
+                }
+            }
         }
     }
 
-    /// Für den Thread der Kurse.
+    /// Zeilen der Leiste: Überschrift je Gruppe, darunter ihre Symbole,
+    /// solange sie nicht eingeklappt ist. „Depot“ nur mit Positionen.
+    pub fn slots(&self) -> Vec<Slot> {
+        let mut out = Vec::new();
+        let mut group = |id: GroupId, len: usize, collapsed: bool| {
+            out.push(Slot::Header(id));
+            if !collapsed {
+                out.extend((0..len).map(|k| Slot::Item(id, k)));
+            }
+        };
+        if !self.depot.is_empty() {
+            group(GroupId::Depot, self.depot.len(), self.depot_collapsed);
+        }
+        for (g, x) in self.groups.iter().enumerate() {
+            group(GroupId::User(g), x.items.len(), x.collapsed);
+        }
+        out
+    }
+
+    /// Das Symbol einer Zeile; `None` bei einer Überschrift.
+    pub fn item_at(&self, slot: Slot) -> Option<&Item> {
+        match slot {
+            Slot::Header(_) => None,
+            Slot::Item(GroupId::Depot, k) => self.depot.get(k).map(|d| &d.item),
+            Slot::Item(GroupId::User(g), k) => self.groups.get(g)?.items.get(k),
+        }
+    }
+
+    /// Nummer der ersten sichtbaren Zeile mit `item`.
+    pub fn slot_of(&self, item: &Item) -> Option<usize> {
+        self.slots()
+            .into_iter()
+            .position(|s| self.item_at(s) == Some(item))
+    }
+
+    /// Nächstes (`down`) oder voriges sichtbares Symbol nach `current`,
+    /// Überschriften übersprungen und jedes Symbol nur beim ersten
+    /// Vorkommen (sonst bliebe ↓ an einem Symbol hängen, das in zwei
+    /// Gruppen steht); steht es nicht in der Leiste, das erste bzw. letzte.
+    /// `None` am Ende der Liste.
+    pub fn step(&self, current: Option<&Item>, down: bool) -> Option<&Item> {
+        let mut visible: Vec<&Item> = Vec::new();
+        for item in self.slots().into_iter().filter_map(|s| self.item_at(s)) {
+            if !visible.contains(&item) {
+                visible.push(item);
+            }
+        }
+        let at = current.and_then(|c| visible.iter().position(|i| *i == c));
+        match (at, down) {
+            (None, true) => visible.first().copied(),
+            (None, false) => visible.last().copied(),
+            (Some(i), true) => visible.get(i + 1).copied(),
+            (Some(i), false) => i.checked_sub(1).and_then(|i| visible.get(i).copied()),
+        }
+    }
+
+    /// Für den Thread der Kurse: jedes Symbol einmal, höchstens
+    /// [`MAX_ITEMS`], die Gruppe „Depot“ zuerst. Weitere Symbole stehen in
+    /// der Leiste ohne Kurs (Codex Paket 2 R1).
     pub fn listed(&self) -> Vec<Listed> {
-        self.items
-            .iter()
+        self.items()
+            .into_iter()
+            .take(MAX_ITEMS)
             .map(|i| Listed {
                 key: i.key(),
                 spec: i.spec(),
@@ -247,25 +628,104 @@ impl Watchlist {
         self.held = symbols;
     }
 
-    /// Zeilen der Leiste; `current` ist der Chart des Fensters.
-    pub fn rows(&self, current: Option<&Item>) -> Vec<SidebarRow> {
-        self.items
-            .iter()
-            .map(|item| {
-                let key = item.key();
-                let quote = self.quotes.iter().find(|q| q.key == key);
-                let (price, change, direction) = quote_texts(quote);
-                SidebarRow {
-                    symbol: key,
-                    price,
-                    change,
-                    direction,
-                    current: current == Some(item),
-                    stale: quote.is_none_or(|q| q.stale),
-                    held: self.held.contains(&item.symbol),
+    /// Einträge der Leiste, Zeile für Zeile wie [`Self::slots`]; `current`
+    /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen statt
+    /// der Tagesänderung den Abstand zum nächsten verkauften Strike
+    /// ([`nearest_short`]), ohne verkaufte Option die Tagesänderung.
+    pub fn entries(&self, current: Option<&Item>) -> Vec<SidebarEntry> {
+        self.slots()
+            .into_iter()
+            .filter_map(|slot| match slot {
+                Slot::Header(GroupId::Depot) => Some(SidebarEntry::Header(SidebarHeader {
+                    title: DEPOT.to_owned(),
+                    count: self.depot.len(),
+                    collapsed: self.depot_collapsed,
+                    active: false,
+                })),
+                Slot::Header(GroupId::User(g)) => {
+                    let group = self.groups.get(g)?;
+                    Some(SidebarEntry::Header(SidebarHeader {
+                        title: group.name.clone(),
+                        count: group.items.len(),
+                        collapsed: group.collapsed,
+                        // Nur bei mehreren eigenen Gruppen gibt es etwas zu
+                        // unterscheiden.
+                        active: g == self.active && self.groups.len() > 1,
+                    }))
+                }
+                Slot::Item(GroupId::Depot, k) => {
+                    let d = self.depot.get(k)?;
+                    let mut row = self.row(&d.item, current, Some(&d.shorts));
+                    row.symbol = d.label.clone();
+                    Some(SidebarEntry::Row(row))
+                }
+                Slot::Item(..) => {
+                    let item = self.item_at(slot)?;
+                    Some(SidebarEntry::Row(self.row(item, current, None)))
                 }
             })
             .collect()
+    }
+
+    fn row(
+        &self,
+        item: &Item,
+        current: Option<&Item>,
+        shorts: Option<&[(Right, f64)]>,
+    ) -> SidebarRow {
+        let key = item.key();
+        let quote = self.quotes.iter().find(|q| q.key == key);
+        let (price, mut change, mut direction) = quote_texts(quote);
+        let mut alert = false;
+        let mut stale = quote.is_none_or(|q| q.stale);
+        let last = quote
+            .filter(|q| !matches!(q.status, QuoteStatus::Failed(_)))
+            .and_then(|q| q.quote.last.or(q.quote.close));
+        if let (Some(shorts), Some(last)) = (shorts, last)
+            && let Some(d) = nearest_short(shorts, last)
+        {
+            change = d.text;
+            direction = Direction::Flat;
+            alert = d.alert;
+            // Der Abstand ersetzt „verz.“; ein verzögerter Kurs bleibt
+            // gedimmt, damit er nicht wie ein Live-Kurs aussieht (Codex
+            // Paket 2 R1).
+            stale |= quote.is_some_and(|q| q.delayed);
+        }
+        SidebarRow {
+            symbol: key,
+            price,
+            change,
+            direction,
+            current: current == Some(item),
+            stale,
+            // In der Gruppe „Depot“ sagt der Punkt nichts Neues.
+            held: shorts.is_none() && self.held.contains(&item.symbol),
+            alert,
+        }
+    }
+}
+
+/// Das Ziel einer Zeile der Gruppe „Depot“: das Symbol, wenn es genau
+/// diese Art öffnet; sonst der Kontrakt über seine Nummer, etwa bei einer
+/// Option auf die Aktie `ES`, die als Symbol den Future träfe (Codex
+/// Paket 2 R1), oder bei einem Symbol mit Leerzeichen.
+fn depot_item(target: &DepotTarget) -> Option<Item> {
+    let by_number = || {
+        target.con_id.map(|c| Item {
+            symbol: format!("#{c}"),
+            exchange: None,
+        })
+    };
+    match &target.key {
+        DepotKey::Symbol(symbol) => match Item::parse(symbol) {
+            Some(item) if !matches!(item.spec(), InstrumentSpec::Future(_)) => Some(item),
+            _ => by_number(),
+        },
+        DepotKey::Contract(con_id) => Some(Item {
+            symbol: format!("#{con_id}"),
+            exchange: None,
+        }),
     }
 }
 
@@ -376,7 +836,7 @@ mod tests {
         );
         let mut list = Watchlist::parse("# Kommentar\n\nvx\nSPY@ARCA\nunlesbar!\nVX\n");
         assert_eq!(
-            list.items().iter().map(Item::key).collect::<Vec<_>>(),
+            list.items().into_iter().map(Item::key).collect::<Vec<_>>(),
             ["VX", "SPY@ARCA"]
         );
         assert!(list.add(item("RTY")));
@@ -429,7 +889,7 @@ mod tests {
                 delayed: false,
             },
         ]);
-        let rows = list.rows(Some(&item("RTY")));
+        let rows = row_list(&list, Some(&item("RTY")));
         let texts: Vec<(&str, &str, &str, Direction, bool)> = rows
             .iter()
             .map(|r| {
@@ -456,7 +916,7 @@ mod tests {
             quote("IWM", None, Some(220.5), 0.01),
             quote("DIA", Some(99.0), Some(100.0), 0.01),
         ]);
-        let rows = list.rows(None);
+        let rows = row_list(&list, None);
         assert_eq!(
             (rows[0].price.as_str(), rows[0].change.as_str()),
             ("...", "")
@@ -475,7 +935,7 @@ mod tests {
         q.delayed = true;
         q.stale = true;
         list.set_quotes(vec![q]);
-        let r = &list.rows(None)[2];
+        let r = &row_list(&list, None)[2];
         assert_eq!((r.change.as_str(), r.stale), ("verz.", true));
     }
 
@@ -489,6 +949,278 @@ mod tests {
         };
         assert!(!list.add(spaced));
         assert!(list.add(item("BRK.B")));
+    }
+
+    /// Nur die Zeilen der Symbole, ohne Überschriften.
+    fn row_list(list: &Watchlist, current: Option<&Item>) -> Vec<SidebarRow> {
+        list.entries(current)
+            .into_iter()
+            .filter_map(|e| match e {
+                SidebarEntry::Row(r) => Some(r),
+                SidebarEntry::Header(_) => None,
+            })
+            .collect()
+    }
+
+    fn target(symbol: &str, shorts: &[(Right, f64)]) -> DepotTarget {
+        DepotTarget {
+            key: DepotKey::Symbol(symbol.into()),
+            label: symbol.into(),
+            con_id: Some(4242),
+            shorts: shorts.to_vec(),
+        }
+    }
+
+    #[test]
+    fn contracts_open_by_number_and_stay_in_the_depot() {
+        let c = item("#123456789");
+        assert!(c.is_contract());
+        assert_eq!(c.spec(), InstrumentSpec::Contract(123456789));
+        assert_eq!(c.wish(), entry::parse("#123456789").unwrap());
+        let mut list = Watchlist::standard();
+        assert!(!list.add(c.clone()), "nicht in eigene Gruppen");
+        assert_eq!(group_name("123"), None);
+        let target = DepotTarget {
+            key: DepotKey::Contract(123456789),
+            label: "ZB".into(),
+            con_id: Some(123456789),
+            shorts: vec![(Right::Call, 111.0)],
+        };
+        assert!(list.set_depot(&[target]));
+        assert_eq!(list.slot_of(&c), Some(1));
+        list.set_quotes(vec![quote(
+            "#123456789",
+            Some(110.0),
+            Some(110.0),
+            0.015625,
+        )]);
+        let r = &row_list(&list, Some(&c))[0];
+        assert_eq!(r.symbol, "ZB", "Symbol statt Nummer");
+        assert_eq!(r.change, "C +0.9%");
+        assert!(r.alert && r.current);
+        assert!(
+            list.listed()
+                .iter()
+                .any(|l| l.key == "#123456789" && l.spec == InstrumentSpec::Contract(123456789))
+        );
+    }
+
+    #[test]
+    fn depot_rows_show_the_distance_to_the_nearest_short_strike() {
+        let mut list = Watchlist::parse("[A]\nSPY\n[B]\nQQQ\n");
+        list.set_held(vec!["SPY".into()]);
+        assert!(list.set_depot(&[target("XYZ", &[(Right::Put, 138.0)]), target("SPY", &[]),]));
+        assert!(
+            !list.set_depot(&[target("XYZ", &[(Right::Put, 130.0)]), target("SPY", &[])]),
+            "gleiche Symbole: Kurse brauchen keine neue Liste"
+        );
+        assert_eq!(
+            list.depot()[0].shorts,
+            [(Right::Put, 130.0)],
+            "neue Strikes gelten"
+        );
+        list.set_quotes(vec![
+            quote("XYZ", Some(134.0), Some(140.0), 0.01),
+            quote("SPY", Some(600.0), Some(590.0), 0.01),
+        ]);
+        let entries = list.entries(Some(&item("SPY")));
+        let SidebarEntry::Header(h) = &entries[0] else {
+            panic!("Depot zuerst: {entries:?}")
+        };
+        assert_eq!((h.title.as_str(), h.count, h.active), (DEPOT, 2, false));
+        let SidebarEntry::Header(a) = &entries[3] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(
+            (a.title.as_str(), a.count, a.active),
+            ("A", 1, true),
+            "keine als aktiv markiert: die erste"
+        );
+        let SidebarEntry::Header(b) = &entries[5] else {
+            panic!("{entries:?}")
+        };
+        assert!(!b.active);
+        let r = row_list(&list, Some(&item("SPY")));
+        assert_eq!(r[0].symbol, "XYZ");
+        assert_eq!(r[0].change, "P -3.0%");
+        assert!(r[0].alert && r[0].direction == Direction::Flat);
+        assert!(!r[0].held, "im Depot kein Punkt");
+        // Ohne verkaufte Option die Tagesänderung.
+        assert_eq!((r[1].change.as_str(), r[1].alert), ("+1.69%", false));
+        assert!(r[1].current && !r[1].held);
+        // In der eigenen Gruppe wie bisher, mit Punkt.
+        assert_eq!(r[2].symbol, "SPY");
+        assert!(r[2].held && r[2].current && !r[2].alert);
+        // Verzögert: Abstand bleibt, aber gedimmt.
+        let mut q = quote("XYZ", Some(134.0), Some(140.0), 0.01);
+        q.delayed = true;
+        list.set_quotes(vec![q]);
+        let r = &row_list(&list, None)[0];
+        assert_eq!((r.change.as_str(), r.stale), ("P -3.0%", true));
+        // Ohne Kurs kein Abstand.
+        list.set_quotes(Vec::new());
+        assert_eq!(row_list(&list, None)[0].change, "");
+        // Eine Option auf die Aktie ES: als Symbol träfe sie den Future,
+        // also über die conId des Basiswerts; ohne sie keine Zeile.
+        list.set_depot(&[target("ES", &[(Right::Put, 40.0)])]);
+        assert_eq!(list.depot()[0].item, item("#4242"));
+        assert_eq!(list.depot()[0].label, "ES");
+        let mut es = target("ES", &[]);
+        es.con_id = None;
+        list.set_depot(&[es]);
+        assert!(list.depot().is_empty());
+    }
+
+    fn keys(items: &[Item]) -> Vec<String> {
+        items.iter().map(Item::key).collect()
+    }
+
+    #[test]
+    fn groups_round_trip_and_an_old_file_becomes_the_group_watchlist() {
+        let old = Watchlist::parse("SPY\nVX\n");
+        assert_eq!(old.groups().len(), 1);
+        assert_eq!(old.groups()[0].name, TITLE);
+        assert_eq!(keys(&old.groups()[0].items), ["SPY", "VX"]);
+        let text =
+            "# Kommentar\nQQQ\n[Index] zu\nSPY\nRTY\n[Ideen] aktiv\nSPY\nIWM\n[Depot] zu\nXYZ\n";
+        let list = Watchlist::parse(text);
+        let names: Vec<_> = list.groups().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Watchlist", "Index", "Ideen"]);
+        assert_eq!(keys(&list.groups()[2].items), ["SPY", "IWM"]);
+        assert!(list.groups()[1].collapsed);
+        assert_eq!(list.active(), 2);
+        assert!(
+            list.depot_collapsed(),
+            "Depot nur eingeklappt, Symbole dort zählen nicht"
+        );
+        assert_eq!(
+            list.items().into_iter().map(Item::key).collect::<Vec<_>>(),
+            ["QQQ", "SPY", "RTY", "IWM"],
+            "jedes Symbol einmal"
+        );
+        assert_eq!(list.listed().len(), 4);
+        let back = Watchlist::parse(&list.to_text());
+        assert_eq!(back.groups(), list.groups());
+        assert_eq!(back.active(), 2);
+        assert!(back.depot_collapsed());
+        // Gleicher Name zweimal: eine Gruppe; ungültiger Name: Symbole fallen weg.
+        // `[Depot]` am Anfang: Was darunter steht, gehört zu keiner Gruppe.
+        let depot_first = Watchlist::parse("[Depot] zu\nSPY\n[A]\nQQQ\n");
+        assert_eq!(depot_first.groups().len(), 1);
+        assert_eq!(keys(&depot_first.groups()[0].items), ["QQQ"]);
+        let twice = Watchlist::parse("[A]\nSPY\n[a]\nQQQ\n[!!]\nIWM\n");
+        assert_eq!(twice.groups().len(), 1);
+        assert_eq!(keys(&twice.groups()[0].items), ["SPY", "QQQ"]);
+    }
+
+    #[test]
+    fn plus_adds_to_the_active_group_and_minus_removes_from_it() {
+        let mut list = Watchlist::standard();
+        assert!(list.select_group("ideen"));
+        assert_eq!(list.groups()[1].name, "Ideen", "neu angelegt");
+        assert_eq!(list.active(), 1);
+        assert!(
+            list.add(item("SPY")),
+            "ein Symbol darf in mehreren Gruppen stehen"
+        );
+        assert!(!list.add(item("SPY")));
+        assert!(list.add(item("IWM")));
+        assert_eq!(list.items().len(), 4);
+        // `-` entfernt aus der aktiven Gruppe zuerst.
+        assert!(list.remove(&item("SPY")));
+        assert_eq!(keys(&list.groups()[0].items), ["SPY", "RTY", "VX"]);
+        // Steht es dort nicht, aus der ersten Gruppe mit dem Symbol.
+        assert!(list.remove(&item("VX")));
+        assert_eq!(keys(&list.groups()[0].items), ["SPY", "RTY"]);
+        assert!(!list.remove(&item("QQQ")));
+        // Die letzte leere Gruppe bleibt, eine andere verschwindet.
+        assert!(list.remove(&item("IWM")));
+        assert_eq!(list.groups().len(), 1);
+        assert_eq!(list.active(), 0);
+        assert!(list.select_group("Watchlist"));
+        assert_eq!(
+            list.groups().len(),
+            1,
+            "vorhandene Gruppe, Großschreibung egal"
+        );
+        for bad in ["", "Depot", "depot", "a/b", &"x".repeat(MAX_GROUP_NAME + 1)] {
+            assert!(!list.select_group(bad), "{bad}");
+        }
+        for i in 1..MAX_GROUPS {
+            assert!(list.select_group(&format!("G{i}")));
+        }
+        assert!(!list.select_group("Eine zu viel"));
+    }
+
+    #[test]
+    fn quotes_stay_within_the_cap_with_the_depot_first() {
+        let mut list = Watchlist::default();
+        for i in 0..MAX_ITEMS {
+            assert!(list.add(item(&format!("S{i}"))));
+        }
+        list.set_depot(&[target("XYZ", &[])]);
+        let listed = list.listed();
+        assert_eq!(listed.len(), MAX_ITEMS);
+        assert_eq!(listed[0].key, "XYZ");
+    }
+
+    #[test]
+    fn the_cap_counts_distinct_symbols() {
+        let mut list = Watchlist::default();
+        for i in 0..MAX_ITEMS {
+            assert!(list.add(item(&format!("S{i}"))));
+        }
+        assert!(list.select_group("Zwei"));
+        assert!(list.add(item("S0")), "schon gezählt");
+        assert!(!list.add(item("NEU")));
+    }
+
+    #[test]
+    fn slots_put_the_depot_on_top_and_skip_collapsed_groups() {
+        let mut list = Watchlist::parse("[A]\nSPY\nQQQ\n[B] zu\nIWM\n");
+        let a = GroupId::User(0);
+        let b = GroupId::User(1);
+        assert_eq!(
+            list.slots(),
+            [
+                Slot::Header(a),
+                Slot::Item(a, 0),
+                Slot::Item(a, 1),
+                Slot::Header(b)
+            ]
+        );
+        assert!(list.set_depot(&[target("XYZ", &[]), target("SPY", &[])]));
+        assert!(
+            !list.set_depot(&[target("XYZ", &[]), target("SPY", &[])]),
+            "unverändert"
+        );
+        let d = GroupId::Depot;
+        assert_eq!(
+            list.slots()[..3],
+            [Slot::Header(d), Slot::Item(d, 0), Slot::Item(d, 1)]
+        );
+        assert_eq!(list.item_at(Slot::Item(d, 1)), Some(&item("SPY")));
+        assert_eq!(list.item_at(Slot::Header(d)), None);
+        assert_eq!(list.slot_of(&item("SPY")), Some(2), "erste Zeile mit SPY");
+        assert_eq!(list.slot_of(&item("IWM")), None, "eingeklappt");
+        // ↓ überspringt Überschriften; SPY steht zweimal da, ↓ bleibt
+        // nicht daran hängen.
+        assert_eq!(list.step(Some(&item("XYZ")), true), Some(&item("SPY")));
+        assert_eq!(list.step(Some(&item("SPY")), true), Some(&item("QQQ")));
+        assert_eq!(list.step(Some(&item("QQQ")), false), Some(&item("SPY")));
+        assert_eq!(list.step(None, false), Some(&item("QQQ")));
+        list.toggle(d);
+        assert!(list.depot_collapsed());
+        assert_eq!(list.slots()[0], Slot::Header(d));
+        assert_eq!(list.slots()[1], Slot::Header(a));
+        list.toggle(b);
+        assert_eq!(
+            list.active(),
+            1,
+            "Klick auf eine eigene Gruppe macht sie aktiv"
+        );
+        assert_eq!(list.slots().len(), 6, "Depot zu, A mit 2, B mit 1");
+        assert_eq!(list.items().len(), 4, "Depot zählt mit, ohne Doppelte");
     }
 
     #[test]

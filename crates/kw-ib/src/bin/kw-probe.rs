@@ -5,7 +5,11 @@
 //! - `kw-probe replay recordings/<lauf>/ [--against fixtures/real/<datei>.json]`
 //!   (Beweis 10, ohne TWS)
 //! - `kw-probe resolve SYMBOL… [--host --port --client-id]`: löst Symbole wie
-//!   die App auf (Aktien, Indizes, Futures) und zeigt die Kontraktdaten.
+//!   die App auf (Aktien, Indizes, Futures, `#<conId>` für einen festen
+//!   Kontrakt) und zeigt die Kontraktdaten.
+//! - `kw-probe search TEXT [--host --port --client-id]`: Tickersuche bei IB
+//!   wie im Suchfeld der App, mit der conId je Treffer für `resolve`; ohne
+//!   Mitschnitt.
 //! - `kw-probe positions [--host --port --client-id]`: offene Positionen wie
 //!   im Chart (Funktion „Optionen im Chart“), mit Basiswert und den Linien
 //!   je gehaltenem Symbol; nur auf dem Bildschirm, ohne Mitschnitt. Das
@@ -35,7 +39,7 @@ use kw_core::{Bar, BarSize, Fixture, Instrument, MarketHours, MarketStatus, SCHE
 use kw_ib::classify::{ErrorClass, classify};
 use kw_ib::ib::{
     Endpoint, HistoryRequest, IbError, PositionEvent, SNAPSHOT_DEADLINE, SentRequests, Session,
-    candidate_from_details, default_duration, resolve_candidates,
+    SymbolMatch, candidate_from_details, default_duration, resolve_candidates,
 };
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
@@ -44,6 +48,7 @@ use kw_ib::replay::{
 };
 use kw_ib::select::{FutureRoot, InstrumentSpec, expires_at, future_filter, select_stock};
 use kw_ib::stream_check::{StreamCheck, StreamEvent, StreamLimits, Verdict};
+use kw_ib::worker::use_rth;
 
 /// Eigene Client-ID je Plattform (Plan: 81 am Mac, 82 unter Windows).
 const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
@@ -134,7 +139,8 @@ enum Command {
     },
     /// Löst Symbole wie die App auf und zeigt die Kontraktdaten.
     Resolve {
-        /// SPY, SPX, RUT, VIX, ES, MES, NQ, YM, M2K, VX, RTY …
+        /// SPY, SPX, RUT, VIX, ES, MES, NQ, YM, M2K, VX, RTY … oder
+        /// `#<conId>` für einen festen Kontrakt (Aktie, Index, Future).
         #[arg(required = true)]
         symbols: Vec<String>,
         #[command(flatten)]
@@ -143,6 +149,15 @@ enum Command {
     /// Offene Positionen wie im Chart, mit Basiswert und Linien; ohne
     /// Mitschnitt.
     Positions {
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Tickersuche bei IB wie im Suchfeld der App; ohne Mitschnitt.
+    Search {
+        /// Anfang eines Symbols oder Wort aus dem Namen; mehrere Wörter
+        /// gelten als ein Text.
+        #[arg(required = true)]
+        text: Vec<String>,
         #[command(flatten)]
         conn: Conn,
     },
@@ -1014,7 +1029,8 @@ fn run_fetch(root: &Path, rec: Option<PathBuf>, args: &FetchArgs<'_>, conn: &Con
             return ExitCode::from(1);
         }
     };
-    let use_rth = spec.use_rth();
+    // Nach der Art des aufgelösten Instruments, auch bei `#<conId>`.
+    let use_rth = use_rth(&instrument);
     let req = HistoryRequest {
         instrument: instrument.clone(),
         bar_size: args.bar_size,
@@ -1147,7 +1163,9 @@ fn main() -> ExitCode {
     let run = format!("{}-{}", stamp(Timestamp::now()), std::process::id());
     let record = match &cli.command {
         Command::Check { conn, .. } | Command::Fetch { conn, .. } => conn.record,
-        Command::Resolve { conn, .. } | Command::Positions { conn } => {
+        Command::Resolve { conn, .. }
+        | Command::Positions { conn }
+        | Command::Search { conn, .. } => {
             // Antworten der Positionen enthalten das Konto: nie mitschneiden.
             if conn.record {
                 warn("--record gilt nur für check und fetch");
@@ -1204,6 +1222,7 @@ fn main() -> ExitCode {
         Command::Replay { dir, against } => run_replay(&root, &run, dir, against.as_deref()),
         Command::Resolve { symbols, conn } => run_resolve(symbols, conn),
         Command::Positions { conn } => run_positions(conn),
+        Command::Search { text, conn } => run_search(text, conn),
     }
 }
 
@@ -1248,7 +1267,20 @@ fn run_resolve(symbols: &[String], conn: &Conn) -> ExitCode {
     for symbol in symbols {
         let spec = InstrumentSpec::parse(symbol, None);
         match session.resolve(&spec, None, None) {
-            Ok(i) => say(format!("{symbol}: {}", instrument_line(&i))),
+            Ok(i) => {
+                say(format!("{symbol}: {}", instrument_line(&i)));
+                let end = spec
+                    .trading_end(&i)
+                    .map_or(String::new(), |t| format!(", gilt bis {t}"));
+                say(format!(
+                    "  {}{end}",
+                    if use_rth(&i) {
+                        "nur reguläre Handelszeit"
+                    } else {
+                        "volle Handelszeit"
+                    }
+                ));
+            }
             Err(e) => {
                 failed += 1;
                 warn(format!("{symbol}: {e}"));
@@ -1261,6 +1293,58 @@ fn run_resolve(symbols: &[String], conn: &Conn) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+/// Tickersuche wie im Suchfeld der App: eine Abfrage, je Treffer eine Zeile.
+fn run_search(words: &[String], conn: &Conn) -> ExitCode {
+    let text = words.join(" ");
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    let result = session.matching_symbols(&text);
+    session.disconnect();
+    match result {
+        Ok(found) => {
+            say(format!("{:?}: {} Treffer", text.trim(), found.len()));
+            for m in &found {
+                say(format!("  {}", match_line(m)));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            warn(format!("Tickersuche: {e}"));
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Ein Treffer der Tickersuche; mit Chart der Befehl, der ihn auflöst.
+fn match_line(m: &SymbolMatch) -> String {
+    let or_dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let derivatives = if m.derivative_sec_types.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", m.derivative_sec_types.join(", "))
+    };
+    let chart = m.spec().map_or_else(
+        || " (kein Chart)".to_owned(),
+        |s| format!(" → kw-probe resolve '{}'", s.symbol()),
+    );
+    format!(
+        "{} {} {} {} conId {} {}{derivatives}{chart}",
+        or_dash(&m.sec_type),
+        m.symbol,
+        or_dash(&m.primary_exchange),
+        or_dash(&m.currency),
+        m.con_id,
+        m.description,
+    )
 }
 
 /// Wie lange auf das Ende der Positionsliste gewartet wird.
@@ -2168,5 +2252,41 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "1d"]).is_ok());
         assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "2d"]).is_err());
+    }
+
+    #[test]
+    fn search_and_resolve_by_con_id_parse() {
+        let cli = Cli::try_parse_from(["kw-probe", "search", "interactive", "brokers"]).unwrap();
+        match cli.command {
+            Command::Search { text, conn } => {
+                assert_eq!(text.join(" "), "interactive brokers");
+                assert!(!conn.record);
+            }
+            _ => panic!(),
+        }
+        assert!(Cli::try_parse_from(["kw-probe", "search"]).is_err());
+        let cli = Cli::try_parse_from(["kw-probe", "resolve", "#495512563", "SPY"]).unwrap();
+        match cli.command {
+            Command::Resolve { symbols, .. } => {
+                assert_eq!(
+                    InstrumentSpec::parse(&symbols[0], None),
+                    InstrumentSpec::Contract(495_512_563)
+                );
+            }
+            _ => panic!(),
+        }
+        let line = match_line(&SymbolMatch {
+            con_id: 42,
+            symbol: "XYZ".into(),
+            sec_type: "STK".into(),
+            primary_exchange: "NASDAQ".into(),
+            currency: "USD".into(),
+            description: "XYZ INC".into(),
+            derivative_sec_types: vec!["OPT".into()],
+        });
+        assert_eq!(
+            line,
+            "STK XYZ NASDAQ USD conId 42 XYZ INC [OPT] → kw-probe resolve '#42'"
+        );
     }
 }

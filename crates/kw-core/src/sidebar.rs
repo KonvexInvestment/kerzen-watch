@@ -4,20 +4,34 @@
 //! ┌──────────────────────┬──────────────────────────┐
 //! │ Chart (ChartLayout)  │ Watchlist                │
 //! │                      ├──────────────────────────┤
+//! │                      │ ▼ Depot                2 │
+//! │                      │ SPY ●    598.12  P -4.2% │
+//! │                      │ ES ●    6012.25 ▒P -1.8%▒│ ← nah: Kasten
+//! │                      ├──────────────────────────┤
+//! │                      │▌▼ Indizes              3 │ ← aktive Gruppe
 //! │                      │ SPY      598.12   +0.41% │
 //! │                      │▒VX▒▒▒▒▒▒▒▒17.85▒▒▒-2.10%▒│ ← aktueller Chart
 //! │                      │ RTY     2401.3    +0.05% │
-//! │                      │ …                        │
+//! │                      ├──────────────────────────┤
+//! │                      │ ► Futures              4 │ ← eingeklappt
 //! │                      │ + aufnehmen  - entfernen │
 //! └──────────────────────┴──────────────────────────┘
 //! ```
 //!
 //! Die Leiste ist [`SIDEBAR_CHARS`] Zeichen breit, mit 1 px Trennlinie
-//! links. Je Symbol eine Zeile: Symbol links, Kurs und Änderung rechts
-//! bündig, die Änderung grün oder rot; ein veralteter Kurs ist gedimmt.
-//! Passen nicht alle Zeilen, zeigt die Leiste ab der Zeile `first`
+//! links. Je Eintrag ([`SidebarEntry`]) eine Zeile gleicher Höhe:
+//! - Kopfzeile einer Gruppe: Pfeil und Titel betont, rechts die Zahl der
+//!   Symbole; darüber eine Trennlinie. Die aktive Gruppe (dorthin nimmt `+`
+//!   auf) hat links einen schmalen Balken.
+//! - Symbol: Symbol links, Kurs und Änderung rechts bündig, die Änderung
+//!   grün oder rot; ein veralteter Kurs ist gedimmt. Ist die Zeile
+//!   hervorgehoben ([`SidebarRow::alert`]), steht die Änderung auf einem
+//!   Kasten in der Farbe verkaufter Puts.
+//!
+//! Passen nicht alle Einträge, zeigt die Leiste ab dem Eintrag `first`
 //! ([`SidebarLayout::first_row`]); Treffer einer Maus:
-//! [`SidebarLayout::row_at`].
+//! [`SidebarLayout::row_at`]. Beide zählen Einträge, Kopfzeilen
+//! eingeschlossen.
 
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{Direction, Ink, Label, Overlay, Scene, TextStyle};
@@ -32,6 +46,14 @@ pub const SIDEBAR_CHARS: usize = 24;
 pub const CHANGE_CHARS: usize = 7;
 /// Markierung eines Symbols mit offener Position.
 pub const HELD_MARK: &str = "●";
+/// Pfeil einer offenen Gruppe. Die mitgelieferte Schrift Fira Mono hat
+/// `▾` und `▸` nicht (in ihrer Zeichentabelle geprüft), wohl aber `▼` und
+/// `►`, gleich breit wie die übrigen Zeichen.
+pub const EXPANDED_MARK: &str = "▼";
+/// Pfeil einer eingeklappten Gruppe.
+pub const COLLAPSED_MARK: &str = "►";
+/// Breite des Balkens der aktiven Gruppe in logischen Pixeln.
+const ACTIVE_BAR_LOGICAL: f64 = 2.0;
 
 /// Eine Zeile der Leiste, fertig formatiert.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +69,30 @@ pub struct SidebarRow {
     /// Es gibt eine offene Position (Funktion „Optionen im Chart“): ein
     /// Punkt in der Farbe verkaufter Puts hinter dem Symbol.
     pub held: bool,
+    /// Die Änderung ist eine Warnung, etwa ein naher verkaufter Strike
+    /// (Gruppe „Depot“): Text in der Farbe des Hintergrunds auf einem
+    /// Kasten in der Farbe verkaufter Puts, auch bei altem Kurs.
+    pub alert: bool,
+}
+
+/// Kopfzeile einer Gruppe, fertig zum Zeichnen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHeader {
+    pub title: String,
+    /// Zahl der Symbole der Gruppe, auch wenn sie eingeklappt ist.
+    pub count: usize,
+    /// Die Symbole der Gruppe sind ausgeblendet: Pfeil [`COLLAPSED_MARK`]
+    /// statt [`EXPANDED_MARK`].
+    pub collapsed: bool,
+    /// Hierhin nimmt `+` auf: schmaler Balken links.
+    pub active: bool,
+}
+
+/// Ein Eintrag der Leiste: Kopfzeile einer Gruppe oder Symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidebarEntry {
+    Header(SidebarHeader),
+    Row(SidebarRow),
 }
 
 /// Lage der Leiste in einem Fenster, in physischen Pixeln.
@@ -140,6 +186,20 @@ impl SidebarLayout {
         i64::from(self.metrics.box_width(text, self.scale))
     }
 
+    /// Erster Pixel rechts der Trennlinie.
+    fn inner_x(&self) -> i64 {
+        self.x0 + 1
+    }
+
+    fn inner_w(&self) -> i64 {
+        self.width - 1
+    }
+
+    /// Rechter Rand der Texte.
+    fn right(&self) -> i64 {
+        self.x0 + self.width - self.pad_x
+    }
+
     fn chars_width(&self, n: usize) -> i64 {
         (n as f64 * self.metrics.advance * self.scale).ceil() as i64
     }
@@ -178,92 +238,44 @@ fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> O
     })
 }
 
-/// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Zeilen ab
-/// `first`, die passen, und unten `hint`, wenn Platz ist.
+/// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Einträge
+/// ab `first`, die passen, und unten `hint`, wenn Platz ist.
 pub fn sidebar_scene(
     l: &SidebarLayout,
     title: &str,
-    rows: &[SidebarRow],
+    entries: &[SidebarEntry],
     first: usize,
     hint: Option<&str>,
     scene: &mut Scene,
 ) {
-    let rows = rows.get(first..).unwrap_or_default();
-    let inner_x = l.x0 + 1;
-    let inner_w = l.width - 1;
-    let right = l.x0 + l.width - l.pad_x;
-    let whole = area(inner_x, 0, inner_w, l.height);
+    let entries = entries.get(first..).unwrap_or_default();
+    let whole = area(l.inner_x(), 0, l.inner_w(), l.height);
     scene
         .overlays
         .extend(overlay(l.x0, 0, 1, l.height, Ink::Axis));
     // Kopf mit Linie darunter.
     scene.labels.extend(label(
         title,
-        inner_x + l.pad_x,
+        l.inner_x() + l.pad_x,
         l.pad_y,
         TextStyle::Strong,
         whole,
     ));
     scene
         .overlays
-        .extend(overlay(inner_x, l.row_h - 1, inner_w, 1, Ink::Axis));
-    let change_w = l.chars_width(CHANGE_CHARS);
-    let gap = l.chars_width(1);
-    let price_right = right - change_w - gap;
-    for (k, row) in rows.iter().take(l.visible_rows(rows.len())).enumerate() {
+        .extend(overlay(l.inner_x(), l.row_h - 1, l.inner_w(), 1, Ink::Axis));
+    for (k, entry) in entries
+        .iter()
+        .take(l.visible_rows(entries.len()))
+        .enumerate()
+    {
         let y = l.row_h * (1 + k as i64);
-        if row.current {
-            scene
-                .overlays
-                .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::LabelBack));
+        match entry {
+            // Über dem ersten gezeigten Eintrag liegt schon die Linie
+            // unter dem Kopf.
+            SidebarEntry::Header(h) => header_scene(l, h, y, k > 0, scene),
+            SidebarEntry::Row(row) => row_scene(l, row, y, scene),
         }
-        let top = y + l.pad_y;
-        let row_clip = area(inner_x, y, inner_w, l.row_h);
-        let price_left = price_right - l.text_width(&row.price);
-        // Das Symbol endet vor dem Kurs; ein langes wird abgeschnitten.
-        let symbol_clip = area(inner_x, y, price_left - gap - inner_x, l.row_h);
-        let style = if row.current {
-            TextStyle::Crosshair
-        } else {
-            TextStyle::Normal
-        };
-        scene.labels.extend(label(
-            &row.symbol,
-            inner_x + l.pad_x,
-            top,
-            style,
-            symbol_clip,
-        ));
-        if row.held {
-            scene.labels.extend(label(
-                HELD_MARK,
-                inner_x + l.pad_x + l.text_width(&row.symbol) + l.chars_width(1) / 2,
-                top,
-                TextStyle::Line(LineKind::ShortPut),
-                symbol_clip,
-            ));
-        }
-        let price_style = if row.stale {
-            TextStyle::Normal
-        } else {
-            TextStyle::Strong
-        };
-        scene
-            .labels
-            .extend(label(&row.price, price_left, top, price_style, row_clip));
-        let change_style = match row.direction {
-            _ if row.stale => TextStyle::Normal,
-            Direction::Up => TextStyle::Up,
-            Direction::Down => TextStyle::Down,
-            Direction::Flat => TextStyle::Normal,
-        };
-        scene.labels.extend(label(
-            &row.change,
-            right - l.text_width(&row.change),
-            top,
-            change_style,
-            row_clip,
-        ));
     }
     if let Some(hint) = hint
         && l.height >= 3 * l.row_h
@@ -271,15 +283,137 @@ pub fn sidebar_scene(
         let y = l.height - l.row_h;
         scene
             .overlays
-            .extend(overlay(inner_x, y, inner_w, 1, Ink::Axis));
+            .extend(overlay(l.inner_x(), y, l.inner_w(), 1, Ink::Axis));
         scene.labels.extend(label(
             hint,
-            inner_x + l.pad_x,
+            l.inner_x() + l.pad_x,
             y + l.pad_y,
             TextStyle::Normal,
             whole,
         ));
     }
+}
+
+/// Kopfzeile einer Gruppe mit oberer Kante `y`; `separator`: Trennlinie
+/// darüber.
+///
+/// Die aktive Gruppe zeigt ein schmaler Balken direkt an der Trennlinie
+/// links, so hoch wie der Text, in der Farbe der Fadenkreuzlinien: Er ist
+/// heller als die Trennlinien und darum zu sehen, aber grau, also ruhig
+/// neben den Farben, die etwas bedeuten (Orange für verkaufte Puts und
+/// Warnungen, Blau für eigene Linien, Grün und Rot für die Änderung). Er
+/// liegt im Rand vor dem Text, kostet also keine Zeichen, und braucht kein
+/// Zeichen der Schrift.
+fn header_scene(l: &SidebarLayout, h: &SidebarHeader, y: i64, separator: bool, scene: &mut Scene) {
+    let (inner_x, inner_w) = (l.inner_x(), l.inner_w());
+    if separator {
+        scene
+            .overlays
+            .extend(overlay(inner_x, y, inner_w, 1, Ink::Axis));
+    }
+    let top = y + l.pad_y;
+    if h.active {
+        let w = ((ACTIVE_BAR_LOGICAL * l.scale).round() as i64).max(1);
+        scene
+            .overlays
+            .extend(overlay(inner_x, top, w, l.box_h, Ink::Crosshair));
+    }
+    let count = h.count.to_string();
+    let count_left = l.right() - l.text_width(&count);
+    let mark = if h.collapsed {
+        COLLAPSED_MARK
+    } else {
+        EXPANDED_MARK
+    };
+    // Ein langer Titel endet vor der Zahl.
+    let title_clip = area(inner_x, y, count_left - l.chars_width(1) - inner_x, l.row_h);
+    scene.labels.extend(label(
+        &format!("{mark} {}", h.title),
+        inner_x + l.pad_x,
+        top,
+        TextStyle::Strong,
+        title_clip,
+    ));
+    scene.labels.extend(label(
+        &count,
+        count_left,
+        top,
+        TextStyle::Normal,
+        area(inner_x, y, inner_w, l.row_h),
+    ));
+}
+
+/// Zeile eines Symbols mit oberer Kante `y`.
+fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, scene: &mut Scene) {
+    let (inner_x, inner_w, right) = (l.inner_x(), l.inner_w(), l.right());
+    if row.current {
+        scene
+            .overlays
+            .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::LabelBack));
+    }
+    let top = y + l.pad_y;
+    let row_clip = area(inner_x, y, inner_w, l.row_h);
+    let gap = l.chars_width(1);
+    // Ein Text breiter als die Spalte der Änderung, etwa `P -12.3%`,
+    // schiebt den Kurs nach links, statt ihn zu verdecken.
+    let change_width = l.text_width(&row.change);
+    let price_right = right - change_width.max(l.chars_width(CHANGE_CHARS)) - gap;
+    let price_left = price_right - l.text_width(&row.price);
+    // Das Symbol endet vor dem Kurs; ein langes wird abgeschnitten.
+    let symbol_clip = area(inner_x, y, price_left - gap - inner_x, l.row_h);
+    let style = if row.current {
+        TextStyle::Crosshair
+    } else {
+        TextStyle::Normal
+    };
+    scene.labels.extend(label(
+        &row.symbol,
+        inner_x + l.pad_x,
+        top,
+        style,
+        symbol_clip,
+    ));
+    if row.held {
+        scene.labels.extend(label(
+            HELD_MARK,
+            inner_x + l.pad_x + l.text_width(&row.symbol) + l.chars_width(1) / 2,
+            top,
+            TextStyle::Line(LineKind::ShortPut),
+            symbol_clip,
+        ));
+    }
+    let price_style = if row.stale {
+        TextStyle::Normal
+    } else {
+        TextStyle::Strong
+    };
+    scene
+        .labels
+        .extend(label(&row.price, price_left, top, price_style, row_clip));
+    let change_left = right - change_width;
+    let change_style = if row.alert && !row.change.is_empty() {
+        // Kasten um den Text mit einem halben Rand links und rechts; er
+        // bleibt vor dem Rand der Leiste und hinter der Lücke zum Kurs.
+        let pad = (l.pad_x / 2).min(gap - 1).max(0);
+        scene.overlays.extend(overlay(
+            change_left - pad,
+            top,
+            change_width + 2 * pad,
+            l.box_h,
+            Ink::Line(LineKind::ShortPut),
+        ));
+        TextStyle::OnLine
+    } else {
+        match row.direction {
+            _ if row.stale => TextStyle::Normal,
+            Direction::Up => TextStyle::Up,
+            Direction::Down => TextStyle::Down,
+            Direction::Flat => TextStyle::Normal,
+        }
+    };
+    scene
+        .labels
+        .extend(label(&row.change, change_left, top, change_style, row_clip));
 }
 
 #[cfg(test)]
@@ -300,7 +434,207 @@ mod tests {
             current,
             stale: false,
             held: false,
+            alert: false,
         }
+    }
+
+    fn entries(rows: impl IntoIterator<Item = SidebarRow>) -> Vec<SidebarEntry> {
+        rows.into_iter().map(SidebarEntry::Row).collect()
+    }
+
+    fn header(title: &str, count: usize, collapsed: bool, active: bool) -> SidebarEntry {
+        SidebarEntry::Header(SidebarHeader {
+            title: title.into(),
+            count,
+            collapsed,
+            active,
+        })
+    }
+
+    fn find<'a>(scene: &'a Scene, text: &str) -> &'a Label {
+        scene.labels.iter().find(|t| t.text == text).unwrap()
+    }
+
+    /// Rechter Rand eines Texts.
+    fn end(t: &Label) -> i64 {
+        i64::from(t.left) + i64::from(METRICS.box_width(&t.text, 1.0))
+    }
+
+    fn clip_end(t: &Label) -> i64 {
+        i64::from(t.clip.x0) + i64::from(t.clip.width)
+    }
+
+    #[test]
+    fn group_headers_show_their_state_and_count() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        let list = [
+            header("Depot", 1, false, false),
+            SidebarEntry::Row(row("SPY", false)),
+            header("Indizes", 3, true, true),
+        ];
+        sidebar_scene(&l, "Watchlist", &list, 0, None, &mut scene);
+        let texts: Vec<(&str, TextStyle)> = scene
+            .labels
+            .iter()
+            .map(|t| (t.text.as_str(), t.style))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Watchlist", TextStyle::Strong),
+                ("▼ Depot", TextStyle::Strong),
+                ("1", TextStyle::Normal),
+                ("SPY", TextStyle::Normal),
+                ("598.12", TextStyle::Strong),
+                ("+0.41%", TextStyle::Up),
+                ("► Indizes", TextStyle::Strong),
+                ("3", TextStyle::Normal),
+            ]
+        );
+        // Je Eintrag eine Zeile gleicher Höhe.
+        let top = |text: &str| i64::from(find(&scene, text).top);
+        assert_eq!(top("▼ Depot"), l.row_h + l.pad_y);
+        assert_eq!(top("SPY"), 2 * l.row_h + l.pad_y);
+        assert_eq!(top("► Indizes"), 3 * l.row_h + l.pad_y);
+        // Die Zahl steht rechtsbündig wie die Änderung.
+        let right = l.x0 + l.width - l.pad_x;
+        assert_eq!(end(find(&scene, "1")), right);
+        assert_eq!(end(find(&scene, "3")), right);
+        // Trennlinie über jeder Gruppe außer der ersten gezeigten: Dort
+        // liegt schon die Linie unter dem Kopf.
+        let lines: Vec<i64> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::Axis && o.h == 1)
+            .map(|o| i64::from(o.y))
+            .collect();
+        assert_eq!(lines, [l.row_h - 1, 3 * l.row_h]);
+        // Klicks treffen Kopfzeilen wie Symbole.
+        let h = l.row_h as f64;
+        assert_eq!(l.row_at(1000.0, h * 1.5, list.len(), 0), Some(0));
+        assert_eq!(l.row_at(1000.0, h * 3.5, list.len(), 0), Some(2));
+    }
+
+    #[test]
+    fn the_active_group_has_a_narrow_bar_at_the_left_edge() {
+        for scale in [1.0, 2.0] {
+            let w = (1200.0 * scale) as u32;
+            let l = SidebarLayout::new(w, (700.0 * scale) as u32, scale, METRICS).unwrap();
+            let mut scene = Scene::default();
+            let list = [
+                header("Depot", 0, false, false),
+                header("Indizes", 0, false, true),
+            ];
+            sidebar_scene(&l, "W", &list, 0, None, &mut scene);
+            let bars: Vec<&Overlay> = scene
+                .overlays
+                .iter()
+                .filter(|o| o.ink == Ink::Crosshair)
+                .collect();
+            assert_eq!(bars.len(), 1, "{scale}");
+            let b = bars[0];
+            let (x, y, bw, bh) = (
+                i64::from(b.x),
+                i64::from(b.y),
+                i64::from(b.w),
+                i64::from(b.h),
+            );
+            // Direkt an der Trennlinie, schmaler als der Rand vor dem Text,
+            // so hoch wie der Text der Kopfzeile.
+            assert_eq!(x, l.x0 + 1);
+            assert_eq!(bw, (2.0 * scale) as i64);
+            assert!(bw < l.pad_x);
+            assert_eq!((y, bh), (2 * l.row_h + l.pad_y, l.box_h));
+        }
+    }
+
+    #[test]
+    fn a_long_group_title_stops_before_its_count() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        let list = [header("Eine sehr lange Gruppe", 12, false, false)];
+        sidebar_scene(&l, "W", &list, 0, None, &mut scene);
+        let title = find(&scene, "▼ Eine sehr lange Gruppe");
+        let count = find(&scene, "12");
+        assert!(clip_end(title) < i64::from(count.left));
+    }
+
+    #[test]
+    fn a_near_short_strike_stands_on_a_box_in_the_colour_of_short_puts() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        let mut near = row("SPY", false);
+        near.change = "P -2.1%".into();
+        near.direction = Direction::Down;
+        near.alert = true;
+        let mut far = row("QQQ", false);
+        far.change = "P -8.4%".into();
+        far.direction = Direction::Flat;
+        // Auch bei altem Kurs und im aktuellen Chart bleibt die Warnung.
+        let mut stale = row("RTY", true);
+        stale.change = "C +1.0%".into();
+        stale.stale = true;
+        stale.alert = true;
+        sidebar_scene(&l, "W", &entries([near, far, stale]), 0, None, &mut scene);
+        assert_eq!(find(&scene, "P -2.1%").style, TextStyle::OnLine);
+        assert_eq!(find(&scene, "P -8.4%").style, TextStyle::Normal);
+        assert_eq!(find(&scene, "C +1.0%").style, TextStyle::OnLine);
+        let boxes: Vec<(usize, &Overlay)> = scene
+            .overlays
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.ink == Ink::Line(LineKind::ShortPut))
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        let prices: Vec<&Label> = scene.labels.iter().filter(|t| t.text == "598.12").collect();
+        for ((_, b), (text, price)) in boxes
+            .iter()
+            .zip([("P -2.1%", prices[0]), ("C +1.0%", prices[2])])
+        {
+            let t = find(&scene, text);
+            let (x, y) = (i64::from(b.x), i64::from(b.y));
+            let (w, h) = (i64::from(b.w), i64::from(b.h));
+            // Der Kasten umschließt den Text, mit Rand links und rechts …
+            assert!(x < i64::from(t.left) && x + w > end(t), "{text}");
+            assert_eq!((y, h), (i64::from(t.top), l.box_h), "{text}");
+            // … bleibt in der Leiste und lässt den Kurs frei.
+            assert!(x + w <= l.x0 + l.width, "{text}");
+            assert!(end(price) < x, "{text}");
+        }
+        // Er liegt über dem Hintergrund des aktuellen Charts.
+        let back = scene
+            .overlays
+            .iter()
+            .position(|o| o.ink == Ink::LabelBack)
+            .unwrap();
+        assert!(back < boxes[1].0);
+    }
+
+    #[test]
+    fn a_wide_distance_pushes_the_price_left_instead_of_covering_it() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        let mut wide = row("SPY", false);
+        wide.change = "P -12.3%".into();
+        sidebar_scene(
+            &l,
+            "W",
+            &entries([wide, row("QQQ", false)]),
+            0,
+            None,
+            &mut scene,
+        );
+        let prices: Vec<&Label> = scene.labels.iter().filter(|t| t.text == "598.12").collect();
+        let change = find(&scene, "P -12.3%");
+        assert_eq!(end(change), l.x0 + l.width - l.pad_x);
+        assert!(end(prices[0]) + l.chars_width(1) <= i64::from(change.left));
+        // Die übrigen Zeilen behalten ihre Spalte.
+        assert_eq!(
+            end(prices[1]),
+            l.x0 + l.width - l.pad_x - l.chars_width(CHANGE_CHARS) - l.chars_width(1)
+        );
+        assert!(prices[0].left < prices[1].left);
     }
 
     #[test]
@@ -351,7 +685,7 @@ mod tests {
         assert_eq!(l.first_row(50, 20, Some(10)), 10, "Auswahl oben sichtbar");
         assert_eq!(l.first_row(50, 9, Some(10)), 9, "schon sichtbar");
         assert_eq!(l.first_row(2, 5, Some(1)), 0, "alles passt");
-        let rows: Vec<SidebarRow> = (0..50).map(|i| row(&format!("S{i}"), false)).collect();
+        let rows = entries((0..50).map(|i| row(&format!("S{i}"), false)));
         let mut scene = Scene::default();
         sidebar_scene(&l, "W", &rows, 8, None, &mut scene);
         let symbols: Vec<&str> = scene
@@ -376,7 +710,7 @@ mod tests {
         sidebar_scene(
             &l,
             "Watchlist",
-            &[row("SPY", false), down, stale],
+            &entries([row("SPY", false), down, stale]),
             0,
             Some("+ aufnehmen  - entfernen"),
             &mut scene,
@@ -436,7 +770,14 @@ mod tests {
     fn a_long_symbol_stops_before_the_price() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let mut scene = Scene::default();
-        sidebar_scene(&l, "W", &[row("BRK.B@NYSEXYZ", false)], 0, None, &mut scene);
+        sidebar_scene(
+            &l,
+            "W",
+            &entries([row("BRK.B@NYSEXYZ", false)]),
+            0,
+            None,
+            &mut scene,
+        );
         let symbol = &scene.labels[1];
         let price = &scene.labels[2];
         let clip_end = i64::from(symbol.clip.x0) + i64::from(symbol.clip.width);

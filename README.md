@@ -31,28 +31,33 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
     - Futures: `VX`, `RTY`, `ES`, `MES`, `NQ`, `MNQ`, `YM`, `MYM`, `M2K`, in der vollen Handelszeit. Genommen wird der vordere Kontrakt. `ES` ist damit der Future, nicht die gleichnamige Aktie.
   - Die Kerzengröße wechselt ein Klick oben links in der Leiste `1m 5m 15m 30m 1h 4h 1D 1W`. Getippt geht es auch: `1`, `5`, `15`, `30`, `60`, `240`, `1d` oder `1w` und Enter.
   - Tageskerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Wochenkerzen stehen auf dem Montag ihrer Woche. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein. Liegt es außerhalb von Hoch und Tief des Handels, reicht der Docht bis dorthin.
+  - Tickersuche: Beim Tippen eines Symbols fragt das Programm IB nach passenden Kontrakten. Bis zu acht Treffer stehen unter der Eingabe, mit Art, Börse und Name. ↓/↑ wählt einen, Enter öffnet ihn; ohne Auswahl öffnet Enter das Symbol wie getippt. Aktien öffnen an ihrer Primärbörse; Futures und Indizes, die das Programm nicht als Symbol kennt, öffnen über ihre Kontraktnummer.
+  - `#` und eine Kontraktnummer (conId) öffnet genau diesen Kontrakt, etwa `#756733`. So gehen auch spätere Futures-Monate und Futures außerhalb der Liste oben.
   - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
   - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
-- **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag.
-  - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt.
-  - `+` nimmt den Chart des Fensters in die Liste auf, `-` entfernt ihn.
+- **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
+  - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
+  - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).
+  - `#` und ein Name, dann Enter, wählt die Gruppe, in die `+` aufnimmt, etwa `#Ideen` oder `#Global Tech`; gibt es sie nicht, wird sie angelegt. Bei mehreren Gruppen markiert ein grauer Balken links die gewählte.
+  - `+` nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
+  - **Depot:** Ganz oben steht von selbst die Gruppe „Depot“ mit den Basiswerten der offenen Positionen. Statt der Tagesänderung zeigt sie den Abstand zum nächsten verkauften Strike, etwa `P -4.2%`; liegt er bei höchstens 3 % oder der Strike im Geld, steht er auf einem orangen Kasten. Ohne verkaufte Option steht die Tagesänderung; bei verzögerten Kursen ist die Zeile gedimmt. Ein Klick öffnet genau den Kontrakt der Position, bei Optionen auf Futures also den Monat, auf den sie laufen, auch bei Währungen oder Anleihen.
   - Befehl + L (Windows: Strg + L) blendet die Leiste ein und aus.
-  - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. Beim ersten Start enthält sie SPY, RTY und VX.
+  - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. `[Name]` beginnt eine Gruppe, dahinter `zu` für eingeklappt und `aktiv` für die gewählte. Eine Datei ohne Gruppen bleibt gültig; ihre Symbole bilden die Gruppe „Watchlist“. Beim ersten Start enthält sie SPY, RTY und VX. Höchstens 50 verschiedene Symbole, denn jedes belegt bei IB eine Kurszeile.
   - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.
   - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile; verzögerte Kurse sind mit „verz.“ markiert. Ohne Verbindung oder bei einer Störung der Kursdaten sind die Kurse gedimmt.
 - **Positionen:** Offene Positionen aus der TWS stehen als waagrechte Linien im Chart ihres Basiswerts.
   - Optionen: eine Linie am Strike mit Stückzahl, Verfall, Resttagen und Abstand zum letzten Kurs, etwa `-2 P 540 · 19.12. · 17 T · -4.2%`. Verkaufte Puts sind orange, verkaufte Calls violett, gekaufte Optionen hellblau.
   - Verkaufte Optionen haben dazu eine gestrichelte Linie am Breakeven (Strike minus bzw. plus erhaltene Prämie). Steht eine gekaufte Option gleicher Art und gleichen Verfalls im selben Chart (Spread, Butterfly), fehlt sie, denn der Breakeven eines einzelnen Beins führt dort in die Irre.
   - Aktien, Indizes und Futures: eine Linie am Einstand, etwa `+100 @ 551.20`.
-  - Optionen auf Futures stehen im Chart genau des Kontrakts, auf den sie laufen; zeigt der Chart einen anderen Monat, fehlen sie dort. Futures außerhalb der Liste oben (etwa Währungen oder Anleihen) haben noch keinen Chart. VIX-Optionen stehen im VIX-Chart und im VX-Future mit demselben Verfall.
+  - Optionen auf Futures stehen im Chart genau des Kontrakts, auf den sie laufen; zeigt der Chart einen anderen Monat, fehlen sie dort. Diesen Chart öffnet ein Klick auf die Zeile in der Gruppe „Depot“. VIX-Optionen stehen im VIX-Chart und im VX-Future mit demselben Verfall.
   - Liegt eine Linie außerhalb der Ansicht, steht ihr Text mit ▲ oder ▼ am oberen bzw. unteren Rand.
   - Symbole mit Position haben in der Watchlist einen orangen Punkt.
   - Die Positionen werden nur gelesen. Die Kontonummer wird nirgends gespeichert, angezeigt oder ins Log geschrieben.
 - **Eigene Linien:** Alt + Klick (Mac: ⌥ + Klick) in den Chart setzt eine waagrechte Linie auf den Preis an der Maus. Ziehen verschiebt sie, Alt + Klick auf die Linie oder Entf bzw. die Rücktaste, während die Maus auf ihr steht, entfernt sie.
-  - Die Linien gelten je Symbol, in jeder Kerzengröße und in allen Fenstern. Sie stehen in `linien.txt` neben den gespeicherten Fenstern, eine je Zeile, etwa `SPY 540.25`.
+  - Die Linien gelten je Symbol, in jeder Kerzengröße und in allen Fenstern. Sie stehen in `linien.txt` neben den gespeicherten Fenstern, eine je Zeile, etwa `SPY 540.25`; im Chart über eine Kontraktnummer unter dieser, etwa `#756733 540.25`.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Cache:** Kerzen und aufgelöste Kontrakte liegen im Ordner `cache` neben den gespeicherten Fenstern. Beim Start und bei jedem Wechsel steht der zuletzt gesehene Chart sofort da; von der TWS kommt nur, was seitdem fehlt. Weicht eine ältere Kerze ab, etwa nach einem Split, lädt der Chart neu. Der Ordner darf jederzeit gelöscht werden. Mitschnitte mit `--record` nutzen keinen Cache.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.

@@ -36,7 +36,9 @@
 //! - Aufgelöste Instrumente merkt sich der Hub, Futures höchstens bis zum
 //!   Handelsende des Kontrakts ([`Hub::instrument`]): ohne Cache
 //!   [`INSTRUMENT_TTL`] lang, mit Cache ([`Hub::with_cache`]) Aktien
-//!   [`STOCK_TTL`] lang, auch auf der Platte. Löst ein Chart gerade
+//!   [`STOCK_TTL`] lang, auch auf der Platte. Ein fester Kontrakt über seine
+//!   conId ([`InstrumentSpec::Contract`]) gilt wie die Art, zu der er sich
+//!   auflöst ([`InstrumentSpec::trading_end`]). Löst ein Chart gerade
 //!   dasselbe auf, wartet ein zweiter darauf ([`Hub::claim`]).
 //! - Cache der Reihen (mit [`Hub::with_cache`]): die zuletzt genutzten
 //!   [`RAM_SERIES`] im Speicher, alle auf der Platte
@@ -60,7 +62,7 @@ use crate::cache::{DiskCache, SeriesKey, StoredInstrument, spec_key};
 use crate::feed::{self, Feed, Tap};
 use crate::ib::{Connecting, Endpoint, IbError, Session};
 use crate::live::{Fault, ID_GRACE, Notice};
-use crate::select::{InstrumentSpec, expires_at};
+use crate::select::InstrumentSpec;
 use crate::throttle::Throttle;
 
 /// So lange gilt ein aufgelöstes Instrument ohne Cache für weitere Charts.
@@ -573,10 +575,7 @@ impl Hub {
         instrument: &Instrument,
         now: Timestamp,
     ) -> Timestamp {
-        let expires = match (spec, instrument.last_trade_date) {
-            (InstrumentSpec::Future(root), Some(date)) => expires_at(date, root.rules().close).ok(),
-            _ => None,
-        };
+        let expires = spec.trading_end(instrument);
         let ttl = if self.cache.is_some() && instrument.kind != InstrumentKind::Future {
             STOCK_TTL
         } else {
@@ -1252,6 +1251,45 @@ mod tests {
             .with_cache(dir.path().to_path_buf());
         assert!(!record.has_cache());
         assert_eq!(record.instrument_at(&vx, None, t0), None);
+    }
+
+    #[test]
+    fn a_contract_by_con_id_lasts_like_the_kind_it_resolves_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(1).with_cache(dir.path().to_path_buf());
+        let t0: Timestamp = "2026-12-01T15:00:00Z".parse().unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        // Aktie über die conId: sieben Tage wie über das Symbol, aber unter
+        // eigenem Schlüssel.
+        let stock = InstrumentSpec::Contract(spy().con_id);
+        hub.remember_at(&stock, None, &spy(), t0);
+        assert_eq!(
+            hub.instrument_at(&stock, None, after(t0, 6 * day)),
+            Some(spy())
+        );
+        assert_eq!(
+            hub.instrument_at(&InstrumentSpec::parse("SPY", None), None, t0),
+            None
+        );
+        assert_eq!(hub.instrument_at(&stock, None, after(t0, STOCK_TTL)), None);
+        // Future über die conId: bis zum Handelsende, 08:00 Chicago.
+        let future = InstrumentSpec::Contract(1);
+        hub.remember_at(
+            &future,
+            None,
+            &vix(Some(jiff::civil::date(2026, 12, 16))),
+            t0,
+        );
+        let before: Timestamp = "2026-12-16T13:59:00Z".parse().unwrap();
+        let end: Timestamp = "2026-12-16T14:00:00Z".parse().unwrap();
+        assert!(hub.instrument_at(&future, None, before).is_some());
+        assert_eq!(hub.instrument_at(&future, None, end), None);
+        // Auch nach einem Neustart von der Platte.
+        assert!(
+            hub_with(dir.path())
+                .instrument_at(&future, None, before)
+                .is_some()
+        );
     }
 
     fn hub_with(dir: &std::path::Path) -> Hub {

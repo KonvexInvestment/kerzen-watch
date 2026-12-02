@@ -25,7 +25,9 @@
 //!   selben Abstand wie neue Abos; ein neues Abo beginnt ohne alte Werte,
 //!   damit kein neuer Kurs mit einem alten Schluss verrechnet wird.
 //! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut. Ein
-//!   Futures-Kontrakt wird nach seinem Handelsende neu gesucht.
+//!   Futures-Kontrakt wird nach seinem Handelsende neu gesucht; bei einem
+//!   festen Kontrakt über seine conId ([`InstrumentSpec::Contract`]) ergibt
+//!   das einen Fehler („unbekannt“), keinen anderen Monat.
 //! - Die Liste geht höchstens alle [`EMIT_EVERY`] an die Fenster, als
 //!   ganzer Stand in der Reihenfolge der Watchlist.
 
@@ -45,7 +47,7 @@ use kw_core::Instrument;
 use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
 use crate::live::{Fault, Notice};
-use crate::select::{InstrumentSpec, expires_at};
+use crate::select::InstrumentSpec;
 
 /// So lange muss die Bremse frei sein, bevor die Watchlist einen Kontrakt
 /// sucht oder das Vorladen eine Reihe lädt ([`crate::prefetch`]). Die
@@ -325,10 +327,7 @@ impl Entry {
     }
 
     fn set_instrument(&mut self, instrument: Instrument) {
-        self.expires = match (&self.spec, instrument.last_trade_date) {
-            (InstrumentSpec::Future(root), Some(date)) => expires_at(date, root.rules().close).ok(),
-            _ => None,
-        };
+        self.expires = self.spec.trading_end(&instrument);
         self.instrument = Some(instrument);
         self.retry_at = None;
     }

@@ -386,6 +386,7 @@ pub fn chart_scene(
         }
     }
     let mut legend_right = 0;
+    let mut legend_bottom = decor.top;
 
     let axis = price_axis(view, decor.tick, layout.box_h);
     let price_x = pw + 1 + pad_x;
@@ -401,8 +402,9 @@ pub fn chart_scene(
     // Preislinien unter dem Fadenkreuz; ihre Kästen an der Achse
     // verdrängen die Beschriftung dort. Ihre Texte in der Fläche beginnen
     // unter dem Zustand oben rechts.
+    let status_rows = decor.status.map_or(0, |s| s.lines().count().max(1)) as i64;
     let status_h = if decor.status.is_some() && !bars.is_empty() {
-        box_h + 2 * pad_y + 1
+        status_rows * box_h + 2 * pad_y + 1
     } else {
         0
     };
@@ -520,6 +522,7 @@ pub fn chart_scene(
         let legend_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
         let legend_h = lines.len() as i64 * box_h + 2 * pad_y;
         legend_right = legend_w.min(pw);
+        legend_bottom = decor.top + legend_h.min(ph - decor.top);
         cross_boxes.push((0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)));
         scene.overlays.extend(overlay(
             0,
@@ -535,24 +538,96 @@ pub fn chart_scene(
                 .extend(label(text, pad_x, top, TextStyle::Crosshair, p));
         }
     }
-    // Zustand oben rechts in der Fläche; ausgelassen, wenn er nicht in die
-    // Fläche passt oder die Werte des Fadenkreuzes verdecken würde. Er
-    // steht dann nur im Fenstertitel.
+    // Zustand oben rechts in der Fläche, mit kleinem Abstand unter der
+    // Leiste der Kerzengrößen. Mehrere Zeilen (Eingabe und Treffer der
+    // Tickersuche) stehen linksbündig in einem Kasten: die erste und eine
+    // mit `>` beginnende betont, die übrigen gedimmt. Neben den Werten des
+    // Fadenkreuzes, wenn er dort ungekürzt passt; sonst darunter, wenn er
+    // dort ungekürzt passt; sonst gekürzt, wo die erste Zeile ganz passt.
+    // Zeilen, die unten nicht mehr passen, fallen weg. Passt nicht einmal die erste Zeile, steht er nur im Fenstertitel
+    // (Bildprüfung Paket 2).
     if let Some(status) = decor.status.filter(|_| !bars.is_empty()) {
-        let box_w = width_of(status) + 2 * pad_x;
-        let left = pw - box_w;
-        let height = box_h + 2 * pad_y;
-        if left >= legend_right && decor.top + height <= ph {
+        let rows: Vec<&str> = status.lines().collect();
+        let gap = if decor.top > 0 { (pad_y / 2).max(1) } else { 0 };
+        // Gekürzt wird an einer Wortgrenze, damit kein halbes Wort wie „S“
+        // von „STK“ stehen bleibt.
+        let fit = |text: &str, inner: i64| -> String {
+            let mut out: String = text.to_owned();
+            while !out.is_empty() && width_of(&out) > inner {
+                out.pop();
+            }
+            let cut_in_word = text[out.len()..].starts_with(|c: char| !c.is_whitespace());
+            if cut_in_word && let Some(space) = out.rfind(char::is_whitespace) {
+                out.truncate(space);
+            }
+            out.trim_end().to_owned()
+        };
+        // Kasten mit Breite höchstens `avail` ab `top`: Zeilen und Breite,
+        // oder `None`, wenn die erste Zeile nicht ganz hineinpasst.
+        let place = |avail: i64, top: i64| -> Option<(Vec<String>, i64)> {
+            let inner = avail - 2 * pad_x;
+            let first = *rows.first()?;
+            if width_of(first) > inner || top + box_h + 2 * pad_y > ph {
+                return None;
+            }
+            let fits_rows = usize::try_from((ph - top - 2 * pad_y) / box_h).unwrap_or(0);
+            // Passen nicht alle Zeilen, bleibt die gewählte (`>`) sichtbar:
+            // Die Zeilen darüber fallen dann weg, die erste bleibt (Codex
+            // Paket 2 R1).
+            let selected = rows.iter().position(|r| r.starts_with('>'));
+            let shown: Vec<&str> = match selected {
+                Some(sel) if fits_rows >= 2 && sel >= fits_rows => {
+                    let from = sel + 2 - fits_rows;
+                    std::iter::once(first)
+                        .chain(rows[from..=sel].iter().copied())
+                        .collect()
+                }
+                _ => rows.iter().take(fits_rows).copied().collect(),
+            };
+            let texts: Vec<String> = shown
+                .into_iter()
+                .map(|r| fit(r, inner))
+                .filter(|t| !t.is_empty())
+                .collect();
+            let box_w = texts.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
+            Some((texts, box_w))
+        };
+        let beside_top = decor.top + gap;
+        let below_top = legend_bottom + gap;
+        let beside = place(pw - legend_right, beside_top).map(|p| (beside_top, p));
+        let below = (legend_bottom > decor.top)
+            .then(|| place(pw, below_top).map(|p| (below_top, p)))
+            .flatten();
+        let whole = |c: &Option<(i64, (Vec<String>, i64))>| {
+            c.as_ref()
+                .is_some_and(|(_, (t, _))| t.iter().zip(&rows).all(|(a, b)| a == b.trim_end()))
+        };
+        let chosen = if whole(&beside) || (!whole(&below) && beside.is_some()) {
+            beside
+        } else {
+            below.or(beside)
+        };
+        if let Some((top, (texts, box_w))) = chosen {
+            let left = pw - box_w;
+            let height = texts.len() as i64 * box_h + 2 * pad_y;
             scene
                 .overlays
-                .extend(overlay(left, decor.top, box_w, height, Ink::LabelBack));
-            scene.labels.extend(label(
-                status.to_owned(),
-                left + pad_x,
-                decor.top + pad_y,
-                TextStyle::Crosshair,
-                p,
-            ));
+                .extend(overlay(left, top, box_w, height, Ink::LabelBack));
+            cross_boxes.push((left, top, box_w, height));
+            for (k, row) in texts.into_iter().enumerate() {
+                let style = if k == 0 || row.starts_with('>') {
+                    TextStyle::Crosshair
+                } else {
+                    TextStyle::Normal
+                };
+                scene.labels.extend(label(
+                    row,
+                    left + pad_x,
+                    top + pad_y + k as i64 * box_h,
+                    style,
+                    p,
+                ));
+            }
         }
     }
     // Texte der Preislinien in der Fläche weichen den Werten und dem
@@ -970,7 +1045,10 @@ mod tests {
         let cursor = Some((f64::from(pw) / 2.0, ph / 2.0));
         let scene = chart_scene(&data, &view, &layout, decor, cursor);
         let s = scene.labels.iter().find(|l| l.text == status).unwrap();
-        assert_eq!(s.top, 40 + layout.pad_y as i32);
+        // Mit kleinem Abstand unter der Leiste, damit beide Kästen nicht
+        // verschmelzen (Bildprüfung Paket 2).
+        let gap = (layout.pad_y as i32 / 2).max(1);
+        assert_eq!(s.top, 40 + gap + layout.pad_y as i32);
         // Nichts in der Fläche liegt mehr unter der Leiste, außer Linien.
         assert!(
             scene
@@ -986,6 +1064,77 @@ mod tests {
                 .filter(|o| o.ink == Ink::LabelBack)
                 .all(|o| o.y >= 40)
         );
+    }
+
+    #[test]
+    fn a_status_of_several_rows_is_one_box_with_left_aligned_rows() {
+        let data = bars(300);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let status = "Eingabe: AAP\n> AAPL  STK NASDAQ\n  AAP   STK NYSE";
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: Some(status),
+            gaps: &[],
+            top: 0,
+            lines: &[],
+        };
+        let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
+        let mut nav = Navigator::new(0.25);
+        let view = nav.layout(&data, layout.plot, 2.0);
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let rows: Vec<_> = status
+            .lines()
+            .map(|r| scene.labels.iter().find(|l| l.text == r).unwrap())
+            .collect();
+        assert!(rows.iter().all(|l| l.left == rows[0].left));
+        assert!(rows[1].top > rows[0].top && rows[2].top > rows[1].top);
+        let back = scene
+            .overlays
+            .iter()
+            .find(|o| o.ink == Ink::LabelBack && o.y == 0)
+            .unwrap();
+        assert_eq!(back.x + back.w as i32, layout.plot.width as i32);
+        assert!(back.y + back.h as i32 > rows[2].top);
+        assert_eq!(rows[0].style, TextStyle::Crosshair);
+        assert_eq!(rows[1].style, TextStyle::Crosshair, "gewählt");
+        assert_eq!(rows[2].style, TextStyle::Normal, "gedimmt");
+        // Niedrige Fläche: Die gewählte Zeile bleibt sichtbar.
+        let many = "Eingabe: A\n  A1\n  A2\n  A3\n  A4\n> A5";
+        let decor_many = Decor {
+            status: Some(many),
+            ..decor
+        };
+        let pc = price_chars(&data, tick);
+        let low = ChartLayout::new(1800, 120, 1.0, METRICS, pc);
+        let view = Navigator::new(0.25).layout(&data, low.plot, 1.0);
+        let scene = chart_scene(&data, &view, &low, decor_many, None);
+        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Eingabe: A") && texts.contains(&"> A5"),
+            "{texts:?}"
+        );
+        assert!(!texts.contains(&"  A1"));
+        // Schmale Fläche mit Fadenkreuz: Eingabe bleibt, Treffer gekürzt.
+        let layout = ChartLayout::new(560, 1050, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let cursor = Some((f64::from(layout.plot.width) / 2.0, 300.0));
+        let scene = chart_scene(&data, &view, &layout, decor, cursor);
+        assert!(scene.labels.iter().any(|l| l.text == "Eingabe: AAP"));
+        for l in scene
+            .labels
+            .iter()
+            .filter(|l| l.text.starts_with('>') || l.text.starts_with("  "))
+        {
+            let w = METRICS.box_width(&l.text, 1.0) as i32;
+            assert!(
+                l.left >= 0 && l.left + w <= layout.plot.width as i32,
+                "{}",
+                l.text
+            );
+        }
     }
 
     #[test]
@@ -1024,7 +1173,8 @@ mod tests {
             );
         }
         // Fläche, in die der Kasten allein passt, aber nicht neben die
-        // Werte des Fadenkreuzes: mit Fadenkreuz entfällt er.
+        // Werte des Fadenkreuzes: mit Fadenkreuz rückt er darunter, damit
+        // eine Eingabe sichtbar bleibt (Bildprüfung Paket 2).
         let box_w = METRICS.box_width(status, 1.0)
             + 2 * ChartLayout::new(1800, 1050, 1.0, METRICS, pc).pad_x;
         let axis = 1800 - ChartLayout::new(1800, 1050, 1.0, METRICS, pc).plot.width;
@@ -1035,8 +1185,21 @@ mod tests {
         assert!(idle.labels.iter().any(|l| l.text == status));
         let x = f64::from(layout.plot.width) / 2.0;
         let crossed = chart_scene(&data, &view, &layout, decor, Some((x, 5.0)));
-        assert!(crossed.labels.iter().any(|l| l.text.starts_with("O ")));
-        assert!(crossed.labels.iter().all(|l| l.text != status));
+        let legend = crossed
+            .labels
+            .iter()
+            .find(|l| l.text.starts_with("O "))
+            .unwrap();
+        let moved = crossed.labels.iter().find(|l| l.text == status).unwrap();
+        assert!(
+            moved.top > legend.top + layout.box_h as i32,
+            "unter den Werten"
+        );
+        // Eine Fläche, in die er gar nicht passt: kein Kasten.
+        let narrow = ChartLayout::new(box_w - 10 + axis, 1050, 1.0, METRICS, pc);
+        let view = Navigator::new(0.25).layout(&data, narrow.plot, 1.0);
+        let none = chart_scene(&data, &view, &narrow, decor, None);
+        assert!(none.labels.iter().all(|l| l.text != status));
     }
 
     #[test]
