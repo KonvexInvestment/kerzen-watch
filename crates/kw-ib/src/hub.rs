@@ -791,13 +791,16 @@ impl Hub {
     }
 
     /// Vorladen ([`crate::prefetch`]): `true`, wenn die Reihe einen Stand
-    /// im Cache hat (Stream, Speicher oder Platte) oder ein Stream sie
-    /// lädt. Ohne Cache immer `true`: Es gibt nichts vorzuladen.
+    /// im Cache hat (schreibender Stream, Speicher oder Platte). Ohne Cache
+    /// immer `true`: Es gibt nichts vorzuladen.
     pub fn has_series(&self, key: &SeriesKey) -> bool {
-        if self.cache.is_none() || self.inner().feeds.iter().any(|f| f.key() == *key) {
-            return true;
-        }
-        self.cached(key).0.is_some()
+        self.cache.is_none() || self.cached(key).0.is_some()
+    }
+
+    /// `true`, wenn ein Stream die Reihe zeigt oder lädt; er schreibt sie
+    /// dann selbst ([`Self::adopt_series`]).
+    pub fn streaming(&self, key: &SeriesKey) -> bool {
+        self.inner().feeds.iter().any(|f| f.key() == *key)
     }
 
     /// Vorladen: übernimmt `series` als Stand der Reihe, wenn sie dann noch
@@ -830,11 +833,14 @@ impl Hub {
         self.store_series(key, series)
     }
 
-    /// Ältere Kerzen ([`crate::backfill`]) in den Cache der Reihe: in jeden
-    /// Stream der Reihe mit Snapshot (der schreibende speichert sie mit),
-    /// sonst in den gespeicherten Stand. Unter `series_io` wie jedes
-    /// Speichern. Zahl der neuen Kerzen im Cache.
-    pub fn extend_older(&self, key: &SeriesKey, bars: &[Bar]) -> usize {
+    /// Ältere Kerzen bis `before` ([`crate::backfill`]) in den Cache der
+    /// Reihe: in jeden Stream der Reihe mit Snapshot (der schreibende
+    /// speichert sie mit), sonst in den gespeicherten Stand. Nur in der
+    /// Epoche `epoch`, aus der die Anfrage kam, und nur in einen Stand, der
+    /// nicht nach `before` beginnt; sonst bliebe eine Lücke (Gemini
+    /// Schneller R1). Unter `series_io` wie jedes Speichern. Zahl der neuen
+    /// Kerzen im Cache.
+    pub fn extend_older(&self, key: &SeriesKey, epoch: u64, before: i64, bars: &[Bar]) -> usize {
         let Some(cache) = self.cache.as_ref() else {
             return 0;
         };
@@ -844,6 +850,9 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner);
         let (feeds, writer, stored, unread) = {
             let inner = self.inner();
+            if inner.epoch(key) != epoch {
+                return 0;
+            }
             let feeds: Vec<Arc<Feed>> = inner
                 .feeds
                 .iter()
@@ -859,7 +868,7 @@ impl Hub {
         };
         let mut added = 0;
         for f in &feeds {
-            let n = f.prepend(bars);
+            let n = f.prepend(before, bars);
             if Some(f.id()) == writer {
                 added = n;
             }
@@ -868,7 +877,9 @@ impl Hub {
             return added;
         }
         let stored = stored.or_else(|| (!unread).then(|| cache.load_series(key)).flatten());
-        let Some(mut series) = stored else {
+        let Some(mut series) =
+            stored.filter(|s| s.bars().first().is_some_and(|b| b.time <= before))
+        else {
             return 0;
         };
         let n = series.prepend(bars);
@@ -1340,11 +1351,13 @@ mod tests {
         assert!(!hub.adopt_series(&key(1), series.clone(), 0));
         assert!(hub.adopt_series(&key(1), series.clone(), 1));
         assert_eq!(hub.cached_series(&key(1)), Some((series.clone(), 1)));
-        // Lädt ein Stream die Reihe, schreibt er sie selbst.
+        // Lädt ein Stream die Reihe, schreibt er sie selbst; bis zu seinem
+        // Snapshot hat sie keinen Stand (Gemini Schneller R1).
         hub.inner()
             .feeds
             .push(Arc::new(crate::feed::Feed::new(key(2), 1)));
-        assert!(hub.has_series(&key(2)));
+        assert!(hub.streaming(&key(2)));
+        assert!(!hub.has_series(&key(2)));
         assert!(!hub.adopt_series(&key(2), series, 0));
         assert_eq!(hub.cached_series(&key(2)), None);
     }
@@ -1369,16 +1382,21 @@ mod tests {
         let series = CachedSeries::new(BarSize::H1, vec![bar(t0)], t0).unwrap();
         let older = [bar(t0 - 2 * h), bar(t0 - h), bar(t0)];
         // Ohne Cache und ohne Stand nichts.
-        assert_eq!(hub(1).extend_older(&key, &older), 0);
+        assert_eq!(hub(1).extend_older(&key, 0, t0, &older), 0);
         let hub = hub_with(dir.path());
-        assert_eq!(hub.extend_older(&key, &older), 0);
+        assert_eq!(hub.extend_older(&key, 0, t0, &older), 0);
         // Gespeicherter Stand, auch nur auf der Platte.
         hub.store_series(&key, series.clone());
         let fresh = hub_with(dir.path());
-        assert_eq!(fresh.extend_older(&key, &older), 2);
+        // Beginnt der Stand nach dem Ende der Abfrage, bliebe eine Lücke.
+        let early = [bar(t0 - 4 * h), bar(t0 - 3 * h)];
+        assert_eq!(fresh.extend_older(&key, 0, t0 - 2 * h, &early), 0);
+        // Aus einer anderen Epoche nichts.
+        assert_eq!(fresh.extend_older(&key, 1, t0, &older), 0);
+        assert_eq!(fresh.extend_older(&key, 0, t0, &older), 2);
         let (stored, _) = hub_with(dir.path()).cached_series(&key).unwrap();
         assert_eq!(stored.bars().len(), 3);
-        assert_eq!(fresh.extend_older(&key, &older), 0);
+        assert_eq!(fresh.extend_older(&key, 0, t0, &older), 0);
         // Ein schreibender Stream nimmt sie selbst und speichert sie mit.
         let feed = Arc::new(crate::feed::Feed::new(key, 1));
         let mut live = kw_core::LiveSeries::new(BarSize::H1);
@@ -1405,7 +1423,8 @@ mod tests {
         let other = hub_with(dir2.path());
         other.inner().feeds.push(feed.clone());
         other.loaded(feed.id(), &key, 0);
-        assert_eq!(other.extend_older(&key, &older), 2);
+        assert_eq!(other.extend_older(&key, 0, t0 - h, &older[..2]), 0, "Lücke");
+        assert_eq!(other.extend_older(&key, 0, t0, &older), 2);
         assert_eq!(feed.current().unwrap().bars().len(), 3);
         assert!(feed.unsaved().is_some());
     }

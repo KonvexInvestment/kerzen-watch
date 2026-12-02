@@ -273,6 +273,7 @@ impl Live {
             return None;
         }
         let instrument = self.instrument.clone()?;
+        let epoch = self.epoch?;
         self.older.pending = Some(before);
         Some(OlderRequest {
             chart,
@@ -280,6 +281,7 @@ impl Live {
             instrument,
             bar_size: self.series.bar_size(),
             before,
+            epoch,
         })
     }
 
@@ -291,6 +293,17 @@ impl Live {
             || answer.generation != self.generation
             || self.older.pending != Some(answer.before)
         {
+            return Applied::default();
+        }
+        // Beginnt die Reihe inzwischen später, bliebe eine Lücke (Gemini
+        // Schneller R1); mit [`Self::older_request`] wieder ab ihrem Anfang.
+        if self
+            .series
+            .bars()
+            .first()
+            .is_none_or(|b| b.time > answer.before)
+        {
+            self.older.pending = None;
             return Applied::default();
         }
         self.older.pending = None;

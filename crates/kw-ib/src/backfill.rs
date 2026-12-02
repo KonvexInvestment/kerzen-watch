@@ -7,10 +7,12 @@
 //!   ([`Hub::current`]); ohne Verbindung scheitert die Anfrage, und das
 //!   Fenster fragt später wieder.
 //! - Je Anfrage eine Abfrage der Historie, die am bisherigen Anfang endet,
-//!   über dieselbe Länge wie die volle eines Charts ([`default_duration`]);
-//!   IB nur lesend. Je Fenster gilt nur die letzte Anfrage.
+//!   über dieselbe Länge wie die volle eines Charts ([`default_duration`]),
+//!   nach einem Zeitablauf kürzer ([`Session::history_or_shorter`]); IB
+//!   nur lesend. Je Fenster gilt nur die letzte Anfrage.
 //! - Das Ergebnis geht an das Fenster ([`OlderBars`]) und in den Cache der
-//!   Reihe ([`Hub::extend_older`]): Beim nächsten Öffnen sind die älteren
+//!   Reihe, wenn diese noch in derselben Epoche ist und nicht später
+//!   beginnt ([`Hub::extend_older`]): Beim nächsten Öffnen sind die älteren
 //!   Kerzen sofort da.
 //! - Liefert die TWS vor dem Anfang nichts mehr, ist der Anfang der Reihe
 //!   erreicht ([`OlderOutcome::End`]).
@@ -41,6 +43,8 @@ pub struct OlderRequest {
     pub bar_size: BarSize,
     /// Zeit der ersten Kerze im Fenster; geladen wird davor.
     pub before: i64,
+    /// Epoche der Reihe im Fenster ([`Hub::epoch`]).
+    pub epoch: u64,
 }
 
 /// Was die Abfrage ergab.
@@ -151,7 +155,7 @@ fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest) -> OlderOutcome {
         duration: default_duration(r.bar_size),
         end: Some(end),
     };
-    match session.history(&request) {
+    match session.history_or_shorter(&request) {
         Ok(h) => {
             let bars: Vec<Bar> = h
                 .series
@@ -163,7 +167,7 @@ fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest) -> OlderOutcome {
             if bars.is_empty() {
                 return OlderOutcome::End;
             }
-            hub.extend_older(&key, &bars);
+            hub.extend_older(&key, r.epoch, r.before, &bars);
             OlderOutcome::Bars(bars)
         }
         Err(e) if e.class() == Some(ErrorClass::NoData) => OlderOutcome::End,
@@ -247,6 +251,7 @@ mod tests {
             },
             bar_size: BarSize::H1,
             before,
+            epoch: 0,
         }
     }
 

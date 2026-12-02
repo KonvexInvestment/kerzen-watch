@@ -331,15 +331,19 @@ impl Feed {
         Feed::send_all(&mut st, &Tapped::Update(bar));
     }
 
-    /// Ältere Kerzen vor den Anfang der Reihe ([`crate::backfill`]); sie
-    /// kommen mit dem nächsten Speichern in den Cache und mit dem Snapshot
-    /// zu später dazukommenden Charts. Zahl der neuen Kerzen; vor dem
-    /// Snapshot keine.
-    pub(crate) fn prepend(&self, bars: &[Bar]) -> usize {
+    /// Ältere Kerzen bis `before` vor den Anfang der Reihe
+    /// ([`crate::backfill`]); sie kommen mit dem nächsten Speichern in den
+    /// Cache und mit dem Snapshot zu später dazukommenden Charts. Nur, wenn
+    /// die Reihe nicht nach `before` beginnt: sonst bliebe eine Lücke
+    /// (Gemini Schneller R1). Zahl der neuen Kerzen; vor dem Snapshot keine.
+    pub(crate) fn prepend(&self, before: i64, bars: &[Bar]) -> usize {
         let mut st = self.lock();
         let Some(r) = st.ready.as_mut() else {
             return 0;
         };
+        if r.series.bars().first().is_none_or(|b| b.time > before) {
+            return 0;
+        }
         match r.series.prepend(bars.to_vec()) {
             Ok(0) | Err(_) => 0,
             Ok(n) => {

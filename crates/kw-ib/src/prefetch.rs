@@ -8,11 +8,14 @@
 //!   mal die Kerzengrößen der offenen Fenster, in dieser Reihenfolge.
 //! - Kontrakte nur aus dem Hub: Kurs-Thread und Charts lösen sie auf und
 //!   merken sie dort. Der Vorlader sucht selbst keine.
-//! - Je Reihe ohne Stand im Cache ([`Hub::has_series`]) eine einmalige
-//!   Abfrage der Historie über die volle Länge ([`default_duration`]),
-//!   eine zur Zeit und nur, wenn die Bremse [`QUIET`] lang frei war:
-//!   Charts gehen vor. Die Abfrage ist dieselbe wie die volle eines
-//!   Charts, nur ohne `keepUpToDate`; IB nur lesend.
+//! - Je Reihe ohne Stand im Cache ([`Hub::has_series`]) und ohne Stream
+//!   ([`Hub::streaming`]) eine einmalige Abfrage der Historie über die
+//!   volle Länge ([`default_duration`], nach einem Zeitablauf kürzer:
+//!   [`Session::history_or_shorter`]), eine zur Zeit und nur, wenn die
+//!   Bremse [`QUIET`] lang frei war: Charts gehen vor. Die Abfrage ist
+//!   dieselbe wie die volle eines Charts, nur ohne `keepUpToDate`; IB nur
+//!   lesend. Als erledigt gilt eine Reihe mit Stand je Epoche; verwirft der
+//!   Hub sie, kommt sie wieder dran.
 //! - Das Ergebnis übernimmt der Hub nur, wenn die Reihe dann noch keinen
 //!   Stand hat, kein Stream sie lädt und ihre Epoche dieselbe ist
 //!   ([`Hub::adopt_series`]). Der Chart, der sie später zeigt, fragt nur
@@ -20,7 +23,7 @@
 //! - Scheitert eine Reihe, kommt sie nach [`RETRY`] wieder dran.
 //! - Ohne Cache (`--record`, kein Benutzerordner) lädt er nichts vor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -124,7 +127,7 @@ fn fetch(hub: &Hub, session: &mut Session, instrument: Instrument, key: SeriesKe
         duration: default_duration(key.bar_size),
         end: None,
     };
-    let history = match session.history(&request) {
+    let history = match session.history_or_shorter(&request) {
         Ok(h) => h,
         Err(e) => {
             log::info!("Vorladen {key}: {e}");
@@ -160,8 +163,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>) {
     let mut conn: Option<Session> = None;
     let mut joining: Option<u64> = None;
     let mut next_connect = Instant::now();
-    // Reihen mit Stand: nicht mehr nachsehen. Gescheiterte: erst wieder ab.
-    let mut done: HashSet<SeriesKey> = HashSet::new();
+    // Reihen mit Stand, je Epoche: nicht mehr nachsehen. Gescheiterte: erst
+    // wieder ab.
+    let mut done: HashMap<SeriesKey, u64> = HashMap::new();
     let mut retry: HashMap<SeriesKey, Instant> = HashMap::new();
     'run: loop {
         let mut command = match rx.recv_timeout(TICK) {
@@ -216,11 +220,17 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>) {
             &sizes,
             |spec| hub.instrument(spec, None),
             |key| {
-                if done.contains(key) || retry.get(key).is_some_and(|&t| now < t) {
+                let epoch = hub.epoch(key);
+                if done.get(key) == Some(&epoch) || retry.get(key).is_some_and(|&t| now < t) {
+                    return true;
+                }
+                // Ein Stream lädt sie: jetzt nicht, aber nicht erledigt; er
+                // kann vor seinem Snapshot enden (Gemini Schneller R1).
+                if hub.streaming(key) {
                     return true;
                 }
                 if hub.has_series(key) {
-                    done.insert(*key);
+                    done.insert(*key, epoch);
                     return true;
                 }
                 false
@@ -229,8 +239,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>) {
         let Some((instrument, key)) = job else {
             continue;
         };
+        let epoch = hub.epoch(&key);
         if fetch(&hub, session, instrument, key) {
-            done.insert(key);
+            done.insert(key, epoch);
         } else {
             retry.insert(key, Instant::now() + RETRY);
         }

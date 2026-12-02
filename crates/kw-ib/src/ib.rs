@@ -486,6 +486,32 @@ impl Session {
         to_history(request.bar_size, &data.bars, zone.as_ref())
     }
 
+    /// Wie [`Self::history`], für Abfragen im Hintergrund an der
+    /// gemeinsamen Verbindung. Deren Frist für Einmalabfragen ist die des
+    /// Lebenszeichens ([`HEARTBEAT_DEADLINE`]), nicht [`ONE_SHOT_TIMEOUT`]:
+    /// `ibapi` kennt sie nur je Client, und das Lebenszeichen braucht die
+    /// kurze, um einen stillen Abriss rechtzeitig zu merken. Läuft die volle
+    /// Länge in die Frist, kommt einmal die kürzere ([`short_duration`])
+    /// (Gemini Schneller R1).
+    pub fn history_or_shorter(&mut self, request: &HistoryRequest) -> Result<History, IbError> {
+        match self.history(request) {
+            Err(IbError::Timeout(_)) if request.duration != short_duration(request.bar_size) => {
+                log::info!(
+                    "Historie {} {} über {} lief in die Frist, nun {}",
+                    request.instrument.local_symbol,
+                    request.bar_size.as_str(),
+                    request.duration,
+                    short_duration(request.bar_size)
+                );
+                self.history(&HistoryRequest {
+                    duration: short_duration(request.bar_size),
+                    ..request.clone()
+                })
+            }
+            other => other,
+        }
+    }
+
     /// Handelszeitplan über `historical_schedules`.
     pub fn schedule(
         &mut self,
@@ -698,6 +724,23 @@ pub fn default_duration(bar_size: BarSize) -> IbDuration {
         // Ein Futures-Kontrakt hat oft weniger; IB liefert, was es gibt.
         BarSize::D1 => IbDuration::years(5),
         BarSize::W1 => IbDuration::years(10),
+    }
+}
+
+/// Kürzere Länge für Abfragen im Hintergrund (Vorladen, ältere Kerzen),
+/// wenn die volle in die Frist der gemeinsamen Verbindung lief
+/// ([`Session::history_or_shorter`]): etwa ein Drittel bis die Hälfte von
+/// [`default_duration`].
+pub fn short_duration(bar_size: BarSize) -> IbDuration {
+    match bar_size {
+        BarSize::M1 => IbDuration::days(1),
+        BarSize::M5 => IbDuration::days(4),
+        BarSize::M15 => IbDuration::days(8),
+        BarSize::M30 => IbDuration::months(1),
+        BarSize::H1 => IbDuration::months(1),
+        BarSize::H4 => IbDuration::months(4),
+        BarSize::D1 => IbDuration::years(2),
+        BarSize::W1 => IbDuration::years(4),
     }
 }
 
@@ -983,6 +1026,15 @@ mod tests {
         assert_eq!(
             got,
             ["2 D", "10 D", "20 D", "2 M", "3 M", "1 Y", "5 Y", "10 Y"]
+        );
+        // Die kürzeren für den Hintergrund sind wirklich kürzer.
+        let short: Vec<String> = BarSize::ALL
+            .iter()
+            .map(|&s| short_duration(s).to_string())
+            .collect();
+        assert_eq!(
+            short,
+            ["1 D", "4 D", "8 D", "1 M", "1 M", "4 M", "2 Y", "4 Y"]
         );
     }
 
