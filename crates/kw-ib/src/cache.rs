@@ -11,9 +11,13 @@
 //! Geschrieben wird atomar ([`crate::local::write_atomic`]) und nur von
 //! einem Thread zugleich. Eine kaputte oder fremde Datei zählt, als gäbe es
 //! keinen Cache; sie steht im Log und wird beim nächsten Speichern ersetzt.
+//! Das Log nennt nur Dateinamen, keine Benutzerpfade. Reihen, die
+//! [`SERIES_MAX_AGE`] lang nicht gespeichert wurden (etwa abgelaufene
+//! Futures), löscht das erste Speichern eines Programmlaufs.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, Once, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use kw_core::{BarSize, CachedSeries, Instrument};
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,8 @@ use crate::select::InstrumentSpec;
 pub const INSTRUMENTS_FILE: &str = "kontrakte.json";
 /// Ordner der Reihen.
 pub const SERIES_DIR: &str = "kerzen";
+/// So lange bleibt eine Reihe ohne neues Speichern liegen.
+pub const SERIES_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
 /// Eine Reihe: Kontrakt, Kerzengröße, nur reguläre Handelszeit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +79,13 @@ pub struct StoredInstrument {
     pub instrument: Instrument,
 }
 
+impl StoredInstrument {
+    /// `true` für die Anfrage `spec` ([`spec_key`]) mit `month`.
+    pub fn is(&self, spec: &str, month: Option<&str>) -> bool {
+        self.spec == spec && self.month.as_deref() == month
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct InstrumentsFile {
     version: u32,
@@ -88,6 +101,7 @@ pub struct DiskCache {
     /// Ein Schreiber zugleich: `write_atomic` nimmt je Prozess denselben
     /// Namen für die Nachbardatei.
     writing: Mutex<()>,
+    pruned: Once,
 }
 
 impl DiskCache {
@@ -95,6 +109,7 @@ impl DiskCache {
         DiskCache {
             dir,
             writing: Mutex::new(()),
+            pruned: Once::new(),
         }
     }
 
@@ -111,8 +126,37 @@ impl DiskCache {
     fn write(&self, path: &Path, text: &str) {
         let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = write_atomic(path, text.as_bytes()) {
-            log::warn!("Cache nicht gespeichert ({}): {e}", path.display());
+            log::warn!("Cache nicht gespeichert ({}): {e}", file_name(path));
         }
+    }
+
+    /// Löscht Reihen, die vor `now - max_age` zuletzt gespeichert wurden;
+    /// gibt ihre Zahl zurück.
+    pub fn prune(&self, now: SystemTime, max_age: Duration) -> usize {
+        let Ok(entries) = std::fs::read_dir(self.dir.join(SERIES_DIR)) else {
+            return 0;
+        };
+        let _guard = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > max_age);
+            if old && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            log::info!("Cache: {removed} alte Reihen gelöscht");
+        }
+        removed
     }
 
     /// Kerzen der Reihe; `None` ohne Datei oder bei kaputter Datei.
@@ -129,6 +173,9 @@ impl DiskCache {
     }
 
     pub fn save_series(&self, key: &SeriesKey, series: &CachedSeries) {
+        self.pruned.call_once(|| {
+            self.prune(SystemTime::now(), SERIES_MAX_AGE);
+        });
         self.write(&self.series_path(key), &series.to_json(&key.name()));
     }
 
@@ -178,10 +225,17 @@ fn read(path: &Path) -> Option<String> {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            log::warn!("Cache nicht lesbar ({}): {e}", path.display());
+            log::warn!("Cache nicht lesbar ({}): {e}", file_name(path));
             None
         }
     }
+}
+
+/// Nur der Dateiname für das Log, ohne Benutzerpfad.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -250,6 +304,33 @@ pub(crate) mod tests {
         assert_eq!(cache.load_instruments(), vec![stored]);
         std::fs::write(dir.path().join("cache").join(INSTRUMENTS_FILE), "{").unwrap();
         assert!(cache.load_instruments().is_empty());
+    }
+
+    #[test]
+    fn old_series_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_path_buf());
+        assert_eq!(cache.prune(SystemTime::now(), SERIES_MAX_AGE), 0);
+        let key = SeriesKey {
+            con_id: 1,
+            bar_size: BarSize::M1,
+            use_rth: false,
+        };
+        let bars = vec![Bar {
+            time: 1_800_000_000,
+            open: 1.5,
+            high: 2.0,
+            low: 1.0,
+            close: 1.25,
+        }];
+        cache.save_series(&key, &CachedSeries::new(BarSize::M1, bars, 0).unwrap());
+        std::fs::write(dir.path().join(SERIES_DIR).join("notiz.txt"), "x").unwrap();
+        let now = SystemTime::now();
+        assert_eq!(cache.prune(now, SERIES_MAX_AGE), 0, "frisch");
+        let later = now + SERIES_MAX_AGE + Duration::from_secs(60);
+        assert_eq!(cache.prune(later, SERIES_MAX_AGE), 1);
+        assert_eq!(cache.load_series(&key), None);
+        assert!(dir.path().join(SERIES_DIR).join("notiz.txt").exists());
     }
 
     #[test]

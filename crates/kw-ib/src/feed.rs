@@ -79,6 +79,10 @@ pub fn ib_duration(fetch: Fetch, bar_size: kw_core::BarSize) -> IbDuration {
 /// Was ein Abonnent bekommt.
 #[derive(Debug, Clone)]
 pub enum Tapped {
+    /// Die Abfrage ist an die TWS gesendet; erst ab jetzt läuft die Frist
+    /// für den Snapshot (Codex Leistung R1). Kommt nach einem Rückfall auf
+    /// die volle Abfrage noch einmal.
+    Sent,
     /// Ganze Reihe bis zur Abfragezeit; `replace`: alles Bisherige gilt
     /// nicht mehr (Cache verworfen).
     Snapshot {
@@ -108,16 +112,28 @@ struct Ready {
     changed: bool,
 }
 
+/// So viele Meldungen eines Abos hebt der Stream für spätere Charts auf.
+const KEPT_NOTICES: usize = 32;
+
 struct State {
     subscribers: Vec<(u64, Sender<Tapped>)>,
-    /// Keine neuen Abonnenten mehr (Neustart eines Charts).
+    /// Keine neuen Abonnenten mehr (Neustart eines Charts, letzter
+    /// Abonnent weg, Fehler).
     closed: bool,
     ended: bool,
+    /// Die laufende Abfrage ist gesendet.
+    sent: bool,
+    /// Meldungen auf dem laufenden Abo, etwa „verzögerte Daten“: Ein Chart,
+    /// der später dazukommt, bekommt sie auch (Codex Leistung R1).
+    notices: Vec<ibapi::Notice>,
     ready: Option<Ready>,
 }
 
+static NEXT_FEED: AtomicU64 = AtomicU64::new(1);
+
 /// Ein Stream einer Reihe auf einer Verbindung.
 pub struct Feed {
+    id: u64,
     key: SeriesKey,
     link: u64,
     state: Mutex<State>,
@@ -126,15 +142,23 @@ pub struct Feed {
 impl Feed {
     pub(crate) fn new(key: SeriesKey, link: u64) -> Feed {
         Feed {
+            id: NEXT_FEED.fetch_add(1, Ordering::Relaxed),
             key,
             link,
             state: Mutex::new(State {
                 subscribers: Vec::new(),
                 closed: false,
                 ended: false,
+                sent: false,
+                notices: Vec::new(),
                 ready: None,
             }),
         }
+    }
+
+    /// Nummer des Streams, eindeutig im Programm.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -154,14 +178,21 @@ impl Feed {
         !self.lock().ended
     }
 
-    /// Neuer Abonnent; liegt der Snapshot schon vor, kommt er sofort.
-    /// `None`, wenn der Stream keine Abonnenten mehr annimmt.
+    /// Neuer Abonnent; was er verpasst hat (gesendet, Meldungen,
+    /// Snapshot), kommt sofort. `None`, wenn der Stream keine Abonnenten
+    /// mehr annimmt.
     pub(crate) fn subscribe(self: &Arc<Self>) -> Option<Tap> {
         let mut st = self.lock();
         if st.closed || st.ended {
             return None;
         }
         let (tx, rx) = mpsc::channel();
+        if st.sent {
+            let _ = tx.send(Tapped::Sent);
+            for n in &st.notices {
+                let _ = tx.send(Tapped::Notice(n.clone()));
+            }
+        }
         if let Some(r) = &st.ready {
             let bars = r.series.bars().to_vec();
             let to = bars.last().map_or(r.span.to, |b| b.time.max(r.span.to));
@@ -185,8 +216,51 @@ impl Feed {
         })
     }
 
+    #[cfg(test)]
     fn has_subscribers(&self) -> bool {
         !self.lock().subscribers.is_empty()
+    }
+
+    /// Ohne Abonnenten: keine neuen mehr annehmen und `true`. In einem
+    /// Schritt, damit keiner einem Stream beitritt, der gerade aufgibt
+    /// (Codex Leistung R1).
+    fn close_if_alone(&self) -> bool {
+        let mut st = self.lock();
+        if st.subscribers.is_empty() {
+            st.closed = true;
+        }
+        st.closed && st.subscribers.is_empty()
+    }
+
+    /// Letztes Element (Fehler): verteilen und keine neuen Abonnenten mehr.
+    fn finish(&self, item: Tapped) {
+        let mut st = self.lock();
+        Feed::send_all(&mut st, &item);
+        st.closed = true;
+    }
+
+    /// Die Abfrage ist gesendet.
+    fn dispatched(&self) {
+        let mut st = self.lock();
+        st.sent = true;
+        st.notices.clear();
+        Feed::send_all(&mut st, &Tapped::Sent);
+    }
+
+    /// Eine neue Abfrage folgt (Rückfall auf voll).
+    fn redo(&self) {
+        let mut st = self.lock();
+        st.sent = false;
+        st.notices.clear();
+    }
+
+    /// Meldung auf dem Abo: verteilen und für spätere Charts merken.
+    fn notice(&self, n: ibapi::Notice) {
+        let mut st = self.lock();
+        if st.notices.len() < KEPT_NOTICES {
+            st.notices.push(n.clone());
+        }
+        Feed::send_all(&mut st, &Tapped::Notice(n));
     }
 
     fn is_ready(&self) -> bool {
@@ -242,7 +316,7 @@ impl Feed {
         Some(CachedSeries::of(&r.series, r.verified))
     }
 
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         let mut st = self.lock();
         st.ended = true;
         st.subscribers.clear();
@@ -340,12 +414,13 @@ fn cancel(sub: Subscription<HistoricalBarUpdate>) {
     }
 }
 
-/// Speichert die Reihe im Hub, falls sie sich geändert hat.
+/// Speichert die Reihe im Hub, falls sie sich geändert hat und der
+/// Stream sie schreiben darf ([`Hub::store_from`]).
 fn save(s: &Start) {
     if s.hub.has_cache()
         && let Some(series) = s.feed.current(true)
     {
-        s.hub.store_series(&s.feed.key, series);
+        s.hub.store_from(s.feed.id, &s.feed.key, series);
     }
 }
 
@@ -371,35 +446,37 @@ fn run(mut s: Start) {
     let mut fell_back = false;
     loop {
         let duration = ib_duration(fetch, key.bar_size);
-        // Die Bremse unterbrechbar abwarten: Gehen alle Charts, fragt der
-        // Stream nicht mehr.
+        // Die Bremse unterbrechbar abwarten und den Platz in einem Schritt
+        // belegen: Gehen alle Charts, fragt der Stream nicht mehr.
         let paced = loop {
             s.session.drain_notices();
-            if !s.feed.has_subscribers() {
+            if s.feed.close_if_alone() {
                 break false;
             }
-            let wait =
-                s.session
-                    .wait_before_stream(&s.instrument, key.bar_size, key.use_rth, duration);
-            if wait.is_zero() {
-                break true;
+            match s
+                .session
+                .reserve_stream(&s.instrument, key.bar_size, key.use_rth, duration)
+            {
+                Ok(()) => break true,
+                Err(wait) => thread::sleep(wait.min(SLICE)),
             }
-            thread::sleep(wait.min(SLICE));
         };
         if !paced {
             break;
         }
-        let sub = match s
-            .session
-            .stream(&s.instrument, key.bar_size, key.use_rth, duration)
-        {
-            Ok(sub) => sub,
-            Err(e) => {
-                log::warn!("Reihe {key}: {e}");
-                s.feed.broadcast(Tapped::Failed(e));
-                break;
-            }
-        };
+        let sub =
+            match s
+                .session
+                .stream_reserved(&s.instrument, key.bar_size, key.use_rth, duration)
+            {
+                Ok(sub) => sub,
+                Err(e) => {
+                    log::warn!("Reihe {key}: {e}");
+                    s.feed.finish(Tapped::Failed(e));
+                    break;
+                }
+            };
+        s.feed.dispatched();
         log::info!("Reihe {key}: Stream {}", describe(fetch, duration));
         match read(&mut s, sub, fetch, &mut replace, &mut fell_back) {
             Next::Stop => break,
@@ -429,7 +506,7 @@ fn read(
         // Die eigene Session hat einen Strom globaler Meldungen; die Charts
         // lesen dieselben über ihre.
         s.session.drain_notices();
-        if !s.feed.has_subscribers() {
+        if s.feed.close_if_alone() {
             cancel(sub);
             return Next::Stop;
         }
@@ -461,7 +538,7 @@ fn read(
                 if span.to < span.from {
                     // Die Reihe nähme den Snapshot nicht an und bliebe bei
                     // der alten Sitzung stehen (Codex S5 R2): neu anfragen.
-                    s.feed.broadcast(Tapped::Error(IbError::Data(
+                    s.feed.finish(Tapped::Error(IbError::Data(
                         "Snapshot mit umgekehrtem Zeitraum".into(),
                     )));
                     cancel(sub);
@@ -470,7 +547,7 @@ fn read(
                 let fresh = match Series::new(key.bar_size, std::mem::take(&mut chunk)) {
                     Ok(f) => f,
                     Err(e) => {
-                        s.feed.broadcast(Tapped::Error(IbError::Data(format!(
+                        s.feed.finish(Tapped::Error(IbError::Data(format!(
                             "Snapshot ungültig: {e}"
                         ))));
                         cancel(sub);
@@ -483,9 +560,10 @@ fn read(
                             Ok(m) => Some(m),
                             Err(e) => {
                                 log::warn!("Reihe {key}: Cache verworfen ({e}), lade voll");
-                                s.hub.drop_series(&key);
+                                s.hub.invalidate(&key);
                                 s.base = None;
                                 *replace = true;
+                                s.feed.redo();
                                 cancel(sub);
                                 return Next::Again(Fetch::Full);
                             }
@@ -510,6 +588,7 @@ fn read(
                     fresh.len()
                 );
                 s.feed.ready(series, span, rejected, *replace, verified);
+                s.hub.loaded(s.feed.id, &key, *replace);
                 rejected = 0;
                 save(s);
                 saved = Instant::now();
@@ -524,36 +603,41 @@ fn read(
                     }
                 }
             }
-            Ok(SubscriptionItem::Notice(n)) => s.feed.broadcast(Tapped::Notice(n)),
+            Ok(SubscriptionItem::Notice(n)) => s.feed.notice(n),
             Err(e) => {
                 let e = IbError::from_api(e, "Stream");
                 // Die TWS lehnt die kurze Abfrage ab (ungültig, 321) oder
-                // hat für sie keine Daten: einmal voll. Bei Tempo,
-                // Berechtigung, Abbruch oder Verbindung hülfe das nicht.
-                let class = e.class();
+                // hat für sie keine Daten: einmal voll. Bei unbekanntem
+                // Kontrakt (200), Tempo, Berechtigung, Abbruch oder
+                // Verbindung hülfe das nicht.
+                let code = match &e {
+                    IbError::Tws { code, .. } => Some(*code),
+                    _ => None,
+                };
+                let refused = code == Some(321)
+                    || (code.is_some()
+                        && matches!(
+                            e.class(),
+                            None | Some(ErrorClass::NoData | ErrorClass::HmdsOther)
+                        ));
                 if let Fetch::Delta { lookback, .. } = fetch
                     && !*fell_back
                     && !s.feed.is_ready()
-                    && matches!(e, IbError::Tws { .. })
-                    && matches!(
-                        class,
-                        None | Some(
-                            ErrorClass::Contract | ErrorClass::NoData | ErrorClass::HmdsOther
-                        )
-                    )
+                    && refused
                 {
                     log::warn!("Reihe {key}: Abfrage ab Cache abgelehnt ({e}), lade voll");
-                    if matches!(lookback, Lookback::Seconds(_))
-                        && class == Some(ErrorClass::Contract)
-                    {
+                    // Nur 321 sagt etwas über die Dauer in Sekunden.
+                    if matches!(lookback, Lookback::Seconds(_)) && code == Some(321) {
                         SECONDS_REFUSED.store(true, Ordering::Relaxed);
                     }
                     *fell_back = true;
+                    s.base = None;
+                    s.feed.redo();
                     cancel(sub);
                     return Next::Again(Fetch::Full);
                 }
                 log::warn!("Reihe {key}: {e}");
-                s.feed.broadcast(Tapped::Error(e));
+                s.feed.finish(Tapped::Error(e));
                 cancel(sub);
                 return Next::Stop;
             }
@@ -647,6 +731,60 @@ mod tests {
         assert!(c.try_next().is_none());
         assert!(c.is_terminated(), "Stream zu, alles gelesen");
         assert!(!feed.is_alive());
+        assert!(feed.subscribe().is_none());
+    }
+
+    fn notice(code: i32) -> ibapi::Notice {
+        ibapi::Notice {
+            request_id: None,
+            code,
+            message: "test".into(),
+            error_time: None,
+            advanced_order_reject_json: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_late_subscriber_learns_what_the_others_saw() {
+        // Codex Leistung R1: „gesendet“ und Meldungen wie „verzögert“
+        // kommen auch bei einem Chart an, der später dazukommt.
+        let feed = Arc::new(Feed::new(key(), 1));
+        let a = feed.subscribe().unwrap();
+        feed.dispatched();
+        assert!(matches!(a.try_next(), Some(Tapped::Sent)));
+        feed.notice(notice(10167));
+        assert!(matches!(a.try_next(), Some(Tapped::Notice(_))));
+        let mut series = LiveSeries::new(BarSize::M1);
+        let span = Span { from: 0, to: 65 };
+        series.snapshot(1, span, vec![bar(0, 10.0)]).unwrap();
+        feed.ready(series, span, 0, false, 0);
+        let b = feed.subscribe().unwrap();
+        assert!(matches!(b.try_next(), Some(Tapped::Sent)));
+        assert!(matches!(b.try_next(), Some(Tapped::Notice(n)) if n.code == 10167));
+        assert!(matches!(b.try_next(), Some(Tapped::Snapshot { .. })));
+        // Rückfall auf voll: Was zur alten Abfrage gehörte, gilt nicht mehr.
+        let feed = Arc::new(Feed::new(key(), 1));
+        feed.dispatched();
+        feed.notice(notice(10167));
+        feed.redo();
+        let c = feed.subscribe().unwrap();
+        assert!(c.try_next().is_none());
+    }
+
+    #[test]
+    fn a_feed_closes_admission_when_it_gives_up() {
+        // Codex Leistung R1: Kein Chart tritt einem Stream bei, der gerade
+        // ohne Abonnenten aufgibt oder mit einem Fehler endet.
+        let feed = Arc::new(Feed::new(key(), 1));
+        let a = feed.subscribe().unwrap();
+        assert!(!feed.close_if_alone());
+        drop(a);
+        assert!(feed.close_if_alone());
+        assert!(feed.subscribe().is_none());
+        let feed = Arc::new(Feed::new(key(), 1));
+        let b = feed.subscribe().unwrap();
+        feed.finish(Tapped::Error(IbError::Data("weg".into())));
+        assert!(matches!(b.try_next(), Some(Tapped::Error(_))));
         assert!(feed.subscribe().is_none());
     }
 

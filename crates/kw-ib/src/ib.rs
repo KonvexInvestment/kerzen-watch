@@ -560,8 +560,43 @@ impl Session {
         use_rth: bool,
         duration: IbDuration,
     ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
-        let contract = con_id_contract(instrument, false)?;
+        con_id_contract(instrument, false)?;
         self.pace(&Self::stream_key(instrument, bar_size, use_rth, duration));
+        self.stream_reserved(instrument, bar_size, use_rth, duration)
+    }
+
+    /// Belegt den Platz der Bremse für einen Stream, wenn er frei ist;
+    /// sonst die Wartezeit. Danach [`Self::stream_reserved`] (gemeinsamer
+    /// Stream, [`crate::feed`]).
+    pub fn reserve_stream(
+        &self,
+        instrument: &Instrument,
+        bar_size: BarSize,
+        use_rth: bool,
+        duration: IbDuration,
+    ) -> Result<(), Duration> {
+        let key = Self::stream_key(instrument, bar_size, use_rth, duration);
+        let mut throttle = locked(&self.link.throttle);
+        let now = Instant::now();
+        let wait = throttle.wait_before(now, &key);
+        if wait.is_zero() {
+            throttle.record(now, &key);
+            Ok(())
+        } else {
+            Err(wait)
+        }
+    }
+
+    /// Stream ohne eigenes Warten an der Bremse: Der Platz ist schon
+    /// belegt ([`Self::stream`], [`Self::reserve_stream`]).
+    pub fn stream_reserved(
+        &mut self,
+        instrument: &Instrument,
+        bar_size: BarSize,
+        use_rth: bool,
+        duration: IbDuration,
+    ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
+        let contract = con_id_contract(instrument, false)?;
         self.count(|s| s.historical += 1);
         self.link
             .client

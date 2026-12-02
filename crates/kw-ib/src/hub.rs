@@ -171,6 +171,14 @@ struct Inner {
     series: Vec<(SeriesKey, CachedSeries, Instant)>,
     /// Laufende Streams.
     feeds: Vec<Arc<Feed>>,
+    /// Je Reihe der Stream, der den Cache schreiben darf: der zuletzt
+    /// geladene. Ein älterer, der noch andere Charts bedient, überschreibt
+    /// so keinen berichtigten Stand (Codex Leistung R1).
+    writers: Vec<(SeriesKey, u64)>,
+    /// Reihen, deren Cache verworfen wurde (Überlapp geändert), bis ein
+    /// Stream sie neu geladen hat: Jeder neue Stream ersetzt dann in den
+    /// Charts alles (Codex Leistung R1).
+    invalid: Vec<SeriesKey>,
 }
 
 impl Inner {
@@ -243,12 +251,51 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Der Stream, der den Cache der Reihe schreiben darf.
+    fn writer(&self, key: &SeriesKey) -> Option<u64> {
+        self.writers.iter().find(|w| w.0 == *key).map(|w| w.1)
+    }
+}
+
+/// Nimmt gespeicherte Kontrakte auf, die gültig sind und noch fehlen; ein
+/// ungültiger (etwa conId 0) wird normal aufgelöst (Codex Leistung R1).
+fn adopt(instruments: &mut Vec<Known>, stored: Vec<StoredInstrument>) {
+    for st in stored {
+        if let Err(e) = st.instrument.validate() {
+            log::warn!("Kontrakt {} im Cache verworfen: {e}", st.spec);
+            continue;
+        }
+        if instruments
+            .iter()
+            .any(|k| k.spec == st.spec && k.month == st.month)
+        {
+            continue;
+        }
+        let Ok(until) = Timestamp::from_second(st.until) else {
+            continue;
+        };
+        instruments.push(Known {
+            spec: st.spec,
+            month: st.month,
+            until,
+            instrument: st.instrument,
+        });
+    }
+}
+
 /// Die gemeinsame Verbindung.
 pub struct Hub {
     endpoint: Endpoint,
     exclusive: bool,
     /// Cache auf der Platte; ohne ihn auch keiner im Speicher.
     cache: Option<DiskCache>,
+    /// Lesen und Schreiben der Kontrakte auf der Platte, nacheinander; wer
+    /// liest, wartet, bis die Datei geladen ist (Codex Leistung R1).
+    disk: Mutex<()>,
+    /// Speichern und Verwerfen von Reihen nacheinander, damit ein Stream
+    /// eine eben verworfene Reihe nicht wieder schreibt (Gemini Leistung R1).
+    series_io: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -258,6 +305,8 @@ impl Hub {
             endpoint,
             exclusive: false,
             cache: None,
+            disk: Mutex::new(()),
+            series_io: Mutex::new(()),
             inner: Mutex::new(Inner {
                 link: 0,
                 state: State::Down,
@@ -271,6 +320,8 @@ impl Hub {
                 claims: Vec::new(),
                 series: Vec::new(),
                 feeds: Vec::new(),
+                writers: Vec::new(),
+                invalid: Vec::new(),
             }),
         }
     }
@@ -445,34 +496,45 @@ impl Hub {
             .map(|k| k.instrument.clone())
     }
 
-    /// Liest beim ersten Mal die Kontrakte von der Platte.
+    /// Liest beim ersten Mal die Kontrakte von der Platte; wer zugleich
+    /// fragt, wartet darauf.
     fn load_instruments(&self) {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        if std::mem::replace(&mut self.inner().instruments_loaded, true) {
+        let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.inner().instruments_loaded {
             return;
         }
         let stored = cache.load_instruments();
         let mut inner = self.inner();
-        for st in stored {
-            if inner
+        adopt(&mut inner.instruments, stored);
+        inner.instruments_loaded = true;
+    }
+
+    /// Schreibt die Kontrakte, die bei `now` gelten, auf die Platte. Was ein
+    /// anderes Programm inzwischen dort ablegte, bleibt (außer `removed`).
+    fn persist(&self, removed: Option<(&str, Option<&str>)>, now: Timestamp) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        let on_disk: Vec<StoredInstrument> = cache
+            .load_instruments()
+            .into_iter()
+            .filter(|st| removed.is_none_or(|(spec, month)| !st.is(spec, month)))
+            .collect();
+        let stored: Vec<StoredInstrument> = {
+            let mut inner = self.inner();
+            adopt(&mut inner.instruments, on_disk);
+            inner
                 .instruments
                 .iter()
-                .any(|k| k.spec == st.spec && k.month == st.month)
-            {
-                continue;
-            }
-            let Ok(until) = Timestamp::from_second(st.until) else {
-                continue;
-            };
-            inner.instruments.push(Known {
-                spec: st.spec,
-                month: st.month,
-                until,
-                instrument: st.instrument,
-            });
-        }
+                .filter(|k| now < k.until)
+                .map(Known::stored)
+                .collect()
+        };
+        cache.save_instruments(&stored);
     }
 
     /// Bis wann ein eben aufgelöstes Instrument gilt.
@@ -529,26 +591,27 @@ impl Hub {
             until,
             instrument: instrument.clone(),
         });
-        let stored: Vec<StoredInstrument> = inner.instruments.iter().map(Known::stored).collect();
         drop(inner);
         self.release(spec, month);
-        if let Some(cache) = self.cache.as_ref() {
-            cache.save_instruments(&stored);
-        }
+        self.persist(None, now);
     }
 
-    /// Vergisst ein Instrument, etwa wenn die TWS den Kontrakt aus dem
-    /// Cache nicht mehr kennt.
-    pub fn forget(&self, spec: &InstrumentSpec, month: Option<&str>) {
+    /// Vergisst ein Instrument mit der conId `con_id`, etwa wenn die TWS
+    /// den Kontrakt aus dem Cache nicht mehr kennt. Hat ein anderer Chart
+    /// inzwischen einen anderen Kontrakt gemerkt, bleibt der.
+    pub fn forget(&self, spec: &InstrumentSpec, month: Option<&str>, con_id: i64) {
+        self.load_instruments();
         let key = spec_key(spec);
         let mut inner = self.inner();
-        inner
-            .instruments
-            .retain(|k| !(k.spec == key && k.month.as_deref() == month));
-        let stored: Vec<StoredInstrument> = inner.instruments.iter().map(Known::stored).collect();
+        let before = inner.instruments.len();
+        inner.instruments.retain(|k| {
+            !(k.spec == key && k.month.as_deref() == month && k.instrument.con_id == con_id)
+        });
+        let removed = inner.instruments.len() != before;
         drop(inner);
-        if let Some(cache) = self.cache.as_ref() {
-            cache.save_instruments(&stored);
+        if removed {
+            log::info!("Kontrakt {key} (conId {con_id}) vergessen");
+            self.persist(Some((&key, month)), Timestamp::now());
         }
     }
 
@@ -600,10 +663,14 @@ impl Hub {
         let cache = self.cache.as_ref()?;
         {
             let mut inner = self.inner();
+            if inner.invalid.contains(key) {
+                return None;
+            }
+            let writer = inner.writer(key);
             let live = inner
                 .feeds
                 .iter()
-                .filter(|f| f.key() == *key)
+                .filter(|f| f.key() == *key && Some(f.id()) == writer)
                 .find_map(|f| f.current(false));
             if live.is_some() {
                 return live;
@@ -645,13 +712,65 @@ impl Hub {
         self.keep_series(key, series);
     }
 
-    /// Die Reihe gilt nicht mehr (Überlapp geändert).
-    pub fn drop_series(&self, key: &SeriesKey) {
-        let Some(cache) = self.cache.as_ref() else {
+    /// Wie [`Self::store_series`], aber nur vom Stream `feed`, wenn er die
+    /// Reihe schreiben darf und sie gilt.
+    pub(crate) fn store_from(&self, feed: u64, key: &SeriesKey, series: CachedSeries) {
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let inner = self.inner();
+            if inner.writer(key) != Some(feed) || inner.invalid.contains(key) {
+                return;
+            }
+        }
+        self.store_series(key, series);
+    }
+
+    /// Der Stream `feed` hat die Reihe geladen: Er schreibt ab jetzt ihren
+    /// Cache; mit `replaced` gilt sie wieder.
+    pub(crate) fn loaded(&self, feed: u64, key: &SeriesKey, replaced: bool) {
+        let mut inner = self.inner();
+        inner.writers.retain(|w| w.0 != *key);
+        inner.writers.push((*key, feed));
+        if replaced {
+            inner.invalid.retain(|k| k != key);
+        }
+    }
+
+    /// Die Reihe gilt nicht mehr (Überlapp geändert): löschen; bis ein
+    /// Stream sie neu geladen hat, ersetzt jeder neue in den Charts alles.
+    pub fn invalidate(&self, key: &SeriesKey) {
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut inner = self.inner();
+            if !inner.invalid.contains(key) {
+                inner.invalid.push(*key);
+            }
+            inner.writers.retain(|w| w.0 != *key);
+            inner.series.retain(|e| e.0 != *key);
+        }
+        if let Some(cache) = self.cache.as_ref() {
+            cache.remove_series(key);
+        }
+    }
+
+    /// Speichert jede geänderte laufende Reihe, etwa vor dem Programmende;
+    /// die Threads der Streams wartet das Programm nicht ab.
+    pub fn flush(&self) {
+        if self.cache.is_none() {
             return;
-        };
-        self.inner().series.retain(|e| e.0 != *key);
-        cache.remove_series(key);
+        }
+        let feeds = self.inner().feeds.clone();
+        for f in feeds {
+            if let Some(series) = f.current(true) {
+                self.store_from(f.id(), &f.key(), series);
+            }
+        }
     }
 
     /// Ein Stream ist zu Ende.
@@ -689,9 +808,9 @@ impl Hub {
             Timestamp::now().as_second(),
             feed::seconds_allowed(),
         );
-        // Ein zu alter Cache wird nicht ergänzt: Der Snapshot ersetzt, was
-        // die Charts aus ihm zeigen.
-        let replace = base.is_some() && fetch == kw_core::Fetch::Full;
+        // Nach einem verworfenen Cache ersetzt der Snapshot in den Charts
+        // alles, bis ein Stream die Reihe neu geladen hat.
+        let replace = self.inner().invalid.contains(&key);
         let own = session.attach()?;
         let new = Arc::new(Feed::new(key, link));
         let Some(tap) = new.subscribe() else {
@@ -715,6 +834,8 @@ impl Hub {
             replace,
         });
         if let Err(e) = started {
+            // Wer inzwischen beitrat, erfährt das Ende (Gemini Leistung R1).
+            new.end();
             self.feed_ended(&new);
             return Err(IbError::Api(format!("Stream ohne eigenen Thread: {e}")));
         }
@@ -875,9 +996,16 @@ mod tests {
             None,
             "nach sieben Tagen neu suchen"
         );
-        // Vergessen gilt auch für die Platte.
+        // Vergessen nur mit passender conId, dann auch auf der Platte.
         let hub = hub_with(dir.path());
-        hub.forget(&spy_spec, None);
+        hub.forget(&spy_spec, None, spy().con_id + 1);
+        assert!(
+            hub_with(dir.path())
+                .instrument_at(&spy_spec, None, t0)
+                .is_some()
+        );
+        hub.forget(&spy_spec, None, spy().con_id);
+        assert_eq!(hub.instrument_at(&spy_spec, None, t0), None);
         assert_eq!(
             hub_with(dir.path()).instrument_at(&spy_spec, None, t0),
             None
@@ -927,9 +1055,93 @@ mod tests {
         // Aus dem Speicher gefallen, aber auf der Platte.
         assert_eq!(hub.cached_series(&key(0)), Some(series.clone()));
         assert_eq!(hub_with(dir.path()).cached_series(&key(5)), Some(series));
-        hub.drop_series(&key(5));
+        hub.invalidate(&key(5));
         assert_eq!(hub.cached_series(&key(5)), None);
         assert_eq!(hub_with(dir.path()).cached_series(&key(5)), None);
+    }
+
+    #[test]
+    fn only_the_latest_loaded_feed_writes_and_an_invalid_series_waits_for_it() {
+        // Codex Leistung R1: Ein älterer Stream, der noch ein Fenster
+        // bedient, überschreibt den berichtigten Cache nicht.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let key = SeriesKey {
+            con_id: 7,
+            bar_size: BarSize::M5,
+            use_rth: true,
+        };
+        let series = |close: f64| {
+            CachedSeries::new(
+                BarSize::M5,
+                vec![kw_core::Bar {
+                    time: 1_800_000_000,
+                    open: 1.0,
+                    high: 2.0,
+                    low: 0.5,
+                    close,
+                }],
+                0,
+            )
+            .unwrap()
+        };
+        hub.store_from(1, &key, series(1.5));
+        assert_eq!(hub.cached_series(&key), None, "ohne Schreibrecht nichts");
+        hub.loaded(1, &key, false);
+        hub.store_from(1, &key, series(1.5));
+        assert_eq!(hub.cached_series(&key), Some(series(1.5)));
+        // Split: verworfen, bis Stream 2 neu geladen hat.
+        hub.invalidate(&key);
+        assert!(hub.inner().invalid.contains(&key));
+        hub.store_from(1, &key, series(1.6));
+        assert_eq!(hub.cached_series(&key), None);
+        hub.loaded(2, &key, true);
+        assert!(!hub.inner().invalid.contains(&key));
+        hub.store_from(2, &key, series(0.75));
+        hub.store_from(1, &key, series(1.7));
+        assert_eq!(hub.cached_series(&key), Some(series(0.75)));
+        assert_eq!(hub_with(dir.path()).cached_series(&key), Some(series(0.75)));
+    }
+
+    #[test]
+    fn instruments_on_disk_are_checked_merged_and_loaded_once_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let spy_spec = InstrumentSpec::parse("SPY", None);
+        let qqq_spec = InstrumentSpec::parse("QQQ", None);
+        let t0 = Timestamp::now();
+        // Ein anderes Programm hat QQQ abgelegt, dieses SPY.
+        let other = hub_with(dir.path());
+        let a = hub_with(dir.path());
+        a.instrument_at(&spy_spec, None, t0);
+        let qqq = Instrument {
+            con_id: 3,
+            symbol: "QQQ".into(),
+            local_symbol: "QQQ".into(),
+            ..spy()
+        };
+        other.remember_at(&qqq_spec, None, &qqq, t0);
+        a.remember_at(&spy_spec, None, &spy(), t0);
+        let fresh = hub_with(dir.path());
+        assert_eq!(fresh.instrument_at(&qqq_spec, None, t0), Some(qqq));
+        assert_eq!(fresh.instrument_at(&spy_spec, None, t0), Some(spy()));
+        // Eine conId 0 auf der Platte gilt nicht.
+        let path = dir.path().join(crate::cache::INSTRUMENTS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("\"con_id\": 2", "\"con_id\": 0")).unwrap();
+        assert_eq!(hub_with(dir.path()).instrument(&spy_spec, None), None);
+        // Mehrere Charts zugleich beim Start sehen alle die Datei.
+        std::fs::write(&path, text).unwrap();
+        let hub = Arc::new(hub_with(dir.path()));
+        let seen: Vec<_> = (0..8)
+            .map(|_| {
+                let hub = hub.clone();
+                let spec = spy_spec.clone();
+                std::thread::spawn(move || hub.instrument(&spec, None))
+            })
+            .collect();
+        for t in seen {
+            assert_eq!(t.join().unwrap(), Some(spy()));
+        }
     }
 
     #[test]

@@ -295,6 +295,9 @@ struct Entry {
     status: QuoteStatus,
     /// Nach einem Fehler erst ab dann wieder.
     retry_at: Option<Instant>,
+    /// Die TWS kennt den Kontrakt mit dieser conId nicht (mehr): im Hub
+    /// vergessen und neu suchen (Codex Leistung R1).
+    forget: Option<i64>,
 }
 
 impl Entry {
@@ -310,6 +313,7 @@ impl Entry {
             delayed: false,
             status: QuoteStatus::Waiting,
             retry_at: None,
+            forget: None,
         }
     }
 
@@ -332,6 +336,13 @@ impl Entry {
         self.renew = false;
         self.status = QuoteStatus::Failed(failure_text(fault));
         self.retry_at = Some(now + RETRY);
+        // Ein gemerkter Kontrakt, etwa aus dem Cache, kann veraltet sein.
+        if fault == Fault::UnknownContract
+            && let Some(old) = self.instrument.take()
+        {
+            self.expires = None;
+            self.forget = Some(old.con_id);
+        }
     }
 
     fn row(&self, stale: bool) -> QuoteRow {
@@ -622,6 +633,9 @@ fn run(
         let now = Instant::now();
         for e in &mut entries {
             dirty |= e.read(now);
+            if let Some(con_id) = e.forget.take() {
+                hub.forget(&e.spec, None, con_id);
+            }
         }
         if dirty && last_emit.is_none_or(|t| now >= t + EMIT_EVERY) {
             let stale = conn.is_none() || feed.stale();
