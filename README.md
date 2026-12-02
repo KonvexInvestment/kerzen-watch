@@ -27,7 +27,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **Im Fenster:**
   - Ein Symbol tippen (`SPY`, `VX`, `RTY`) und Enter drücken. Bei Futures wird der vordere Kontrakt genommen.
   - Die Kerzengröße wechselt ein Klick oben links in der Leiste `1m 5m 15m 30m 1h 4h 1D 1W`. Getippt geht es auch: `1`, `5`, `15`, `30`, `60`, `240`, `1d` oder `1w` und Enter.
-  - Tages- und Wochenkerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein.
+  - Tageskerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Wochenkerzen stehen auf dem Montag ihrer Woche. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein. Liegt es außerhalb von Hoch und Tief des Handels, reicht der Docht bis dorthin.
+  - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.

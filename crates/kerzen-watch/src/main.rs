@@ -41,7 +41,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use jiff::Timestamp;
 use kw_core::BarSize;
 use kw_ib::hub::Hub;
@@ -383,7 +384,7 @@ fn error_line(text: &str) -> String {
 /// Eingabe (etwa eine Adresse bei `--host`) und laufen deshalb durch
 /// [`redact`]; Hilfe und Version gehen nach stdout.
 fn parse_cli() -> Result<Cli, ExitCode> {
-    Cli::try_parse().map_err(|e| {
+    Cli::try_parse().and_then(checked).map_err(|e| {
         let text = redact(&e.render().to_string());
         if e.use_stderr() {
             eprint!("{text}");
@@ -392,6 +393,20 @@ fn parse_cli() -> Result<Cli, ExitCode> {
         }
         ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2))
     })
+}
+
+/// Prüfungen über die Regeln von clap hinaus: Mitgeschnitten werden nur
+/// Kerzen mit Uhrzeit (1m bis 4h). Tages- und Wochenkerzen tragen bei IB
+/// nur ein Datum, das der Nachbau von Beweis 10 nicht in eine Zeit umrechnet
+/// (Codex Laufzeiten R1).
+fn checked(cli: Cli) -> Result<Cli, clap::Error> {
+    if cli.record && cli.bar_size.is_some_and(BarSize::is_dated) {
+        return Err(Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            "--record geht nur mit 1m bis 4h, nicht mit Tages- oder Wochenkerzen",
+        ));
+    }
+    Ok(cli)
 }
 
 fn setup_recording(record: bool) -> Result<Option<PathBuf>, String> {
@@ -418,6 +433,7 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("kerzen-watch").chain(args.iter().copied()))
+            .and_then(checked)
     }
 
     #[test]
@@ -465,10 +481,15 @@ mod tests {
             // Verbindungsangaben nur live.
             &["--file", "a.json", "--host", "127.0.0.1"],
             &["--synthetic", "--record"],
+            // Mitschnitt nur mit Uhrzeit (Codex Laufzeiten R1).
+            &["SPY", "1d", "--record"],
+            &["SPY", "1w", "--record"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
         assert!(parse(&["--file", "a.json"]).is_ok());
+        assert!(parse(&["SPY", "4h", "--record"]).is_ok());
+        assert!(parse(&["SPY", "1d"]).is_ok());
         // Die Messung braucht eine Datei oder die künstliche Reihe, nicht
         // den letzten Live-Chart (Codex Alltag R1).
         assert!(parse(&["--auto-pan", "10"]).is_err());

@@ -780,25 +780,47 @@ pub struct MappedBars {
 /// `ibapi` als 0 (`market_data/historical/common/decoders.rs:121–131`) und
 /// fallen durch die Prüfregel „> 0“. Tages- und Wochenkerzen tragen nur ein
 /// Datum: Ihre Zeit ist Mitternacht dieses Tages in der Börsenzeitzone
-/// `zone`; ohne Zone werden sie abgewiesen.
-pub fn map_bars(bars: &[IbBar], zone: Option<&jiff::tz::TimeZone>) -> MappedBars {
+/// `zone`; ohne Zone werden sie abgewiesen. Eine Wochenkerze datiert IB auf
+/// ihren letzten Handelstag, die laufende Woche auf den jüngsten; sie liegt
+/// deshalb auf dem Montag ihrer Woche, damit ihre Zeit während der Woche
+/// gleich bleibt (eigener Befund am Live-Abruf). Ihr Schluss ist bei Futures das
+/// Settlement, und das kann außerhalb von Hoch und Tief des Handels liegen:
+/// Dann reicht der Docht bis zum Settlement, statt dass die Kerze fehlt
+/// (Codex Laufzeiten R1).
+pub fn map_bars(
+    bars: &[IbBar],
+    bar_size: BarSize,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> MappedBars {
     let mut out = MappedBars::default();
     for b in bars {
-        let time = match b.date {
-            BarTimestamp::DateTime(t) => Some(t.unix_timestamp()),
-            BarTimestamp::Date(d) => zone.and_then(|z| midnight(d, z)),
+        let (time, dated) = match b.date {
+            BarTimestamp::DateTime(t) => (Some(t.unix_timestamp()), false),
+            BarTimestamp::Date(d) => {
+                let day = if bar_size == BarSize::W1 {
+                    monday(d)
+                } else {
+                    Some(d)
+                };
+                (day.zip(zone).and_then(|(d, z)| midnight(d, z)), true)
+            }
         };
         let Some(time) = time else {
             out.rejected += 1;
             continue;
         };
-        let bar = Bar {
+        let mut bar = Bar {
             time,
             open: b.open,
             high: b.high,
             low: b.low,
             close: b.close,
         };
+        if dated {
+            // `max`/`min` übergehen NaN; die Prüfregel weist es danach ab.
+            bar.high = bar.high.max(bar.open).max(bar.close);
+            bar.low = bar.low.min(bar.open).min(bar.close);
+        }
         if bar.validate().is_ok() {
             out.bars.push(bar);
         } else {
@@ -806,6 +828,13 @@ pub fn map_bars(bars: &[IbBar], zone: Option<&jiff::tz::TimeZone>) -> MappedBars
         }
     }
     out
+}
+
+/// Montag der Woche von `d`.
+fn monday(d: time::Date) -> Option<time::Date> {
+    d.checked_sub(time::Duration::days(i64::from(
+        d.weekday().number_days_from_monday(),
+    )))
 }
 
 /// Mitternacht von `d` in `zone` als Unix-Sekunden.
@@ -821,7 +850,7 @@ pub fn to_history(
     bars: &[IbBar],
     zone: Option<&jiff::tz::TimeZone>,
 ) -> Result<History, IbError> {
-    let mapped = map_bars(bars, zone);
+    let mapped = map_bars(bars, bar_size, zone);
     let series = Series::new(bar_size, mapped.bars).map_err(|e| IbError::Data(e.to_string()))?;
     Ok(History {
         series,
@@ -930,6 +959,7 @@ mod tests {
                 ib_bar(1_800_000_000, 10.0, 11.0, 9.5, 10.5),
                 ib_bar(1_800_000_300, 10.5, 10.5, 10.5, 10.5),
             ],
+            BarSize::M5,
             None,
         );
         assert_eq!(m.rejected, 0);
@@ -964,6 +994,7 @@ mod tests {
                 ib_bar(3, 10.0, 11.0, 9.0, 10.5),
                 ib_bar(4, f64::NAN, 11.0, 9.0, 10.5),
             ],
+            BarSize::M5,
             None,
         );
         assert_eq!(m.rejected, 3);
@@ -973,7 +1004,7 @@ mod tests {
 
     #[test]
     fn empty_answer_maps_to_empty() {
-        assert_eq!(map_bars(&[], None), MappedBars::default());
+        assert_eq!(map_bars(&[], BarSize::M5, None), MappedBars::default());
     }
 
     #[test]
@@ -984,14 +1015,14 @@ mod tests {
         );
         // Ohne Zone kein Zeitpunkt.
         assert_eq!(
-            map_bars(std::slice::from_ref(&b), None),
+            map_bars(std::slice::from_ref(&b), BarSize::D1, None),
             MappedBars {
                 bars: vec![],
                 rejected: 1
             }
         );
         let chicago = jiff::tz::TimeZone::get("America/Chicago").unwrap();
-        let m = map_bars(&[b], Some(&chicago));
+        let m = map_bars(&[b], BarSize::D1, Some(&chicago));
         assert_eq!(m.rejected, 0);
         // 27.11.2026 00:00 CST = 06:00 UTC.
         let want = jiff::tz::TimeZone::UTC
@@ -1001,7 +1032,75 @@ mod tests {
         assert_eq!(m.bars[0].time, want);
         // Eine Uhrzeit bleibt, wie sie ist, auch mit Zone.
         let t = ib_bar(1_800_000_000, 10.0, 11.0, 9.0, 10.0);
-        assert_eq!(map_bars(&[t], Some(&chicago)).bars[0].time, 1_800_000_000);
+        assert_eq!(
+            map_bars(&[t], BarSize::M5, Some(&chicago)).bars[0].time,
+            1_800_000_000
+        );
+    }
+
+    #[test]
+    fn a_week_starts_on_monday_whatever_day_ib_names() {
+        let chicago = jiff::tz::TimeZone::get("America/Chicago").unwrap();
+        let on = |day: u8| {
+            let mut b = ib_bar(0, 10.0, 11.0, 9.0, 10.0);
+            b.date = BarTimestamp::Date(
+                time::Date::from_calendar_date(2026, time::Month::November, day).unwrap(),
+            );
+            b
+        };
+        // Fertige Woche am Freitag, eine mit Feiertag am Mittwoch, die
+        // laufende am Dienstag: immer Montag 00:00 der Woche.
+        let m = map_bars(&[on(13), on(18), on(24)], BarSize::W1, Some(&chicago));
+        let midnight = |day: i8| {
+            chicago
+                .to_timestamp(jiff::civil::date(2026, 11, day).at(0, 0, 0, 0))
+                .unwrap()
+                .as_second()
+        };
+        let times: Vec<i64> = m.bars.iter().map(|b| b.time).collect();
+        assert_eq!(times, [midnight(9), midnight(16), midnight(23)]);
+        // Eine Tageskerze bleibt an ihrem Tag.
+        let d = map_bars(&[on(25)], BarSize::D1, Some(&chicago));
+        assert_eq!(d.bars[0].time, midnight(25));
+    }
+
+    #[test]
+    fn a_settlement_outside_the_range_stretches_the_wick() {
+        let day = |o, h, l, c| {
+            let mut b = ib_bar(0, o, h, l, c);
+            b.date = BarTimestamp::Date(
+                time::Date::from_calendar_date(2026, time::Month::November, 27).unwrap(),
+            );
+            b
+        };
+        let chicago = jiff::tz::TimeZone::get("America/Chicago").unwrap();
+        // Settlement über dem Hoch und unter dem Tief: Die Kerze bleibt.
+        let m = map_bars(
+            &[day(10.0, 11.0, 9.0, 11.5), day(10.0, 11.0, 9.0, 8.75)],
+            BarSize::D1,
+            Some(&chicago),
+        );
+        assert_eq!(m.rejected, 0);
+        let hl: Vec<(f64, f64, f64)> = m.bars.iter().map(|b| (b.high, b.low, b.close)).collect();
+        assert_eq!(hl, [(11.5, 9.0, 11.5), (11.0, 8.75, 8.75)]);
+        // Fehlende oder kaputte Preise bleiben abgewiesen.
+        for bad in [
+            day(10.0, 11.0, 9.0, 0.0),
+            day(10.0, 11.0, 9.0, f64::NAN),
+            day(10.0, 11.0, 0.0, 10.0),
+        ] {
+            assert_eq!(map_bars(&[bad], BarSize::D1, Some(&chicago)).rejected, 1);
+        }
+        // Mit Uhrzeit gilt die Prüfregel unverändert.
+        assert_eq!(
+            map_bars(
+                &[ib_bar(1_800_000_000, 10.0, 11.0, 9.0, 11.5)],
+                BarSize::M5,
+                None
+            )
+            .rejected,
+            1
+        );
     }
 
     #[test]

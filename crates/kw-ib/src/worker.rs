@@ -332,7 +332,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     ) -> Input {
         match item {
             Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
-                let mapped = map_bars(&h.bars, self.zone().as_ref());
+                let mapped = map_bars(&h.bars, self.request.bar_size, self.zone().as_ref());
                 self.rejected += mapped.rejected;
                 self.snapshot.extend(mapped.bars);
                 Input::Historical
@@ -372,7 +372,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 }
             }
             Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
-                let mapped = map_bars(&[b], self.zone().as_ref());
+                let mapped = map_bars(&[b], self.request.bar_size, self.zone().as_ref());
                 match mapped.bars.first() {
                     Some(&bar) => self.send(LiveEvent::Update { session, bar }),
                     None => {

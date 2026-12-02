@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 /// Kerzengröße. Tages- und Wochenkerzen ([`BarSize::is_dated`]) tragen bei
 /// IB nur ein Datum; ihre Zeit ist Mitternacht dieses Tages in der
-/// Börsenzeitzone. Bei Futures ist das der Tag, an dem die Sitzung endet,
-/// und der Schluss ist das Settlement, sobald die Börse es meldet (IB,
-/// „Historical Bars“).
+/// Börsenzeitzone, bei Wochenkerzen Mitternacht am Montag ihrer Woche. Bei
+/// Futures ist der Tag der, an dem die Sitzung endet, und der Schluss ist
+/// das Settlement, sobald die Börse es meldet (IB, „Historical Bars“).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BarSize {
     #[serde(rename = "1m")]

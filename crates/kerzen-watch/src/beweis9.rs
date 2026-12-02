@@ -43,7 +43,15 @@ fn metrics() -> TextMetrics {
 #[derive(Deserialize)]
 struct RawFile {
     instrument: RawInstrument,
+    bar_size: String,
     bars: Vec<RawBar>,
+}
+
+impl RawFile {
+    /// Tages- und Wochenkerzen: Das Fadenkreuz zeigt nur das Datum.
+    fn dated(&self) -> bool {
+        matches!(self.bar_size.as_str(), "1d" | "1w")
+    }
 }
 
 #[derive(Deserialize)]
@@ -174,8 +182,9 @@ fn oracle_zone(name: &str) -> TimeZone {
     TimeZone::get(iana).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// Datum, Uhrzeit und Zone unabhängig formatiert, Wochentag deutsch.
-fn expected_time(tz: &TimeZone, t: i64) -> String {
+/// Datum, Uhrzeit und Zone unabhängig formatiert, Wochentag deutsch; bei
+/// Tages- und Wochenkerzen (`dated`) nur „Tag Datum“.
+fn expected_time(tz: &TimeZone, t: i64, dated: bool) -> String {
     let z = Timestamp::from_second(t)
         .unwrap()
         .to_zoned_datetime(tz.clone());
@@ -189,16 +198,19 @@ fn expected_time(tz: &TimeZone, t: i64) -> String {
         "Sun" => "So",
         other => panic!("{other}"),
     };
+    if dated {
+        return format!("{day} {}", z.strftime("%d.%m.%y"));
+    }
     format!("{day} {}", z.strftime("%d.%m.%y %H:%M %Z"))
 }
 
 /// Zeitraum von `from` bis `to`: gleicher Tag und gleiche Zone
-/// „Tag Zeit – Zeit Zone“, sonst beide ganz.
+/// „Tag Zeit – Zeit Zone“, sonst beide ganz; ein reines Datum immer ganz.
 fn expected_range(from: &str, to: &str) -> String {
     if from == to {
         return from.to_string();
     }
-    if from[..11] == to[..11] && from[17..] == to[17..] {
+    if from.len() > 17 && to.len() > 17 && from[..11] == to[..11] && from[17..] == to[17..] {
         format!("{} – {}", &from[..17], &to[12..])
     } else {
         format!("{from} – {to}")
@@ -361,9 +373,10 @@ fn check(
         tick_decimals,
     );
     assert_eq!(words(&s.legend), want, "{at}");
+    let dated = case.raw.dated();
     let range = expected_range(
-        &expected_time(tz, raw[first].time),
-        &expected_time(tz, raw[last].time),
+        &expected_time(tz, raw[first].time, dated),
+        &expected_time(tz, raw[last].time, dated),
     );
     assert_eq!(s.time, range, "{at}");
     // Senkrechte Linie in der Spalte der Maus, dort ist eine Kerze gezeichnet.
@@ -416,6 +429,14 @@ fn oracle_helpers_round_and_compare_as_written() {
     assert_eq!(
         expected_range("Mo 23.11.26 18:45 CST", "Mo 23.11.26 19:15 CST"),
         "Mo 23.11.26 18:45 – 19:15 CST"
+    );
+    // Tageskerzen: Datum ohne Uhrzeit, ein Zeitraum immer ganz.
+    let chicago = TimeZone::get("America/Chicago").unwrap();
+    let friday = expected_time(&chicago, 1_795_759_200, true);
+    assert_eq!(friday, "Fr 27.11.26");
+    assert_eq!(
+        expected_range("Mo 23.11.26", &friday),
+        "Mo 23.11.26 – Fr 27.11.26"
     );
     // Eigene Zonentabelle: Windows-Name und Kurzname wie die App, nie die
     // feste Zone EST der Datenbank.
