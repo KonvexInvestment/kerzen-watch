@@ -255,6 +255,20 @@ impl Live {
             // Ein älterer Wechsel; Ereignisse danach kamen schon.
             LiveEvent::Switched { .. } => Applied::default(),
             LiveEvent::Instrument(instrument) => {
+                // Ein anderer Kontrakt (neu aufgelöst, weil die TWS den
+                // gemerkten nicht mehr kannte) hat eine andere Reihe: Die
+                // bisherige gilt nicht (Codex Leistung R1).
+                if self
+                    .instrument
+                    .as_ref()
+                    .is_some_and(|old| old.con_id != instrument.con_id)
+                {
+                    log::info!("Anderer Kontrakt, Reihe beginnt neu");
+                    self.series = LiveSeries::new(self.series.bar_size());
+                    chart.bars.clear();
+                    self.gaps.clear();
+                    self.rejected = 0;
+                }
                 chart.min_tick = instrument.min_tick;
                 chart.time_zone = instrument.exchange_time_zone().unwrap_or_else(|| {
                     log::warn!(
@@ -330,9 +344,12 @@ impl Live {
                 replace,
             } => {
                 let mark = nav.mark(&chart.bars);
+                // Der erste Snapshot enthält die ganze Reihe des Streams und
+                // ersetzt, was der Cache vorab zeigte; ein späterer nur auf
+                // Wunsch des Streams (Cache verworfen, Codex Leistung R1).
+                let replace = replace || self.series.session() == 0;
                 let result = if replace && session >= self.series.session() {
-                    // Was der Cache zeigte, gilt nicht mehr: neue Reihe nur
-                    // aus dem Snapshot.
+                    // Neue Reihe nur aus dem Snapshot.
                     let mut fresh = LiveSeries::new(self.series.bar_size());
                     fresh.snapshot(session, span, bars).map(|_| {
                         self.series = fresh;
@@ -684,7 +701,8 @@ mod tests {
             &mut chart,
             &mut nav,
         );
-        // Cache bis 1500; der Snapshot ab 1200 ergänzt bis 3000.
+        // Cache bis 1500; der Stream ergänzt ab 1200 bis 3000 und schickt
+        // die ganze Reihe.
         let cached: Vec<Bar> = (1..=5).map(|i| bar(300 * i, 10.0)).collect();
         let a = live.apply(
             LiveEvent::Cached {
@@ -697,11 +715,14 @@ mod tests {
         assert!(!a.kept, "Cache zählt nicht als geladen");
         assert_eq!(chart.bars, cached);
         assert_eq!(live.kept(), None);
+        let merged: Vec<Bar> = (1..=10)
+            .map(|i| bar(300 * i, if i < 4 { 10.0 } else { 11.0 }))
+            .collect();
         let a = live.apply(
             LiveEvent::Snapshot {
                 session: 1,
                 span: span(1200, 3000),
-                bars: (4..=10).map(|i| bar(300 * i, 11.0)).collect(),
+                bars: merged.clone(),
                 rejected: 0,
                 replace: false,
             },
@@ -709,8 +730,7 @@ mod tests {
             &mut nav,
         );
         assert!(a.kept);
-        assert_eq!(chart.bars.len(), 10);
-        assert_eq!(chart.bars[0], cached[0]);
+        assert_eq!(chart.bars, merged);
         assert_eq!(chart.bars[3].close, 11.0, "Snapshot gilt im Überlapp");
         assert!(live.gaps().is_empty());
         assert_eq!(live.series(), chart.bars);
@@ -770,6 +790,88 @@ mod tests {
             &mut nav,
         );
         assert_eq!(a.data, None);
+        assert_eq!(chart.bars, fresh);
+    }
+
+    #[test]
+    fn the_first_snapshot_replaces_the_preview_and_later_ones_keep_history() {
+        // Codex Leistung R1: Was der Cache vorab zeigte, ersetzt der erste
+        // Snapshot ganz; nach einem Neustart bleibt die Historie davor.
+        let (mut live, mut chart, mut nav) = setup();
+        live.apply(
+            LiveEvent::Cached {
+                bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let first: Vec<Bar> = (4..=6).map(|i| bar(300 * i, 10.5)).collect();
+        let snapshot = |session, from: i64, bars: Vec<Bar>| LiveEvent::Snapshot {
+            session,
+            span: span(from, bars.last().unwrap().time),
+            bars,
+            rejected: 0,
+            replace: false,
+        };
+        live.apply(snapshot(1, 1200, first.clone()), &mut chart, &mut nav);
+        assert_eq!(chart.bars, first, "Vorschau ersetzt");
+        // Neustart nach langer Pause: Der Snapshot beginnt später, die
+        // Kerzen davor bleiben, dazwischen eine Lücke.
+        let later: Vec<Bar> = (10..=12).map(|i| bar(300 * i, 10.5)).collect();
+        live.apply(snapshot(2, 3000, later), &mut chart, &mut nav);
+        assert_eq!(chart.bars.len(), 6);
+        assert_eq!(chart.bars[0], first[0]);
+        assert_eq!(live.gaps(), &[3000]);
+    }
+
+    #[test]
+    fn another_contract_starts_a_new_series() {
+        // Codex Leistung R1: Kennt die TWS den gemerkten Kontrakt nicht
+        // mehr, kommt ein anderer mit eigener Reihe.
+        let (mut live, mut chart, mut nav) = setup();
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 1500),
+                bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                replace: false,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        // Dasselbe Instrument noch einmal ändert nichts an der Reihe.
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(chart.bars.len(), 5);
+        let other = Instrument {
+            con_id: 2,
+            ..instrument()
+        };
+        let a = live.apply(LiveEvent::Instrument(Box::new(other)), &mut chart, &mut nav);
+        assert_eq!(a.data, Some(Change::Full));
+        assert!(chart.bars.is_empty());
+        assert!(live.series().is_empty());
+        let fresh: Vec<Bar> = (3..=4).map(|i| bar(300 * i, 10.0)).collect();
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 2,
+                span: span(900, 1200),
+                bars: fresh.clone(),
+                rejected: 0,
+                replace: false,
+            },
+            &mut chart,
+            &mut nav,
+        );
         assert_eq!(chart.bars, fresh);
     }
 

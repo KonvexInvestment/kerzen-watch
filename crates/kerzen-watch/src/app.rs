@@ -1191,6 +1191,11 @@ impl App {
                 result = result.and(Err(e));
             }
         }
+        // Die Threads der Streams speichern beim Ende selbst; das Programm
+        // wartet nicht auf sie, also hier (Codex Leistung R1).
+        if let Some(setup) = &self.setup {
+            setup.hub.flush();
+        }
         result
     }
 
@@ -1423,16 +1428,24 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DeviceLost { chart, reason } => {
                 // Nur, wenn ein Fenster mit diesem Gerät noch zeichnet; ein
                 // schon geschlossenes beendet die anderen nicht (Codex
-                // Mehrere Charts R1). Das gemeinsame Gerät trifft alle.
-                if self
-                    .windows
-                    .iter()
-                    .any(|w| chart.is_none_or(|c| w.id == c) && w.gfx.is_some())
-                {
+                // Mehrere Charts R1). Das gemeinsame Gerät trifft die
+                // Fenster, die es nutzen; nutzt es keines mehr, wird es
+                // verworfen und das nächste Fenster holt ein neues (Codex
+                // Leistung R1).
+                let shared = self.gpu.clone();
+                let uses = |w: &ChartWindow| match (chart, w.gfx.as_ref()) {
+                    (_, None) => false,
+                    (Some(c), Some(_)) => w.id == c,
+                    (None, Some(g)) => shared.as_ref().is_some_and(|s| Rc::ptr_eq(s, &g.gpu)),
+                };
+                if self.windows.iter().any(uses) {
                     self.fail(
                         event_loop,
                         format!("Grafikgerät verloren ({reason}), Programm endet"),
                     );
+                } else if chart.is_none() {
+                    log::warn!("Gemeinsames Grafikgerät verloren ({reason}), ohne Fenster");
+                    self.gpu = None;
                 }
             }
             UserEvent::Live { chart, event } => {

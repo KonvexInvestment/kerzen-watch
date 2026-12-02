@@ -38,6 +38,7 @@
 //!   Kontrakt eines gemerkten Instruments als unbekannt, wird er vergessen
 //!   und einmal neu aufgelöst.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -318,6 +319,8 @@ struct Run<E> {
     remembered: bool,
     /// Ein gemerktes Instrument wurde schon einmal neu aufgelöst.
     reresolved: bool,
+    /// Elemente des Streams, die schon vor „gesendet“ kamen.
+    pending: VecDeque<Tapped>,
     /// Das Fenster nimmt keine Ereignisse mehr an.
     gone: bool,
 }
@@ -372,6 +375,8 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Supervisor zurück.
     fn item(&mut self, ib: &mut Session, link: u64, session: u64, item: Tapped) -> Input {
         match item {
+            // Nach dem Rückfall auf die volle Abfrage: Frist neu.
+            Tapped::Sent => Input::StreamStarted,
             Tapped::Snapshot {
                 span,
                 bars,
@@ -434,11 +439,19 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             return false;
         }
         log::warn!("Kontrakt aus dem Cache unbekannt, löse neu auf");
-        self.hub
-            .forget(&self.request.spec, self.request.month.as_deref());
+        if let Some(old) = &self.instrument {
+            self.hub.forget(
+                &self.request.spec,
+                self.request.month.as_deref(),
+                old.con_id,
+            );
+        }
         self.reresolved = true;
         self.remembered = false;
         self.instrument = None;
+        // Der neue Kontrakt hat eine eigene Reihe im Cache.
+        self.primed = false;
+        self.pending.clear();
         self.sup.switch(false);
         true
     }
@@ -474,6 +487,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
         // Den Stream verlassen; ohne andere Charts endet er.
         drop(self.conn.as_mut().and_then(|c| c.sub.take()));
+        self.pending.clear();
         self.primed = false;
         self.sup.switch(keep);
         self.send(LiveEvent::Switched {
@@ -520,7 +534,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             // Eine Meldung hat die Sitzung schon beendet.
         } else if let Some(sub) = conn.sub.as_ref() {
             let wait = until.saturating_duration_since(Instant::now());
-            let mut next = sub.next_timeout(wait);
+            let mut next = match self.pending.pop_front() {
+                Some(item) => Some(item),
+                None => sub.next_timeout(wait),
+            };
             while let Some(item) = next {
                 let input = self.item(&mut conn.session, conn.link, session, item);
                 if self.reresolve(&input) {
@@ -532,7 +549,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 if self.sup.teardown_pending() || Instant::now() >= until {
                     break;
                 }
-                next = sub.try_next();
+                next = match self.pending.pop_front() {
+                    Some(item) => Some(item),
+                    None => sub.try_next(),
+                };
             }
             if sub.is_terminated() && !self.sup.teardown_pending() && session == self.sup.session()
             {
@@ -568,6 +588,7 @@ fn run(
         primed: false,
         remembered: false,
         reresolved: false,
+        pending: VecDeque::new(),
         gone: false,
     };
     r.prime();
@@ -589,6 +610,7 @@ fn run(
                 r.hub.lost(c.link);
             }
             teardown(r.conn.take(), true);
+            r.pending.clear();
         }
         let status = r.sup.status(now);
         if shown != Some(status) {
@@ -726,8 +748,42 @@ fn run(
                     }
                     _ => Err(IbError::Data("keine Sitzung oder kein Instrument".into())),
                 };
-                match started {
-                    Ok(tap) => {
+                let tap = match started {
+                    Ok(tap) => tap,
+                    Err(e) => {
+                        log::warn!("Sitzung {session}: {e}");
+                        r.probe(&e);
+                        r.on(session, Input::StreamFailed(Fault::of(e.class())));
+                        continue;
+                    }
+                };
+                // Die Frist für den Snapshot beginnt erst, wenn der Stream
+                // die Abfrage gesendet hat; bis dahin wartet er an der
+                // Bremse (Codex Leistung R1).
+                let sent = loop {
+                    if inbox.closing() || r.gone {
+                        break 'run;
+                    }
+                    if inbox.switch.is_some() {
+                        continue 'run;
+                    }
+                    match tap.next_timeout(Duration::from_millis(200)) {
+                        Some(Tapped::Sent) => break Ok(()),
+                        Some(Tapped::Failed(e)) => break Err(e),
+                        // Daten ohne „gesendet“ gibt es nicht; sicher ist
+                        // sicher: aufheben, die Abfrage lief.
+                        Some(other) => {
+                            r.pending.push_back(other);
+                            break Ok(());
+                        }
+                        None if tap.is_terminated() => {
+                            break Err(IbError::Data("Stream endete vor der Abfrage".into()));
+                        }
+                        None => {}
+                    }
+                };
+                match sent {
+                    Ok(()) => {
                         if let Some(c) = r.conn.as_mut() {
                             c.sub = Some(tap);
                         }
