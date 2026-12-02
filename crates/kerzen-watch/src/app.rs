@@ -90,6 +90,7 @@ use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
+use crate::timing;
 use crate::watchlist::{self, Item, Watchlist};
 use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
 
@@ -734,6 +735,16 @@ impl ChartWindow {
             g.policy.presented(reaction.request_redraw);
             self.frames += 1;
             log::debug!("Bild {} gezeigt", self.frames);
+            if self.frames == 1 {
+                log::info!(
+                    "Chart {}: erstes Bild nach {} seit Programmstart",
+                    self.id,
+                    timing::ms(timing::start().elapsed())
+                );
+            }
+            if let Some(live) = self.live.as_mut() {
+                live.frame_drawn(!self.chart.bars.is_empty());
+            }
             if retry {
                 g.want_frame();
             }

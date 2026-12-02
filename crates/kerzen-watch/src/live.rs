@@ -37,6 +37,7 @@
 //!   App für alle Fenster zusammen ([`Applied::kept`]).
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -49,6 +50,7 @@ use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth};
 
 use crate::chart::{Change, Chart};
 use crate::entry::Wish;
+use crate::timing::{self, Stopwatch};
 use crate::zuletzt::ChartSpec;
 
 /// Was ein Ereignis geändert hat.
@@ -95,6 +97,16 @@ pub struct Live {
     /// Der Chart, der zuletzt geladen hat, zum Speichern; gesetzt mit dem
     /// ersten Snapshot des Starts bzw. Wechsels.
     kept: Option<ChartSpec>,
+    /// Messung des Starts (ab Programmstart) bzw. des letzten Wechsels
+    /// (ab dem Befehl) für Log und Wechsel-Bench (Funktion „Schneller“).
+    clock: Stopwatch,
+}
+
+/// Woher ein Ereignis Kerzen bringt, für die Stoppuhr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Cache,
+    Tws,
 }
 
 /// Symbol einer Anfrage für Titel und `zuletzt.txt`.
@@ -124,6 +136,7 @@ impl Live {
             generation: 0,
             awaiting: None,
             kept: None,
+            clock: Stopwatch::new(timing::start()),
         }
     }
 
@@ -214,7 +227,74 @@ impl Live {
         self.awaiting = Some(self.generation);
         self.spec = spec;
         self.month = month;
+        self.clock = Stopwatch::new(Instant::now());
         Some(self.empty_chart())
+    }
+
+    /// Misst den Start ab `since` statt ab Programmstart (Wechsel-Bench).
+    pub fn with_clock(mut self, since: Instant) -> Live {
+        self.clock = Stopwatch::new(since);
+        self
+    }
+
+    /// Marken des laufenden Starts oder Wechsels.
+    pub fn stopwatch(&self) -> &Stopwatch {
+        &self.clock
+    }
+
+    /// Das Fenster hat ein Bild gezeichnet; mit Kerzen gilt die Marke
+    /// „im Bild“ des laufenden Starts oder Wechsels.
+    pub fn frame_drawn(&mut self, with_bars: bool) {
+        if with_bars && let Some(t) = self.clock.mark(|c| &mut c.drawn) {
+            log::info!("{}: Kerzen im Bild nach {}", self.what(), timing::ms(t));
+        }
+    }
+
+    /// „Start“ oder „Wechsel n“ für das Log.
+    fn what(&self) -> String {
+        if self.generation == 0 {
+            format!("Start {}", self.label)
+        } else {
+            format!("Wechsel {} {}", self.generation, self.label)
+        }
+    }
+
+    /// Setzt nach einem Ereignis die Marken der Stoppuhr.
+    fn time(&mut self, source: Option<Source>, confirmed: bool) {
+        if confirmed && let Some(t) = self.clock.mark(|c| &mut c.switched) {
+            log::info!("{}: übernommen nach {}", self.what(), timing::ms(t));
+        }
+        if self.awaiting.is_some() {
+            return;
+        }
+        match source {
+            Some(Source::Cache) if !self.series.bars().is_empty() => {
+                if let Some(t) = self.clock.mark(|c| &mut c.cached) {
+                    log::info!(
+                        "{}: {} Kerzen aus dem Cache nach {}",
+                        self.what(),
+                        self.series.bars().len(),
+                        timing::ms(t)
+                    );
+                }
+            }
+            Some(Source::Tws) if self.series.session() > 0 => {
+                if let Some(t) = self.clock.mark(|c| &mut c.snapshot) {
+                    log::info!(
+                        "{}: Snapshot mit {} Kerzen nach {}",
+                        self.what(),
+                        self.series.bars().len(),
+                        timing::ms(t)
+                    );
+                }
+            }
+            _ => {}
+        }
+        if self.status == Status::Live
+            && let Some(t) = self.clock.mark(|c| &mut c.live)
+        {
+            log::info!("{}: live nach {}", self.what(), timing::ms(t));
+        }
     }
 
     /// Leerer Chart, bis das Instrument aufgelöst ist. Der Tick 0,01 und
@@ -248,6 +328,23 @@ impl Live {
 
     /// Übernimmt ein Ereignis des Workers in Chart und Ansicht.
     pub fn apply(&mut self, event: LiveEvent, chart: &mut Chart, nav: &mut Navigator) -> Applied {
+        let source = match &event {
+            LiveEvent::Cached { .. } => Some(Source::Cache),
+            LiveEvent::Snapshot { .. } => Some(Source::Tws),
+            _ => None,
+        };
+        let confirmed = matches!(
+            (&event, self.awaiting),
+            (LiveEvent::Switched { generation }, Some(g)) if *generation == g
+        );
+        let applied = self.apply_event(event, chart, nav);
+        if self.stopped.is_none() {
+            self.time(source, confirmed);
+        }
+        applied
+    }
+
+    fn apply_event(&mut self, event: LiveEvent, chart: &mut Chart, nav: &mut Navigator) -> Applied {
         if self.stopped.is_some() {
             return Applied::default();
         }
