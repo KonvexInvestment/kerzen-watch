@@ -19,6 +19,11 @@
 //! - Ohne `--bench-takt` wartet jeder Schritt bis „live“ und dann
 //!   [`PAUSE`]; mit Takt kommt der nächste Wechsel nach dieser Zeit, wie
 //!   schnelles Durchklicken, und nur der letzte wartet bis „live“.
+//! - Mit `--bench-vorladen` laufen wie in der App Kurse und Vorladen für
+//!   die Symbole des Skripts als Watchlist ([`QuoteWorker`],
+//!   [`Prefetcher`]) mit der Kerzengröße des Charts. Nach dem Start wartet
+//!   der Lauf, bis alle Reihen im Cache sind (höchstens [`PREFETCH_LIMIT`]),
+//!   und misst erst dann die Wechsel.
 //! - Braucht die TWS mit der Client-ID des Systems; die App darf dabei
 //!   nicht laufen. IB nur lesend wie die App.
 
@@ -30,6 +35,8 @@ use std::time::{Duration, Instant};
 use kw_core::{BarSize, Navigator};
 use kw_ib::hub::Hub;
 use kw_ib::ib::Endpoint;
+use kw_ib::prefetch::Prefetcher;
+use kw_ib::quotes::{Listed, QuoteWorker};
 use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 
@@ -43,6 +50,9 @@ pub const PAUSE: Duration = Duration::from_secs(1);
 
 /// Höchstens so lange je Schritt bis „live“.
 pub const STEP_LIMIT: Duration = Duration::from_secs(40);
+
+/// Höchstens so lange auf das Vorladen warten.
+pub const PREFETCH_LIMIT: Duration = Duration::from_secs(90);
 
 /// Ein Eintrag des Skripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +111,8 @@ pub struct Config {
     pub rounds: usize,
     /// Abstand der Wechsel; `None`: jeweils bis „live“ und [`PAUSE`].
     pub pace: Option<Duration>,
+    /// Kurse und Vorladen wie in der App.
+    pub prefetch: bool,
 }
 
 /// Ein gemessener Schritt.
@@ -117,6 +129,9 @@ pub struct Report {
     pub rows: Vec<Row>,
     pub cache: String,
     pub pace: Option<Duration>,
+    /// Mit Vorladen: Zeit nach „live“ des Starts, bis alle Reihen da
+    /// waren, und deren Zahl; `None` ohne Vorladen.
+    pub prefetched: Option<(Option<Duration>, usize)>,
 }
 
 fn cell(d: Option<Duration>) -> String {
@@ -147,6 +162,15 @@ impl Report {
                 None => format!("jeder Schritt bis „live“, dann {}", timing::ms(PAUSE)),
             }
         );
+        if let Some((took, n)) = self.prefetched {
+            out.push_str(&match took {
+                Some(t) => format!("Vorladen: {n} Reihen nach {}\n", timing::ms(t)),
+                None => format!(
+                    "Vorladen: {n} Reihen nicht alle binnen {}\n",
+                    timing::ms(PREFETCH_LIMIT)
+                ),
+            });
+        }
         out.push_str("Runde | Schritt | übernommen | Cache | Snapshot | live\n");
         for r in &self.rows {
             out.push_str(&format!(
@@ -246,11 +270,27 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
         None => (fresh_cache()?, true),
     };
     let hub = Arc::new(Hub::new(config.endpoint.clone()).with_cache(dir.clone()));
+    let symbols: Vec<String> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Start(s, _) | Step::Symbol(s) => Some(s.clone()),
+            Step::Bars(_) => None,
+        })
+        .fold(Vec::new(), |mut v, s| {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+            v
+        });
+    let specs: Vec<InstrumentSpec> = symbols
+        .iter()
+        .map(|s| InstrumentSpec::parse(s, None))
+        .collect();
     let spec = InstrumentSpec::parse(symbol, None);
     let (tx, rx) = mpsc::channel();
     let started = Instant::now();
     let worker = Worker::start(
-        hub,
+        hub.clone(),
         LiveRequest {
             spec: spec.clone(),
             month: None,
@@ -274,6 +314,8 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
         rx,
     };
     let mut rows = Vec::new();
+    let mut prefetched = None;
+    let mut helpers: Option<(QuoteWorker, Prefetcher)> = None;
     let result = (|| {
         for round in 0..config.rounds.max(1) {
             let script = if round == 0 { steps } else { &steps[1..] };
@@ -300,6 +342,44 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
                         w.pump(Instant::now() + PAUSE, false)?;
                     }
                 }
+                if config.prefetch {
+                    let bar_size = w.live.request().2;
+                    match helpers.as_ref() {
+                        Some((_, p)) => p.set_wanted(specs.clone(), vec![bar_size]),
+                        None => {
+                            let listed = symbols
+                                .iter()
+                                .zip(&specs)
+                                .map(|(key, spec)| Listed {
+                                    key: key.clone(),
+                                    spec: spec.clone(),
+                                })
+                                .collect();
+                            let quotes = QuoteWorker::start(hub.clone(), listed, |_| true)
+                                .map_err(|e| e.to_string())?;
+                            let p = Prefetcher::start(hub.clone()).map_err(|e| e.to_string())?;
+                            p.set_wanted(specs.clone(), vec![bar_size]);
+                            helpers = Some((quotes, p));
+                            let t0 = Instant::now();
+                            let all = || {
+                                specs.iter().all(|spec| {
+                                    hub.instrument(spec, None).is_some_and(|i| {
+                                        hub.has_series(&Hub::series_key(&i, bar_size))
+                                    })
+                                })
+                            };
+                            while !all() && t0.elapsed() < PREFETCH_LIMIT {
+                                w.pump(Instant::now() + Duration::from_millis(100), false)?;
+                            }
+                            let took = all().then(|| t0.elapsed());
+                            eprintln!(
+                                "Vorladen: {}",
+                                took.map_or_else(|| "nicht fertig".to_owned(), timing::ms)
+                            );
+                            prefetched = Some((took, specs.len()));
+                        }
+                    }
+                }
                 let row = Row {
                     round,
                     label: step.label(),
@@ -318,6 +398,10 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
         Ok(())
     })();
     w.live.stop();
+    if let Some((mut q, mut p)) = helpers {
+        q.close();
+        p.close();
+    }
     if temporary {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -330,6 +414,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
             dir.display().to_string()
         },
         pace: config.pace,
+        prefetched,
     })
 }
 

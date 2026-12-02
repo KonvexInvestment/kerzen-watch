@@ -790,6 +790,46 @@ impl Hub {
         saved
     }
 
+    /// Vorladen ([`crate::prefetch`]): `true`, wenn die Reihe einen Stand
+    /// im Cache hat (Stream, Speicher oder Platte) oder ein Stream sie
+    /// lädt. Ohne Cache immer `true`: Es gibt nichts vorzuladen.
+    pub fn has_series(&self, key: &SeriesKey) -> bool {
+        if self.cache.is_none() || self.inner().feeds.iter().any(|f| f.key() == *key) {
+            return true;
+        }
+        self.cached(key).0.is_some()
+    }
+
+    /// Vorladen: übernimmt `series` als Stand der Reihe, wenn sie dann noch
+    /// keinen hat, kein Stream sie lädt und ihre Epoche noch `seen` ist
+    /// (gelesen vor der Abfrage). Sonst bleibt der vorhandene Stand, und
+    /// das Ergebnis `false`. Unter `series_io` wie jedes Speichern: Kein
+    /// Verwerfen und kein Stream-Speichern läuft dazwischen.
+    pub fn adopt_series(&self, key: &SeriesKey, series: CachedSeries, seen: u64) -> bool {
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let unread = {
+            let inner = self.inner();
+            if inner.epoch(key) != seen
+                || inner.feeds.iter().any(|f| f.key() == *key)
+                || inner.series.iter().any(|e| e.0 == *key)
+            {
+                return false;
+            }
+            inner.unread.contains(key)
+        };
+        // Ein verworfener Stand auf der Platte zählt nicht.
+        if !unread && cache.load_series(key).is_some() {
+            return false;
+        }
+        self.store_series(key, series)
+    }
+
     /// Wie [`Self::store_series`], aber nur vom Stream `feed`, wenn er die
     /// Reihe schreiben darf. `true`, wenn nichts mehr zu tun ist.
     #[cfg(test)]
@@ -1211,6 +1251,54 @@ mod tests {
         assert_eq!(hub.cached_series(&key(6)), None, "Datei gilt nicht mehr");
         hub.store_series(&key(6), series.clone());
         assert_eq!(hub.cached_series(&key(6)), Some((series, 1)));
+    }
+
+    #[test]
+    fn prefetched_series_fill_only_an_empty_slot_of_the_current_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |con_id| SeriesKey {
+            con_id,
+            bar_size: BarSize::H1,
+            use_rth: true,
+        };
+        let series = CachedSeries::new(
+            BarSize::H1,
+            vec![kw_core::Bar {
+                time: 1_800_000_000,
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+            }],
+            1_800_000_000,
+        )
+        .unwrap();
+        // Ohne Cache gibt es nichts vorzuladen.
+        let none = hub(1);
+        assert!(none.has_series(&key(1)));
+        assert!(!none.adopt_series(&key(1), series.clone(), 0));
+        let hub = hub_with(dir.path());
+        assert!(!hub.has_series(&key(1)));
+        assert!(hub.adopt_series(&key(1), series.clone(), 0));
+        assert!(hub.has_series(&key(1)));
+        assert_eq!(hub.cached_series(&key(1)), Some((series.clone(), 0)));
+        // Ein vorhandener Stand bleibt, auch wenn er nur auf der Platte liegt.
+        assert!(!hub.adopt_series(&key(1), series.clone(), 0));
+        let fresh = hub_with(dir.path());
+        assert!(!fresh.adopt_series(&key(1), series.clone(), 0));
+        // Verworfen, während die Abfrage lief: Das Ergebnis gilt nicht.
+        assert_eq!(hub.invalidate(1, &key(1), 0), 1);
+        assert!(!hub.has_series(&key(1)));
+        assert!(!hub.adopt_series(&key(1), series.clone(), 0));
+        assert!(hub.adopt_series(&key(1), series.clone(), 1));
+        assert_eq!(hub.cached_series(&key(1)), Some((series.clone(), 1)));
+        // Lädt ein Stream die Reihe, schreibt er sie selbst.
+        hub.inner()
+            .feeds
+            .push(Arc::new(crate::feed::Feed::new(key(2), 1)));
+        assert!(hub.has_series(&key(2)));
+        assert!(!hub.adopt_series(&key(2), series, 0));
+        assert_eq!(hub.cached_series(&key(2)), None);
     }
 
     #[test]
