@@ -28,30 +28,48 @@
 //!   Der Hub merkt sich das für alle Charts ([`Hub::id_held_until`]), auch
 //!   für einen, der erst später dazukommt.
 //! - Bremse: Alle Sessions einer Verbindung teilen sie, auch über einen
-//!   Neuaufbau hinweg. Zwei Fenster mit demselben Chart fragen den Stream
-//!   so nicht binnen 15 s doppelt ab.
-//! - Aufgelöste Instrumente merkt sich der Hub [`INSTRUMENT_TTL`] lang,
-//!   Futures höchstens bis zum Handelsende des Kontrakts
-//!   ([`Hub::instrument`]). Löst ein Chart gerade dasselbe auf, wartet ein
-//!   zweiter darauf ([`Hub::claim`]). Zwei Fenster mit demselben Symbol in
-//!   anderer Kerzengröße suchen den Kontrakt so nur einmal, statt 15 s auf
-//!   die Bremse zu warten.
+//!   Neuaufbau hinweg.
+//! - Gemeinsamer Stream (Funktion „Leistung“, [`Hub::tap`]): Charts mit
+//!   derselben Reihe auf derselben Verbindung hängen an einem Abo
+//!   ([`crate::feed`]). Ein zweites Fenster mit demselben Chart fragt so
+//!   nicht noch einmal ab und wartet nicht 15 s auf die Bremse.
+//! - Aufgelöste Instrumente merkt sich der Hub, Futures höchstens bis zum
+//!   Handelsende des Kontrakts ([`Hub::instrument`]): ohne Cache
+//!   [`INSTRUMENT_TTL`] lang, mit Cache ([`Hub::with_cache`]) Aktien
+//!   [`STOCK_TTL`] lang, auch auf der Platte. Löst ein Chart gerade
+//!   dasselbe auf, wartet ein zweiter darauf ([`Hub::claim`]).
+//! - Cache der Reihen (mit [`Hub::with_cache`]): die zuletzt genutzten
+//!   [`RAM_SERIES`] im Speicher, alle auf der Platte
+//!   ([`crate::cache::DiskCache`]). Die Charts zeigen ihn sofort
+//!   ([`Hub::cached_series`]), der Stream fragt nur die Lücke ab.
+//!   `--record` ([`Hub::exclusive`]) hat keinen Cache.
+//!
+//! Sperren: erst der Hub, dann ein Stream; der Thread eines Streams ruft
+//! den Hub nie, während er seine eigene Sperre hält.
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jiff::Timestamp;
-use kw_core::Instrument;
+use jiff::{SignedDuration, Timestamp};
+use kw_core::{BarSize, CachedSeries, Instrument, InstrumentKind};
 
+use crate::cache::{DiskCache, SeriesKey, StoredInstrument, spec_key};
+use crate::feed::{self, Feed, Tap};
 use crate::ib::{Connecting, Endpoint, IbError, Session};
 use crate::live::{Fault, ID_GRACE, Notice};
 use crate::select::{InstrumentSpec, expires_at};
 use crate::throttle::Throttle;
 
-/// So lange gilt ein aufgelöstes Instrument für weitere Charts.
+/// So lange gilt ein aufgelöstes Instrument ohne Cache für weitere Charts.
 pub const INSTRUMENT_TTL: Duration = Duration::from_secs(10 * 60);
+/// So lange gilt eine aufgelöste Aktie mit Cache (Bennetts Wahl, Funktion
+/// „Leistung“); Futures gelten bis zum Handelsende.
+pub const STOCK_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// So viele Reihen hält der Hub im Speicher.
+pub const RAM_SERIES: usize = 32;
 /// So lange hält ein Chart das Auflösen eines Instruments für sich, falls
 /// er dabei verschwindet.
 pub const CLAIM_TTL: Duration = Duration::from_secs(30);
@@ -109,13 +127,25 @@ enum State {
 }
 
 /// Ein aufgelöstes Instrument.
+#[derive(Debug, Clone)]
 struct Known {
-    spec: InstrumentSpec,
+    /// [`spec_key`] der Anfrage.
+    spec: String,
     month: Option<String>,
-    at: Instant,
-    /// Handelsende bei Futures.
-    expires: Option<Timestamp>,
+    /// Gilt bis dann.
+    until: Timestamp,
     instrument: Instrument,
+}
+
+impl Known {
+    fn stored(&self) -> StoredInstrument {
+        StoredInstrument {
+            spec: self.spec.clone(),
+            month: self.month.clone(),
+            until: self.until.as_second(),
+            instrument: self.instrument.clone(),
+        }
+    }
 }
 
 struct Inner {
@@ -133,8 +163,14 @@ struct Inner {
     /// Bis dann kann eine eigene frühere Verbindung die Client-ID halten.
     id_held_until: Option<Instant>,
     instruments: Vec<Known>,
+    /// Die Kontrakte der Platte sind gelesen.
+    instruments_loaded: bool,
     /// Wer gerade welches Instrument auflöst, seit wann.
     claims: Vec<(InstrumentSpec, Option<String>, Instant)>,
+    /// Zuletzt genutzte Reihen, mit Zeit der letzten Nutzung.
+    series: Vec<(SeriesKey, CachedSeries, Instant)>,
+    /// Laufende Streams.
+    feeds: Vec<Arc<Feed>>,
 }
 
 impl Inner {
@@ -211,6 +247,8 @@ impl Inner {
 pub struct Hub {
     endpoint: Endpoint,
     exclusive: bool,
+    /// Cache auf der Platte; ohne ihn auch keiner im Speicher.
+    cache: Option<DiskCache>,
     inner: Mutex<Inner>,
 }
 
@@ -219,6 +257,7 @@ impl Hub {
         Hub {
             endpoint,
             exclusive: false,
+            cache: None,
             inner: Mutex::new(Inner {
                 link: 0,
                 state: State::Down,
@@ -228,15 +267,32 @@ impl Hub {
                 lost: false,
                 id_held_until: None,
                 instruments: Vec::new(),
+                instruments_loaded: false,
                 claims: Vec::new(),
+                series: Vec::new(),
+                feeds: Vec::new(),
             }),
         }
     }
 
-    /// Nur ein Chart (`--record`): Jeder Neustart verbindet neu.
+    /// Nur ein Chart (`--record`): Jeder Neustart verbindet neu, ohne Cache.
     pub fn exclusive(mut self) -> Hub {
         self.exclusive = true;
+        self.cache = None;
         self
+    }
+
+    /// Cache der Kontrakte und Reihen im Ordner `dir`, außer bei
+    /// [`Self::exclusive`].
+    pub fn with_cache(mut self, dir: PathBuf) -> Hub {
+        if !self.exclusive {
+            self.cache = Some(DiskCache::new(dir));
+        }
+        self
+    }
+
+    pub fn has_cache(&self) -> bool {
+        self.cache.is_some()
     }
 
     pub fn is_exclusive(&self) -> bool {
@@ -364,35 +420,93 @@ impl Hub {
         }
     }
 
-    /// Instrument zu `spec` und `month`, wenn ein Chart es vor weniger als
-    /// [`INSTRUMENT_TTL`] aufgelöst hat und es noch gehandelt wird.
+    /// Instrument zu `spec` und `month`, wenn ein Chart es aufgelöst hat
+    /// und es noch gilt: ohne Cache [`INSTRUMENT_TTL`] lang, mit Cache aus
+    /// Speicher oder Platte, Aktien [`STOCK_TTL`] lang; Futures höchstens
+    /// bis zum Handelsende.
     pub fn instrument(&self, spec: &InstrumentSpec, month: Option<&str>) -> Option<Instrument> {
-        self.instrument_at(spec, month, Instant::now(), Timestamp::now())
+        self.instrument_at(spec, month, Timestamp::now())
     }
 
     fn instrument_at(
         &self,
         spec: &InstrumentSpec,
         month: Option<&str>,
-        now: Instant,
-        wall: Timestamp,
+        now: Timestamp,
     ) -> Option<Instrument> {
+        self.load_instruments();
+        let key = spec_key(spec);
         let mut inner = self.inner();
-        inner.instruments.retain(|k| {
-            now.saturating_duration_since(k.at) < INSTRUMENT_TTL
-                && k.expires.is_none_or(|t| wall < t)
-        });
+        inner.instruments.retain(|k| now < k.until);
         inner
             .instruments
             .iter()
-            .find(|k| k.spec == *spec && k.month.as_deref() == month)
+            .find(|k| k.spec == key && k.month.as_deref() == month)
             .map(|k| k.instrument.clone())
     }
 
+    /// Liest beim ersten Mal die Kontrakte von der Platte.
+    fn load_instruments(&self) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        if std::mem::replace(&mut self.inner().instruments_loaded, true) {
+            return;
+        }
+        let stored = cache.load_instruments();
+        let mut inner = self.inner();
+        for st in stored {
+            if inner
+                .instruments
+                .iter()
+                .any(|k| k.spec == st.spec && k.month == st.month)
+            {
+                continue;
+            }
+            let Ok(until) = Timestamp::from_second(st.until) else {
+                continue;
+            };
+            inner.instruments.push(Known {
+                spec: st.spec,
+                month: st.month,
+                until,
+                instrument: st.instrument,
+            });
+        }
+    }
+
+    /// Bis wann ein eben aufgelöstes Instrument gilt.
+    fn valid_until(
+        &self,
+        spec: &InstrumentSpec,
+        instrument: &Instrument,
+        now: Timestamp,
+    ) -> Timestamp {
+        let expires = match (spec, instrument.last_trade_date) {
+            (InstrumentSpec::Future(root), Some(date)) => expires_at(date, root.rules().close).ok(),
+            _ => None,
+        };
+        let ttl = if self.cache.is_some() && instrument.kind == InstrumentKind::Stock {
+            STOCK_TTL
+        } else {
+            INSTRUMENT_TTL
+        };
+        let by_ttl = SignedDuration::try_from(ttl)
+            .ok()
+            .and_then(|d| now.checked_add(d).ok())
+            .unwrap_or(now);
+        match expires {
+            // Mit Cache gilt ein Future bis zum Handelsende.
+            Some(t) if self.cache.is_some() => t,
+            Some(t) => t.min(by_ttl),
+            None => by_ttl,
+        }
+    }
+
     /// Merkt sich ein aufgelöstes Instrument für andere Charts und gibt
-    /// das Auflösen frei.
+    /// das Auflösen frei; mit Cache auch auf der Platte.
     pub fn remember(&self, spec: &InstrumentSpec, month: Option<&str>, instrument: &Instrument) {
-        self.remember_at(spec, month, instrument, Instant::now());
+        self.remember_at(spec, month, instrument, Timestamp::now());
     }
 
     fn remember_at(
@@ -400,25 +514,42 @@ impl Hub {
         spec: &InstrumentSpec,
         month: Option<&str>,
         instrument: &Instrument,
-        now: Instant,
+        now: Timestamp,
     ) {
-        let expires = match (spec, instrument.last_trade_date) {
-            (InstrumentSpec::Future(root), Some(date)) => expires_at(date, root.rules().close).ok(),
-            _ => None,
-        };
+        self.load_instruments();
+        let until = self.valid_until(spec, instrument, now);
+        let key = spec_key(spec);
         let mut inner = self.inner();
         inner
             .instruments
-            .retain(|k| !(k.spec == *spec && k.month.as_deref() == month));
+            .retain(|k| !(k.spec == key && k.month.as_deref() == month));
         inner.instruments.push(Known {
-            spec: spec.clone(),
+            spec: key,
             month: month.map(str::to_owned),
-            at: now,
-            expires,
+            until,
             instrument: instrument.clone(),
         });
+        let stored: Vec<StoredInstrument> = inner.instruments.iter().map(Known::stored).collect();
         drop(inner);
         self.release(spec, month);
+        if let Some(cache) = self.cache.as_ref() {
+            cache.save_instruments(&stored);
+        }
+    }
+
+    /// Vergisst ein Instrument, etwa wenn die TWS den Kontrakt aus dem
+    /// Cache nicht mehr kennt.
+    pub fn forget(&self, spec: &InstrumentSpec, month: Option<&str>) {
+        let key = spec_key(spec);
+        let mut inner = self.inner();
+        inner
+            .instruments
+            .retain(|k| !(k.spec == key && k.month.as_deref() == month));
+        let stored: Vec<StoredInstrument> = inner.instruments.iter().map(Known::stored).collect();
+        drop(inner);
+        if let Some(cache) = self.cache.as_ref() {
+            cache.save_instruments(&stored);
+        }
     }
 
     /// `true`: Der Chart löst `spec` selbst auf und gibt es danach mit
@@ -452,6 +583,142 @@ impl Hub {
         self.inner()
             .claims
             .retain(|(s, m, _)| !(s == spec && m.as_deref() == month));
+    }
+
+    /// Schlüssel der Reihe eines Instruments.
+    pub fn series_key(instrument: &Instrument, bar_size: BarSize) -> SeriesKey {
+        SeriesKey {
+            con_id: instrument.con_id,
+            bar_size,
+            use_rth: crate::worker::use_rth(instrument),
+        }
+    }
+
+    /// Stand der Reihe aus dem Cache: aus einem laufenden Stream, aus dem
+    /// Speicher oder von der Platte. `None` ohne Cache.
+    pub fn cached_series(&self, key: &SeriesKey) -> Option<CachedSeries> {
+        let cache = self.cache.as_ref()?;
+        {
+            let mut inner = self.inner();
+            let live = inner
+                .feeds
+                .iter()
+                .filter(|f| f.key() == *key)
+                .find_map(|f| f.current(false));
+            if live.is_some() {
+                return live;
+            }
+            if let Some(e) = inner.series.iter_mut().find(|e| e.0 == *key) {
+                e.2 = Instant::now();
+                return Some(e.1.clone());
+            }
+        }
+        let loaded = cache.load_series(key)?;
+        self.keep_series(key, loaded.clone());
+        Some(loaded)
+    }
+
+    /// Im Speicher halten, die am längsten ungenutzten fallen weg.
+    fn keep_series(&self, key: &SeriesKey, series: CachedSeries) {
+        let mut inner = self.inner();
+        inner.series.retain(|e| e.0 != *key);
+        inner.series.push((*key, series, Instant::now()));
+        while inner.series.len() > RAM_SERIES {
+            let oldest = inner
+                .series
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.2)
+                .map(|(i, _)| i);
+            if let Some(i) = oldest {
+                inner.series.remove(i);
+            }
+        }
+    }
+
+    /// Neuer Stand einer Reihe: Speicher und Platte.
+    pub fn store_series(&self, key: &SeriesKey, series: CachedSeries) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        cache.save_series(key, &series);
+        self.keep_series(key, series);
+    }
+
+    /// Die Reihe gilt nicht mehr (Überlapp geändert).
+    pub fn drop_series(&self, key: &SeriesKey) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        self.inner().series.retain(|e| e.0 != *key);
+        cache.remove_series(key);
+    }
+
+    /// Ein Stream ist zu Ende.
+    pub(crate) fn feed_ended(&self, feed: &Arc<Feed>) {
+        self.inner().feeds.retain(|f| !Arc::ptr_eq(f, feed));
+    }
+
+    /// Abonniert die Reihe von `instrument` in `bar_size` auf der
+    /// Verbindung `link`: am laufenden Stream, sonst an einem neuen, den
+    /// eine eigene Session an `session` abfragt. Der neue fragt nur die
+    /// Lücke seit dem Cache ab ([`kw_core::cache::plan`]).
+    pub fn tap(
+        self: &Arc<Self>,
+        link: u64,
+        session: &Session,
+        instrument: &Instrument,
+        bar_size: BarSize,
+    ) -> Result<Tap, IbError> {
+        let key = Hub::series_key(instrument, bar_size);
+        let join = |inner: &mut Inner| {
+            inner.feeds.retain(|f| f.is_alive());
+            inner
+                .feeds
+                .iter()
+                .filter(|f| f.link() == link && f.key() == key)
+                .find_map(|f| f.subscribe())
+        };
+        if let Some(tap) = join(&mut self.inner()) {
+            log::info!("Reihe {key}: am laufenden Stream");
+            return Ok(tap);
+        }
+        let base = self.cached_series(&key);
+        let fetch = kw_core::cache::plan(
+            base.as_ref(),
+            Timestamp::now().as_second(),
+            feed::seconds_allowed(),
+        );
+        // Ein zu alter Cache wird nicht ergänzt: Der Snapshot ersetzt, was
+        // die Charts aus ihm zeigen.
+        let replace = base.is_some() && fetch == kw_core::Fetch::Full;
+        let own = session.attach()?;
+        let new = Arc::new(Feed::new(key, link));
+        let Some(tap) = new.subscribe() else {
+            return Err(IbError::Data("neuer Stream nimmt nichts an".into()));
+        };
+        {
+            let mut inner = self.inner();
+            // Ein anderer Chart war schneller.
+            if let Some(other) = join(&mut inner) {
+                return Ok(other);
+            }
+            inner.feeds.push(new.clone());
+        }
+        let started = feed::spawn(feed::Start {
+            hub: self.clone(),
+            feed: new.clone(),
+            session: own,
+            instrument: instrument.clone(),
+            base,
+            fetch,
+            replace,
+        });
+        if let Err(e) = started {
+            self.feed_ended(&new);
+            return Err(IbError::Api(format!("Stream ohne eigenen Thread: {e}")));
+        }
+        Ok(tap)
     }
 }
 
@@ -511,12 +778,8 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn a_resolved_instrument_serves_other_charts_for_a_while() {
-        let hub = hub(1);
-        let vx = InstrumentSpec::parse("VX", None);
-        let spy = InstrumentSpec::parse("SPY", None);
-        let instrument = Instrument {
+    fn vix(last_trade_date: Option<jiff::civil::Date>) -> Instrument {
+        Instrument {
             con_id: 1,
             kind: kw_core::InstrumentKind::Future,
             symbol: "VIX".into(),
@@ -529,34 +792,144 @@ mod tests {
             min_tick: 0.05,
             time_zone: "US/Central".into(),
             contract_month: Some("202612".into()),
+            last_trade_date,
+        }
+    }
+
+    fn spy() -> Instrument {
+        Instrument {
+            con_id: 2,
+            kind: kw_core::InstrumentKind::Stock,
+            symbol: "SPY".into(),
+            local_symbol: "SPY".into(),
+            exchange: "SMART".into(),
+            primary_exchange: Some("ARCA".into()),
+            trading_class: "SPY".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
             last_trade_date: None,
-        };
-        let t0 = Instant::now();
-        let wall = Timestamp::now();
-        hub.remember_at(&vx, None, &instrument, t0);
-        assert_eq!(
-            hub.instrument_at(&vx, None, t0, wall),
-            Some(instrument.clone())
-        );
-        assert_eq!(hub.instrument_at(&vx, Some("2027-01"), t0, wall), None);
-        assert_eq!(hub.instrument_at(&spy, None, t0, wall), None);
-        let later = t0 + INSTRUMENT_TTL;
-        assert_eq!(
-            hub.instrument_at(&vx, None, later, wall),
-            None,
-            "abgelaufen"
-        );
+        }
+    }
+
+    fn after(t: Timestamp, d: Duration) -> Timestamp {
+        t.checked_add(SignedDuration::try_from(d).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_resolved_instrument_serves_other_charts_for_a_while() {
+        let hub = hub(1);
+        let vx = InstrumentSpec::parse("VX", None);
+        let spy_spec = InstrumentSpec::parse("SPY", None);
+        let t0: Timestamp = "2026-12-01T15:00:00Z".parse().unwrap();
+        hub.remember_at(&vx, None, &vix(None), t0);
+        assert_eq!(hub.instrument_at(&vx, None, t0), Some(vix(None)));
+        assert_eq!(hub.instrument_at(&vx, Some("2027-01"), t0), None);
+        assert_eq!(hub.instrument_at(&spy_spec, None, t0), None);
+        let later = after(t0, INSTRUMENT_TTL);
+        assert_eq!(hub.instrument_at(&vx, None, later), None, "abgelaufen");
         assert!(hub.inner().instruments.is_empty());
         // Futures höchstens bis zum Handelsende (Codex Mehrere Charts R1).
-        let expiring = Instrument {
-            last_trade_date: Some(jiff::civil::date(2026, 12, 16)),
-            ..instrument
-        };
-        hub.remember_at(&vx, None, &expiring, t0);
+        let expiring = vix(Some(jiff::civil::date(2026, 12, 16)));
         let before: Timestamp = "2026-12-16T13:59:00Z".parse().unwrap();
-        let after: Timestamp = "2026-12-16T14:00:00Z".parse().unwrap();
-        assert!(hub.instrument_at(&vx, None, t0, before).is_some());
-        assert_eq!(hub.instrument_at(&vx, None, t0, after), None);
+        let end: Timestamp = "2026-12-16T14:00:00Z".parse().unwrap();
+        hub.remember_at(&vx, None, &expiring, after(before, Duration::ZERO));
+        assert!(hub.instrument_at(&vx, None, before).is_some());
+        assert_eq!(hub.instrument_at(&vx, None, end), None);
+        // Ohne Cache auch Aktien nur zehn Minuten.
+        hub.remember_at(&spy_spec, None, &spy(), t0);
+        assert_eq!(
+            hub.instrument_at(&spy_spec, None, after(t0, INSTRUMENT_TTL)),
+            None
+        );
+    }
+
+    #[test]
+    fn with_a_cache_instruments_last_longer_and_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let vx = InstrumentSpec::parse("VX", None);
+        let spy_spec = InstrumentSpec::parse("SPY", None);
+        let t0: Timestamp = "2026-12-01T15:00:00Z".parse().unwrap();
+        let expiring = vix(Some(jiff::civil::date(2026, 12, 16)));
+        {
+            let hub = hub(1).with_cache(dir.path().to_path_buf());
+            hub.remember_at(&spy_spec, None, &spy(), t0);
+            hub.remember_at(&vx, None, &expiring, t0);
+        }
+        // Ein neues Programm liest die Platte.
+        let hub = hub(1).with_cache(dir.path().to_path_buf());
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(
+            hub.instrument_at(&spy_spec, None, after(t0, 6 * day)),
+            Some(spy())
+        );
+        // Futures bis zum Handelsende, länger als zehn Minuten.
+        let before: Timestamp = "2026-12-16T13:59:00Z".parse().unwrap();
+        let end: Timestamp = "2026-12-16T14:00:00Z".parse().unwrap();
+        assert_eq!(hub.instrument_at(&vx, None, before), Some(expiring));
+        assert_eq!(hub.instrument_at(&vx, None, end), None);
+        assert_eq!(
+            hub.instrument_at(&spy_spec, None, after(t0, STOCK_TTL)),
+            None,
+            "nach sieben Tagen neu suchen"
+        );
+        // Vergessen gilt auch für die Platte.
+        let hub = hub_with(dir.path());
+        hub.forget(&spy_spec, None);
+        assert_eq!(
+            hub_with(dir.path()).instrument_at(&spy_spec, None, t0),
+            None
+        );
+        // `--record` hat keinen Cache.
+        let record = self::hub(1)
+            .exclusive()
+            .with_cache(dir.path().to_path_buf());
+        assert!(!record.has_cache());
+        assert_eq!(record.instrument_at(&vx, None, t0), None);
+    }
+
+    fn hub_with(dir: &std::path::Path) -> Hub {
+        hub(1).with_cache(dir.to_path_buf())
+    }
+
+    #[test]
+    fn series_are_kept_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = |con_id| SeriesKey {
+            con_id,
+            bar_size: BarSize::M1,
+            use_rth: false,
+        };
+        let series = CachedSeries::new(
+            BarSize::M1,
+            vec![kw_core::Bar {
+                time: 1_800_000_000,
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+            }],
+            1_800_000_000,
+        )
+        .unwrap();
+        let none = hub(1);
+        none.store_series(&key(1), series.clone());
+        assert_eq!(none.cached_series(&key(1)), None, "ohne Cache nichts");
+        let hub = hub_with(dir.path());
+        assert_eq!(hub.cached_series(&key(1)), None);
+        for id in 0..(RAM_SERIES as i64 + 3) {
+            hub.store_series(&key(id), series.clone());
+        }
+        assert_eq!(hub.inner().series.len(), RAM_SERIES);
+        assert!(!hub.inner().series.iter().any(|e| e.0 == key(0)));
+        // Aus dem Speicher gefallen, aber auf der Platte.
+        assert_eq!(hub.cached_series(&key(0)), Some(series.clone()));
+        assert_eq!(hub_with(dir.path()).cached_series(&key(5)), Some(series));
+        hub.drop_series(&key(5));
+        assert_eq!(hub.cached_series(&key(5)), None);
+        assert_eq!(hub_with(dir.path()).cached_series(&key(5)), None);
     }
 
     #[test]

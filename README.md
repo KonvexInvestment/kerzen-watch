@@ -32,7 +32,7 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
-  - Alle Fenster teilen sich eine Verbindung zur TWS.
+  - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt.
   - `+` nimmt den Chart des Fensters in die Liste auf, `-` entfernt ihn.
@@ -41,6 +41,7 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.
   - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile; verzögerte Kurse sind mit „verz.“ markiert. Ohne Verbindung oder bei einer Störung der Kursdaten sind die Kurse gedimmt.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
+- **Cache:** Kerzen und aufgelöste Kontrakte liegen im Ordner `cache` neben den gespeicherten Fenstern. Beim Start und bei jedem Wechsel steht der zuletzt gesehene Chart sofort da; von der TWS kommt nur, was seitdem fehlt. Weicht eine ältere Kerze ab, etwa nach einem Split, lädt der Chart neu. Der Ordner darf jederzeit gelöscht werden. Mitschnitte mit `--record` nutzen keinen Cache.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.
 
 ## Grundsätze

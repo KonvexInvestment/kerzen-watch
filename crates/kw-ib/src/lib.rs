@@ -10,11 +10,15 @@
 //! - [`local`]: private Ausgabeordner und Mitschnitt.
 //! - [`replay`]: Beweis 10, Reihe aus dem Mitschnitt nachbauen und vergleichen.
 //! - [`worker`]: Thread je Chart, der die Live-Verbindung hält.
+//! - [`hub`]: eine Verbindung für alle Charts, mit Cache der Kontrakte und
+//!   Reihen ([`cache`]) und einem gemeinsamen Stream je Reihe ([`feed`]).
 //!
 //! Es gibt keine Order-Funktionen; ein Quelltexttest
 //! (`tests/read_only.rs`) wacht darüber.
 
+pub mod cache;
 pub mod classify;
+pub mod feed;
 pub mod hub;
 pub mod ib;
 pub mod ibtime;

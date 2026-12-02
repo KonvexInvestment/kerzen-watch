@@ -46,7 +46,7 @@ pub const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Fehler aus der IB-Anbindung.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum IbError {
     /// Kein Verbindungsaufbau innerhalb der Frist.
     ConnectTimeout(Duration),

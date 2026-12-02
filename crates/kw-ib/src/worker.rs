@@ -14,35 +14,41 @@
 //! - Schließen ([`Worker::close`] oder Drop): Der Thread endet beim
 //!   nächsten Blick auf die Befehle, auch während eines hängenden
 //!   Verbindungsversuchs; der Aufrufer wartet nicht darauf.
-//! - Ein Snapshot wird vor dem Senden als Reihe geprüft ([`Series::new`]);
+//! - Ein Snapshot wird vor dem Senden als Reihe geprüft ([`kw_core::Series::new`]);
 //!   ist er ungültig, gilt das als Fehler auf dem Abo (Neustart). Mit ihm
-//!   geht der Zeitraum, den IB mit `End` meldet ([`Span`]).
+//!   geht der Zeitraum, den IB mit `End` meldet ([`Span`]). Das prüft und
+//!   verteilt der gemeinsame Stream der Reihe ([`crate::feed`]).
 //! - Je Runde erst [`Supervisor::step`], dann Abbau, Zustand und
 //!   Sitzungsnummer: `step` beginnt nach der Wartezeit die neue Sitzung,
 //!   und ihr Ergebnis muss diese Nummer tragen (Codex und Gemini S5 R1).
-//! - Die Bremse ([`Throttle`]) wird vor dem Auflösen und vor dem Stream
-//!   unterbrechbar abgewartet.
+//! - Die Bremse ([`crate::throttle::Throttle`]) wird vor dem Auflösen hier
+//!   und vor dem Stream im Thread des Streams unterbrechbar abgewartet.
 //! - Wechsel ([`Worker::switch`]): anderes Symbol oder andere Kerzengröße
 //!   über dieselbe Verbindung. Der Thread übernimmt ihn zwischen zwei
 //!   Schritten, bricht das Abo ab und meldet [`LiveEvent::Switched`]; alle
 //!   Ereignisse danach gehören zur neuen Anfrage, alle davor zur alten.
 //! - Mehrere Charts: Die Verbindung kommt vom [`Hub`], den alle Worker
-//!   eines Programms teilen. Der Abbau einer Sitzung bricht nur das eigene
-//!   Abo ab; getrennt wird, wenn das Lebenszeichen ausbleibt
-//!   ([`Hub::lost`]), dann für alle Charts.
+//!   eines Programms teilen. Charts mit derselben Reihe hängen an einem
+//!   Stream ([`Hub::tap`]). Der Abbau einer Sitzung verlässt nur den
+//!   eigenen Stream ([`crate::feed::Tap::abandon`]); getrennt wird, wenn
+//!   das Lebenszeichen ausbleibt ([`Hub::lost`]), dann für alle Charts.
+//! - Cache (Funktion „Leistung“): Sind Instrument und Reihe im Cache des
+//!   Hubs, gehen sie beim Start und nach jedem Wechsel sofort ans Fenster
+//!   ([`LiveEvent::Cached`]), noch vor der Verbindung. Meldet die TWS den
+//!   Kontrakt eines gemerkten Instruments als unbekannt, wird er vergessen
+//!   und einmal neu aufgelöst.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ibapi::market_data::historical::HistoricalBarUpdate;
-use ibapi::subscriptions::{Subscription, SubscriptionItem};
-use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Series, Span};
+use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Span};
 
 use crate::classify::classify;
+use crate::feed::{Tap, Tapped};
 use crate::hub::Hub;
-use crate::ib::{IbError, ResolveError, Session, default_duration, map_bars};
+use crate::ib::{IbError, ResolveError, Session};
 use crate::live::{Fault, Input, Notice, READ_SLICE, Status, Step, Supervisor};
 use crate::select::InstrumentSpec;
 
@@ -68,14 +74,21 @@ pub enum LiveEvent {
     /// Das Instrument ist aufgelöst (einmal je Lauf).
     Instrument(Box<Instrument>),
     Status(Status),
+    /// Kerzen der Reihe aus dem Cache, bis der Snapshot kommt; kommt
+    /// höchstens einmal je Start und Wechsel, nach [`Self::Instrument`].
+    Cached {
+        bars: Vec<Bar>,
+    },
     /// Vollständiger, geprüfter Snapshot der Sitzung `session` über den
     /// Zeitraum `span`; `rejected` Kerzen verletzten eine Prüfregel und
-    /// fehlen.
+    /// fehlen. `replace`: Die bisherige Reihe gilt nicht mehr (Cache
+    /// verworfen), der Snapshot ersetzt alles.
     Snapshot {
         session: u64,
         span: Span,
         bars: Vec<Bar>,
         rejected: u32,
+        replace: bool,
     },
     /// Ab hier gehören alle Ereignisse zum Wechsel `generation`
     /// ([`Worker::switch`]).
@@ -160,27 +173,28 @@ impl Drop for Worker {
     }
 }
 
-/// Eine verbundene Sitzung samt Abo. Das Abo steht vorn: Es fällt vor der
-/// Sitzung weg, solange die Verbindung den Abbruch noch senden kann.
+/// Eine verbundene Sitzung samt Stream. Der Stream steht vorn: Er fällt
+/// vor der Sitzung weg.
 struct Conn {
-    sub: Option<Subscription<HistoricalBarUpdate>>,
+    sub: Option<Tap>,
     session: Session,
     /// Nummer der Verbindung im [`Hub`].
     link: u64,
 }
 
-/// Abo abbrechen und die Session abgeben, in einem abgelösten Thread. Die
-/// Verbindung trennt erst, wenn niemand mehr an ihr hängt.
-fn teardown(conn: Option<Conn>) {
-    let Some(c) = conn else { return };
+/// Stream verlassen und die Session abgeben, in einem abgelösten Thread.
+/// Mit `abandon` (Neustart) nimmt der Stream keine neuen Charts mehr an.
+/// Die Verbindung trennt erst, wenn niemand mehr an ihr hängt.
+fn teardown(conn: Option<Conn>, abandon: bool) {
+    let Some(mut c) = conn else { return };
+    if let Some(tap) = c.sub.take()
+        && abandon
+    {
+        tap.abandon();
+    }
     let spawned = thread::Builder::new()
         .name("kw-ib-teardown".into())
-        .spawn(move || {
-            if let Some(sub) = &c.sub {
-                sub.cancel();
-            }
-            drop(c);
-        });
+        .spawn(move || drop(c));
     if let Err(e) = spawned {
         log::warn!("Abbau ohne eigenen Thread nicht möglich: {e}");
     }
@@ -261,17 +275,17 @@ impl Inbox {
     }
 }
 
-/// Bricht nur das Abo ab, in einem abgelösten Thread; die Verbindung
-/// bleibt (Wechsel).
-fn cancel(sub: Subscription<HistoricalBarUpdate>) {
-    let spawned = thread::Builder::new()
-        .name("kw-ib-cancel".into())
-        .spawn(move || {
-            sub.cancel();
-            drop(sub);
-        });
-    if let Err(e) = spawned {
-        log::warn!("Abbruch des Abos ohne eigenen Thread nicht möglich: {e}");
+/// [`Run::probe`] an der Sitzung `ib` der Verbindung `link`.
+fn probe(hub: &Hub, ib: &mut Session, link: u64, e: &IbError) {
+    if !matches!(e, IbError::Timeout(_) | IbError::Api(_)) {
+        return;
+    }
+    match ib.heartbeat() {
+        Ok(()) | Err(IbError::Tws { .. }) => {}
+        Err(p) => {
+            log::warn!("Verbindung {link} antwortet nicht: {p}");
+            hub.lost(link);
+        }
     }
 }
 
@@ -298,8 +312,12 @@ struct Run<E> {
     sup: Supervisor,
     conn: Option<Conn>,
     instrument: Option<Instrument>,
-    snapshot: Vec<Bar>,
-    rejected: u32,
+    /// Der Cache ging für diesen Start bzw. Wechsel schon ans Fenster.
+    primed: bool,
+    /// Das Instrument kam aus dem Hub, nicht aus eigenem Auflösen.
+    remembered: bool,
+    /// Ein gemerktes Instrument wurde schon einmal neu aufgelöst.
+    reresolved: bool,
     /// Das Fenster nimmt keine Ereignisse mehr an.
     gone: bool,
 }
@@ -315,74 +333,74 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.sup.on(session, input, Instant::now());
     }
 
-    /// Börsenzeitzone des Instruments: Tages- und Wochenkerzen beginnen um
-    /// Mitternacht dort ([`map_bars`]).
-    fn zone(&self) -> Option<jiff::tz::TimeZone> {
-        self.instrument
-            .as_ref()
-            .and_then(Instrument::exchange_time_zone)
+    /// Sendet das Instrument, falls es neu ist.
+    fn show_instrument(&mut self, instrument: Instrument) {
+        if self.instrument.as_ref() != Some(&instrument) {
+            self.instrument = Some(instrument.clone());
+            self.send(LiveEvent::Instrument(Box::new(instrument)));
+        }
     }
 
-    /// Verarbeitet ein Element des Abos und gibt die Eingabe für den
+    /// Zeigt den Cache sofort: das Instrument, falls der Hub es kennt, und
+    /// die Kerzen der Reihe. Höchstens einmal je Start und Wechsel.
+    fn prime(&mut self) {
+        if self.primed || !self.hub.has_cache() {
+            return;
+        }
+        if self.instrument.is_none()
+            && let Some(instrument) = self
+                .hub
+                .instrument(&self.request.spec, self.request.month.as_deref())
+        {
+            self.remembered = true;
+            self.show_instrument(instrument);
+        }
+        let Some(instrument) = &self.instrument else {
+            return;
+        };
+        self.primed = true;
+        let key = Hub::series_key(instrument, self.request.bar_size);
+        if let Some(cached) = self.hub.cached_series(&key) {
+            log::info!("Reihe {key}: {} Kerzen aus dem Cache", cached.bars().len());
+            self.send(LiveEvent::Cached {
+                bars: cached.bars().to_vec(),
+            });
+        }
+    }
+
+    /// Verarbeitet ein Element des Streams und gibt die Eingabe für den
     /// Supervisor zurück.
-    fn item(
-        &mut self,
-        session: u64,
-        item: Result<SubscriptionItem<HistoricalBarUpdate>, ibapi::Error>,
-    ) -> Input {
+    fn item(&mut self, ib: &mut Session, link: u64, session: u64, item: Tapped) -> Input {
         match item {
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
-                let mapped = map_bars(&h.bars, self.request.bar_size, self.zone().as_ref());
-                self.rejected += mapped.rejected;
-                self.snapshot.extend(mapped.bars);
-                Input::Historical
+            Tapped::Snapshot {
+                span,
+                bars,
+                rejected,
+                replace,
+            } => {
+                log::info!(
+                    "Sitzung {session}: Snapshot mit {} Kerzen, {rejected} abgewiesen{}",
+                    bars.len(),
+                    if replace { ", ersetzt alles" } else { "" }
+                );
+                self.send(LiveEvent::Snapshot {
+                    session,
+                    span,
+                    bars,
+                    rejected,
+                    replace,
+                });
+                Input::End
             }
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { start, end })) => {
-                let bars = std::mem::take(&mut self.snapshot);
-                let span = Span {
-                    from: start.unix_timestamp(),
-                    to: end.unix_timestamp(),
-                };
-                if span.to < span.from {
-                    // Die Reihe nähme den Snapshot nicht an und bliebe bei
-                    // der alten Sitzung stehen (Codex S5 R2): neu anfragen.
-                    log::warn!("Sitzung {session}: Snapshot mit umgekehrtem Zeitraum");
-                    return Input::StreamError(Fault::Other);
-                }
-                match Series::new(self.request.bar_size, bars) {
-                    Ok(series) => {
-                        log::info!(
-                            "Sitzung {session}: Snapshot mit {} Kerzen, {} abgewiesen",
-                            series.len(),
-                            self.rejected
-                        );
-                        let rejected = std::mem::take(&mut self.rejected);
-                        self.send(LiveEvent::Snapshot {
-                            session,
-                            span,
-                            bars: series.bars().to_vec(),
-                            rejected,
-                        });
-                        Input::End
-                    }
-                    Err(e) => {
-                        log::warn!("Sitzung {session}: Snapshot ungültig: {e}");
-                        Input::StreamError(Fault::Other)
-                    }
-                }
-            }
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
-                let mapped = map_bars(&[b], self.request.bar_size, self.zone().as_ref());
-                match mapped.bars.first() {
-                    Some(&bar) => self.send(LiveEvent::Update { session, bar }),
-                    None => {
-                        log::warn!("Sitzung {session}: Update verletzt eine Prüfregel");
-                        self.send(LiveEvent::Rejected { session });
-                    }
-                }
+            Tapped::Update(bar) => {
+                self.send(LiveEvent::Update { session, bar });
                 Input::Update
             }
-            Ok(SubscriptionItem::Notice(n)) => {
+            Tapped::Rejected => {
+                self.send(LiveEvent::Rejected { session });
+                Input::Update
+            }
+            Tapped::Notice(n) => {
                 log::info!(
                     "Sitzung {session}: Meldung auf dem Abo [{}] {:?}: {}",
                     n.code,
@@ -391,12 +409,38 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 );
                 Input::Notice(Notice::new(n.code, &n.message))
             }
-            Err(e) => {
-                let e = IbError::from_api(e, "Stream");
+            Tapped::Failed(e) => {
+                log::warn!("Sitzung {session}: {e}");
+                probe(&self.hub, ib, link, &e);
+                Input::StreamFailed(Fault::of(e.class()))
+            }
+            Tapped::Error(e) => {
                 log::warn!("Sitzung {session}: {e}");
                 Input::StreamError(Fault::of(e.class()))
             }
         }
+    }
+
+    /// Kennt die TWS den Kontrakt eines gemerkten Instruments nicht mehr
+    /// (etwa ein abgelaufener im Cache), wird er vergessen und einmal neu
+    /// aufgelöst; `true`, wenn das geschah.
+    fn reresolve(&mut self, input: &Input) -> bool {
+        let unknown = matches!(
+            input,
+            Input::StreamFailed(Fault::UnknownContract)
+                | Input::StreamError(Fault::UnknownContract)
+        );
+        if !unknown || !self.remembered || self.reresolved {
+            return false;
+        }
+        log::warn!("Kontrakt aus dem Cache unbekannt, löse neu auf");
+        self.hub
+            .forget(&self.request.spec, self.request.month.as_deref());
+        self.reresolved = true;
+        self.remembered = false;
+        self.instrument = None;
+        self.sup.switch(false);
+        true
     }
 
     /// Übernimmt einen Wechsel: Abo abbrechen, Anfrage tauschen, neue
@@ -425,12 +469,12 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.request.bar_size = switch.bar_size;
         if !keep {
             self.instrument = None;
+            self.remembered = false;
+            self.reresolved = false;
         }
-        if let Some(sub) = self.conn.as_mut().and_then(|c| c.sub.take()) {
-            cancel(sub);
-        }
-        self.snapshot.clear();
-        self.rejected = 0;
+        // Den Stream verlassen; ohne andere Charts endet er.
+        drop(self.conn.as_mut().and_then(|c| c.sub.take()));
+        self.primed = false;
         self.sup.switch(keep);
         self.send(LiveEvent::Switched {
             generation: switch.generation,
@@ -438,6 +482,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         if let Some(instrument) = self.instrument.clone() {
             self.send(LiveEvent::Instrument(Box::new(instrument)));
         }
+        self.prime();
     }
 
     /// Nach einem Fehler ohne Antwort der TWS (Frist, Socket): Antwortet
@@ -446,16 +491,8 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// kam, sich bei jedem Neustart wieder an eine tote Verbindung (Codex
     /// Mehrere Charts R1).
     fn probe(&mut self, e: &IbError) {
-        if !matches!(e, IbError::Timeout(_) | IbError::Api(_)) {
-            return;
-        }
-        let Some(c) = self.conn.as_mut() else { return };
-        match c.session.heartbeat() {
-            Ok(()) | Err(IbError::Tws { .. }) => {}
-            Err(p) => {
-                log::warn!("Verbindung {} antwortet nicht: {p}", c.link);
-                self.hub.lost(c.link);
-            }
+        if let Some(c) = self.conn.as_mut() {
+            probe(&self.hub, &mut c.session, c.link, e);
         }
     }
 
@@ -474,7 +511,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
 
     /// Liest Meldungen und Abo bis höchstens `until`.
     fn read(&mut self, session: u64, until: Instant) {
-        let Some(conn) = self.conn.take() else {
+        let Some(mut conn) = self.conn.take() else {
             self.on(session, Input::StreamEnded);
             return;
         };
@@ -485,7 +522,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             let wait = until.saturating_duration_since(Instant::now());
             let mut next = sub.next_timeout(wait);
             while let Some(item) = next {
-                let input = self.item(session, item);
+                let input = self.item(&mut conn.session, conn.link, session, item);
+                if self.reresolve(&input) {
+                    break;
+                }
                 self.on(session, input);
                 // Auch bei dauernd eintreffenden Daten an der Frist aufhören,
                 // damit Befehle und Lebenszeichen drankommen.
@@ -494,11 +534,18 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 }
                 next = sub.try_next();
             }
-            if sub.is_terminated() && !self.sup.teardown_pending() {
+            if sub.is_terminated() && !self.sup.teardown_pending() && session == self.sup.session()
+            {
                 self.on(session, Input::StreamEnded);
             }
         } else {
             thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        // Neu auflösen ([`Self::reresolve`]): den alten Stream verlassen.
+        if session != self.sup.session()
+            && let Some(tap) = conn.sub.take()
+        {
+            tap.abandon();
         }
         self.conn = Some(conn);
     }
@@ -518,10 +565,12 @@ fn run(
         sup: Supervisor::new(),
         conn: None,
         instrument: None,
-        snapshot: Vec::new(),
-        rejected: 0,
+        primed: false,
+        remembered: false,
+        reresolved: false,
         gone: false,
     };
+    r.prime();
     let mut shown: Option<Status> = None;
     'run: while !inbox.closing() {
         if let Some(switch) = inbox.switch.take() {
@@ -539,9 +588,7 @@ fn run(
             {
                 r.hub.lost(c.link);
             }
-            teardown(r.conn.take());
-            r.snapshot.clear();
-            r.rejected = 0;
+            teardown(r.conn.take(), true);
         }
         let status = r.sup.status(now);
         if shown != Some(status) {
@@ -619,12 +666,13 @@ fn run(
                 };
                 if let Some(instrument) = known {
                     log::info!(
-                        "Sitzung {session}: {} wie im anderen Chart (conId {})",
+                        "Sitzung {session}: {} wie im anderen Chart oder Cache (conId {})",
                         instrument.local_symbol,
                         instrument.con_id
                     );
-                    r.instrument = Some(instrument.clone());
-                    r.send(LiveEvent::Instrument(Box::new(instrument)));
+                    r.remembered = true;
+                    r.show_instrument(instrument);
+                    r.prime();
                     r.on(session, Input::Resolved);
                     continue;
                 }
@@ -653,8 +701,9 @@ fn run(
                             instrument.con_id
                         );
                         r.hub.remember(spec, month, &instrument);
-                        r.instrument = Some(instrument.clone());
-                        r.send(LiveEvent::Instrument(Box::new(instrument)));
+                        r.remembered = false;
+                        r.show_instrument(instrument);
+                        r.prime();
                         r.on(session, Input::Resolved);
                     }
                     Err(e) => {
@@ -669,28 +718,19 @@ fn run(
             }
             Step::Stream => {
                 let bar_size = r.request.bar_size;
-                let duration = default_duration(bar_size);
-                let started = match (r.conn.as_mut(), r.instrument.as_ref()) {
+                // Am laufenden Stream der Reihe oder an einem neuen; die
+                // Bremse wartet dessen Thread ab.
+                let started = match (r.conn.as_ref(), r.instrument.as_ref()) {
                     (Some(c), Some(instrument)) => {
-                        let use_rth = use_rth(instrument);
-                        let wait = c
-                            .session
-                            .wait_before_stream(instrument, bar_size, use_rth, duration);
-                        match inbox.pause(wait) {
-                            Woke::Timeout => {}
-                            Woke::Switch => continue,
-                            Woke::Close => break,
-                        }
-                        c.session
-                            .stream(instrument, bar_size, use_rth, duration)
-                            .map(|sub| c.sub = Some(sub))
+                        r.hub.tap(c.link, &c.session, instrument, bar_size)
                     }
                     _ => Err(IbError::Data("keine Sitzung oder kein Instrument".into())),
                 };
                 match started {
-                    Ok(()) => {
-                        r.snapshot.clear();
-                        r.rejected = 0;
+                    Ok(tap) => {
+                        if let Some(c) = r.conn.as_mut() {
+                            c.sub = Some(tap);
+                        }
                         r.on(session, Input::StreamStarted);
                     }
                     Err(e) => {
@@ -754,7 +794,7 @@ fn run(
             }
         }
     }
-    teardown(r.conn.take());
+    teardown(r.conn.take(), false);
 }
 
 #[cfg(test)]
@@ -999,6 +1039,76 @@ mod tests {
             .filter(|e| **e == LiveEvent::Status(Status::Loading))
             .count();
         assert_eq!(loading, 2, "{seen:?}");
+    }
+
+    #[test]
+    fn the_cache_is_shown_before_the_connection() {
+        // Funktion „Leistung“: Instrument und Reihe im Cache gehen ans
+        // Fenster, noch bevor die TWS antwortet (hier: niemand hört).
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(
+            Hub::new(crate::ib::Endpoint {
+                host: "127.0.0.1".into(),
+                port,
+                client_id: 81,
+            })
+            .with_cache(dir.path().to_path_buf()),
+        );
+        let instrument = crate::cache::tests::instrument();
+        let spec = InstrumentSpec::parse("SPY", None);
+        hub.remember(&spec, None, &instrument);
+        let bars = vec![Bar {
+            time: 1_800_000_000,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+        }];
+        let key = Hub::series_key(&instrument, BarSize::M5);
+        assert!(key.use_rth, "Aktie: reguläre Handelszeit");
+        hub.store_series(
+            &key,
+            kw_core::CachedSeries::new(BarSize::M5, bars.clone(), 1_800_000_000).unwrap(),
+        );
+        let (events, emit) = collect();
+        let mut worker = Worker::start(hub, request(), emit).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Status(_)))));
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen[0], LiveEvent::Instrument(Box::new(instrument)));
+        assert_eq!(seen[1], LiveEvent::Cached { bars });
+        assert_eq!(seen[2], LiveEvent::Status(Status::Loading));
+        // Wechsel auf eine Kerzengröße ohne Cache: nur das Instrument.
+        worker.switch(Switch {
+            generation: 1,
+            spec,
+            month: None,
+            bar_size: BarSize::M1,
+        });
+        assert!(wait_until(Duration::from_secs(1), || events
+            .lock()
+            .unwrap()
+            .contains(&LiveEvent::Switched { generation: 1 })));
+        thread::sleep(Duration::from_millis(100));
+        let seen = events.lock().unwrap().clone();
+        let at = seen
+            .iter()
+            .position(|e| *e == LiveEvent::Switched { generation: 1 })
+            .unwrap();
+        assert!(matches!(seen[at + 1], LiveEvent::Instrument(_)));
+        assert!(
+            !seen[at..]
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Cached { .. }))
+        );
+        worker.close();
     }
 
     #[test]

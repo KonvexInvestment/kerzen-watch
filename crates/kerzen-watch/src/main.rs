@@ -287,10 +287,21 @@ fn main() -> ExitCode {
         );
         // Mit Mitschnitt verbindet jeder Neustart neu wie in S5: Der
         // Nachbau zählt eine Sitzung je Verbindung (Codex Mehrere Charts R1).
+        // Ohne Mitschnitt mit Cache im Benutzerordner; mit Mitschnitt fragt
+        // jeder Chart voll ab wie bisher.
         let hub = if record.is_some() {
             Hub::new(endpoint).exclusive()
         } else {
-            Hub::new(endpoint)
+            match zuletzt::cache_dir() {
+                Some(dir) => {
+                    log::info!("Cache im Benutzerordner");
+                    Hub::new(endpoint).with_cache(dir)
+                }
+                None => {
+                    log::warn!("Kein Benutzerordner, ohne Cache");
+                    Hub::new(endpoint)
+                }
+            }
         };
         app = app.with_live_setup(LiveSetup {
             hub: Arc::new(hub),
