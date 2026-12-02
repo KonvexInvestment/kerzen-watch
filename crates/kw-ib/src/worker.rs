@@ -773,20 +773,15 @@ fn run(
                     if inbox.switch.is_some() {
                         continue 'run;
                     }
-                    let (notices, connected) = match r.conn.as_ref() {
-                        Some(c) => (c.session.drain_notices(), c.session.is_connected()),
-                        None => (Vec::new(), false),
-                    };
+                    let notices = r
+                        .conn
+                        .as_ref()
+                        .map(|c| c.session.drain_notices())
+                        .unwrap_or_default();
                     r.notices(session, notices);
                     if r.sup.teardown_pending() {
                         tap.abandon();
                         continue 'run;
-                    }
-                    if !connected {
-                        let e = IbError::ConnectionLost("Stream");
-                        log::warn!("Sitzung {session}: {e}");
-                        r.probe(&e);
-                        break Err(Input::StreamError(Fault::of(e.class())));
                     }
                     match tap.next_timeout(Duration::from_millis(200)) {
                         Some(Tapped::Sent) => break Ok(()),
@@ -811,6 +806,15 @@ fn run(
                         None if tap.is_terminated() => {
                             let e = IbError::Data("Stream endete vor der Abfrage".into());
                             log::warn!("Sitzung {session}: {e}");
+                            break Err(Input::StreamError(Fault::of(e.class())));
+                        }
+                        // Die Verbindung erst prüfen, wenn der Stream nichts
+                        // mehr liefert: Was er vor dem Abbruch gesendet hat,
+                        // kommt in Reihenfolge an (Codex Leistung R3).
+                        None if !r.conn.as_ref().is_some_and(|c| c.session.is_connected()) => {
+                            let e = IbError::ConnectionLost("Stream");
+                            log::warn!("Sitzung {session}: {e}");
+                            r.probe(&e);
                             break Err(Input::StreamError(Fault::of(e.class())));
                         }
                         None => {}

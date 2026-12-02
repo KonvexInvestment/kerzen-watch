@@ -331,17 +331,17 @@ fn same(cached: &[Bar], fresh: &[Bar]) -> Result<(), Mismatch> {
 
 /// Prüft die Antwort `fresh` (geprüfte Reihe, Zeitraum `span`) einer
 /// Nachladeabfrage ab `anchor` gegen den Cache und führt beide zusammen.
-/// Reicht die Antwort nicht bis zum Anker zurück (etwa weil sie nach
-/// langem Warten an der Bremse später beginnt), gibt es nichts zu prüfen;
-/// das ist kein Beleg für geänderte Kerzen (Codex Leistung R2).
+/// Beginnt die Abfrage (`span.from`) erst nach dem Anker (etwa nach
+/// langem Warten an der Bremse), ist die Kerze am Anker angeschnitten oder
+/// fehlt; das ist kein Beleg für geänderte Kerzen, es gibt nichts zu prüfen
+/// (Codex Leistung R2, R3).
 pub fn merge(
     cached: &CachedSeries,
     anchor: i64,
     span: Span,
     fresh: &[Bar],
 ) -> Result<Merged, Mismatch> {
-    let covered_from = fresh.first().map_or(span.from, |b| b.time.min(span.from));
-    if covered_from > anchor {
+    if span.from > anchor {
         return Err(Mismatch::NothingToCheck);
     }
     let fresh = &fresh[fresh.partition_point(|b| b.time < anchor)..];
@@ -591,6 +591,15 @@ mod tests {
             merge(&c, anchor, span, &late),
             Err(Mismatch::NothingToCheck)
         );
+        // Codex Leistung R3: Beginnt sie mitten in der Kerze am Anker, ist
+        // diese angeschnitten und anders, auch das beweist nichts.
+        let mut cut = c.bars()[14..].to_vec();
+        cut[0].close = 50.0;
+        let span = Span {
+            from: anchor + 30,
+            to: 20 * M1,
+        };
+        assert_eq!(merge(&c, anchor, span, &cut), Err(Mismatch::NothingToCheck));
     }
 
     #[test]
