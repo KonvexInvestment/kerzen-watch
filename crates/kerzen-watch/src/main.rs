@@ -148,7 +148,8 @@ struct Cli {
     #[arg(long, default_value_t = 1500, requires = "bench_start")]
     bench_kerzen: usize,
     /// Wechsel-Bench an der TWS ohne Fenster: Start und Wechsel nach Skript,
-    /// etwa "SPY 5m, QQQ, RTY, SPY, 1h, 5m" (die App darf nicht laufen)
+    /// etwa "SPY 5m, QQQ, RTY, SPY, 1h, 5m"; "älter" lädt ältere Kerzen
+    /// (die App darf nicht laufen)
     #[arg(
         long,
         value_name = "SKRIPT",

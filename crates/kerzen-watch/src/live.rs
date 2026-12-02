@@ -37,11 +37,12 @@
 //!   App für alle Fenster zusammen ([`Applied::kept`]).
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::{BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
+use kw_ib::backfill::{OlderBars, OlderOutcome, OlderRequest};
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
 use kw_ib::replay::{CLOSING_FILE, Closing};
@@ -100,6 +101,24 @@ pub struct Live {
     /// Messung des Starts (ab Programmstart) bzw. des letzten Wechsels
     /// (ab dem Befehl) für Log und Wechsel-Bench (Funktion „Schneller“).
     clock: Stopwatch,
+    /// Nachladen älterer Kerzen (Funktion „Schneller“).
+    older: Older,
+}
+
+/// Nach einem Fehler beim Nachladen älterer Kerzen erst so viel später
+/// wieder fragen.
+pub const OLDER_RETRY: Duration = Duration::from_secs(10);
+
+/// Stand des Nachladens älterer Kerzen; gilt für die gezeigte Reihe und
+/// beginnt mit ihr neu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Older {
+    /// Eine Anfrage läuft, für Kerzen vor dieser Zeit.
+    pending: Option<i64>,
+    /// Vor dieser Zeit gibt es keine Kerzen mehr.
+    end: Option<i64>,
+    /// Nach einem Fehler erst ab dann wieder.
+    retry: Option<Instant>,
 }
 
 /// Woher ein Ereignis Kerzen bringt, für die Stoppuhr.
@@ -137,6 +156,7 @@ impl Live {
             awaiting: None,
             kept: None,
             clock: Stopwatch::new(timing::start()),
+            older: Older::default(),
         }
     }
 
@@ -228,7 +248,83 @@ impl Live {
         self.spec = spec;
         self.month = month;
         self.clock = Stopwatch::new(Instant::now());
+        self.older = Older::default();
         Some(self.empty_chart())
+    }
+
+    /// Anfrage nach älteren Kerzen für das Fenster `chart`, wenn die
+    /// Ansicht nah am Anfang ist (`near_start`, [`Navigator::near_start`]),
+    /// keine Anfrage läuft und der Anfang nicht erreicht ist. Erst nach dem
+    /// ersten Snapshot: Er ersetzt, was davor gezeigt wurde. Nicht beim
+    /// Mitschnitt, der dem Snapshot gleichen muss.
+    pub fn older_request(&mut self, chart: u64, near_start: bool) -> Option<OlderRequest> {
+        if !near_start
+            || self.record.is_some()
+            || self.stopped.is_some()
+            || self.awaiting.is_some()
+            || self.series.session() == 0
+            || self.older.pending.is_some()
+            || self.older.retry.is_some_and(|t| Instant::now() < t)
+        {
+            return None;
+        }
+        let before = self.series.bars().first()?.time;
+        if self.older.end == Some(before) {
+            return None;
+        }
+        let instrument = self.instrument.clone()?;
+        self.older.pending = Some(before);
+        Some(OlderRequest {
+            chart,
+            generation: self.generation,
+            instrument,
+            bar_size: self.series.bar_size(),
+            before,
+        })
+    }
+
+    /// Antwort auf [`Self::older_request`]: ältere Kerzen vor die Reihe,
+    /// die Ansicht bleibt bei ihren Kerzen. Eine Antwort für eine andere
+    /// Reihe (Wechsel, ersetzt) gilt nicht.
+    pub fn older(&mut self, answer: OlderBars, chart: &mut Chart, nav: &mut Navigator) -> Applied {
+        if self.stopped.is_some()
+            || answer.generation != self.generation
+            || self.older.pending != Some(answer.before)
+        {
+            return Applied::default();
+        }
+        self.older.pending = None;
+        let bars = match answer.outcome {
+            OlderOutcome::Bars(bars) => bars,
+            OlderOutcome::End => {
+                self.older.end = Some(answer.before);
+                return Applied::default();
+            }
+            OlderOutcome::Failed(_) => {
+                self.older.retry = Some(Instant::now() + OLDER_RETRY);
+                return Applied::default();
+            }
+        };
+        let mark = nav.mark(&chart.bars);
+        match self.series.prepend(bars) {
+            Ok(0) => Applied::default(),
+            Ok(_) => {
+                chart.bars = self.series.bars().to_vec();
+                self.gaps = self.series.gaps();
+                nav.restore(&chart.bars, mark);
+                Applied {
+                    title: false,
+                    data: Some(Change::Full),
+                    frame: true,
+                    kept: false,
+                }
+            }
+            Err(e) => {
+                log::warn!("Ältere Kerzen verworfen: {e}");
+                self.older.retry = Some(Instant::now() + OLDER_RETRY);
+                Applied::default()
+            }
+        }
     }
 
     /// Misst den Start ab `since` statt ab Programmstart (Wechsel-Bench).
@@ -368,6 +464,7 @@ impl Live {
                 {
                     log::info!("Anderer Kontrakt, Reihe beginnt neu");
                     self.series = LiveSeries::new(self.series.bar_size());
+                    self.older = Older::default();
                     chart.bars.clear();
                     self.gaps.clear();
                     self.rejected = 0;
@@ -462,6 +559,7 @@ impl Live {
                     fresh.snapshot(session, span, bars).map(|_| {
                         self.series = fresh;
                         self.epoch = Some(epoch);
+                        self.older = Older::default();
                         true
                     })
                 } else {
@@ -942,6 +1040,102 @@ mod tests {
         assert_eq!(chart.bars.len(), 6);
         assert_eq!(chart.bars[0], first[0]);
         assert_eq!(live.gaps(), &[3000]);
+    }
+
+    #[test]
+    fn older_bars_come_once_per_request_and_keep_the_view() {
+        let (mut live, mut chart, mut nav) = setup();
+        // Vor dem ersten Snapshot und ohne Instrument keine Anfrage.
+        assert_eq!(live.older_request(1, true), None);
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        let bars: Vec<Bar> = (100..=400).map(|i| bar(300 * i, 10.0)).collect();
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, 300 * 400),
+                bars,
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(live.older_request(1, false), None, "nicht nah am Anfang");
+        let r = live.older_request(1, true).unwrap();
+        assert_eq!((r.chart, r.before, r.bar_size), (1, 300 * 100, BarSize::M5));
+        assert_eq!(live.older_request(1, true), None, "eine zur Zeit");
+        let answer = |before, outcome| OlderBars {
+            chart: 1,
+            generation: r.generation,
+            before,
+            outcome,
+            took: Duration::ZERO,
+        };
+        // Eine Antwort für einen anderen Anfang gilt nicht.
+        let older: Vec<Bar> = (40..100).map(|i| bar(300 * i, 10.5)).collect();
+        let stale = live.older(
+            answer(300 * 50, OlderOutcome::Bars(older.clone())),
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(stale, Applied::default());
+        let last = *chart.bars.last().unwrap();
+        let shown = nav.view().unwrap().drawn_range(chart.bars.len());
+        let applied = live.older(
+            answer(300 * 100, OlderOutcome::Bars(older)),
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(applied.data, Some(Change::Full));
+        assert_eq!(chart.bars.len(), 361);
+        assert_eq!(chart.bars[0].time, 300 * 40);
+        assert_eq!(*chart.bars.last().unwrap(), last);
+        let now = nav.view().unwrap().drawn_range(chart.bars.len());
+        assert_eq!(now.end, shown.end + 60, "dieselben Kerzen im Bild");
+        // Anfang erreicht: keine Anfrage mehr für diesen Anfang.
+        let r = live.older_request(1, true).unwrap();
+        assert_eq!(r.before, 300 * 40);
+        live.older(answer(300 * 40, OlderOutcome::End), &mut chart, &mut nav);
+        assert_eq!(live.older_request(1, true), None);
+        // Ein Fehler wartet ab; nach einem Wechsel beginnt alles neu.
+        let mut live = with_worker(None);
+        let mut chart = live.empty_chart();
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(3000, 6000),
+                bars: vec![bar(3000, 10.0)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let r = live.older_request(2, true).unwrap();
+        live.older(
+            OlderBars {
+                chart: 2,
+                generation: r.generation,
+                before: r.before,
+                outcome: OlderOutcome::Failed("weg".into()),
+                took: Duration::ZERO,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(live.older_request(2, true), None, "erst nach der Pause");
+        live.switch(Wish::Symbol("OTHER".into())).unwrap();
+        assert_eq!(live.older, Older::default());
+        live.stop();
     }
 
     #[test]

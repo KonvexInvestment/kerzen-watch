@@ -24,6 +24,9 @@
 //!   [`Prefetcher`]) mit der Kerzengröße des Charts. Nach dem Start wartet
 //!   der Lauf, bis alle Reihen im Cache sind (höchstens [`PREFETCH_LIMIT`]),
 //!   und misst erst dann die Wechsel.
+//! - Schritt `älter`: lädt wie beim Verschieben nach links einmal ältere
+//!   Kerzen vor den Anfang des Charts ([`Backfill`]) und misst die Zeit bis
+//!   zu ihnen im Chart.
 //! - Braucht die TWS mit der Client-ID des Systems; die App darf dabei
 //!   nicht laufen. IB nur lesend wie die App.
 
@@ -33,6 +36,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use kw_core::{BarSize, Navigator};
+use kw_ib::backfill::{Backfill, OlderBars, OlderOutcome};
 use kw_ib::hub::Hub;
 use kw_ib::ib::Endpoint;
 use kw_ib::prefetch::Prefetcher;
@@ -60,6 +64,8 @@ pub enum Step {
     Start(String, BarSize),
     Symbol(String),
     Bars(BarSize),
+    /// Ältere Kerzen vor den Anfang.
+    Older,
 }
 
 impl Step {
@@ -68,6 +74,7 @@ impl Step {
             Step::Start(s, b) => format!("{s} {}", b.as_str()),
             Step::Symbol(s) => s.clone(),
             Step::Bars(b) => b.as_str().to_owned(),
+            Step::Older => "älter".to_owned(),
         }
     }
 }
@@ -84,6 +91,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
                     .map_err(|_| format!("{bars:?}: keine Kerzengröße"))?,
             ),
             (0, _) => return Err(format!("{item:?}: Start braucht Symbol und Kerzengröße")),
+            (_, ["älter" | "aelter"]) => Step::Older,
             (_, [word]) => match word.parse::<BarSize>() {
                 Ok(b) => Step::Bars(b),
                 Err(_) => Step::Symbol(word.to_ascii_uppercase()),
@@ -121,6 +129,19 @@ pub struct Row {
     pub round: usize,
     pub label: String,
     pub clock: Stopwatch,
+    /// Schritt `älter`: was kam und wie lange es dauerte.
+    pub older: Option<OlderRow>,
+}
+
+/// Messung eines Schritts `älter`.
+#[derive(Debug, Clone, Copy)]
+pub struct OlderRow {
+    /// Neue Kerzen im Chart; `None`: Anfang erreicht oder Fehler.
+    pub bars: Option<usize>,
+    /// Von der Anfrage bis zu den Kerzen im Chart.
+    pub took: Duration,
+    /// Davon die Abfrage an der TWS.
+    pub tws: Duration,
 }
 
 /// Ergebnis eines Laufs.
@@ -173,6 +194,17 @@ impl Report {
         }
         out.push_str("Runde | Schritt | übernommen | Cache | Snapshot | live\n");
         for r in &self.rows {
+            if let Some(o) = r.older {
+                out.push_str(&format!(
+                    "{} | älter | {} in {} (TWS {})\n",
+                    r.round + 1,
+                    o.bars
+                        .map_or_else(|| "keine".to_owned(), |n| format!("{n} Kerzen")),
+                    timing::ms(o.took),
+                    timing::ms(o.tws),
+                ));
+                continue;
+            }
             out.push_str(&format!(
                 "{} | {} | {} | {} | {} | {}\n",
                 r.round + 1,
@@ -185,7 +217,11 @@ impl Report {
         }
         let rounds = self.rows.iter().map(|r| r.round).max().map_or(0, |m| m + 1);
         for round in 0..rounds {
-            let rows: Vec<&Row> = self.rows.iter().filter(|r| r.round == round).collect();
+            let rows: Vec<&Row> = self
+                .rows
+                .iter()
+                .filter(|r| r.round == round && r.older.is_none())
+                .collect();
             let ms = |f: fn(&Stopwatch) -> Option<Duration>| {
                 rows.iter()
                     .filter_map(|r| f(&r.clock))
@@ -204,6 +240,22 @@ impl Report {
                 fmt_ms(live.iter().copied().reduce(f64::max)),
                 missing,
             ));
+            let older: Vec<f64> = self
+                .rows
+                .iter()
+                .filter(|r| r.round == round)
+                .filter_map(|r| r.older)
+                .filter(|o| o.bars.is_some())
+                .map(|o| o.took.as_secs_f64() * 1e3)
+                .collect();
+            if !older.is_empty() {
+                out.push_str(&format!(
+                    "Runde {}: ältere Kerzen Median {} (max {})\n",
+                    round + 1,
+                    fmt_ms(median(older.clone())),
+                    fmt_ms(older.iter().copied().reduce(f64::max)),
+                ));
+            }
         }
         out
     }
@@ -250,6 +302,57 @@ impl Window {
     }
 }
 
+impl Window {
+    /// Lädt einmal ältere Kerzen wie beim Verschieben nach links und
+    /// übernimmt Ereignisse, bis sie im Chart sind.
+    fn older(
+        &mut self,
+        backfill: &Backfill,
+        answers: &Receiver<OlderBars>,
+    ) -> Result<OlderRow, String> {
+        let Some(request) = self.live.older_request(1, true) else {
+            return Err("älter: keine Anfrage möglich (vor „live“ oder Anfang erreicht)".into());
+        };
+        let t0 = Instant::now();
+        backfill.request(request);
+        loop {
+            if t0.elapsed() > STEP_LIMIT {
+                return Err("älter: keine Antwort".into());
+            }
+            match answers.try_recv() {
+                Ok(answer) => {
+                    let tws = answer.took;
+                    let before = self.chart.bars.len();
+                    let failed = match &answer.outcome {
+                        OlderOutcome::Failed(e) => Some(e.clone()),
+                        _ => None,
+                    };
+                    let applied = self.live.older(answer, &mut self.chart, &mut self.nav);
+                    if let Some(change) = applied.data {
+                        self.axes.update(&self.chart, change);
+                    }
+                    let took = t0.elapsed();
+                    if let Some(e) = failed {
+                        eprintln!("älter: {e}");
+                    }
+                    let added = self.chart.bars.len() - before;
+                    return Ok(OlderRow {
+                        bars: (added > 0).then_some(added),
+                        took,
+                        tws,
+                    });
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("älter: Thread beendet".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pump(Instant::now() + Duration::from_millis(5), false)?;
+                }
+            }
+        }
+    }
+}
+
 /// Neuer leerer Cache-Ordner im Temp-Ordner des Systems.
 fn fresh_cache() -> Result<PathBuf, String> {
     let nanos = std::time::SystemTime::now()
@@ -274,7 +377,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
         .iter()
         .filter_map(|s| match s {
             Step::Start(s, _) | Step::Symbol(s) => Some(s.clone()),
-            Step::Bars(_) => None,
+            Step::Bars(_) | Step::Older => None,
         })
         .fold(Vec::new(), |mut v, s| {
             if !v.contains(&s) {
@@ -316,16 +419,46 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
     let mut rows = Vec::new();
     let mut prefetched = None;
     let mut helpers: Option<(QuoteWorker, Prefetcher)> = None;
+    let mut backfill: Option<(Backfill, Receiver<OlderBars>)> = None;
     let result = (|| {
         for round in 0..config.rounds.max(1) {
             let script = if round == 0 { steps } else { &steps[1..] };
             for (i, step) in script.iter().enumerate() {
                 let last = i + 1 == script.len();
+                if *step == Step::Older {
+                    if backfill.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        let b = Backfill::start(hub.clone(), move |a| tx.send(a).is_ok())
+                            .map_err(|e| e.to_string())?;
+                        backfill = Some((b, rx));
+                    }
+                    let Some((b, answers)) = backfill.as_ref() else {
+                        unreachable!()
+                    };
+                    let older = w.older(b, answers)?;
+                    eprintln!(
+                        "Runde {} älter: {} in {} (TWS {})",
+                        round + 1,
+                        older
+                            .bars
+                            .map_or_else(|| "keine".to_owned(), |n| format!("{n} Kerzen")),
+                        timing::ms(older.took),
+                        timing::ms(older.tws)
+                    );
+                    rows.push(Row {
+                        round,
+                        label: step.label(),
+                        clock: *w.live.stopwatch(),
+                        older: Some(older),
+                    });
+                    w.pump(Instant::now() + PAUSE, false)?;
+                    continue;
+                }
                 if !matches!(step, Step::Start(..)) {
                     let wish = match step {
                         Step::Symbol(s) => Wish::Symbol(s.clone()),
                         Step::Bars(b) => Wish::BarSize(*b),
-                        Step::Start(..) => unreachable!(),
+                        Step::Start(..) | Step::Older => unreachable!(),
                     };
                     let Some(chart) = w.live.switch(wish) else {
                         return Err("Wechsel nicht möglich (Worker beendet)".to_owned());
@@ -384,6 +517,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
                     round,
                     label: step.label(),
                     clock: *w.live.stopwatch(),
+                    older: None,
                 };
                 eprintln!(
                     "Runde {} {}: Kerzen {}, live {}",
@@ -398,6 +532,9 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
         Ok(())
     })();
     w.live.stop();
+    if let Some((mut b, _)) = backfill {
+        b.close();
+    }
     if let Some((mut q, mut p)) = helpers {
         q.close();
         p.close();
@@ -436,6 +573,10 @@ mod tests {
         assert!(parse_script("SPY 5m").is_err());
         assert!(parse_script("SPY 5m, QQQ 1h").is_err());
         assert!(parse_script("SPY 7x, QQQ").is_err());
+        assert_eq!(
+            parse_script("SPY 1h, älter, aelter").unwrap()[1..],
+            [Step::Older, Step::Older]
+        );
     }
 
     #[test]

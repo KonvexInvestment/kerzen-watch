@@ -237,6 +237,25 @@ impl LiveSeries {
             .map(|e| e != Edit::Unchanged)
     }
 
+    /// Ältere Kerzen vor den Anfang der Reihe (Funktion „Schneller“):
+    /// übernimmt nur die vor der ersten Kerze, geprüft wie ein Snapshot.
+    /// Zwischen ihnen und dem bisherigen Anfang entsteht keine Lücke: Die
+    /// Abfrage endet am bisherigen Anfang. Eine leere Reihe nimmt nichts;
+    /// ihr Anfang kommt mit dem Snapshot. Ergebnis: Zahl der neuen Kerzen.
+    pub fn prepend(&mut self, bars: Vec<Bar>) -> Result<usize, Refused> {
+        let Some(first) = self.bars.first().map(|b| b.time) else {
+            return Ok(0);
+        };
+        let older: Vec<Bar> = bars.into_iter().filter(|b| b.time < first).collect();
+        if older.is_empty() {
+            return Ok(0);
+        }
+        let older = Series::new(self.bar_size, older).map_err(Refused::InvalidSnapshot)?;
+        let n = older.bars().len();
+        self.bars.splice(0..0, older.bars().iter().copied());
+        Ok(n)
+    }
+
     /// Wie [`Self::update`], mit der Stelle der Änderung.
     pub fn apply_update(&mut self, session: u64, bar: Bar) -> Result<Edit, Refused> {
         if session < self.session {
@@ -296,6 +315,33 @@ mod tests {
 
     fn times(s: &LiveSeries) -> Vec<i64> {
         s.bars().iter().map(|b| b.time).collect()
+    }
+
+    #[test]
+    fn older_bars_go_before_the_start_and_nothing_else_changes() {
+        let mut s = LiveSeries::new(BarSize::M5);
+        assert_eq!(s.prepend(vec![bar(0, 10.0)]), Ok(0), "leer nimmt nichts");
+        let span = Span {
+            from: 10 * M5,
+            to: 12 * M5,
+        };
+        s.snapshot(1, span, vec![bar(10 * M5, 10.0), bar(11 * M5, 11.0)])
+            .unwrap();
+        let holes = s.holes().to_vec();
+        // Die Kerze am Anfang und spätere fallen weg, ältere kommen davor.
+        let older = vec![bar(7 * M5, 9.5), bar(8 * M5, 10.5), bar(10 * M5, 11.5)];
+        assert_eq!(s.prepend(older), Ok(2));
+        assert_eq!(times(&s), vec![7 * M5, 8 * M5, 10 * M5, 11 * M5]);
+        assert_eq!(s.bars()[2].close, 10.0);
+        assert_eq!(s.holes(), holes.as_slice());
+        assert_eq!(s.prepend(vec![bar(10 * M5, 10.0)]), Ok(0));
+        // Ungültige Kerzen: nichts übernommen.
+        let mut broken = bar(5 * M5, 10.0);
+        broken.high = 0.0;
+        assert!(s.prepend(vec![broken]).is_err());
+        assert_eq!(s.bars().len(), 4);
+        // Updates gehen weiter ans Ende.
+        assert_eq!(s.apply_update(1, bar(12 * M5, 10.0)), Ok(Edit::Inserted(4)));
     }
 
     /// Zeitraum genau über diese Kerzen.

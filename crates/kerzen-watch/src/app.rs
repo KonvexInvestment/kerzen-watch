@@ -71,6 +71,7 @@ use kw_core::{
     BarSize, ChartLayout, Decor, Input, Navigator, PlotRect, Scene, SidebarLayout, TextMetrics,
     ToolbarLayout, chart_scene, crosshair, sidebar_scene, toolbar_scene,
 };
+use kw_ib::backfill::{Backfill, OlderBars, OlderRequest};
 use kw_ib::hub::Hub;
 use kw_ib::prefetch::Prefetcher;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
@@ -105,6 +106,8 @@ pub enum UserEvent {
     Live { chart: u64, event: LiveEvent },
     /// Stand der Kurse der Watchlist.
     Quotes(Vec<QuoteRow>),
+    /// Ältere Kerzen für ein Fenster (Funktion „Schneller“).
+    Older(OlderBars),
 }
 
 /// Änderung der Watchlist aus einem Fenster; sie gilt für alle.
@@ -527,6 +530,28 @@ impl ChartWindow {
             }
         }
         applied.kept
+    }
+
+    /// Anfrage nach älteren Kerzen, wenn die Ansicht nah am Anfang ist.
+    fn older_request(&mut self) -> Option<OlderRequest> {
+        let near = self.nav.near_start(&self.chart.bars);
+        self.live.as_mut()?.older_request(self.id, near)
+    }
+
+    /// Ältere Kerzen in den Chart.
+    fn older(&mut self, answer: OlderBars) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        let applied = live.older(answer, &mut self.chart, &mut self.nav);
+        if let Some(change) = applied.data {
+            self.data_changed(change);
+        }
+        if applied.frame
+            && let Some(g) = self.gfx.as_mut()
+        {
+            g.want_frame();
+        }
     }
 
     /// Fenster und Grafik; das gemeinsame Gerät `shared` entsteht mit dem
@@ -1068,6 +1093,8 @@ pub struct App {
     quotes: Option<QuoteWorker>,
     /// Vorladen der Watchlist (Funktion „Schneller“), mit den Kursen.
     prefetch: Option<Prefetcher>,
+    /// Ältere Kerzen beim Verschieben nach links (Funktion „Schneller“).
+    backfill: Option<Backfill>,
     /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
     prefetch_sizes: Vec<BarSize>,
     /// Gemeinsame Grafik, ab dem ersten Fenster.
@@ -1089,6 +1116,7 @@ impl App {
             quotes: None,
             prefetch: None,
             prefetch_sizes: Vec::new(),
+            backfill: None,
             gpu: None,
             metrics: kw_render::metrics(),
         }
@@ -1120,7 +1148,24 @@ impl App {
             }
         }
         self.sync_prefetch(true);
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match Backfill::start(hub, move |a| proxy.send_event(UserEvent::Older(a)).is_ok()) {
+                Ok(b) => self.backfill = Some(b),
+                Err(e) => log::warn!("Nachladen nicht gestartet: {e}"),
+            }
+        }
         Ok(())
+    }
+
+    /// Fragt für das Fenster `i` ältere Kerzen an, wenn es sie braucht.
+    fn ask_older(&mut self, i: usize) {
+        let Some(b) = self.backfill.as_ref() else {
+            return;
+        };
+        if let Some(r) = self.windows.get_mut(i).and_then(ChartWindow::older_request) {
+            b.request(r);
+        }
     }
 
     /// Gibt dem Vorladen Watchlist und Kerzengrößen der offenen Fenster,
@@ -1239,6 +1284,9 @@ impl App {
         }
         if let Some(p) = self.prefetch.as_mut() {
             p.close();
+        }
+        if let Some(b) = self.backfill.as_mut() {
+            b.close();
         }
         let mut result = Ok(());
         for w in &mut self.windows {
@@ -1509,14 +1557,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Live { chart, event } => {
-                let kept = self
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.id == chart)
-                    .is_some_and(|w| w.live_event(event));
-                if kept {
+                let Some(i) = self.windows.iter().position(|w| w.id == chart) else {
+                    return;
+                };
+                if self.windows[i].live_event(event) {
                     self.save();
                 }
+                self.ask_older(i);
+            }
+            UserEvent::Older(answer) => {
+                let Some(i) = self.windows.iter().position(|w| w.id == answer.chart) else {
+                    return;
+                };
+                self.windows[i].older(answer);
+                // Reicht es noch nicht über eine Bildbreite, gleich weiter.
+                self.ask_older(i);
             }
             UserEvent::Quotes(rows) => {
                 self.watchlist.set_quotes(rows);
@@ -1582,6 +1637,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Ein Wechsel der Kerzengröße ändert, was vorgeladen wird.
         self.sync_prefetch(false);
+        // Verschieben, Zoomen oder Größe: vielleicht nah am Anfang.
+        self.ask_older(i);
     }
 }
 
