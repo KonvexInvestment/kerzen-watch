@@ -22,6 +22,12 @@
 //! - **Sitzungen:** Daten einer älteren Sitzung als der des letzten
 //!   Snapshots werden verworfen, ebenso Updates einer Sitzung, deren
 //!   Snapshot noch fehlt.
+//! - **Aus dem Cache** ([`LiveSeries::seeded`], Funktion „Leistung“): eine
+//!   Reihe ohne Sitzung, beobachtet bis zum Beginn ihrer letzten Kerze; der
+//!   nächste Snapshot ersetzt seinen Zeitraum wie sonst auch.
+//! - **Änderung eines Updates** ([`LiveSeries::apply_update`]): welche
+//!   Kerze ersetzt oder eingefügt wurde, damit das Fenster seine Kopie an
+//!   derselben Stelle ändert, statt sie ganz neu zu bauen.
 
 use crate::bar::{Bar, BarError, BarSize, Series, SeriesError};
 
@@ -88,6 +94,16 @@ pub struct LiveSeries {
     rejected: u64,
 }
 
+/// Was ein Update an der Reihe geändert hat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    Unchanged,
+    /// Die Kerze an dieser Stelle hat neue Werte.
+    Replaced(usize),
+    /// An dieser Stelle steht eine neue Kerze; die folgenden rücken auf.
+    Inserted(usize),
+}
+
 /// Zieht `[from, to)` von jedem Intervall ab.
 fn subtract(holes: &[(i64, i64)], from: i64, to: i64) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
@@ -116,6 +132,21 @@ impl LiveSeries {
             session: 0,
             rejected: 0,
         }
+    }
+
+    /// Reihe aus dem Cache, ohne Sitzung. Beobachtet ist sie bis zum
+    /// Beginn ihrer letzten Kerze, wie nach einem Update.
+    pub fn seeded(bar_size: BarSize, bars: Vec<Bar>) -> Result<LiveSeries, SeriesError> {
+        let series = Series::new(bar_size, bars)?;
+        let covered = series.bars().last().and_then(|b| b.time.checked_add(1));
+        Ok(LiveSeries {
+            bar_size,
+            bars: series.bars().to_vec(),
+            holes: Vec::new(),
+            covered,
+            session: 0,
+            rejected: 0,
+        })
     }
 
     pub fn bar_size(&self) -> BarSize {
@@ -202,6 +233,12 @@ impl LiveSeries {
     /// Übernimmt ein Update der Sitzung `session`. `Ok(true)`, wenn sich
     /// die Reihe geändert hat.
     pub fn update(&mut self, session: u64, bar: Bar) -> Result<bool, Refused> {
+        self.apply_update(session, bar)
+            .map(|e| e != Edit::Unchanged)
+    }
+
+    /// Wie [`Self::update`], mit der Stelle der Änderung.
+    pub fn apply_update(&mut self, session: u64, bar: Bar) -> Result<Edit, Refused> {
         if session < self.session {
             return Err(Refused::OldSession {
                 session,
@@ -221,15 +258,21 @@ impl LiveSeries {
         }
         // Das Update belegt den Beginn seiner Kerze, nicht ihr Ende.
         self.covered = self.covered.max(bar.time.checked_add(1));
-        match self.bars.binary_search_by_key(&bar.time, |b| b.time) {
-            Ok(i) if self.bars[i] == bar => Ok(false),
+        // Fast immer die letzte Kerze oder eine neue danach.
+        let at = match self.bars.last() {
+            Some(last) if last.time == bar.time => Ok(self.bars.len() - 1),
+            Some(last) if last.time < bar.time => Err(self.bars.len()),
+            _ => self.bars.binary_search_by_key(&bar.time, |b| b.time),
+        };
+        match at {
+            Ok(i) if self.bars[i] == bar => Ok(Edit::Unchanged),
             Ok(i) => {
                 self.bars[i] = bar;
-                Ok(true)
+                Ok(Edit::Replaced(i))
             }
             Err(i) => {
                 self.bars.insert(i, bar);
-                Ok(true)
+                Ok(Edit::Inserted(i))
             }
         }
     }
@@ -291,6 +334,54 @@ mod tests {
         assert_eq!(s.update(1, bar(M5, 11.5)), Ok(false));
         assert_eq!(s.update(1, bar(2 * M5, 11.0)), Ok(true));
         assert_eq!(times(&s), [0, M5, 2 * M5]);
+    }
+
+    #[test]
+    fn an_update_reports_where_it_changed_the_series() {
+        let mut s = live(vec![bar(0, 10.0), bar(2 * M5, 11.0)]);
+        assert_eq!(s.apply_update(1, bar(2 * M5, 11.5)), Ok(Edit::Replaced(1)));
+        assert_eq!(s.apply_update(1, bar(2 * M5, 11.5)), Ok(Edit::Unchanged));
+        assert_eq!(s.apply_update(1, bar(3 * M5, 11.0)), Ok(Edit::Inserted(2)));
+        assert_eq!(s.apply_update(1, bar(M5, 10.5)), Ok(Edit::Inserted(1)));
+        assert_eq!(s.apply_update(1, bar(0, 10.5)), Ok(Edit::Replaced(0)));
+        assert_eq!(times(&s), [0, M5, 2 * M5, 3 * M5]);
+    }
+
+    #[test]
+    fn a_seeded_series_is_replaced_by_its_first_snapshot_in_the_span() {
+        let mut s = LiveSeries::seeded(
+            BarSize::M5,
+            vec![bar(0, 10.0), bar(M5, 11.0), bar(2 * M5, 11.0)],
+        )
+        .unwrap();
+        assert_eq!(s.session(), 0);
+        assert!(matches!(s.update(0, bar(2 * M5, 11.5)), Ok(true)));
+        // Ab M5 neu, ohne Lücke: beobachtet war bis 2·M5.
+        let span = Span {
+            from: M5,
+            to: 3 * M5 + 10,
+        };
+        assert_eq!(
+            s.snapshot(
+                1,
+                span,
+                vec![bar(M5, 11.25), bar(2 * M5, 11.75), bar(3 * M5, 12.0)]
+            ),
+            Ok(true)
+        );
+        assert_eq!(times(&s), [0, M5, 2 * M5, 3 * M5]);
+        assert_eq!(s.bars()[1].close, 11.25);
+        assert!(s.holes().is_empty());
+        // Ein Snapshot weit danach hinterlässt eine Lücke ab der letzten
+        // Kerze des Caches.
+        let mut s = LiveSeries::seeded(BarSize::M5, vec![bar(0, 10.0)]).unwrap();
+        let span = Span {
+            from: 10 * M5,
+            to: 11 * M5,
+        };
+        assert_eq!(s.snapshot(1, span, vec![bar(10 * M5, 10.0)]), Ok(true));
+        assert_eq!(s.holes(), [(1, 10 * M5)]);
+        assert!(LiveSeries::seeded(BarSize::M5, vec![bar(M5, 1.0), bar(0, 1.0)]).is_err());
     }
 
     #[test]

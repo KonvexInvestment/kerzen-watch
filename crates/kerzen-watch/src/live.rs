@@ -34,14 +34,14 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use kw_core::{BarSize, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
+use kw_core::{BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
 use kw_ib::replay::{CLOSING_FILE, Closing};
 use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth};
 
-use crate::chart::Chart;
+use crate::chart::{Change, Chart};
 use crate::entry::Wish;
 use crate::zuletzt::ChartSpec;
 
@@ -50,8 +50,8 @@ use crate::zuletzt::ChartSpec;
 pub struct Applied {
     /// Der Fenstertitel ist neu.
     pub title: bool,
-    /// Reihe, Tick oder Zeitzone sind neu: Achsen neu berechnen.
-    pub data: bool,
+    /// Reihe, Tick oder Zeitzone sind neu: Achsen nachführen.
+    pub data: Option<Change>,
     /// Ein neues Bild ist nötig.
     pub frame: bool,
     /// Der Chart zum Speichern ([`Live::kept`]) ist neu.
@@ -269,7 +269,7 @@ impl Live {
                 chart.title = self.title();
                 Applied {
                     title: true,
-                    data: true,
+                    data: Some(Change::Full),
                     frame: true,
                     kept: false,
                 }
@@ -290,7 +290,7 @@ impl Live {
                 }
                 Applied {
                     title: true,
-                    data: clear,
+                    data: clear.then_some(Change::Full),
                     frame: true,
                     kept: false,
                 }
@@ -332,8 +332,53 @@ impl Live {
             }
             LiveEvent::Update { session, bar } => {
                 let mark = nav.mark(&chart.bars);
-                let result = self.series.update(session, bar);
-                self.merged(result, chart, nav, mark)
+                // Die Kopie im Chart gleicht der Reihe, außer nach „keine
+                // Daten“ (leere Fläche); nur dann wird sie ganz neu gebaut.
+                let synced = chart.bars.len() == self.series.bars().len();
+                let edit = match self.series.apply_update(session, bar) {
+                    Ok(Edit::Unchanged) => return Applied::default(),
+                    Ok(edit) => edit,
+                    Err(e) => {
+                        log::warn!("Live-Daten verworfen: {e}");
+                        return Applied::default();
+                    }
+                };
+                // Laufende Kerze ersetzt oder neue am Ende: an derselben
+                // Stelle ändern statt die ganze Reihe zu kopieren.
+                let last = self.series.bars().len() - 1;
+                let change = match edit {
+                    _ if !synced => {
+                        chart.bars = self.series.bars().to_vec();
+                        Change::Full
+                    }
+                    Edit::Replaced(i) => {
+                        chart.bars[i] = bar;
+                        if i == last {
+                            Change::LastBar
+                        } else {
+                            Change::Full
+                        }
+                    }
+                    Edit::Inserted(i) => {
+                        chart.bars.insert(i, bar);
+                        if i == last {
+                            Change::Appended
+                        } else {
+                            Change::Full
+                        }
+                    }
+                    Edit::Unchanged => Change::Full,
+                };
+                if !self.series.holes().is_empty() {
+                    self.gaps = self.series.gaps();
+                }
+                nav.restore(&chart.bars, mark);
+                Applied {
+                    title: false,
+                    data: Some(change),
+                    frame: true,
+                    kept: false,
+                }
             }
         }
     }
@@ -352,7 +397,7 @@ impl Live {
                 nav.restore(&chart.bars, mark);
                 Applied {
                     title: false,
-                    data: true,
+                    data: Some(Change::Full),
                     frame: true,
                     kept: false,
                 }
@@ -574,7 +619,7 @@ mod tests {
             &mut chart,
             &mut nav,
         );
-        assert!(a.title && a.data);
+        assert!(a.title && a.data.is_some());
         assert_eq!(chart.title, "kerzen-watch – TESTZ6 1m – lädt");
         let bars: Vec<Bar> = (1..=10).map(|i| bar(60 * i, 10.0)).collect();
         live.apply(
@@ -618,7 +663,7 @@ mod tests {
             rejected: 0,
         };
         let a = live.apply(snapshot.clone(), &mut chart, &mut nav);
-        assert!(a.kept && a.data);
+        assert!(a.kept && a.data.is_some());
         let expected = ChartSpec {
             symbol: "XYZ".into(),
             exchange: None,
@@ -653,12 +698,12 @@ mod tests {
             &mut chart,
             &mut nav,
         );
-        assert!(a.title && a.data);
+        assert!(a.title && a.data.is_some());
         assert_eq!(chart.title, "kerzen-watch – TESTZ6 5m – lädt");
         assert_eq!(chart.min_tick, 0.25);
         assert_eq!(chart.time_zone, TimeZone::get("America/Chicago").unwrap());
         let a = live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
-        assert!(a.title && a.frame && !a.data);
+        assert!(a.title && a.frame && a.data.is_none());
         assert_eq!(chart.title, "kerzen-watch – TESTZ6 5m – live");
         assert_eq!(live.overlay_text(), None);
         // Derselbe Zustand noch einmal ändert nichts.
@@ -685,7 +730,7 @@ mod tests {
             &mut chart,
             &mut nav,
         );
-        assert!(a.data && a.frame);
+        assert!(a.data.is_some() && a.frame);
         assert_eq!(chart.bars.len(), 50);
         // Die Startansicht zeigt die letzte Kerze: Die Ansicht folgt.
         let before = nav.view().unwrap().local_column(49);
@@ -697,8 +742,48 @@ mod tests {
             &mut chart,
             &mut nav,
         );
-        assert!(a.data);
+        assert_eq!(a.data, Some(Change::Appended));
         assert_eq!(chart.bars.len(), 51);
+        assert_eq!(live.series(), &chart.bars[..]);
+        // Die laufende Kerze ändert nur sich selbst.
+        let a = live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(300 * 51, 10.75),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a.data, Some(Change::LastBar));
+        assert_eq!(live.series(), &chart.bars[..]);
+        let a = live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(300 * 51, 10.5),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a.data, Some(Change::LastBar));
+        // Eine Kerze mitten in der Reihe baut die Achsen neu.
+        let a = live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(300 * 20, 10.25),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a.data, Some(Change::Full));
+        assert_eq!(live.series(), &chart.bars[..]);
+        live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(300 * 20, 10.0),
+            },
+            &mut chart,
+            &mut nav,
+        );
         // Die neue letzte Kerze steht, wo die alte stand.
         assert_eq!(nav.view().unwrap().local_column(50), before);
         // Gleiches Update noch einmal: nichts zu tun.
@@ -814,7 +899,7 @@ mod tests {
             &mut nav,
         );
         let a = live.apply(LiveEvent::Status(Status::NoData), &mut chart, &mut nav);
-        assert!(a.data && a.title);
+        assert!(a.data.is_some() && a.title);
         assert!(chart.bars.is_empty());
         assert_eq!(live.series().len(), 2, "die Reihe bleibt für chart.json");
         live.stop();

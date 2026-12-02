@@ -9,6 +9,7 @@
 //! Schreibhilfen für Testdateien in [`fixture`].
 
 pub mod bar;
+pub mod cache;
 pub mod chart;
 pub mod crosshair;
 pub mod decimal;
@@ -29,13 +30,14 @@ pub mod tz;
 pub mod view;
 
 pub use bar::{Bar, BarError, BarSize, Series, SeriesError};
+pub use cache::{CachedSeries, Fetch, Lookback};
 pub use chart::{ChartLayout, Decor, chart_scene};
 pub use decimal::Tick;
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{Column, Direction, Hint, Ink, Label, Overlay, Part, Rect, Scene, TextStyle};
 pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
-pub use live::{LiveSeries, Refused, Span};
+pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use schedule::{Session, TradingSchedule};
 pub use sidebar::{SidebarLayout, SidebarRow, sidebar_scene, sidebar_width_logical};

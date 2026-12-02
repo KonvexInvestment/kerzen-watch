@@ -1,12 +1,15 @@
 //! Daten eines Charts aus einer Testdatei (Plan S2, Startbefehl
 //! `kerzen-watch --file fixtures/real/<datei>.json`) und was zum Zeichnen
 //! von Achsen und Fadenkreuz einmal je Reihe berechnet wird (Plan S4).
+//! Live ändert ein Update meist nur die laufende Kerze oder hängt eine an;
+//! dann rechnen die Achsen nur diese nach ([`Axes::update`], Funktion
+//! „Leistung“).
 
 use std::path::Path;
 
 use jiff::tz::TimeZone;
-use kw_core::chart::{min_window_logical, price_chars};
-use kw_core::crosshair::legend_part_chars;
+use kw_core::chart::{min_window_logical, price_chars_of};
+use kw_core::crosshair::PriceStats;
 use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
 
 /// Was das Fenster zeigt.
@@ -61,6 +64,17 @@ impl Chart {
     }
 }
 
+/// Wie sich die Kerzen eines Charts seit den letzten Achsen geändert haben.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Beliebig, auch Tick oder Zeitzone: alles neu.
+    Full,
+    /// Nur die letzte Kerze hat neue Werte.
+    LastBar,
+    /// Am Ende kam genau eine Kerze dazu.
+    Appended,
+}
+
 /// Zeitachse, Tick, Breite der Preisachse, Textmaße und Mindestgröße des
 /// Fensters eines Charts.
 #[derive(Debug, Clone)]
@@ -72,6 +86,8 @@ pub struct Axes {
     /// Ab dieser Größe in logischen Pixeln passt jeder Text des
     /// Fadenkreuzes ganz ([`min_window_logical`]).
     pub min_window: (f64, f64),
+    /// Preis-Kennzahlen aller Kerzen außer der letzten.
+    closed: PriceStats,
 }
 
 impl Axes {
@@ -82,20 +98,51 @@ impl Axes {
             chart.time_zone.clone(),
             chart.bar_size.seconds(),
         );
-        let price_chars = price_chars(&chart.bars, tick);
-        let min_window = min_window_logical(
-            price_chars,
-            legend_part_chars(&chart.bars, tick),
-            index.crosshair_line_chars(),
-            metrics,
-        );
-        Axes {
+        let n = chart.bars.len().saturating_sub(1);
+        let mut axes = Axes {
             index,
             tick,
-            price_chars,
+            price_chars: 0,
             metrics,
-            min_window,
+            min_window: (0.0, 0.0),
+            closed: PriceStats::of(&chart.bars[..n], tick),
+        };
+        axes.measure(&chart.bars);
+        axes
+    }
+
+    /// Nach einer Änderung der Kerzen; gleich [`Self::new`] mit denselben
+    /// Textmaßen. Bei [`Change::LastBar`] und [`Change::Appended`] wird nur
+    /// die letzte Kerze nachgerechnet.
+    pub fn update(&mut self, chart: &Chart, change: Change) {
+        let bars = &chart.bars;
+        match change {
+            Change::LastBar if bars.len() == self.index.len() && !bars.is_empty() => {}
+            Change::Appended if bars.len() == self.index.len() + 1 && bars.len() >= 2 => {
+                self.closed = self.closed.with(&bars[bars.len() - 2], self.tick);
+                self.index.push(bars);
+            }
+            _ => {
+                *self = Axes::new(chart, self.metrics);
+                return;
+            }
         }
+        self.measure(bars);
+    }
+
+    /// Preisachse und Mindestgröße aus den abgeschlossenen Kerzen und der
+    /// letzten.
+    fn measure(&mut self, bars: &[Bar]) {
+        let stats = bars
+            .last()
+            .map_or(self.closed, |b| self.closed.with(b, self.tick));
+        self.price_chars = price_chars_of(&stats, self.tick);
+        self.min_window = min_window_logical(
+            self.price_chars,
+            stats.legend_part_chars(),
+            self.index.crosshair_line_chars(),
+            self.metrics,
+        );
     }
 
     /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
@@ -175,6 +222,60 @@ mod tests {
     fn empty_file_is_a_chart_without_bars() {
         let text = fixture(Vec::new()).to_json_pretty();
         assert!(Chart::from_json(&text).unwrap().bars.is_empty());
+    }
+
+    fn same(a: &Axes, b: &Axes) {
+        assert_eq!(a.index, b.index);
+        assert_eq!(a.tick, b.tick);
+        assert_eq!(a.price_chars, b.price_chars);
+        assert_eq!(a.min_window, b.min_window);
+        assert_eq!(a.closed, b.closed);
+    }
+
+    #[test]
+    fn axes_follow_live_changes_like_a_rebuild() {
+        let metrics = TextMetrics {
+            advance: 7.0,
+            line_height: 14.0,
+        };
+        let mut chart = Chart::from_json(&fixture(vec![bar(300, 10.5)]).to_json_pretty()).unwrap();
+        let mut axes = Axes::new(&chart, metrics);
+        // Laufende Kerze wächst: breitere Preise und mehr Stellen.
+        let steps: [(Change, Bar); 6] = [
+            (
+                Change::LastBar,
+                Bar {
+                    high: 12_345.5,
+                    ..bar(300, 10.5)
+                },
+            ),
+            (Change::Appended, bar(600, 9.75)),
+            (
+                Change::LastBar,
+                Bar {
+                    low: 0.125,
+                    ..bar(600, 9.75)
+                },
+            ),
+            (Change::Appended, bar(900, 10.0)),
+            (Change::Appended, bar(90_000, 10.25)),
+            (Change::LastBar, bar(90_000, 10.5)),
+        ];
+        for (change, b) in steps {
+            match change {
+                Change::Appended => chart.bars.push(b),
+                _ => *chart.bars.last_mut().unwrap() = b,
+            }
+            axes.update(&chart, change);
+            same(&axes, &Axes::new(&chart, metrics));
+        }
+        // Passt die Änderung nicht zum Stand, wird alles neu gerechnet.
+        chart.bars.remove(0);
+        axes.update(&chart, Change::Appended);
+        same(&axes, &Axes::new(&chart, metrics));
+        chart.bars.clear();
+        axes.update(&chart, Change::LastBar);
+        same(&axes, &Axes::new(&chart, metrics));
     }
 
     #[test]
