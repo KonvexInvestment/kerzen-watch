@@ -315,7 +315,7 @@ pub fn simulate(config: BenchConfig) -> Coverage {
 }
 
 /// Aufteilung des Ziels wie im Fenster.
-fn layout_for(config: &BenchConfig, axes: &Axes) -> ChartLayout {
+pub(crate) fn layout_for(config: &BenchConfig, axes: &Axes) -> ChartLayout {
     axes.layout(config.width, config.height, config.scale)
 }
 

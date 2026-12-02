@@ -22,6 +22,8 @@
 
 mod app;
 mod bench;
+mod bench_start;
+mod bench_switch;
 #[cfg(test)]
 mod beweis9;
 mod chart;
@@ -33,6 +35,7 @@ mod logger;
 mod pace;
 #[cfg(test)]
 mod snapshot;
+mod timing;
 mod watchlist;
 mod zuletzt;
 
@@ -132,6 +135,35 @@ struct Cli {
     /// Skalierung im Bench statt der des Systems
     #[arg(long, requires = "bench")]
     bench_scale: Option<f64>,
+    /// Start-Bench ohne Fenster und TWS: GPU, Renderer, Cache und erstes Bild je Schritt
+    #[arg(
+        long,
+        conflicts_with_all = ["symbol", "file", "synthetic", "lizenzen", "bench", "auto_pan"]
+    )]
+    bench_start: bool,
+    /// Start-Bench: Zahl der Fenster
+    #[arg(long, default_value_t = 3, requires = "bench_start")]
+    bench_fenster: usize,
+    /// Start-Bench: Kerzen je Reihe im Cache
+    #[arg(long, default_value_t = 1500, requires = "bench_start")]
+    bench_kerzen: usize,
+    /// Wechsel-Bench an der TWS ohne Fenster: Start und Wechsel nach Skript,
+    /// etwa "SPY 5m, QQQ, RTY, SPY, 1h, 5m" (die App darf nicht laufen)
+    #[arg(
+        long,
+        value_name = "SKRIPT",
+        conflicts_with_all = ["symbol", "file", "synthetic", "lizenzen", "bench", "auto_pan"]
+    )]
+    bench_wechsel: Option<String>,
+    /// Wechsel-Bench: Cache-Ordner [Standard: ein neuer leerer, am Ende gelöscht]
+    #[arg(long, value_name = "ORDNER", requires = "bench_wechsel")]
+    bench_cache: Option<PathBuf>,
+    /// Wechsel-Bench: so oft die Wechsel wiederholen (die erste Runde mit Start)
+    #[arg(long, default_value_t = 2, requires = "bench_wechsel")]
+    bench_runden: usize,
+    /// Wechsel-Bench: Abstand der Wechsel in ms statt jeweils bis „live“
+    #[arg(long, value_name = "MS", requires = "bench_wechsel")]
+    bench_takt: Option<u64>,
 }
 
 /// Kontraktmonat `JJJJ-MM`, geprüft wie in `kw-probe`; weitergegeben wird
@@ -197,6 +229,37 @@ fn run_bench(cli: &Cli) -> ExitCode {
     }
 }
 
+fn run_bench_switch(cli: &Cli, script: &str) -> ExitCode {
+    let steps = match bench_switch::parse_script(script) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{}", error_line(&e));
+            return ExitCode::from(2);
+        }
+    };
+    let last = Zuletzt::load();
+    let config = bench_switch::Config {
+        endpoint: Endpoint {
+            host: last.host,
+            port: last.port,
+            client_id: DEFAULT_CLIENT_ID,
+        },
+        cache: cli.bench_cache.clone(),
+        rounds: cli.bench_runden,
+        pace: cli.bench_takt.map(Duration::from_millis),
+    };
+    match bench_switch::run(config, &steps) {
+        Ok(report) => {
+            println!("{}", report.text());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}", error_line(&format!("Wechsel-Bench: {e}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Live-Charts des Starts: einer von der Kommandozeile, sonst (ohne Datei
 /// und künstliche Reihe) die zuletzt offenen. Adresse und Port der TWS
 /// kommen ohne Angabe vom letzten Mal.
@@ -233,6 +296,7 @@ fn attach_console() {
 }
 
 fn main() -> ExitCode {
+    timing::start();
     #[cfg(windows)]
     attach_console();
     logger::install();
@@ -249,6 +313,21 @@ fn main() -> ExitCode {
     }
     if cli.bench {
         return run_bench(&cli);
+    }
+    if cli.bench_start {
+        return match bench_start::run(cli.bench_fenster.max(1), cli.bench_kerzen.max(2)) {
+            Ok(report) => {
+                println!("{}", report.text());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{}", error_line(&format!("Start-Bench: {e}")));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(script) = &cli.bench_wechsel {
+        return run_bench_switch(&cli, script);
     }
     // Vor jedem weiteren Thread: Mitschnitt einrichten oder geerbte
     // Variablen löschen.
