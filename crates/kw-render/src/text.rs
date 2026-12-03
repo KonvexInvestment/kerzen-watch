@@ -3,7 +3,7 @@
 //! Zeichen und sieht auf macOS und Windows gleich aus, weil keine
 //! Systemschrift geladen wird.
 //!
-//! Gezeichnet werden der Hinweis und alle Textzeilen einer
+//! Gezeichnet werden die Hinweise und alle Textzeilen einer
 //! [`kw_core::Scene`] (Achsen, Fadenkreuz). Geformte Zeilen bleiben über
 //! Bilder hinweg im Speicher; geformt wird nur ein Text, der neu ist.
 //! [`metrics`] misst Vorschub und Zeilenhöhe an der Schrift; der Kern
@@ -136,7 +136,7 @@ impl TextLayer {
         }
     }
 
-    /// Bereitet den Hinweis und die Textzeilen der Szene vor.
+    /// Bereitet die Hinweise und die Textzeilen der Szene vor.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -155,7 +155,7 @@ impl TextLayer {
         let scale = scale as f32;
         // (Text, links, oben, Farbe, Ausschnitt)
         let mut lines: Vec<(&str, f32, f32, Srgb8, PlotRect)> = Vec::new();
-        if let Some(hint) = &scene.hint {
+        for hint in &scene.hints {
             let b = self
                 .shaped
                 .entry(hint.text.clone())
@@ -242,9 +242,34 @@ mod tests {
 
     /// Jedes Zeichen, das Achsen, Fadenkreuz und Hinweis schreiben können:
     /// Ziffern, Zeichen der Zahlen und Zeiten, Wochentage, Monate, O H L C,
-    /// Zonenkürzel (Großbuchstaben, `+`), Gedankenstrich und Hinweistext.
+    /// Zonenkürzel (Großbuchstaben, `+`), Gedankenstrich, Hinweistext und
+    /// das Malzeichen der Raster (`2×2`, [`kw_core::Grid::label`]).
     const ALPHABET: &str = "0123456789.-:+– ABCDEFGHIJKLMNOPQRSTUVWXYZ\
-        MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen";
+        MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen ×";
+
+    #[test]
+    fn every_character_has_its_own_glyph() {
+        // Fehlt ein Zeichen in der Schrift, setzt die Formung Glyphe 0
+        // (`.notdef`, ein leerer Kasten) ein; in einer Schrift mit gleich
+        // breiten Zeichen fiele das an der Breite nicht auf.
+        let mut fs = font_system();
+        for c in ALPHABET.chars().filter(|c| *c != ' ') {
+            let b = shape(&mut fs, &c.to_string());
+            let ids: Vec<u16> = b
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
+                .collect();
+            assert_eq!(ids.len(), 1, "{c:?}: {ids:?}");
+            assert_ne!(ids[0], 0, "{c:?} fehlt in der Schrift");
+        }
+        // Gegenprobe: ein Zeichen, das Fira Mono nicht hat (CJK).
+        let b = shape(&mut fs, "漢");
+        let ids: Vec<u16> = b
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
+            .collect();
+        assert_eq!(ids, [0]);
+    }
 
     #[test]
     fn bundled_font_is_the_only_font_and_has_equal_digit_widths() {

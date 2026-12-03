@@ -20,6 +20,7 @@
 //!   Eingabe bleibt stehen und ist als ungültig markiert.
 
 use kw_core::BarSize;
+use kw_core::raster::Grid;
 use kw_ib::ib::SymbolMatch;
 use kw_ib::select::InstrumentSpec;
 
@@ -119,6 +120,8 @@ pub enum Wish {
     },
     /// Gruppe der Watchlist wählen (`#Name`).
     Group(String),
+    /// Raster des Fensters (Paket 3), etwa `2x2`.
+    Raster(Grid),
 }
 
 /// Liest eine fertige Eingabe; `None`, wenn sie nichts davon ist.
@@ -134,6 +137,9 @@ pub fn parse(text: &str) -> Option<Wish> {
     }
     let text = text.trim().to_ascii_lowercase();
     let first = text.chars().next()?;
+    if let Some(grid) = Grid::parse(&text) {
+        return Some(Wish::Raster(grid));
+    }
     if first.is_ascii_digit() {
         let bar_size = match text.as_str() {
             "1" | "1m" => BarSize::M1,
@@ -340,6 +346,16 @@ mod tests {
             assert_eq!(parse(text), None, "{text}");
         }
         assert_eq!(parse("#IDEEN"), Some(Wish::Group("IDEEN".into())));
+        for (text, cols, rows) in [("2x2", 2, 2), ("3X2", 3, 2), ("1x4", 1, 4), ("4×4", 4, 4)] {
+            assert_eq!(
+                parse(text),
+                Some(Wish::Raster(Grid::new(cols, rows).unwrap())),
+                "{text}"
+            );
+        }
+        for text in ["5x5", "0x2", "2x"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
         assert_eq!(
             parse("#756733"),
             Some(Wish::Listed {

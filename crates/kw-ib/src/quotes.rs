@@ -51,7 +51,7 @@ use kw_core::Instrument;
 use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
 use crate::live::{Fault, Notice};
-use crate::select::InstrumentSpec;
+use crate::select::{InstrumentSpec, SelectError};
 
 /// So lange muss die Bremse frei sein, bevor die Watchlist einen Kontrakt
 /// sucht oder das Vorladen eine Reihe lädt ([`crate::prefetch`]). Die
@@ -162,6 +162,10 @@ pub struct QuoteRow {
     /// Name des Kontrakts bei IB (`localSymbol`), etwa `ESZ6`; erst nach
     /// dem Auflösen.
     pub name: Option<String>,
+    /// Die TWS kennt den Kontrakt nicht, bestätigt durch ihre Antwort (nicht
+    /// nur mehrdeutig oder mit unbekannter Zeitzone): Die Gruppe „Depot“
+    /// zeigt die Zeile nicht (Codex Raster R2).
+    pub unknown: bool,
 }
 
 /// Ein Symbol der Watchlist.
@@ -173,11 +177,14 @@ pub struct Listed {
     pub background: bool,
 }
 
+/// Kurzer Grund für einen Kontrakt, den die TWS nicht kennt.
+pub const UNKNOWN: &str = "unbekannt";
+
 /// Kurzer Grund für die Liste.
 pub fn failure_text(fault: Fault) -> &'static str {
     match fault {
         Fault::NoPermission => "kein Abo",
-        Fault::UnknownContract => "unbekannt",
+        Fault::UnknownContract => UNKNOWN,
         Fault::NoData => "keine Daten",
         _ => "Fehler",
     }
@@ -328,6 +335,8 @@ struct Entry {
     forget: Option<i64>,
     /// Wie [`Listed::background`].
     background: bool,
+    /// Wie [`QuoteRow::unknown`], solange `status` ein Fehler ist.
+    unknown: bool,
 }
 
 impl Entry {
@@ -345,6 +354,7 @@ impl Entry {
             retry_at: None,
             forget: None,
             background: l.background,
+            unknown: false,
         }
     }
 
@@ -368,6 +378,7 @@ impl Entry {
         self.sub = None;
         self.renew = false;
         self.status = QuoteStatus::Failed(failure_text(fault));
+        self.unknown = fault == Fault::UnknownContract;
         self.retry_at = Some(now + RETRY);
         // Ein gemerkter Kontrakt, etwa aus dem Cache, kann veraltet sein.
         if fault == Fault::UnknownContract
@@ -389,6 +400,7 @@ impl Entry {
             stale: stale || self.sub.is_none() || self.renew,
             delayed: self.delayed,
             name: self.instrument.as_ref().map(|i| i.local_symbol.clone()),
+            unknown: self.unknown && matches!(self.status, QuoteStatus::Failed(_)),
         }
     }
 
@@ -541,12 +553,21 @@ fn run(
                     }
                     Err(err) => {
                         hub.release(&l.spec, None);
-                        let fault = match &err {
-                            ResolveError::Ib(i) => Fault::of(i.class()),
-                            _ => Fault::UnknownContract,
+                        // Bestätigt unbekannt nur nach einer Antwort der TWS
+                        // ohne Kontrakt; mehrdeutige Treffer und eine
+                        // unbekannte Zeitzone heißen nur so (Codex Raster R2).
+                        let (fault, sure) = match &err {
+                            ResolveError::Ib(i) => (Fault::of(i.class()), true),
+                            ResolveError::Select(SelectError::NoMatch { received: 0 }) => {
+                                (Fault::UnknownContract, true)
+                            }
+                            _ => (Fault::UnknownContract, false),
                         };
                         match entry {
-                            Some(e) => e.fail(Instant::now(), fault, &err),
+                            Some(e) => {
+                                e.fail(Instant::now(), fault, &err);
+                                e.unknown &= sure;
+                            }
                             None => log::info!("Kurse {}: {err}", l.key),
                         }
                     }

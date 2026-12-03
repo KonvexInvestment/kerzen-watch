@@ -20,17 +20,39 @@
 //!
 //! `ohne-liste`: Die Watchlist-Leiste des Fensters ist ausgeblendet.
 //!
+//! Raster (Paket 3): Hat ein Fenster mehrere Charts, folgen
+//! `raster=SPALTENxZEILEN`, `aktiv=N` (Nummer der aktiven Zelle ab 0) und
+//! je weitere Zelle `zelle=SYMBOL[@BÖRSE]:GRÖSSE` in Lesereihenfolge; die
+//! erste Zelle ist der Chart vorn in der Zeile. `zelle=-` hält den Platz
+//! einer Zelle, die sich nicht speichern ließ; die App füllt ihn auf.
+//! `zeit=alle`: Eine Kerzengröße gilt für alle Zellen (Feld „alle“ in der
+//! Leiste). Ältere Fassungen lesen die erste Zelle mit Lage und Größe und
+//! übergehen den Rest.
+//!
+//! ```text
+//! fenster=SPY 5m 40,60 1600x900 raster=2x2 aktiv=1 zelle=QQQ:5m zelle=RTY:5m zelle=VX:1h
+//! ```
+//!
 //! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
 //! `barsize=`) gilt weiter als ein Fenster.
 
 use std::path::{Path, PathBuf};
 
 use kw_core::BarSize;
+use kw_core::raster::Grid;
 use kw_ib::select::parse_con_id;
 
 pub const FILE: &str = "zuletzt.txt";
 /// Merkmal eines Fensters mit ausgeblendeter Watchlist.
 const NO_LIST: &str = "ohne-liste";
+/// Raster, aktive Zelle und weitere Zellen eines Fensters.
+const RASTER: &str = "raster=";
+const ACTIVE: &str = "aktiv=";
+const CELL: &str = "zelle=";
+/// Feld „alle“ an.
+const SAME_SIZE: &str = "zeit=alle";
+/// Platzhalter einer Zelle ohne speicherbaren Chart.
+const NO_CELL: &str = "-";
 
 /// Ohne gespeicherten Chart.
 pub const DEFAULT_SYMBOL: &str = "SPY";
@@ -75,6 +97,30 @@ pub struct Saved {
     /// Watchlist-Leiste eingeblendet ([`crate::watchlist`]); gespeichert
     /// wird nur das Ausblenden (`ohne-liste`).
     pub list: bool,
+    /// Raster des Fensters; ohne Angabe 1 × 1.
+    pub grid: Grid,
+    /// Nummer der aktiven Zelle.
+    pub active: usize,
+    /// Weitere Zellen nach der ersten (`chart`), in Lesereihenfolge;
+    /// höchstens eine weniger als das Raster Zellen hat. `None` hält den
+    /// Platz einer Zelle, die sich nicht speichern oder lesen ließ.
+    pub cells: Vec<Option<ChartSpec>>,
+    /// Eine Kerzengröße gilt für alle Zellen (`zeit=alle`).
+    pub same_size: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved {
+            chart: ChartSpec::default(),
+            frame: None,
+            list: true,
+            grid: Grid::ONE,
+            active: 0,
+            cells: Vec::new(),
+            same_size: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,11 +136,7 @@ impl Default for Zuletzt {
         Zuletzt {
             host: DEFAULT_HOST.into(),
             port: DEFAULT_PORT,
-            windows: vec![Saved {
-                list: true,
-                chart: ChartSpec::default(),
-                frame: None,
-            }],
+            windows: vec![Saved::default()],
         }
     }
 }
@@ -141,7 +183,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         return None;
     }
     let bar_size: BarSize = words.next()?.parse().ok()?;
-    let rest: Vec<&str> = words.collect();
+    let (keyed, rest): (Vec<&str>, Vec<&str>) = words.partition(|w| w.contains('='));
     let list = !rest.contains(&NO_LIST);
     let mut words = rest.into_iter().filter(|w| *w != NO_LIST);
     let at = words.next().and_then(|w| {
@@ -167,6 +209,25 @@ fn parse_window(value: &str) -> Option<Saved> {
         }
         _ => None,
     };
+    let grid = keyed
+        .iter()
+        .find_map(|w| w.strip_prefix(RASTER))
+        .and_then(Grid::parse)
+        .unwrap_or(Grid::ONE);
+    // Eine unlesbare Zelle behält ihren Platz, damit `aktiv=` und die
+    // folgenden Zellen stimmen (Codex Raster R1).
+    let mut cells: Vec<Option<ChartSpec>> = keyed
+        .iter()
+        .filter_map(|w| w.strip_prefix(CELL))
+        .map(parse_cell)
+        .collect();
+    cells.truncate(grid.count() - 1);
+    let active = keyed
+        .iter()
+        .find_map(|w| w.strip_prefix(ACTIVE))
+        .and_then(|a| a.parse::<usize>().ok())
+        .filter(|a| *a < grid.count())
+        .unwrap_or(0);
     Some(Saved {
         list,
         chart: ChartSpec {
@@ -175,6 +236,36 @@ fn parse_window(value: &str) -> Option<Saved> {
             bar_size,
         },
         frame,
+        grid,
+        active,
+        cells,
+        same_size: grid != Grid::ONE && keyed.contains(&SAME_SIZE),
+    })
+}
+
+/// Symbol und Kerzengröße wie `SPY@ARCA` und `5m`.
+fn split_chart_word(word: &str) -> Option<(String, Option<String>)> {
+    let (symbol, exchange) = match word.split_once('@') {
+        Some((s, x)) => (s, Some(x)),
+        None => (word, None),
+    };
+    if !plain_symbol(symbol) || exchange.is_some_and(|x| !plain(x)) {
+        return None;
+    }
+    Some((
+        symbol.to_ascii_uppercase(),
+        exchange.map(str::to_ascii_uppercase),
+    ))
+}
+
+/// Eine weitere Zelle wie `SPY@ARCA:5m`.
+fn parse_cell(word: &str) -> Option<ChartSpec> {
+    let (chart, size) = word.rsplit_once(':')?;
+    let (symbol, exchange) = split_chart_word(chart)?;
+    Some(ChartSpec {
+        symbol,
+        exchange,
+        bar_size: size.parse().ok()?,
     })
 }
 
@@ -199,6 +290,25 @@ impl Zuletzt {
             if !w.list {
                 text.push(' ');
                 text.push_str(NO_LIST);
+            }
+            if w.grid != Grid::ONE {
+                text.push_str(&format!(" {RASTER}{} {ACTIVE}{}", w.grid.word(), w.active));
+                if w.same_size {
+                    text.push(' ');
+                    text.push_str(SAME_SIZE);
+                }
+                // Nicht speicherbare Zellen behalten ihren Platz; beim Lesen
+                // füllt die App ihn auf.
+                for c in &w.cells {
+                    match c.as_ref().filter(|c| c.is_plain()) {
+                        Some(c) => text.push_str(&format!(
+                            " {CELL}{}:{}",
+                            chart_word(c),
+                            c.bar_size.as_str()
+                        )),
+                        None => text.push_str(&format!(" {CELL}{NO_CELL}")),
+                    }
+                }
             }
             text.push('\n');
         }
@@ -246,9 +356,8 @@ impl Zuletzt {
         }
         if windows.is_empty() && has_old && old.is_plain() {
             windows.push(Saved {
-                list: true,
                 chart: old,
-                frame: None,
+                ..Saved::default()
             });
         }
         if !windows.is_empty() {
@@ -341,15 +450,41 @@ mod tests {
                         width: 900.0,
                         height: 600.0,
                     }),
+                    ..Saved::default()
                 },
                 Saved {
                     list: false,
                     chart: chart("SPY", Some("ARCA"), BarSize::H1),
-                    frame: None,
+                    ..Saved::default()
+                },
+                Saved {
+                    chart: chart("ES", None, BarSize::M5),
+                    frame: Some(Frame {
+                        x: 0.0,
+                        y: 30.0,
+                        width: 1600.0,
+                        height: 900.0,
+                    }),
+                    grid: Grid::new(2, 2).unwrap(),
+                    active: 3,
+                    cells: vec![
+                        Some(chart("#756733", None, BarSize::M5)),
+                        Some(chart("SPY", Some("ARCA"), BarSize::M15)),
+                        Some(chart("VX", None, BarSize::H1)),
+                    ],
+                    same_size: true,
+                    ..Saved::default()
                 },
             ],
         };
         assert!(z.to_text().contains("fenster=SPY@ARCA 1h ohne-liste\n"));
+        assert!(z.to_text().contains(
+            "fenster=ES 5m 0,30 1600x900 raster=2x2 aktiv=3 zeit=alle zelle=#756733:5m \
+             zelle=SPY@ARCA:15m zelle=VX:1h\n"
+        ));
+        // „alle“ gilt nur mit Raster.
+        let one = Zuletzt::parse("fenster=SPY 5m zeit=alle\n");
+        assert!(!one.windows[0].same_size);
         let sub = dir.path().join("neu");
         z.save_to(&sub).unwrap();
         assert_eq!(Zuletzt::load_from(&sub), z);
@@ -389,23 +524,68 @@ mod tests {
             port: 1,
             windows: vec![
                 Saved {
-                    list: true,
                     chart: chart("BRK B", None, BarSize::M5),
-                    frame: None,
+                    ..Saved::default()
                 },
                 Saved {
-                    list: true,
                     chart: chart("BRK.B", Some("NYSE"), BarSize::M5),
-                    frame: None,
+                    grid: Grid::new(2, 1).unwrap(),
+                    cells: vec![Some(chart("BRK A", None, BarSize::M5))],
+                    ..Saved::default()
                 },
             ],
         };
         let back = Zuletzt::parse(&z.to_text());
         assert_eq!(back.windows.len(), 1);
         assert_eq!(back.windows[0].chart.symbol, "BRK.B");
+        assert_eq!(back.windows[0].cells, vec![None], "Zelle mit Leerzeichen");
+        assert_eq!(back.windows[0].grid, Grid::new(2, 1).unwrap());
         // Alte Datei mit Leerzeichen im Symbol: Standard statt halber Zeile.
         let old = Zuletzt::parse("symbol=BRK B\nbarsize=5m\n");
         assert_eq!(old.windows[0].chart, ChartSpec::default());
+    }
+
+    #[test]
+    fn raster_words_are_checked_and_old_readers_keep_the_first_cell() {
+        // Zu viele Zellen, aktive Zelle außerhalb, kaputte Zelle.
+        let w = &Zuletzt::parse(
+            "fenster=SPY 5m 1,2 800x600 raster=2x1 aktiv=7 zelle=QQQ:5m zelle=RTY:2m zelle=VX:1h\n",
+        )
+        .windows[0];
+        assert_eq!(w.grid, Grid::new(2, 1).unwrap());
+        assert_eq!(w.active, 0);
+        assert_eq!(w.cells, vec![Some(chart("QQQ", None, BarSize::M5))]);
+        assert_eq!(w.frame.map(|f| f.width), Some(800.0));
+        // Eine unlesbare Zelle hält ihren Platz.
+        let w = &Zuletzt::parse("fenster=SPY 5m raster=3x1 aktiv=2 zelle=RTY:2m zelle=VX:1h\n")
+            .windows[0];
+        assert_eq!(w.active, 2);
+        assert_eq!(w.cells, vec![None, Some(chart("VX", None, BarSize::H1))]);
+        // Unbekanntes Raster: 1 × 1, ohne weitere Zellen.
+        let w = &Zuletzt::parse("fenster=SPY 5m raster=5x5 zelle=QQQ:5m ohne-liste\n").windows[0];
+        assert_eq!((w.grid, w.cells.len(), w.list), (Grid::ONE, 0, false));
+        // Ältere Fassungen nehmen die ersten zwei Wörter ohne `ohne-liste`
+        // als Lage und Größe: Die Wörter des Rasters stehen dahinter.
+        let text = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![Saved {
+                frame: Some(Frame {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 3.0,
+                    height: 4.0,
+                }),
+                list: false,
+                grid: Grid::new(1, 2).unwrap(),
+                cells: vec![Some(chart("QQQ", None, BarSize::M5))],
+                ..Saved::default()
+            }],
+        }
+        .to_text();
+        let line = text.lines().find(|l| l.starts_with("fenster=")).unwrap();
+        let words: Vec<&str> = line.split_whitespace().skip(2).collect();
+        assert_eq!(words[..2], ["1,2", "3x4"]);
     }
 
     #[test]

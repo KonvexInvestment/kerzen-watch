@@ -229,7 +229,7 @@ impl Live {
                 self.series.bar_size(),
             ),
             // Betrifft die Watchlist, nicht den Chart.
-            Wish::Group(_) => return None,
+            Wish::Group(_) | Wish::Raster(_) => return None,
         };
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {
@@ -425,6 +425,12 @@ impl Live {
 
     pub fn title(&self) -> String {
         format!("kerzen-watch – {} – {}", self.label, self.status.text())
+    }
+
+    /// Name des Charts ohne Kerzengröße, etwa `SPY` oder nach der
+    /// Auflösung `ESZ6`: steht in jeder Zelle eines Rasters.
+    pub fn name(&self) -> &str {
+        self.label.rsplit_once(' ').map_or(&self.label, |(n, _)| n)
     }
 
     /// Text im Bild: der Zustand, außer bei „live“.

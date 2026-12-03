@@ -300,7 +300,7 @@ fn empty_series_shows_only_the_hint_in_the_middle() {
     let (w, h) = (400, 200);
     let v = view(0.0, 8.0, 1.0, w, h, 0.0, 1.0);
     let scene = geometry::scene(&[], &v);
-    assert!(scene.rects.is_empty() && scene.hint.is_some());
+    assert!(scene.rects.is_empty() && scene.hints.len() == 1);
     let image = render(w, h, 1.0, &scene);
     let bg = Palette::default().background.rgba();
     let marked: Vec<(u32, u32)> = (0..h)

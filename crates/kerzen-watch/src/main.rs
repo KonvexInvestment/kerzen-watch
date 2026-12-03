@@ -34,6 +34,7 @@ mod lines;
 mod live;
 mod logger;
 mod pace;
+mod pane;
 #[cfg(test)]
 mod snapshot;
 mod timing;
@@ -275,13 +276,12 @@ fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
             host: cli.host.clone().unwrap_or_else(|| last.host.clone()),
             port: cli.port.unwrap_or(last.port),
             windows: vec![Saved {
-                list: true,
                 chart: ChartSpec {
                     symbol: symbol.to_ascii_uppercase(),
                     exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
                     bar_size,
                 },
-                frame: None,
+                ..Saved::default()
             }],
         });
     }
@@ -404,6 +404,14 @@ fn main() -> ExitCode {
         let from_cli = cli.symbol.is_some();
         let mut record = record;
         for w in t.windows {
+            // Höchstens `MAX_CHARTS` Charts über alle Fenster.
+            if app.charts() >= app::MAX_CHARTS {
+                log::warn!(
+                    "Höchstens {} Charts, weitere Fenster bleiben zu",
+                    app::MAX_CHARTS
+                );
+                break;
+            }
             let spec = InstrumentSpec::parse(&w.chart.symbol, w.chart.exchange.as_deref());
             let month = cli.month.clone().filter(|_| from_cli);
             let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
@@ -415,6 +423,13 @@ fn main() -> ExitCode {
                 bar_size: w.chart.bar_size,
             };
             if let Err(e) = app.add_live(live, request, w.frame, w.list) {
+                eprintln!("{}", error_line(&e));
+                return ExitCode::FAILURE;
+            }
+            // Ein Mitschnitt gilt einem Chart: kein Raster.
+            if !recording
+                && let Err(e) = app.restore_raster(w.grid, w.active, &w.cells, w.same_size)
+            {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
@@ -597,13 +612,12 @@ mod tests {
     #[test]
     fn without_arguments_the_last_charts_come_back() {
         let saved = |symbol: &str| Saved {
-            list: true,
             chart: ChartSpec {
                 symbol: symbol.into(),
                 exchange: None,
                 bar_size: BarSize::M15,
             },
-            frame: None,
+            ..Saved::default()
         };
         let last = Zuletzt {
             host: "tws.example".into(),

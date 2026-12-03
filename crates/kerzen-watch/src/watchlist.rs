@@ -550,19 +550,37 @@ impl Watchlist {
     /// solange sie nicht eingeklappt ist. „Depot“ nur mit Positionen.
     pub fn slots(&self) -> Vec<Slot> {
         let mut out = Vec::new();
+        let shown = self.depot_shown();
+        if !shown.is_empty() {
+            out.push(Slot::Header(GroupId::Depot));
+            if !self.depot_collapsed {
+                out.extend(shown.into_iter().map(|k| Slot::Item(GroupId::Depot, k)));
+            }
+        }
         let mut group = |id: GroupId, len: usize, collapsed: bool| {
             out.push(Slot::Header(id));
             if !collapsed {
                 out.extend((0..len).map(|k| Slot::Item(id, k)));
             }
         };
-        if !self.depot.is_empty() {
-            group(GroupId::Depot, self.depot.len(), self.depot_collapsed);
-        }
         for (g, x) in self.groups.iter().enumerate() {
             group(GroupId::User(g), x.items.len(), x.collapsed);
         }
         out
+    }
+
+    /// Nummern der Zeilen der Gruppe „Depot“, die sie zeigt: ohne
+    /// Positionen, deren Kontrakt die TWS nicht kennt (etwa ein
+    /// ausgelaufenes Bezugsrecht); sie hätten weder Kurs noch Chart
+    /// (Wunsch nach dem Live-Test). Der Kurs-Thread behält sie, damit sie
+    /// nicht nach jedem Versuch wieder auftauchen.
+    fn depot_shown(&self) -> Vec<usize> {
+        (0..self.depot.len())
+            .filter(|&k| {
+                let key = self.depot[k].item.key();
+                !self.quotes.iter().any(|q| q.key == key && q.unknown)
+            })
+            .collect()
     }
 
     /// Das Symbol einer Zeile; `None` bei einer Überschrift.
@@ -602,6 +620,29 @@ impl Watchlist {
         }
     }
 
+    /// Symbole für neue Zellen im Raster (Paket 3): die sichtbaren
+    /// Symbole nach `after`, am Ende von vorn weiter, ohne die schon in
+    /// `shown`; höchstens `n`. Steht `after` nicht in der Leiste, ab dem
+    /// ersten.
+    pub fn fill(&self, after: Option<&Item>, shown: &[Item], n: usize) -> Vec<Item> {
+        let mut visible: Vec<&Item> = Vec::new();
+        for item in self.slots().into_iter().filter_map(|s| self.item_at(s)) {
+            if !visible.contains(&item) {
+                visible.push(item);
+            }
+        }
+        let start = after
+            .and_then(|a| visible.iter().position(|i| *i == a))
+            .map_or(0, |i| i + 1);
+        let k = visible.len();
+        (0..k)
+            .map(|j| visible[(start + j) % k])
+            .filter(|i| !shown.contains(i))
+            .take(n)
+            .cloned()
+            .collect()
+    }
+
     /// Für den Thread der Kurse: jedes Symbol einmal, höchstens
     /// [`MAX_ITEMS`], die Gruppe „Depot“ zuerst. Weitere Symbole stehen in
     /// der Leiste ohne Kurs (Codex Paket 2 R1).
@@ -637,7 +678,7 @@ impl Watchlist {
             .filter_map(|slot| match slot {
                 Slot::Header(GroupId::Depot) => Some(SidebarEntry::Header(SidebarHeader {
                     title: DEPOT.to_owned(),
-                    count: self.depot.len(),
+                    count: self.depot_shown().len(),
                     collapsed: self.depot_collapsed,
                     active: false,
                 })),
@@ -785,7 +826,44 @@ mod tests {
             stale: false,
             delayed: false,
             name: None,
+            unknown: false,
         }
+    }
+
+    #[test]
+    fn depot_rows_the_tws_does_not_know_are_hidden() {
+        let mut list = Watchlist::parse("SPY\n");
+        list.set_depot(&[target("XYZ"), target("ABC")]);
+        let d = GroupId::Depot;
+        let unknown = QuoteRow {
+            status: QuoteStatus::Failed(kw_ib::quotes::UNKNOWN),
+            unknown: true,
+            ..quote("XYZ", None, None, 0.01)
+        };
+        // Nur so genannt (mehrdeutig): bleibt.
+        let ambiguous = QuoteRow {
+            unknown: false,
+            ..unknown.clone()
+        };
+        list.set_quotes(vec![ambiguous]);
+        assert_eq!(list.slots()[1], Slot::Item(d, 0));
+        let no_permission = QuoteRow {
+            status: QuoteStatus::Failed("kein Abo"),
+            ..quote("ABC", None, None, 0.01)
+        };
+        list.set_quotes(vec![unknown.clone(), no_permission]);
+        assert_eq!(list.slots()[..2], [Slot::Header(d), Slot::Item(d, 1)]);
+        let SidebarEntry::Header(h) = &list.entries(None)[0] else {
+            panic!("Überschrift zuerst")
+        };
+        assert_eq!(h.count, 1);
+        assert_eq!(list.fill(None, &[], 5), [item("ABC"), item("SPY")]);
+        // Der Kurs-Thread behält das Symbol.
+        assert!(list.listed().iter().any(|l| l.key == "XYZ"));
+        // Kennt die TWS keine Position des Depots, fehlt die Gruppe.
+        list.set_depot(&[target("XYZ")]);
+        list.set_quotes(vec![unknown]);
+        assert_eq!(list.slots()[0], Slot::Header(GroupId::User(0)));
     }
 
     #[test]
@@ -867,6 +945,29 @@ mod tests {
     }
 
     #[test]
+    fn new_cells_take_the_next_symbols_not_yet_shown() {
+        let list = Watchlist::standard();
+        let (spy, rty, vx) = (item("SPY"), item("RTY"), item("VX"));
+        // Nach SPY: RTY, VX, dann von vorn; SPY ist schon im Fenster.
+        assert_eq!(
+            list.fill(Some(&spy), std::slice::from_ref(&spy), 5),
+            vec![rty.clone(), vx.clone()]
+        );
+        assert_eq!(
+            list.fill(Some(&vx), std::slice::from_ref(&vx), 1),
+            vec![spy.clone()]
+        );
+        assert_eq!(
+            list.fill(Some(&rty), &[rty.clone(), spy.clone()], 3),
+            vec![vx.clone()]
+        );
+        // Chart nicht in der Liste: ab dem ersten.
+        assert_eq!(list.fill(Some(&item("QQQ")), &[], 2), vec![spy, rty]);
+        assert!(Watchlist::default().fill(None, &[], 3).is_empty());
+        assert!(list.fill(None, &[], 0).is_empty());
+    }
+
+    #[test]
     fn rows_show_price_with_the_ticks_decimals_and_a_coloured_change() {
         let mut list = Watchlist::standard();
         list.set_quotes(vec![
@@ -880,6 +981,7 @@ mod tests {
                 stale: true,
                 delayed: false,
                 name: None,
+                unknown: false,
             },
         ]);
         let rows = row_list(&list, Some(&item("RTY")));

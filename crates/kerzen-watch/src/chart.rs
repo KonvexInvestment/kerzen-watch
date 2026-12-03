@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use jiff::tz::TimeZone;
-use kw_core::chart::{min_window_logical, price_chars_of};
+use kw_core::chart::{min_cell_logical, min_window_logical, price_chars_of};
 use kw_core::crosshair::PriceStats;
 use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
 
@@ -86,6 +86,8 @@ pub struct Axes {
     /// Ab dieser Größe in logischen Pixeln passt jeder Text des
     /// Fadenkreuzes ganz ([`min_window_logical`]).
     pub min_window: (f64, f64),
+    /// Dasselbe für eine Zelle im Raster ([`min_cell_logical`]).
+    pub min_cell: (f64, f64),
     /// Preis-Kennzahlen aller Kerzen außer der letzten.
     closed: PriceStats,
 }
@@ -105,6 +107,7 @@ impl Axes {
             price_chars: 0,
             metrics,
             min_window: (0.0, 0.0),
+            min_cell: (0.0, 0.0),
             closed: PriceStats::of(&chart.bars[..n], tick),
         };
         axes.measure(&chart.bars);
@@ -137,12 +140,9 @@ impl Axes {
             .last()
             .map_or(self.closed, |b| self.closed.with(b, self.tick));
         self.price_chars = price_chars_of(&stats, self.tick);
-        self.min_window = min_window_logical(
-            self.price_chars,
-            stats.legend_part_chars(),
-            self.index.crosshair_line_chars(),
-            self.metrics,
-        );
+        let (legend, time) = (stats.legend_part_chars(), self.index.crosshair_line_chars());
+        self.min_window = min_window_logical(self.price_chars, legend, time, self.metrics);
+        self.min_cell = min_cell_logical(self.price_chars, legend, time, self.metrics);
     }
 
     /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
@@ -159,6 +159,7 @@ impl Axes {
             gaps: &[],
             top: 0,
             lines: &[],
+            name: None,
         }
     }
 }
