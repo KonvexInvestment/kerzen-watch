@@ -26,6 +26,7 @@ pub mod price_axis;
 pub mod price_lines;
 pub mod raster;
 pub mod schedule;
+pub mod settings;
 pub mod sidebar;
 pub mod text;
 pub mod time_axis;
@@ -47,8 +48,10 @@ pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use price_lines::{LineKind, PriceLine, plain_lines};
 pub use raster::Grid;
 pub use schedule::{Session, TradingSchedule};
+pub use settings::{Settings, SettingsHit, SettingsLayout, Theme, settings_scene};
 pub use sidebar::{
-    SidebarEntry, SidebarHeader, SidebarLayout, SidebarRow, sidebar_scene, sidebar_width_logical,
+    SidebarEntry, SidebarHeader, SidebarLayout, SidebarRow, menu_mark_scene, sidebar_scene,
+    sidebar_width_logical,
 };
 pub use text::TextMetrics;
 pub use time_axis::TimeIndex;

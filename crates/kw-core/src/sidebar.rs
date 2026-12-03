@@ -166,6 +166,19 @@ impl SidebarLayout {
         first.min(rows.saturating_sub(visible))
     }
 
+    /// Feld des Menüs ([`crate::settings::MENU_MARK`]) rechts im Kopf:
+    /// linker Rand und Breite, physisch.
+    fn menu_field(&self) -> (i64, i64) {
+        let w = self.text_width(crate::settings::MENU_MARK) + 2 * self.pad_x;
+        (self.x0 + self.width - w, w)
+    }
+
+    /// `true`, wenn `(x, y)` (physisch) auf dem Feld des Menüs liegt.
+    pub fn menu_at(&self, x: f64, y: f64) -> bool {
+        let (left, w) = self.menu_field();
+        (left as f64..(left + w) as f64).contains(&x) && (0.0..self.row_h as f64).contains(&y)
+    }
+
     /// Nummer der Zeile unter der Maus bei `(x, y)` physisch, wenn die
     /// Leiste ab Zeile `first` zeigt; `None` außerhalb der gezeigten
     /// Zeilen.
@@ -290,6 +303,24 @@ pub fn sidebar_scene(
     }
 }
 
+/// Hängt das Feld des Menüs rechts in den Kopf der Leiste; `open`: Das
+/// Menü ist offen, das Feld steht hell.
+pub fn menu_mark_scene(l: &SidebarLayout, open: bool, scene: &mut Scene) {
+    let (left, w) = l.menu_field();
+    let style = if open {
+        TextStyle::Crosshair
+    } else {
+        TextStyle::Normal
+    };
+    scene.labels.extend(label(
+        crate::settings::MENU_MARK,
+        left + l.pad_x,
+        l.pad_y,
+        style,
+        area(left, 0, w, l.row_h),
+    ));
+}
+
 /// Kopfzeile einer Gruppe mit oberer Kante `y`; `separator`: Trennlinie
 /// darüber.
 ///
@@ -401,6 +432,26 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, scene: &mut Scene) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_mark_sits_right_in_the_head() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        menu_mark_scene(&l, false, &mut scene);
+        let mark = &scene.labels[0];
+        assert_eq!(mark.text, crate::settings::MENU_MARK);
+        assert_eq!(mark.style, TextStyle::Normal);
+        let (x, y) = (f64::from(mark.left) + 1.0, f64::from(mark.top) + 1.0);
+        assert!(l.menu_at(x, y));
+        assert!(l.menu_at(1199.5, 0.0), "bis an den Rand");
+        assert!(!l.menu_at(x, l.row_h as f64), "nicht in der ersten Zeile");
+        assert!(!l.menu_at(f64::from(mark.left) - l.pad_x as f64 - 1.0, y));
+        let right = i64::from(mark.left) + i64::from(METRICS.box_width(&mark.text, 1.0));
+        assert!(right <= 1200);
+        let mut open = Scene::default();
+        menu_mark_scene(&l, true, &mut open);
+        assert_eq!(open.labels[0].style, TextStyle::Crosshair);
+    }
 
     const METRICS: TextMetrics = TextMetrics {
         advance: 7.8,

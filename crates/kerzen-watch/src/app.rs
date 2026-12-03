@@ -90,7 +90,8 @@ use kw_core::raster::{self, Grid};
 use kw_core::sidebar::sidebar_width_logical;
 use kw_core::toolbar::{RasterField, ToolbarHit};
 use kw_core::{
-    BarSize, Holding, Input, PlotRect, Pointer, SidebarLayout, TextMetrics, ToolbarLayout,
+    BarSize, Holding, Input, PlotRect, Pointer, Settings, SettingsHit, SettingsLayout,
+    SidebarLayout, TextMetrics, Theme, ToolbarLayout, menu_mark_scene, settings_scene,
     sidebar_scene,
 };
 use kw_ib::backfill::{Backfill, OlderBars};
@@ -160,6 +161,8 @@ enum ListAction {
     Raster(Grid),
     /// Feld „alle“ umgeschaltet: `zuletzt.txt` neu schreiben.
     SameSize,
+    /// Farben im Menü der Einstellungen gewählt: gilt für alle Fenster.
+    Theme(Theme),
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -289,6 +292,8 @@ struct ChartWindow {
     /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen (Wunsch nach dem
     /// Live-Test).
     same_size: bool,
+    /// Menü der Einstellungen offen ([`kw_core::settings`]).
+    settings_open: bool,
     /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
     /// Loslassen gehen bis zum Loslassen dorthin.
     pressed: Option<usize>,
@@ -341,6 +346,7 @@ impl ChartWindow {
             active: 0,
             raster_open: false,
             same_size: false,
+            settings_open: false,
             pressed: None,
             hover: None,
             left_from: None,
@@ -526,6 +532,26 @@ impl ChartWindow {
             }
             _ => pane.toolbar(cell, scale, None),
         }
+    }
+
+    /// Menü der Einstellungen mitten im Fenster; `None`, wenn es nicht
+    /// passt oder es keine Grafik gibt.
+    fn settings_layout(&self, settings: &Settings) -> Option<SettingsLayout> {
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        SettingsLayout::new(
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            settings,
+        )
+    }
+
+    /// Menü der Einstellungen auf oder zu.
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.want_frame();
     }
 
     /// Zelle unter der Maus mit ihrer Lage, außer über der Watchlist.
@@ -823,6 +849,17 @@ impl ChartWindow {
         list: &Watchlist,
         lines: &mut ManualLines,
     ) -> Option<ListAction> {
+        // Bei offenem Menü der Einstellungen wirkt keine Taste auf Chart,
+        // Linien oder Watchlist dahinter; Esc schließt es (Codex
+        // Einstellungen R1).
+        if self.settings_open {
+            if event.state == ElementState::Pressed
+                && event.logical_key == Key::Named(NamedKey::Escape)
+            {
+                self.toggle_settings();
+            }
+            return None;
+        }
         if event.state != ElementState::Pressed || !self.can_switch() {
             return None;
         }
@@ -1078,6 +1115,7 @@ impl ChartWindow {
         list: &Watchlist,
         lines: &ManualLines,
         holdings: &[Holding],
+        settings: Settings,
     ) -> Result<(), String> {
         let Some(scale) = self.scale() else {
             return Ok(());
@@ -1085,6 +1123,11 @@ impl ChartWindow {
         let sidebar = self.sidebar();
         let area = self.area();
         let cells = self.cells();
+        let menu = if self.settings_open {
+            self.settings_layout(&settings)
+        } else {
+            None
+        };
         let typed = self.entry.overlay_text();
         // Im Raster trägt jede Zelle ihren Namen, und die Texte der Linien
         // sind schlicht (Wunsch nach dem Live-Test).
@@ -1184,6 +1227,11 @@ impl ChartWindow {
                     Some(watchlist::HINT),
                     &mut scene,
                 );
+                menu_mark_scene(&l, self.settings_open, &mut scene);
+            }
+            // Das Menü liegt über allem.
+            if let Some(m) = menu.as_ref() {
+                settings_scene(m, &mut scene);
             }
             let mut retry = false;
             match g.renderer.prepare(
@@ -1316,6 +1364,7 @@ impl ChartWindow {
         list: &Watchlist,
         lines: &mut ManualLines,
         holdings: &[Holding],
+        settings: Settings,
     ) -> Result<Option<ListAction>, String> {
         match &event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -1338,6 +1387,43 @@ impl ChartWindow {
             _ => false,
         };
         let under = self.under_mouse(&cells);
+        // Menü der Einstellungen: Ein Klick darin wählt, einer daneben
+        // schließt es; Rad und Pinch darüber bewegen keinen Chart.
+        let menu = if self.settings_open {
+            self.settings_layout(&settings)
+        } else {
+            None
+        };
+        let on_menu = menu
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(m, (x, y))| m.contains(x, y));
+        if let Some(m) = menu.as_ref() {
+            match &event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    match self.mouse.and_then(|(x, y)| m.hit(x, y)) {
+                        Some(SettingsHit::Theme(t)) => return Ok(Some(ListAction::Theme(t))),
+                        Some(SettingsHit::Close) => self.toggle_settings(),
+                        None if !on_menu => self.toggle_settings(),
+                        None => {}
+                    }
+                    return Ok(None);
+                }
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if on_menu => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        // Über dem Menü gibt es keine Zelle unter der Maus: kein Fadenkreuz
+        // unter dem Menü; eine Zelle, in der ein Ziehen begann, bekommt
+        // das Loslassen trotzdem ([`ChartWindow::route`], Codex
+        // Einstellungen R1).
+        let under = under.filter(|_| !on_menu);
         // Leiste der Kerzengrößen der Zelle unter der Maus, in deren
         // Koordinaten.
         let bar = under.and_then(|(i, cell)| {
@@ -1345,7 +1431,8 @@ impl ChartWindow {
             let (x, y) = pane::local_point(self.mouse?, cell);
             t.contains(x, y).then_some((i, t, x, y))
         });
-        let on_bar = bar.is_some();
+        // Über dem Menü ein Pfeil wie über der Leiste.
+        let on_bar = bar.is_some() || on_menu;
         let dragging = self.panes.iter().any(|p| p.drag_line.is_some());
         match &event {
             WindowEvent::CursorMoved { .. } if !dragging => {
@@ -1432,6 +1519,13 @@ impl ChartWindow {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    // Feld des Menüs rechts im Kopf.
+                    if let (Some(l), Some((x, y))) = (sidebar, self.mouse)
+                        && l.menu_at(x, y)
+                    {
+                        self.toggle_settings();
+                        return Ok(None);
+                    }
                     let slots = list.slots();
                     let slot = match (sidebar, self.mouse) {
                         (Some(l), Some((x, y))) => l
@@ -1499,7 +1593,7 @@ impl ChartWindow {
             return Ok(None);
         }
         match event {
-            WindowEvent::RedrawRequested => self.redraw(list, lines, holdings)?,
+            WindowEvent::RedrawRequested => self.redraw(list, lines, holdings, settings)?,
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
                 event,
@@ -1562,10 +1656,12 @@ pub enum Shortcut {
     CloseWindow,
     /// Watchlist-Leiste ein- oder ausblenden.
     ToggleList,
+    /// Menü der Einstellungen auf oder zu (Befehl bzw. Strg + Komma).
+    Settings,
 }
 
-/// Befehl + N, W oder L am Mac, sonst Strg + N, W oder L; ohne Wiederholung und
-/// ohne weitere Umschalttasten.
+/// Befehl + N, W, L oder Komma am Mac, sonst Strg + N, W, L oder Komma;
+/// ohne Wiederholung und ohne weitere Umschalttasten.
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
     shortcut_for(
@@ -1592,6 +1688,7 @@ fn shortcut_for(key: &Key, pressed: bool, m: ModifiersState, mac: bool) -> Optio
         Key::Character(k) if k.eq_ignore_ascii_case("n") => Some(Shortcut::NewWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("l") => Some(Shortcut::ToggleList),
+        Key::Character(k) if k == "," => Some(Shortcut::Settings),
         _ => None,
     }
 }
@@ -1621,6 +1718,8 @@ pub struct App {
     metrics: TextMetrics,
     /// Eigene Linien aller Fenster.
     lines: ManualLines,
+    /// Einstellungen aller Fenster ([`crate::einstellungen`]).
+    settings: Settings,
     /// Offene Positionen, zuletzt gemeldet.
     holdings: Vec<Holding>,
     /// Thread der Positionen; wie die Kurse nicht bei `--record`.
@@ -1646,6 +1745,7 @@ impl App {
             gpu: None,
             metrics: kw_render::metrics(),
             lines: ManualLines::default(),
+            settings: Settings::default(),
             holdings: Vec::new(),
             positions: None,
             search: None,
@@ -1656,6 +1756,28 @@ impl App {
     pub fn with_lines(mut self, lines: ManualLines) -> App {
         self.lines = lines;
         self
+    }
+
+    /// Einstellungen aus `einstellungen.txt`.
+    pub fn with_settings(mut self, settings: Settings) -> App {
+        self.settings = settings;
+        self
+    }
+
+    /// Neue Farben für alle Fenster, gespeichert in `einstellungen.txt`.
+    fn set_theme(&mut self, theme: Theme) {
+        if self.settings.theme == theme {
+            return;
+        }
+        self.settings.theme = theme;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Farben: {}", theme.label());
+        for w in &mut self.windows {
+            if let Some(g) = w.gfx.as_mut() {
+                g.renderer.set_palette(Palette::of_theme(theme));
+            }
+            w.want_frame();
+        }
     }
 
     /// Watchlist aller Fenster.
@@ -1787,8 +1909,9 @@ impl App {
                 }
                 return;
             }
-            // Gilt einem Fenster ([`App::set_grid`], [`App::save`]).
-            ListAction::Raster(_) | ListAction::SameSize => return,
+            // Gilt einem Fenster oder allen ([`App::set_grid`],
+            // [`App::save`], [`App::set_theme`]).
+            ListAction::Raster(_) | ListAction::SameSize | ListAction::Theme(_) => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -2101,6 +2224,8 @@ impl App {
         let w = &mut self.windows[i];
         match w.start(event_loop, &self.proxy, &mut self.gpu) {
             Ok(mut g) => {
+                g.renderer
+                    .set_palette(Palette::of_theme(self.settings.theme));
                 g.want_frame();
                 w.gfx = Some(g);
                 w.track_frame();
@@ -2414,6 +2539,10 @@ impl ApplicationHandler<UserEvent> for App {
             } => match shortcut(key, self.windows[i].modifiers) {
                 Some(Shortcut::NewWindow) => return self.new_window(event_loop, i),
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
+                Some(Shortcut::Settings) => {
+                    self.windows[i].toggle_settings();
+                    return;
+                }
                 Some(Shortcut::ToggleList) => {
                     let w = &mut self.windows[i];
                     // Nicht beim Mitschnitt: Dort gibt es keine Leiste, und
@@ -2431,10 +2560,16 @@ impl ApplicationHandler<UserEvent> for App {
             },
             _ => {}
         }
-        match self.windows[i].window_event(event, &self.watchlist, &mut self.lines, &self.holdings)
-        {
+        match self.windows[i].window_event(
+            event,
+            &self.watchlist,
+            &mut self.lines,
+            &self.holdings,
+            self.settings,
+        ) {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
             Ok(Some(ListAction::SameSize)) => self.save(),
+            Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),
@@ -2483,6 +2618,19 @@ mod tests {
         assert_eq!(
             shortcut_for(&key("l"), true, cmd, true),
             Some(Shortcut::ToggleList)
+        );
+        // Befehl bzw. Strg + Komma: Menü der Einstellungen.
+        assert_eq!(
+            shortcut_for(&key(","), true, cmd, true),
+            Some(Shortcut::Settings)
+        );
+        assert_eq!(
+            shortcut_for(&key(","), true, ModifiersState::CONTROL, false),
+            Some(Shortcut::Settings)
+        );
+        assert_eq!(
+            shortcut_for(&key(","), true, ModifiersState::empty(), true),
+            None
         );
         // Windows: Strg. Auf AZERTY liegt Z dort, wo sonst W ist; es zählt
         // der Buchstabe, nicht die Lage.

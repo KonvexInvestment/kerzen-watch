@@ -27,6 +27,7 @@ mod bench_switch;
 #[cfg(test)]
 mod beweis9;
 mod chart;
+mod einstellungen;
 mod entry;
 mod frame;
 mod input;
@@ -356,7 +357,7 @@ fn main() -> ExitCode {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(event_loop.create_proxy());
+    let mut app = App::new(event_loop.create_proxy()).with_settings(einstellungen::load());
     if let Some(mut t) = target {
         let endpoint = Endpoint {
             host: t.host.clone(),

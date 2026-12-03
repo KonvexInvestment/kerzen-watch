@@ -4,7 +4,7 @@
 //! (`wgpu-30.0.2/src/lib.rs:161-166`). Die Umrechnung nach linear rechnet die
 //! CPU in `f64`, damit der Rückweg genau das Ausgangsbyte trifft.
 
-use kw_core::{Direction, Ink, LineKind, TextStyle};
+use kw_core::{Direction, Ink, LineKind, TextStyle, Theme};
 
 /// Farbe in sRGB, 8 Bit je Kanal, deckend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +91,26 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// Farben zu einer Einstellung ([`Theme`]).
+    pub fn of_theme(theme: Theme) -> Palette {
+        match theme {
+            Theme::Standard => Palette::default(),
+            Theme::Black => Palette::black(),
+        }
+    }
+
+    /// Echtes Schwarz für OLED-Bildschirme: Hintergrund `#000000`, Kästen
+    /// und Trennlinien dunkelgrau, damit sie sich vom Grund abheben; Kerzen,
+    /// Texte und Linien wie im Standard.
+    pub fn black() -> Palette {
+        Palette {
+            background: Srgb8::new(0x00, 0x00, 0x00),
+            axis: Srgb8::new(0x26, 0x29, 0x30),
+            label_back: Srgb8::new(0x1c, 0x1e, 0x24),
+            ..Palette::default()
+        }
+    }
+
     /// Farbe für steigende, fallende und gleiche Kerzen.
     pub fn of(&self, direction: Direction) -> Srgb8 {
         match direction {
@@ -163,10 +183,29 @@ mod tests {
     }
 
     #[test]
+    fn black_is_black_and_only_the_ground_changes() {
+        let p = Palette::of_theme(Theme::Black);
+        assert_eq!(p.background.rgba(), [0, 0, 0, 255]);
+        assert_eq!(p.background.linear(), [0.0, 0.0, 0.0, 1.0]);
+        let s = Palette::of_theme(Theme::Standard);
+        assert_eq!(s, Palette::default());
+        assert_eq!(
+            (p.up, p.down, p.text, p.crosshair),
+            (s.up, s.down, s.text, s.crosshair)
+        );
+        assert_ne!(p.label_back, p.axis);
+    }
+
+    #[test]
     fn decorations_never_share_a_colour_with_candles() {
         // Beweis 6 zählt die Farben der Fläche; Achsen und Fadenkreuz
-        // müssen davon unterscheidbar bleiben.
-        let p = Palette::default();
+        // müssen davon unterscheidbar bleiben; in beiden Farben.
+        for p in Theme::ALL.map(Palette::of_theme) {
+            decorations_differ(p);
+        }
+    }
+
+    fn decorations_differ(p: Palette) {
         let candles = [p.background, p.up, p.down, p.flat];
         for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack] {
             assert!(!candles.contains(&p.ink(ink)), "{ink:?}");
