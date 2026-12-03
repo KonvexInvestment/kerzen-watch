@@ -40,18 +40,20 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
 - **Raster:** Ein Fenster zeigt bis zu 4 × 4 Charts nebeneinander.
   - Das Feld am Ende der Kerzengrößen-Leiste oben links, etwa `1×1`, öffnet die Vorwahlen `1×1 2×1 2×2 3×2 3×3 4×3 4×4` (Spalten × Zeilen); ein Klick wählt eine. Getippt geht jede Größe bis 4 × 4, etwa `3x2` und Enter.
-  - Jeder Chart hat seine Leiste der Kerzengrößen, Achsen, Fadenkreuz, Linien und seinen Zustand.
+  - Jeder Chart hat seine Leiste der Kerzengrößen, Achsen, Fadenkreuz, Linien und seinen Zustand. Links oben steht sein Ticker, mit Fadenkreuz vor dessen Werten.
+  - Das Feld `alle` hinter dem Rasterfeld schaltet gleiche Kerzengrößen ein: Dann wechselt eine Kerzengröße, geklickt oder getippt, alle Charts des Fensters. Beim Einschalten nehmen alle die Größe des ersten Charts an.
+  - Linien der Positionen stehen im Raster schlicht: nur Stückzahl, Art und Strike wie `-1 P 85`; Breakevens nur gestrichelt mit dem Preis an der Achse.
   - Ein Klick macht einen Chart aktiv; bei mehreren hat er einen hellen Rahmen. Watchlist, ↑/↓, `+`/`-`, Tippen und der Fenstertitel gelten dem aktiven Chart.
   - Neue Charts nehmen die nächsten Symbole der Watchlist, die im Fenster noch fehlen, in der Kerzengröße des aktiven. Ein kleineres Raster schließt die hinteren Charts.
   - Das Fenster wächst, bis jeder Chart seine Mindestgröße hat und die Watchlist daneben passt, soweit der Bildschirm reicht.
   - Höchstens 32 Charts über alle Fenster, damit die Abfragen bei IB unter deren Grenze bleiben.
-  - Raster und Charts jedes Fensters kommen beim nächsten Start wieder.
+  - Raster, Charts und `alle` jedes Fensters kommen beim nächsten Start wieder.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
   - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).
   - `#` und ein Name, dann Enter, wählt die Gruppe, in die `+` aufnimmt, etwa `#Ideen` oder `#Global Tech`; gibt es sie nicht, wird sie angelegt. Bei mehreren Gruppen markiert ein grauer Balken links die gewählte.
   - `+` nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
-  - **Depot:** Ganz oben steht von selbst die Gruppe „Depot“ mit den Basiswerten der offenen Positionen, mit Kurs und Tagesänderung wie jede Zeile. Ein Klick öffnet genau den Kontrakt der Position, bei Optionen auf Futures also den Monat, auf den sie laufen, auch bei Währungen oder Anleihen. Solche Zeilen tragen den Namen des Kontrakts mit Monat, etwa `ESZ6`. Damit der Start die TWS nicht auf einmal belastet, holt das Programm Kurse nur fürs Depot, Angaben der Optionen und vorgeladene Kerzen erst 30 Sekunden nach dem Verbinden und dann höchstens alle 2,5 Sekunden eine; die Gruppe füllt sich also in den ersten Minuten nach und nach.
+  - **Depot:** Ganz oben steht von selbst die Gruppe „Depot“ mit den Basiswerten der offenen Positionen, mit Kurs und Tagesänderung wie jede Zeile. Ein Klick öffnet genau den Kontrakt der Position, bei Optionen auf Futures also den Monat, auf den sie laufen, auch bei Währungen oder Anleihen. Solche Zeilen tragen den Namen des Kontrakts mit Monat, etwa `ESZ6`. Positionen, deren Kontrakt die TWS nicht kennt, etwa nach einer Kapitalmaßnahme, fehlen im Depot. Damit der Start die TWS nicht auf einmal belastet, holt das Programm Kurse nur fürs Depot, Angaben der Optionen und vorgeladene Kerzen erst 30 Sekunden nach dem Verbinden und dann höchstens alle 2,5 Sekunden eine; die Gruppe füllt sich also in den ersten Minuten nach und nach.
   - Befehl + L (Windows: Strg + L) blendet die Leiste ein und aus.
   - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. `[Name]` beginnt eine Gruppe, dahinter `zu` für eingeklappt und `aktiv` für die gewählte. Eine Datei ohne Gruppen bleibt gültig; ihre Symbole bilden die Gruppe „Watchlist“. Beim ersten Start enthält sie SPY, RTY und VX. Höchstens 50 verschiedene Symbole, denn jedes belegt bei IB eine Kurszeile.
   - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.

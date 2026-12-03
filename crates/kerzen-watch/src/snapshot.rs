@@ -610,6 +610,7 @@ fn snapshot_raster() {
                         let field = RasterField {
                             grid: case.grid,
                             open: case.open,
+                            sync: true,
                         };
                         ToolbarLayout::with_raster(plot.width, plot.height, scale, metrics, field)
                             .or_else(|| {
@@ -650,6 +651,18 @@ fn snapshot_raster() {
                                 dashed: false,
                             },
                             PriceLine {
+                                price: at(0.2),
+                                kind: LineKind::ShortPut,
+                                text: "BE P 540 · -6.1%".into(),
+                                dashed: true,
+                            },
+                            PriceLine {
+                                price: at(1.4),
+                                kind: LineKind::LongOption,
+                                text: "+1 C 600 · 16.01.27 · 45 T · +9.0%".into(),
+                                dashed: false,
+                            },
+                            PriceLine {
                                 price: at(0.7),
                                 kind: LineKind::Manual,
                                 text: String::new(),
@@ -659,10 +672,18 @@ fn snapshot_raster() {
                     }
                     _ => Vec::new(),
                 };
+                // Wie `ChartWindow::redraw`: im Raster Name und schlichte
+                // Linien.
+                let several = cells.len() > 1;
+                let mut lines = lines;
+                if several {
+                    kw_core::plain_lines(&mut lines);
+                }
                 Extras {
                     toolbar: toolbar.zip(Some(p.chart.bar_size)),
                     status,
                     lines,
+                    name: several.then(|| format!("TEST{i}")),
                 }
             })
             .collect();
@@ -670,7 +691,14 @@ fn snapshot_raster() {
         // Jede Zelle für sich: Was über ihren Rand reicht, steht im Protokoll.
         for (i, (p, c)) in panes.iter_mut().zip(&cells).enumerate() {
             let e = &extras[i];
-            let (part, _) = p.scene(*c, scale, e.toolbar, e.status.as_deref(), &e.lines);
+            let (part, _) = p.scene(
+                *c,
+                scale,
+                e.toolbar,
+                e.status.as_deref(),
+                &e.lines,
+                e.name.as_deref(),
+            );
             let (cw, ch) = (i64::from(c.width), i64::from(c.height));
             let outside =
                 |x: i64, y: i64, ww: i64, hh: i64| x < 0 || y < 0 || x + ww > cw || y + hh > ch;
@@ -744,6 +772,7 @@ fn snapshot_raster() {
             Some(RasterField {
                 grid: case.grid,
                 open,
+                sync: true,
             })
         };
         println!(

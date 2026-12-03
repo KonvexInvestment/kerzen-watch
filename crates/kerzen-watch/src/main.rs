@@ -427,7 +427,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             // Ein Mitschnitt gilt einem Chart: kein Raster.
-            if !recording && let Err(e) = app.restore_raster(w.grid, w.active, &w.cells) {
+            if !recording
+                && let Err(e) = app.restore_raster(w.grid, w.active, &w.cells, w.same_size)
+            {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }

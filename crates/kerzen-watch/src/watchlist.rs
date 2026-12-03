@@ -550,19 +550,37 @@ impl Watchlist {
     /// solange sie nicht eingeklappt ist. „Depot“ nur mit Positionen.
     pub fn slots(&self) -> Vec<Slot> {
         let mut out = Vec::new();
+        let shown = self.depot_shown();
+        if !shown.is_empty() {
+            out.push(Slot::Header(GroupId::Depot));
+            if !self.depot_collapsed {
+                out.extend(shown.into_iter().map(|k| Slot::Item(GroupId::Depot, k)));
+            }
+        }
         let mut group = |id: GroupId, len: usize, collapsed: bool| {
             out.push(Slot::Header(id));
             if !collapsed {
                 out.extend((0..len).map(|k| Slot::Item(id, k)));
             }
         };
-        if !self.depot.is_empty() {
-            group(GroupId::Depot, self.depot.len(), self.depot_collapsed);
-        }
         for (g, x) in self.groups.iter().enumerate() {
             group(GroupId::User(g), x.items.len(), x.collapsed);
         }
         out
+    }
+
+    /// Nummern der Zeilen der Gruppe „Depot“, die sie zeigt: ohne
+    /// Positionen, deren Kontrakt die TWS nicht kennt (etwa ein
+    /// ausgelaufenes Bezugsrecht); sie hätten weder Kurs noch Chart
+    /// (Wunsch nach dem Live-Test). Der Kurs-Thread behält sie, damit sie
+    /// nicht nach jedem Versuch wieder auftauchen.
+    fn depot_shown(&self) -> Vec<usize> {
+        (0..self.depot.len())
+            .filter(|&k| {
+                let key = self.depot[k].item.key();
+                !self.quotes.iter().any(|q| q.key == key && q.unknown)
+            })
+            .collect()
     }
 
     /// Das Symbol einer Zeile; `None` bei einer Überschrift.
@@ -660,7 +678,7 @@ impl Watchlist {
             .filter_map(|slot| match slot {
                 Slot::Header(GroupId::Depot) => Some(SidebarEntry::Header(SidebarHeader {
                     title: DEPOT.to_owned(),
-                    count: self.depot.len(),
+                    count: self.depot_shown().len(),
                     collapsed: self.depot_collapsed,
                     active: false,
                 })),
@@ -808,7 +826,44 @@ mod tests {
             stale: false,
             delayed: false,
             name: None,
+            unknown: false,
         }
+    }
+
+    #[test]
+    fn depot_rows_the_tws_does_not_know_are_hidden() {
+        let mut list = Watchlist::parse("SPY\n");
+        list.set_depot(&[target("XYZ"), target("ABC")]);
+        let d = GroupId::Depot;
+        let unknown = QuoteRow {
+            status: QuoteStatus::Failed(kw_ib::quotes::UNKNOWN),
+            unknown: true,
+            ..quote("XYZ", None, None, 0.01)
+        };
+        // Nur so genannt (mehrdeutig): bleibt.
+        let ambiguous = QuoteRow {
+            unknown: false,
+            ..unknown.clone()
+        };
+        list.set_quotes(vec![ambiguous]);
+        assert_eq!(list.slots()[1], Slot::Item(d, 0));
+        let no_permission = QuoteRow {
+            status: QuoteStatus::Failed("kein Abo"),
+            ..quote("ABC", None, None, 0.01)
+        };
+        list.set_quotes(vec![unknown.clone(), no_permission]);
+        assert_eq!(list.slots()[..2], [Slot::Header(d), Slot::Item(d, 1)]);
+        let SidebarEntry::Header(h) = &list.entries(None)[0] else {
+            panic!("Überschrift zuerst")
+        };
+        assert_eq!(h.count, 1);
+        assert_eq!(list.fill(None, &[], 5), [item("ABC"), item("SPY")]);
+        // Der Kurs-Thread behält das Symbol.
+        assert!(list.listed().iter().any(|l| l.key == "XYZ"));
+        // Kennt die TWS keine Position des Depots, fehlt die Gruppe.
+        list.set_depot(&[target("XYZ")]);
+        list.set_quotes(vec![unknown]);
+        assert_eq!(list.slots()[0], Slot::Header(GroupId::User(0)));
     }
 
     #[test]
@@ -926,6 +981,7 @@ mod tests {
                 stale: true,
                 delayed: false,
                 name: None,
+                unknown: false,
             },
         ]);
         let rows = row_list(&list, Some(&item("RTY")));

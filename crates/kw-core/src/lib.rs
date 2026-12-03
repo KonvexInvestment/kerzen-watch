@@ -44,7 +44,7 @@ pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
-pub use price_lines::{LineKind, PriceLine};
+pub use price_lines::{LineKind, PriceLine, plain_lines};
 pub use raster::Grid;
 pub use schedule::{Session, TradingSchedule};
 pub use sidebar::{

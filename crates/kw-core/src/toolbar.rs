@@ -8,6 +8,8 @@
 //! │                    Kerzen                  │
 //!
 //! │ 1×1  2×1  2×2  3×2  3×3  4×3  4×4 ┃▓2×2▓   │ ← Rasterfeld offen: Vorwahlen
+//!
+//! │ 1m  5m  15m  30m  1h  4h  1D  1W ┃ 2×2  alle │ ← „alle“ an: unterstrichen
 //! ```
 //!
 //! Je Kerzengröße ein Feld mit ihrer Aufschrift ([`BarSize::label`]) auf
@@ -24,6 +26,11 @@
 //! Kerzengrößen die Vorwahlen ([`PRESETS`]) in der Leiste, die aktuelle hell
 //! und unterstrichen wie eine Kerzengröße, und das Rasterfeld selbst steht
 //! umgekehrt: dunkler Text auf einem Kasten in der Farbe des Fadenkreuzes.
+//!
+//! Bei geschlossenem Rasterfeld und mehr als einer Zelle folgt das Feld
+//! „alle“ ([`ToolbarHit::SyncToggle`]): Ist es an (hell und unterstrichen),
+//! wechselt eine Kerzengröße alle Charts des Fensters (Wunsch nach dem
+//! Live-Test).
 
 use crate::bar::BarSize;
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
@@ -40,7 +47,12 @@ pub struct RasterField {
     pub grid: Grid,
     /// Statt der Kerzengrößen stehen die Vorwahlen in der Leiste.
     pub open: bool,
+    /// Eine Kerzengröße gilt für alle Charts des Fensters.
+    pub sync: bool,
 }
+
+/// Aufschrift des Feldes [`ToolbarHit::SyncToggle`].
+pub const SYNC_LABEL: &str = "alle";
 
 /// Feld der Leiste unter der Maus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,10 +63,14 @@ pub enum ToolbarHit {
     RasterToggle,
     /// Eine Vorwahl, nur bei offenem Rasterfeld.
     Raster(Grid),
+    /// Das Feld „alle“: Kerzengrößen für alle Charts des Fensters an oder
+    /// aus; nur bei geschlossenem Rasterfeld und mehr als einer Zelle.
+    SyncToggle,
 }
 
-/// Höchstens so viele Felder: alle Kerzengrößen und das Rasterfeld.
-const MAX_FIELDS: usize = BarSize::ALL.len() + 1;
+/// Höchstens so viele Felder: alle Kerzengrößen, das Rasterfeld und
+/// „alle“.
+const MAX_FIELDS: usize = BarSize::ALL.len() + 2;
 
 /// Lage der Leiste, in physischen Pixeln ab der linken oberen Ecke der
 /// Fläche.
@@ -123,6 +139,13 @@ impl ToolbarLayout {
             _ => BarSize::ALL.iter().map(|&s| ToolbarHit::Size(s)).collect(),
         };
         hits.extend(raster.map(|_| ToolbarHit::RasterToggle));
+        if let Some(RasterField {
+            open: false, grid, ..
+        }) = raster
+            && grid.count() > 1
+        {
+            hits.push(ToolbarHit::SyncToggle);
+        }
         let mut fields = [(0, 0, 0, ToolbarHit::RasterToggle); MAX_FIELDS];
         let (mut left, mut top) = (0, 0);
         let width = i64::from(plot_width);
@@ -192,7 +215,7 @@ impl ToolbarLayout {
     pub fn size_at(&self, x: f64, y: f64) -> Option<BarSize> {
         match self.hit(x, y)? {
             ToolbarHit::Size(size) => Some(size),
-            ToolbarHit::RasterToggle | ToolbarHit::Raster(_) => None,
+            ToolbarHit::RasterToggle | ToolbarHit::Raster(_) | ToolbarHit::SyncToggle => None,
         }
     }
 }
@@ -203,6 +226,7 @@ fn text_of(hit: ToolbarHit, raster: Option<RasterField>) -> String {
         ToolbarHit::Size(size) => size.label().to_owned(),
         ToolbarHit::Raster(grid) => grid.label(),
         ToolbarHit::RasterToggle => raster.map_or(Grid::ONE, |r| r.grid).label(),
+        ToolbarHit::SyncToggle => SYNC_LABEL.to_owned(),
     }
 }
 
@@ -237,6 +261,10 @@ pub fn toolbar_scene(l: &ToolbarLayout, current: BarSize, scene: &mut Scene) {
             ToolbarHit::Raster(g) => (
                 left + l.pad_x,
                 mark(l, left, top, w, Some(g) == grid, scene),
+            ),
+            ToolbarHit::SyncToggle => (
+                left + l.pad_x,
+                mark(l, left, top, w, l.raster.is_some_and(|r| r.sync), scene),
             ),
             ToolbarHit::RasterToggle => {
                 // Trennlinie über die ganze Höhe, dann das Feld; offen
@@ -450,6 +478,7 @@ mod tests {
         RasterField {
             grid: grid(cols, rows),
             open,
+            sync: false,
         }
     }
 
@@ -507,10 +536,10 @@ mod tests {
     #[test]
     fn a_closed_raster_field_follows_the_sizes() {
         let plain = ToolbarLayout::new(1200, 700, 1.0, METRICS).unwrap();
-        let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, field(2, 2, false)).unwrap();
+        let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, field(1, 1, false)).unwrap();
         assert_eq!(l.height, plain.height);
         // Die Kerzengrößen liegen wie ohne Rasterfeld; dahinter das Feld
-        // „2×2“: Trennlinie 1, Text 3 · 7, Ränder 2 · 8.
+        // „1×1“: Trennlinie 1, Text 3 · 7, Ränder 2 · 8.
         let fields = sweep(&l);
         assert_eq!(&fields[..8], &sweep(&plain)[..]);
         assert_eq!(fields[8], (ToolbarHit::RasterToggle, 254, 38));
@@ -533,7 +562,7 @@ mod tests {
                 };
                 (t, style)
             })
-            .chain([("2×2", TextStyle::Crosshair)])
+            .chain([("1×1", TextStyle::Crosshair)])
             .collect();
         assert_eq!(texts(&scene), want, "Rasterfeld immer hell");
         // Text des Rasterfelds nach Trennlinie und Rand.
@@ -630,7 +659,7 @@ mod tests {
 
     #[test]
     fn a_raster_field_wraps_like_the_sizes() {
-        for raster in [field(2, 2, false), field(4, 4, true)] {
+        for raster in [field(1, 1, false), field(4, 4, true)] {
             let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, raster).unwrap();
             let (w, h) = (l.width() as u32, l.height as u32);
             let at = |pw, ph| ToolbarLayout::with_raster(pw, ph, 1.0, METRICS, raster);
@@ -650,8 +679,54 @@ mod tests {
         // einer zweiten Zeile.
         let plain = ToolbarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let w = plain.width() as u32;
-        let closed = ToolbarLayout::with_raster(w, 700, 1.0, METRICS, field(2, 2, false)).unwrap();
+        let closed = ToolbarLayout::with_raster(w, 700, 1.0, METRICS, field(1, 1, false)).unwrap();
         assert_eq!(closed.height, 2 * plain.height);
+    }
+
+    #[test]
+    fn a_sync_field_follows_a_closed_raster_of_several_cells() {
+        // Nach dem Rasterfeld (254, 38) „alle“: Text 4 · 7, Ränder 2 · 8.
+        let off = field(2, 2, false);
+        let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, off).unwrap();
+        let fields = sweep(&l);
+        assert_eq!(fields.len(), 10);
+        assert_eq!(fields[8], (ToolbarHit::RasterToggle, 254, 38));
+        assert_eq!(fields[9], (ToolbarHit::SyncToggle, 292, 44));
+        assert_eq!(l.size_at(300.0, 1.0), None, "„alle“ ist keine Größe");
+        let mut scene = Scene::default();
+        toolbar_scene(&l, BarSize::M5, &mut scene);
+        assert_eq!(texts(&scene)[9], (SYNC_LABEL, TextStyle::Normal));
+        let marks = |scene: &Scene| -> Vec<i32> {
+            scene
+                .overlays
+                .iter()
+                .filter(|o| o.ink == Ink::Crosshair)
+                .map(|o| o.x)
+                .collect()
+        };
+        assert_eq!(marks(&scene).len(), 1, "nur unter 5m");
+
+        // An: hell und unterstrichen wie eine gewählte Kerzengröße.
+        let on = RasterField { sync: true, ..off };
+        let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, on).unwrap();
+        let mut scene = Scene::default();
+        toolbar_scene(&l, BarSize::M5, &mut scene);
+        assert_eq!(texts(&scene)[9], (SYNC_LABEL, TextStyle::Crosshair));
+        let marked = marks(&scene);
+        assert_eq!(marked.len(), 2);
+        assert_eq!(
+            l.hit(f64::from(marked[1]), 1.0),
+            Some(ToolbarHit::SyncToggle)
+        );
+
+        // Kein „alle“ bei einer Zelle und bei offenem Rasterfeld.
+        for raster in [field(1, 1, false), RasterField { open: true, ..on }] {
+            let l = ToolbarLayout::with_raster(1200, 700, 1.0, METRICS, raster).unwrap();
+            assert!(
+                sweep(&l).iter().all(|f| f.0 != ToolbarHit::SyncToggle),
+                "{raster:?}"
+            );
+        }
     }
 
     #[test]

@@ -158,6 +158,8 @@ enum ListAction {
     /// Raster des Fensters ändern (Paket 3); braucht die App für neue
     /// Worker, die Grenze und die Watchlist.
     Raster(Grid),
+    /// Feld „alle“ umgeschaltet: `zuletzt.txt` neu schreiben.
+    SameSize,
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -284,6 +286,9 @@ struct ChartWindow {
     active: usize,
     /// Vorwahlen des Rasters in der Leiste der ersten Zelle offen.
     raster_open: bool,
+    /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen (Wunsch nach dem
+    /// Live-Test).
+    same_size: bool,
     /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
     /// Loslassen gehen bis zum Loslassen dorthin.
     pressed: Option<usize>,
@@ -335,6 +340,7 @@ impl ChartWindow {
             grid: Grid::ONE,
             active: 0,
             raster_open: false,
+            same_size: false,
             pressed: None,
             hover: None,
             left_from: None,
@@ -499,12 +505,14 @@ impl ChartWindow {
         (i == 0 && self.can_switch()).then_some(RasterField {
             grid: self.grid,
             open: self.raster_open,
+            sync: self.same_size,
         })
     }
 
     /// Leiste der Kerzengrößen der Zelle `i`; in der ersten mit dem Feld
     /// des Rasters, wenn auch die geöffneten Vorwahlen passen (sie sind
-    /// breiter), sonst ohne (Codex Raster R1).
+    /// breiter), sonst ohne (Codex Raster R1). Kostet „alle“ die letzte
+    /// Zeile, bleibt die Leiste ohne Rasterfeld.
     fn toolbar(&self, i: usize, cell: PlotRect, scale: f64) -> Option<ToolbarLayout> {
         let pane = self.panes.get(i)?;
         match self.raster_field(i) {
@@ -514,6 +522,7 @@ impl ChartWindow {
                     .is_some() =>
             {
                 pane.toolbar(cell, scale, Some(r))
+                    .or_else(|| pane.toolbar(cell, scale, None))
             }
             _ => pane.toolbar(cell, scale, None),
         }
@@ -687,6 +696,7 @@ impl ChartWindow {
             grid: self.grid,
             active: self.active,
             cells,
+            same_size: self.same_size,
         })
     }
 
@@ -912,9 +922,28 @@ impl ChartWindow {
         }
     }
 
-    /// Neuer leerer Chart für Symbol oder Kerzengröße in der aktiven Zelle.
+    /// Neuer leerer Chart für Symbol oder Kerzengröße in der aktiven Zelle;
+    /// eine Kerzengröße mit „alle“ in jeder Zelle.
     fn switch(&mut self, wish: Wish) {
-        self.switch_pane(self.active, wish);
+        match wish {
+            Wish::BarSize(size) => self.switch_size(self.active, size),
+            wish => self.switch_pane(self.active, wish),
+        }
+    }
+
+    /// Kerzengröße `size` für die Zelle `i`, mit „alle“ für jede Zelle, die
+    /// eine andere hat.
+    fn switch_size(&mut self, i: usize, size: BarSize) {
+        let cells: Vec<usize> = if self.same_size && self.panes.len() > 1 {
+            (0..self.panes.len()).collect()
+        } else {
+            vec![i]
+        };
+        for k in cells {
+            if self.panes[k].bar_size().is_some_and(|s| s != size) {
+                self.switch_pane(k, Wish::BarSize(size));
+            }
+        }
     }
 
     /// Neuer leerer Chart für Symbol oder Kerzengröße in der Zelle `i`.
@@ -1057,6 +1086,9 @@ impl ChartWindow {
         let area = self.area();
         let cells = self.cells();
         let typed = self.entry.overlay_text();
+        // Im Raster trägt jede Zelle ihren Namen, und die Texte der Linien
+        // sind schlicht (Wunsch nach dem Live-Test).
+        let several = cells.len() > 1;
         let extras: Vec<Extras> = cells
             .iter()
             .enumerate()
@@ -1069,7 +1101,18 @@ impl ChartWindow {
                         .clone()
                         .filter(|_| i == self.active)
                         .or_else(|| p.live.as_ref().and_then(Live::overlay_text)),
-                    lines: p.price_lines(holdings, lines),
+                    lines: {
+                        let mut out = p.price_lines(holdings, lines);
+                        if several {
+                            kw_core::plain_lines(&mut out);
+                        }
+                        out
+                    },
+                    name: p
+                        .live
+                        .as_ref()
+                        .filter(|_| several)
+                        .map(|l| l.name().to_owned()),
                 }
             })
             .collect();
@@ -1355,8 +1398,17 @@ impl ChartWindow {
         // dort weiter auf den Chart.
         if press && let Some((i, t, x, y)) = bar {
             match t.hit(x, y) {
-                Some(ToolbarHit::Size(size)) if Some(size) != self.panes[i].bar_size() => {
-                    self.switch_pane(i, Wish::BarSize(size));
+                Some(ToolbarHit::Size(size)) => self.switch_size(i, size),
+                // „alle“ an: Jede Zelle nimmt die Kerzengröße dieser.
+                Some(ToolbarHit::SyncToggle) => {
+                    self.same_size = !self.same_size;
+                    if self.same_size
+                        && let Some(size) = self.panes[i].bar_size()
+                    {
+                        self.switch_size(i, size);
+                    }
+                    self.want_frame();
+                    return Ok(Some(ListAction::SameSize));
                 }
                 Some(ToolbarHit::RasterToggle) => {
                     self.raster_open = !self.raster_open;
@@ -1735,8 +1787,8 @@ impl App {
                 }
                 return;
             }
-            // Gilt einem Fenster ([`App::set_grid`]).
-            ListAction::Raster(_) => return,
+            // Gilt einem Fenster ([`App::set_grid`], [`App::save`]).
+            ListAction::Raster(_) | ListAction::SameSize => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1856,6 +1908,7 @@ impl App {
         grid: Grid,
         active: usize,
         cells: &[Option<ChartSpec>],
+        same_size: bool,
     ) -> Result<(), String> {
         let Some(i) = self.windows.len().checked_sub(1) else {
             return Ok(());
@@ -1873,6 +1926,13 @@ impl App {
         let first = pane_request(&self.windows[i].panes[0]);
         for k in 1..grid.count() {
             let pane = match cells.get(k - 1).and_then(Option::as_ref) {
+                // Mit „alle“ gilt die Kerzengröße der ersten Zelle: Eine
+                // Zelle kann beim Schließen noch die alte bestätigt haben
+                // (Codex Raster R2).
+                Some(spec) if same_size => self.spec_pane(&ChartSpec {
+                    bar_size: first.2,
+                    ..spec.clone()
+                })?,
                 Some(spec) => self.spec_pane(spec)?,
                 None => self.copy_pane(first.clone())?,
             };
@@ -1881,6 +1941,7 @@ impl App {
         let w = &mut self.windows[i];
         w.grid = grid;
         w.active = active.min(grid.count() - 1);
+        w.same_size = same_size;
         for p in &mut w.panes {
             p.raster = true;
         }
@@ -2373,6 +2434,7 @@ impl ApplicationHandler<UserEvent> for App {
         match self.windows[i].window_event(event, &self.watchlist, &mut self.lines, &self.holdings)
         {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
+            Ok(Some(ListAction::SameSize)) => self.save(),
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),

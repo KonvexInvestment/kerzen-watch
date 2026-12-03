@@ -48,6 +48,20 @@ pub struct PriceLine {
     pub dashed: bool,
 }
 
+/// Schlichte Texte für Zellen im Raster (Wunsch nach dem Live-Test): je
+/// Linie nur ihr erster Teil vor ` · `, etwa `-1 P 85` ohne Verfall,
+/// Resttage und Abstand; Breakevens ohne Text, also nur gestrichelt mit
+/// dem Preis an der Achse und außerhalb der Ansicht gar nicht.
+pub fn plain_lines(lines: &mut [PriceLine]) {
+    for l in lines {
+        if l.dashed {
+            l.text.clear();
+        } else if let Some(k) = l.text.find(" · ") {
+            l.text.truncate(k);
+        }
+    }
+}
+
 /// Abstand in logischen Pixeln, in dem die Maus eine Linie trifft.
 pub const HIT_LOGICAL: f64 = 4.0;
 /// Strich und Lücke einer gestrichelten Linie in logischen Pixeln.
@@ -94,6 +108,25 @@ pub fn snap(price: f64, min_tick: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_lines_keep_only_the_first_part() {
+        let line = |text: &str, dashed: bool| PriceLine {
+            price: 1.0,
+            kind: LineKind::ShortPut,
+            text: text.to_owned(),
+            dashed,
+        };
+        let mut lines = vec![
+            line("-1 P 85 · 31.12. · 28 T · -24.0%", false),
+            line("BE P 85 · -27.5%", true),
+            line("+25 @ 296.35", false),
+            line("", false),
+        ];
+        plain_lines(&mut lines);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["-1 P 85", "", "+25 @ 296.35", ""]);
+    }
     use crate::view::PlotRect;
 
     fn view() -> Viewport {

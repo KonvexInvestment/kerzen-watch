@@ -24,8 +24,10 @@
 //! `raster=SPALTENxZEILEN`, `aktiv=N` (Nummer der aktiven Zelle ab 0) und
 //! je weitere Zelle `zelle=SYMBOL[@BÖRSE]:GRÖSSE` in Lesereihenfolge; die
 //! erste Zelle ist der Chart vorn in der Zeile. `zelle=-` hält den Platz
-//! einer Zelle, die sich nicht speichern ließ; die App füllt ihn auf. Ältere Fassungen lesen die
-//! erste Zelle mit Lage und Größe und übergehen den Rest.
+//! einer Zelle, die sich nicht speichern ließ; die App füllt ihn auf.
+//! `zeit=alle`: Eine Kerzengröße gilt für alle Zellen (Feld „alle“ in der
+//! Leiste). Ältere Fassungen lesen die erste Zelle mit Lage und Größe und
+//! übergehen den Rest.
 //!
 //! ```text
 //! fenster=SPY 5m 40,60 1600x900 raster=2x2 aktiv=1 zelle=QQQ:5m zelle=RTY:5m zelle=VX:1h
@@ -47,6 +49,8 @@ const NO_LIST: &str = "ohne-liste";
 const RASTER: &str = "raster=";
 const ACTIVE: &str = "aktiv=";
 const CELL: &str = "zelle=";
+/// Feld „alle“ an.
+const SAME_SIZE: &str = "zeit=alle";
 /// Platzhalter einer Zelle ohne speicherbaren Chart.
 const NO_CELL: &str = "-";
 
@@ -101,6 +105,8 @@ pub struct Saved {
     /// höchstens eine weniger als das Raster Zellen hat. `None` hält den
     /// Platz einer Zelle, die sich nicht speichern oder lesen ließ.
     pub cells: Vec<Option<ChartSpec>>,
+    /// Eine Kerzengröße gilt für alle Zellen (`zeit=alle`).
+    pub same_size: bool,
 }
 
 impl Default for Saved {
@@ -112,6 +118,7 @@ impl Default for Saved {
             grid: Grid::ONE,
             active: 0,
             cells: Vec::new(),
+            same_size: false,
         }
     }
 }
@@ -232,6 +239,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         grid,
         active,
         cells,
+        same_size: grid != Grid::ONE && keyed.contains(&SAME_SIZE),
     })
 }
 
@@ -285,6 +293,10 @@ impl Zuletzt {
             }
             if w.grid != Grid::ONE {
                 text.push_str(&format!(" {RASTER}{} {ACTIVE}{}", w.grid.word(), w.active));
+                if w.same_size {
+                    text.push(' ');
+                    text.push_str(SAME_SIZE);
+                }
                 // Nicht speicherbare Zellen behalten ihren Platz; beim Lesen
                 // füllt die App ihn auf.
                 for c in &w.cells {
@@ -460,15 +472,19 @@ mod tests {
                         Some(chart("SPY", Some("ARCA"), BarSize::M15)),
                         Some(chart("VX", None, BarSize::H1)),
                     ],
+                    same_size: true,
                     ..Saved::default()
                 },
             ],
         };
         assert!(z.to_text().contains("fenster=SPY@ARCA 1h ohne-liste\n"));
         assert!(z.to_text().contains(
-            "fenster=ES 5m 0,30 1600x900 raster=2x2 aktiv=3 zelle=#756733:5m \
+            "fenster=ES 5m 0,30 1600x900 raster=2x2 aktiv=3 zeit=alle zelle=#756733:5m \
              zelle=SPY@ARCA:15m zelle=VX:1h\n"
         ));
+        // „alle“ gilt nur mit Raster.
+        let one = Zuletzt::parse("fenster=SPY 5m zeit=alle\n");
+        assert!(!one.windows[0].same_size);
         let sub = dir.path().join("neu");
         z.save_to(&sub).unwrap();
         assert_eq!(Zuletzt::load_from(&sub), z);

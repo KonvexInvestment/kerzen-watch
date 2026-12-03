@@ -427,6 +427,12 @@ impl Live {
         format!("kerzen-watch – {} – {}", self.label, self.status.text())
     }
 
+    /// Name des Charts ohne Kerzengröße, etwa `SPY` oder nach der
+    /// Auflösung `ESZ6`: steht in jeder Zelle eines Rasters.
+    pub fn name(&self) -> &str {
+        self.label.rsplit_once(' ').map_or(&self.label, |(n, _)| n)
+    }
+
     /// Text im Bild: der Zustand, außer bei „live“.
     pub fn overlay_text(&self) -> Option<String> {
         (self.status != Status::Live).then(|| self.status.text())

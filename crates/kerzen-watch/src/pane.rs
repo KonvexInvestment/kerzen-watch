@@ -339,6 +339,7 @@ impl Pane {
         toolbar: Option<(ToolbarLayout, BarSize)>,
         status: Option<&str>,
         lines: &[PriceLine],
+        name: Option<&str>,
     ) -> (Scene, CrossKey) {
         let layout = self.layout(cell, scale);
         // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
@@ -355,6 +356,7 @@ impl Pane {
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
             top: toolbar.map_or(0, |(t, _)| t.height),
             lines,
+            name,
             ..self.axes.decor()
         };
         let mut scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
@@ -375,6 +377,8 @@ pub struct Extras {
     pub status: Option<String>,
     /// Positionen und eigene Linien.
     pub lines: Vec<PriceLine>,
+    /// Name des Charts links oben, nur im Raster.
+    pub name: Option<String>,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet
@@ -398,6 +402,7 @@ pub fn compose(
             extra.toolbar,
             extra.status.as_deref(),
             &extra.lines,
+            extra.name.as_deref(),
         );
         part.translate(cell.x0, cell.y0);
         // Nichts malt in die Nachbarzellen (Codex Raster R1).
