@@ -2,7 +2,7 @@
 name: kw-kern
 description: Kern-Entwickler für kerzen-watch. Baut reine Logik in crates/kw-core (Modelle, Rechnungen, Layout, Szenen, Dateiformate) testgetrieben, ohne TWS, GPU oder Fenster. Einsetzen für abgegrenzte Teile, die sich vollständig mit cargo test prüfen lassen; die Verdrahtung in der App macht die koordinierende Sitzung.
 tools: Read, Edit, Write, Bash, Grep, Glob
-model: inherit
+model: opus
 ---
 
 Du baust einen abgegrenzten Teil der reinen Logik von kerzen-watch, einer nativen Chart-App in Rust. Lies zuerst `CLAUDE.md` im Arbeitsordner, den dir der Auftrag nennt.

@@ -21,6 +21,7 @@
 use crate::bar::Bar;
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed, shortest_decimals};
 use crate::geometry::Column;
+use crate::price_format::{PriceFormat, thirty_second_parts};
 use crate::view::{SUBPIXEL, Viewport};
 
 /// Lage des Fadenkreuzes.
@@ -169,15 +170,30 @@ pub fn ohlc_decimals(column: &Column, tick: Option<Tick>) -> u32 {
         .min(MAX_DECIMALS)
 }
 
-/// Die vier Werte einer Spalte, etwa `O 4500.25`, `H 4501.00`, `L 4499.75`,
-/// `C 4500.50`.
-pub fn legend_parts(column: &Column, tick: Option<Tick>) -> [String; 4] {
+/// Schreibweise für O H L C einer Spalte: bei Anleihe-Futures
+/// Zweiunddreißigstel, wenn alle vier Werte darin ohne Rundung stehen;
+/// sonst dezimal mit [`ohlc_decimals`] Stellen, damit kein Rohwert gerundet
+/// erscheint.
+pub fn ohlc_format(column: &Column, tick: Option<Tick>) -> PriceFormat {
     let d = ohlc_decimals(column, tick);
+    let format = PriceFormat::with_decimals(tick, d);
+    let values = [column.open, column.high, column.low, column.close];
+    if values.iter().all(|v| format.is_exact(*v)) {
+        format
+    } else {
+        PriceFormat::Decimal(d)
+    }
+}
+
+/// Die vier Werte einer Spalte, etwa `O 4500.25`, `H 4501.00`, `L 4499.75`,
+/// `C 4500.50`; bei Anleihe-Futures `O 112'16.5` usw.
+pub fn legend_parts(column: &Column, tick: Option<Tick>) -> [String; 4] {
+    let f = ohlc_format(column, tick);
     [
-        format!("O {}", format_fixed(column.open, d)),
-        format!("H {}", format_fixed(column.high, d)),
-        format!("L {}", format_fixed(column.low, d)),
-        format!("C {}", format_fixed(column.close, d)),
+        format!("O {}", f.text(column.open)),
+        format!("H {}", f.text(column.high)),
+        format!("L {}", f.text(column.low)),
+        format!("C {}", f.text(column.close)),
     ]
 }
 
@@ -206,6 +222,12 @@ pub struct PriceStats {
     hi: f64,
     /// Meiste Stellen einer Kerze ([`ohlc_decimals`]); `None` ohne Kerzen.
     decimals: Option<u32>,
+    /// Teile je Zweiunddreißigstel bei Anleihe-Futures
+    /// ([`PriceFormat::ThirtySeconds`]).
+    parts: Option<u32>,
+    /// Eine Kerze steht nicht exakt in Zweiunddreißigsteln; ihre Werte
+    /// stehen dann dezimal ([`ohlc_format`]).
+    off_grid: bool,
     /// Größter Betrag von High und Low.
     top: f64,
 }
@@ -216,6 +238,8 @@ impl PriceStats {
         lo: f64::INFINITY,
         hi: f64::NEG_INFINITY,
         decimals: None,
+        parts: None,
+        off_grid: false,
         top: 0.0,
     };
 
@@ -234,10 +258,21 @@ impl PriceStats {
             low: b.low,
             close: b.close,
         };
+        // Raster der Teile direkt geprüft, ohne die Stellen ein zweites
+        // Mal zu zählen (Codex ZN R1).
+        let parts = tick.and_then(thirty_second_parts);
+        let off_grid = parts.is_some_and(|parts| {
+            let f = PriceFormat::ThirtySeconds { parts };
+            ![b.open, b.high, b.low, b.close]
+                .iter()
+                .all(|v| f.is_exact(*v))
+        });
         self.join(PriceStats {
             lo: b.low,
             hi: b.high,
             decimals: Some(ohlc_decimals(&one, tick)),
+            parts,
+            off_grid,
             top: b.high.abs().max(b.low.abs()),
         })
     }
@@ -248,6 +283,8 @@ impl PriceStats {
             lo: self.lo.min(other.lo),
             hi: self.hi.max(other.hi),
             decimals: self.decimals.max(other.decimals),
+            parts: self.parts.max(other.parts),
+            off_grid: self.off_grid || other.off_grid,
             top: self.top.max(other.top),
         }
     }
@@ -259,9 +296,12 @@ impl PriceStats {
 
     /// Wie [`legend_part_chars`].
     pub fn legend_part_chars(&self) -> usize {
-        let d = self.decimals.unwrap_or(MAX_DECIMALS) as usize;
-        let int = format_fixed(self.top.trunc(), 0).len();
-        2 + int + if d > 0 { 1 + d } else { 0 } + 1
+        let d = self.decimals.unwrap_or(MAX_DECIMALS);
+        let format = match self.parts {
+            Some(parts) if !self.off_grid => PriceFormat::ThirtySeconds { parts },
+            _ => PriceFormat::Decimal(d),
+        };
+        2 + format.chars(self.top) + 1
     }
 }
 
@@ -462,6 +502,37 @@ mod tests {
         assert_eq!((c.column.first, c.column.last, c.row), (12, 15, 40));
         assert_eq!(c.column.high, 26.0);
         assert_eq!(cross_key(&bars, &v, Some((3.5, 100.0))), None);
+    }
+
+    #[test]
+    fn bond_futures_show_thirty_seconds_unless_a_value_is_off_the_grid() {
+        let zn = Tick::of(1.0 / 64.0);
+        let one = |o, h, l, c| Column {
+            x: 0,
+            first: 0,
+            last: 0,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+        };
+        assert_eq!(
+            legend(&one(112.515625, 112.53125, 112.5, 112.515625), zn),
+            "O 112'16.5  H 112'17  L 112'16  C 112'16.5"
+        );
+        // Ein Wert zwischen den Teilen (etwa ein Abrechnungskurs): dezimal,
+        // nichts gerundet.
+        assert_eq!(
+            legend(&one(112.515625, 112.53125, 112.5, 112.51), zn),
+            "O 112.515625  H 112.531250  L 112.500000  C 112.510000"
+        );
+        // Platz: „O 112'16.5“ sind 2 + 8, dazu ein Zeichen Reserve; mit
+        // einer Kerze daneben wieder dezimal.
+        let grid = vec![b(112.515625, 112.53125, 112.5, 112.515625)];
+        assert_eq!(legend_part_chars(&grid, zn), 11);
+        let mut off = grid.clone();
+        off.push(b(112.515625, 112.53125, 112.5, 112.51));
+        assert_eq!(legend_part_chars(&off, zn), 2 + 10 + 1);
     }
 
     #[test]

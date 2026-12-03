@@ -24,11 +24,12 @@
 //! Ausschnitt (Codex S4 R1).
 
 use crate::bar::Bar;
-use crate::crosshair::{self, PriceStats, legend_parts, price_text};
-use crate::decimal::{MAX_DECIMALS, Tick, format_fixed};
+use crate::crosshair::{self, PriceStats, legend_parts};
+use crate::decimal::{MAX_DECIMALS, Tick};
 use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_axis::price_axis;
+use crate::price_format::PriceFormat;
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
@@ -122,8 +123,9 @@ pub fn price_chars_of(stats: &PriceStats, tick: Option<Tick>) -> usize {
     // Jeder Wert der Ansicht liegt zwischen beiden Enden; sein Text ist
     // höchstens so lang wie der längere der beiden, je mit Vorzeichen
     // (Codex S4 R3).
-    let chars =
-        |x: f64| format_fixed(x.abs().min(f64::MAX).trunc(), decimals).len() + usize::from(x < 0.0);
+    // Bei Anleihe-Futures in Zweiunddreißigsteln (`112'16.5`).
+    let format = PriceFormat::with_decimals(tick, decimals);
+    let chars = |x: f64| format.chars(x) + usize::from(x < 0.0);
     chars(lowest).max(chars(highest))
 }
 
@@ -334,7 +336,7 @@ fn draw_lines(
     view: &Viewport,
     layout: &ChartLayout,
     metrics: TextMetrics,
-    decimals: u32,
+    format: PriceFormat,
     pin_top: i64,
 ) -> LineLabels {
     let p = layout.plot;
@@ -358,7 +360,8 @@ fn draw_lines(
         if l.dashed && l.text.is_empty() && !(0..ph).contains(&row) {
             continue;
         }
-        let price = price_text(l.price, decimals);
+        // Einstand und Breakeven liegen nicht immer auf dem Tick.
+        let price = format.exact_text(l.price);
         let text = if l.text.is_empty() {
             price.clone()
         } else {
@@ -518,7 +521,7 @@ pub fn chart_scene(
         view,
         layout,
         metrics,
-        axis.decimals,
+        axis.format,
         decor.top + status_h,
     );
     for (b, _) in &line_labels.axis {
@@ -598,7 +601,7 @@ pub fn chart_scene(
             box_h.min(gutter_end - top),
             Ink::LabelBack,
         ));
-        let text = price_text(c.price, axis.decimals);
+        let text = axis.format.text(c.price);
         scene
             .labels
             .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
@@ -818,6 +821,7 @@ pub fn chart_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decimal::format_fixed;
     use crate::nav::{Input, Navigator};
     use jiff::tz::TimeZone;
 
@@ -951,7 +955,9 @@ mod tests {
             let part = &data[from..(from + len).min(n)];
             let (vlo, vhi) = view_range(part, tick_f);
             for x in [vlo, vhi] {
-                let text = format_fixed(x.trunc(), tick.decimals());
+                // Mit der Schreibweise der Achse; bei 1/32 Zweiunddreißigstel.
+                let format = PriceFormat::with_decimals(Some(tick), tick.decimals());
+                let text = format.text(x.trunc());
                 let need = text.trim_start_matches('-').len() + usize::from(x < 0.0);
                 proptest::prop_assert!(need <= chars, "{x}: {need} > {chars}");
             }

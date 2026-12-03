@@ -80,18 +80,32 @@ fn axes_on_real_files_are_ticks_in_range_without_overlap() {
             assert!(!axis.labels.is_empty(), "{name}: keine Preise");
             let t = tick.unwrap();
             let unit = t.units() as i128 * 10i128.pow(axis.decimals - t.decimals());
+            // Anleihe-Futures in Zweiunddreißigsteln: Vielfache eines Teils,
+            // Text wie am Fadenkreuz (Codex ZN R1).
+            let parts = kw_core::price_format::thirty_second_parts(t);
             for l in &axis.labels {
                 assert!(
                     view.price_lo <= l.value && l.value <= view.price_hi,
                     "{name}: {}",
                     l.text
                 );
-                assert_eq!(
-                    parse_units(&l.text, axis.decimals).unwrap() % unit,
-                    0,
-                    "{name}: {}",
-                    l.text
-                );
+                match parts {
+                    Some(p) => {
+                        assert_eq!(
+                            (l.value * f64::from(32 * p)).fract(),
+                            0.0,
+                            "{name}: {}",
+                            l.text
+                        );
+                        assert_eq!(axis.format.text(l.value), l.text, "{name}");
+                    }
+                    None => assert_eq!(
+                        parse_units(&l.text, axis.decimals).unwrap() % unit,
+                        0,
+                        "{name}: {}",
+                        l.text
+                    ),
+                }
             }
             let decor = Decor {
                 index: &index,

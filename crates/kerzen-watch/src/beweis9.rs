@@ -217,9 +217,73 @@ fn expected_range(from: &str, to: &str) -> String {
     }
 }
 
+/// Teile je Zweiunddreißigstel aus dem Tick als Text, unabhängig vom Kern:
+/// `0.03125` → 1, `0.015625` → 2, `0.0078125` → 4, `0.00390625` → 8;
+/// sonst `None` (Paket „ZN-Preisformat“).
+fn parts_of(tick: &str) -> Option<u32> {
+    let (neg, digits, scale) = decimal_token(tick);
+    (!neg)
+        .then_some(())
+        .and((5..=8u32).find(|k| scale == *k && digits == 5u64.pow(*k).to_string()))
+        .map(|k| 1 << (k - 5))
+}
+
+/// `112'16.5` aus einem Dezimaltext, wenn er genau auf einem Teil liegt,
+/// in ganzen Zahlen gerechnet; sonst `None`.
+fn expected_thirty_seconds(token: &str, parts: u32) -> Option<String> {
+    let (neg, digits, scale) = decimal_token(token);
+    let per_point = 32 * u128::from(parts);
+    let num = digits.parse::<u128>().ok()?.checked_mul(per_point)?;
+    let den = 10u128.checked_pow(scale)?;
+    if num % den != 0 {
+        return None;
+    }
+    let n = num / den;
+    let (points, rest) = (n / per_point, n % per_point);
+    let (whole, part) = (rest / u128::from(parts), rest % u128::from(parts));
+    let fraction = if part == 0 {
+        String::new()
+    } else {
+        let x = format!("{:03}", part * 1000 / u128::from(parts));
+        format!(".{}", x.trim_end_matches('0'))
+    };
+    let sign = if neg && n > 0 { "-" } else { "" };
+    Some(format!("{sign}{points}'{whole:02}{fraction}"))
+}
+
+/// Preis aus `112'16.5`.
+fn parse_thirty_seconds(text: &str) -> Option<f64> {
+    let (neg, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (points, rest) = body.split_once('\'')?;
+    let whole = rest.split('.').next()?;
+    if whole.len() != 2 {
+        return None;
+    }
+    let v = points.parse::<f64>().ok()? + rest.parse::<f64>().ok()? / 32.0;
+    Some(if neg { -v } else { v })
+}
+
 /// Erwartete Werte „O … H … L … C …“ mit den Stellen aus S4:
-/// max(Stellen von minTick, Stellen der vier Texte), höchstens 8.
-fn expected_legend(raw: [&str; 4], tick_decimals: u32) -> String {
+/// max(Stellen von minTick, Stellen der vier Texte), höchstens 8. Bei
+/// Anleihe-Futures in Zweiunddreißigsteln, wenn alle vier genau auf einem
+/// Teil liegen.
+fn expected_legend(raw: [&str; 4], tick_decimals: u32, parts: Option<u32>) -> String {
+    let keys = ["O", "H", "L", "C"];
+    if let Some(texts) = parts.and_then(|p| {
+        raw.iter()
+            .map(|t| expected_thirty_seconds(t, p))
+            .collect::<Option<Vec<_>>>()
+    }) {
+        return keys
+            .iter()
+            .zip(texts)
+            .map(|(k, t)| format!("{k} {t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     let actual = raw.iter().map(|t| decimal_token(t).2).max().unwrap();
     let d = tick_decimals.max(actual).min(8);
     ["O", "H", "L", "C"]
@@ -368,9 +432,11 @@ fn check(
             low = b.low.get();
         }
     }
+    let parts = parts_of(case.raw.instrument.min_tick.get());
     let want = expected_legend(
         [raw[first].open.get(), high, low, raw[last].close.get()],
         tick_decimals,
+        parts,
     );
     assert_eq!(words(&s.legend), want, "{at}");
     let dated = case.raw.dated();
@@ -395,19 +461,64 @@ fn check(
     let (lo, hi) = (view.price_lo, view.price_hi);
     let per_row = (hi - lo) / f64::from(layout.plot.height);
     let want_price = hi - (row + 0.5) * per_row;
-    // Eine halbe Zeile Spiel, dazu die Rundung auf die Stellen des Ticks.
-    let slack = per_row / 2.0 + 0.5 * 10f64.powi(-(tick_decimals as i32)) + 1e-9;
+    // Eine halbe Zeile Spiel, dazu die Rundung auf die Stellen des Ticks
+    // bzw. auf einen Teil eines Zweiunddreißigstels.
+    let rounding = match parts {
+        Some(p) => 0.5 / f64::from(32 * p),
+        None => 0.5 * 10f64.powi(-(tick_decimals as i32)),
+    };
+    let slack = per_row / 2.0 + rounding + 1e-9;
+    let value = match parts {
+        Some(_) => parse_thirty_seconds(&price),
+        None => price.parse::<f64>().ok(),
+    };
+    let value = value.unwrap_or_else(|| panic!("{at}: Preis {price} unlesbar"));
     assert!(
-        (price.parse::<f64>().unwrap() - want_price).abs() <= slack,
+        (value - want_price).abs() <= slack,
         "{at}: Preis {price} statt etwa {want_price}"
     );
-    assert_eq!(decimal_places(&price), tick_decimals, "{at}: {price}");
+    if parts.is_none() {
+        assert_eq!(decimal_places(&price), tick_decimals, "{at}: {price}");
+    }
     s.time_lines
 }
 
 /// Nachkommastellen eines angezeigten Texts.
 fn decimal_places(text: &str) -> u32 {
     text.split_once('.').map_or(0, |(_, f)| f.len() as u32)
+}
+
+#[test]
+fn oracle_writes_bond_prices_in_thirty_seconds() {
+    assert_eq!(parts_of("0.015625"), Some(2));
+    assert_eq!(parts_of("0.03125"), Some(1));
+    assert_eq!(parts_of("0.00390625"), Some(8));
+    assert_eq!(parts_of("0.25"), None);
+    assert_eq!(parts_of("0.01"), None);
+    assert_eq!(
+        expected_thirty_seconds("112.515625", 2).as_deref(),
+        Some("112'16.5")
+    );
+    assert_eq!(
+        expected_thirty_seconds("112.5", 2).as_deref(),
+        Some("112'16")
+    );
+    assert_eq!(
+        expected_thirty_seconds("103.00390625", 8).as_deref(),
+        Some("103'00.125")
+    );
+    assert_eq!(expected_thirty_seconds("112.51", 2), None);
+    assert_eq!(
+        expected_legend(["112.5", "112.53125", "112.5", "112.515625"], 6, Some(2)),
+        "O 112'16 H 112'17 L 112'16 C 112'16.5"
+    );
+    assert_eq!(
+        expected_legend(["112.5", "112.53125", "112.5", "112.51"], 6, Some(2)),
+        "O 112.500000 H 112.531250 L 112.500000 C 112.510000"
+    );
+    assert_eq!(parse_thirty_seconds("112'16.5"), Some(112.515625));
+    assert_eq!(parse_thirty_seconds("112'16"), Some(112.5));
+    assert_eq!(parse_thirty_seconds("112.5"), None);
 }
 
 #[test]

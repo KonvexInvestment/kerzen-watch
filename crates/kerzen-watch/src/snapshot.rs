@@ -388,7 +388,10 @@ fn snapshot_raster() {
             (5.0, 0.25, BarSize::H1, "US/Eastern", "CCCZ6"),
             (0.001, 0.0001, BarSize::M15, "US/Eastern", "DDDD"),
             (0.25, 0.05, BarSize::M30, "US/Central", "EEEE"),
-        ][kind % 5];
+            // Anleihe-Future mit Tick 1/64: Zweiunddreißigstel
+            // (Paket „ZN-Preisformat“).
+            (0.04, 1.0 / 64.0, BarSize::M15, "US/Central", "FFFZ6"),
+        ][kind % 6];
         // Durch die Ticks je Einheit teilen statt mit dem Tick malnehmen:
         // So ist jeder Preis die nächste Zahl zu seinem Dezimaltext, wie
         // beim Lesen einer Antwort der TWS.
@@ -513,10 +516,10 @@ fn snapshot_raster() {
             grid: grid(3, 2),
             active: 0,
             open: false,
-            cross: (5, 0.95, 0.1),
+            cross: (5, 0.6, 0.45),
             empty: &[(1, Some(Status::NoData))],
             stale: Some(3),
-            lines: Some(4),
+            lines: Some(5),
             typing: false,
         },
         Case {

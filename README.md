@@ -70,6 +70,10 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Liegt eine Linie außerhalb der Ansicht, steht ihr Text mit ▲ oder ▼ am oberen bzw. unteren Rand.
   - Symbole mit Position haben in der Watchlist einen orangen Punkt.
   - Die Positionen werden nur gelesen. Die Kontonummer wird nirgends gespeichert, angezeigt oder ins Log geschrieben.
+- **Anleihe-Futures:** US-Anleihe-Futures (ZB, UB, ZN, TN, ZF, ZT) stehen wie an der Börse in Punkten und Zweiunddreißigsteln: `112'16.5` heißt 112 Punkte und 16,5/32.
+  - Das gilt überall: Watchlist, Preisachse, Fadenkreuz, Werte der Kerze, Positionslinien mit Strike und eigene Linien.
+  - Die Preisachse läuft in Schritten von Zweiunddreißigsteln, etwa 112'08, 112'16, 112'24.
+  - Alle anderen Instrumente bleiben dezimal.
 - **Eigene Linien:** Alt + Klick (Mac: ⌥ + Klick) in den Chart setzt eine waagrechte Linie auf den Preis an der Maus. Ziehen verschiebt sie, Alt + Klick auf die Linie oder Entf bzw. die Rücktaste, während die Maus auf ihr steht, entfernt sie.
   - Die Linien gelten je Symbol, in jeder Kerzengröße und in allen Fenstern. Sie stehen in `linien.txt` neben den gespeicherten Fenstern, eine je Zeile, etwa `SPY 540.25`; im Chart über eine Kontraktnummer unter dieser, etwa `#756733 540.25`.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.

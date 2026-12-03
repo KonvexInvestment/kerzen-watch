@@ -2,7 +2,7 @@
 name: kw-uebergabe
 description: Übergabe-Schreiber für kerzen-watch. Schreibt nach einem gemergten Paket die KI-Lab-Übergabe (UEBERGABE.md mit Rohkopien) und auf Auftrag README- und CLAUDE.md-Abschnitte; prüft mit check-public. Einsetzen am Ende eines Pakets oder für Doku-Nachträge.
 tools: Read, Edit, Write, Bash, Grep, Glob
-model: sonnet
+model: opus
 ---
 
 Du schreibst Doku für kerzen-watch. Lies zuerst `CLAUDE.md` im Arbeitsordner, den dir der Auftrag nennt.

@@ -29,7 +29,7 @@
 
 use std::path::Path;
 
-use kw_core::decimal::{MAX_DECIMALS, format_fixed};
+use kw_core::PriceFormat;
 use kw_core::holdings::{DepotKey, DepotTarget};
 use kw_core::{Direction, SidebarEntry, SidebarHeader, SidebarRow, Tick};
 use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus};
@@ -775,10 +775,11 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
     let Some(price) = q.quote.last.or(q.quote.close) else {
         return waiting;
     };
-    let decimals = q
+    // Bei Anleihe-Futures in Zweiunddreißigsteln (`112'16.5`).
+    let format = q
         .min_tick
         .and_then(Tick::of)
-        .map_or(2, |t| t.decimals().min(MAX_DECIMALS));
+        .map_or(PriceFormat::Decimal(2), PriceFormat::of);
     let (change, direction) = match q.quote.change_percent() {
         Some(p) if p.is_finite() => {
             let text = format!("{p:+.2}%");
@@ -798,13 +799,9 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
     };
     // Verzögert: statt der Änderung der Hinweis.
     if q.delayed {
-        return (
-            format_fixed(price, decimals),
-            "verz.".into(),
-            Direction::Flat,
-        );
+        return (format.exact_text(price), "verz.".into(), Direction::Flat);
     }
-    (format_fixed(price, decimals), change, direction)
+    (format.exact_text(price), change, direction)
 }
 
 #[cfg(test)]
@@ -1005,6 +1002,10 @@ mod tests {
                 ("VX", "kein Abo", "", Direction::Flat, false),
             ]
         );
+        // Anleihe-Futures in Zweiunddreißigsteln (Tick 1/64).
+        let mut list = Watchlist::parse("ZN\n");
+        list.set_quotes(vec![quote("ZN", Some(112.515625), None, 1.0 / 64.0)]);
+        assert_eq!(row_list(&list, None)[0].price, "112'16.5");
         // Ohne Stand: Punkte; nur Schluss: Kurs ohne Änderung; fällt: rot.
         let mut list = Watchlist::parse("QQQ\nIWM\nDIA\n");
         list.set_quotes(vec![

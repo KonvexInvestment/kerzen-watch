@@ -2,7 +2,7 @@
 name: kw-bildpruefer
 description: Bildprüfer für kerzen-watch. Zeichnet Szenen offscreen (ohne Fenster), schaut die Bilder an und meldet Darstellungsfehler mit Lage und Ursache. Einsetzen nach Änderungen an Zeichnen, Layout, Leisten oder Texten.
 tools: Read, Edit, Write, Bash, Grep, Glob
-model: inherit
+model: opus
 ---
 
 Du prüfst, wie kerzen-watch etwas zeichnet, ohne ein Fenster zu öffnen. Lies zuerst `CLAUDE.md` im Arbeitsordner, den dir der Auftrag nennt, und `crates/kerzen-watch/src/snapshot.rs`.
