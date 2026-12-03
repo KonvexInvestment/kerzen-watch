@@ -602,6 +602,29 @@ impl Watchlist {
         }
     }
 
+    /// Symbole für neue Zellen im Raster (Paket 3): die sichtbaren
+    /// Symbole nach `after`, am Ende von vorn weiter, ohne die schon in
+    /// `shown`; höchstens `n`. Steht `after` nicht in der Leiste, ab dem
+    /// ersten.
+    pub fn fill(&self, after: Option<&Item>, shown: &[Item], n: usize) -> Vec<Item> {
+        let mut visible: Vec<&Item> = Vec::new();
+        for item in self.slots().into_iter().filter_map(|s| self.item_at(s)) {
+            if !visible.contains(&item) {
+                visible.push(item);
+            }
+        }
+        let start = after
+            .and_then(|a| visible.iter().position(|i| *i == a))
+            .map_or(0, |i| i + 1);
+        let k = visible.len();
+        (0..k)
+            .map(|j| visible[(start + j) % k])
+            .filter(|i| !shown.contains(i))
+            .take(n)
+            .cloned()
+            .collect()
+    }
+
     /// Für den Thread der Kurse: jedes Symbol einmal, höchstens
     /// [`MAX_ITEMS`], die Gruppe „Depot“ zuerst. Weitere Symbole stehen in
     /// der Leiste ohne Kurs (Codex Paket 2 R1).
@@ -864,6 +887,29 @@ mod tests {
         assert_eq!(list.step(Some(&qqq), true), Some(&spy));
         assert_eq!(list.step(None, false), Some(&vx));
         assert_eq!(Watchlist::default().step(None, true), None);
+    }
+
+    #[test]
+    fn new_cells_take_the_next_symbols_not_yet_shown() {
+        let list = Watchlist::standard();
+        let (spy, rty, vx) = (item("SPY"), item("RTY"), item("VX"));
+        // Nach SPY: RTY, VX, dann von vorn; SPY ist schon im Fenster.
+        assert_eq!(
+            list.fill(Some(&spy), std::slice::from_ref(&spy), 5),
+            vec![rty.clone(), vx.clone()]
+        );
+        assert_eq!(
+            list.fill(Some(&vx), std::slice::from_ref(&vx), 1),
+            vec![spy.clone()]
+        );
+        assert_eq!(
+            list.fill(Some(&rty), &[rty.clone(), spy.clone()], 3),
+            vec![vx.clone()]
+        );
+        // Chart nicht in der Liste: ab dem ersten.
+        assert_eq!(list.fill(Some(&item("QQQ")), &[], 2), vec![spy, rty]);
+        assert!(Watchlist::default().fill(None, &[], 3).is_empty());
+        assert!(list.fill(None, &[], 0).is_empty());
     }
 
     #[test]

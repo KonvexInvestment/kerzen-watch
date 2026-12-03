@@ -30,8 +30,8 @@
 //!   tippen, Enter wechselt, Escape bricht ab. Die Eingabe steht im Bild
 //!   statt des Zustands. Mit Befehls-, Steuerungs- oder Wahltaste zählt
 //!   kein Tastendruck (Menükürzel wie Befehl + Q).
-//! - Mehrere Charts: Jedes Fenster hat seinen Chart, seine Ansicht, seine
-//!   Grafik und seinen Live-Worker ([`ChartWindow`]); die Worker teilen sich
+//! - Mehrere Charts: Jedes Fenster hat seine Charts, seine Grafik und je
+//!   Chart einen Live-Worker ([`ChartWindow`]); die Worker teilen sich
 //!   eine TWS-Verbindung ([`kw_ib::hub::Hub`]). Befehl + N (Windows Strg +
 //!   N) öffnet ein neues Fenster mit demselben Chart, leicht versetzt;
 //!   Befehl + W bzw. Strg + W schließt eines. Das letzte Fenster beendet das
@@ -54,6 +54,13 @@
 //!   Rücktaste entfernt die Linie unter der Maus. Die Maus zeigt über einer
 //!   eigenen Linie einen senkrechten Doppelpfeil. Positionen, Linien und
 //!   die Markierung in der Watchlist gelten für alle Fenster.
+//! - Raster (Paket 3): Ein Fenster zeigt bis zu 4 × 4 Charts
+//!   ([`crate::pane`], [`kw_core::raster`]). Jede Zelle hat Navigator,
+//!   Achsen, Leiste und Worker wie früher ein Fenster; Eingaben verteilt
+//!   [`ChartWindow::route`]. Watchlist, Tastatur und Titel gelten der
+//!   aktiven Zelle, ein Klick macht eine Zelle aktiv. Das Raster wählt das
+//!   Feld am Ende der Leiste der ersten Zelle oder eine Eingabe wie `2x2`
+//!   ([`App::set_grid`]); höchstens [`MAX_CHARTS`] Charts über alle Fenster.
 //! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
 //!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
 //! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
@@ -76,21 +83,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kw_core::decimal::MAX_DECIMALS;
-use kw_core::holdings::{depot_targets, held_symbols, position_lines};
+use kw_core::chart::MIN_WINDOW_LOGICAL;
+use kw_core::holdings::{depot_targets, held_symbols};
 use kw_core::price_lines::{HIT_LOGICAL, line_at, snap};
-use kw_core::view::Viewport;
+use kw_core::raster::{self, Grid};
+use kw_core::sidebar::sidebar_width_logical;
+use kw_core::toolbar::{RasterField, ToolbarHit};
 use kw_core::{
-    BarSize, ChartLayout, Decor, Holding, Input, LineKind, Navigator, PlotRect, PriceLine, Scene,
-    SidebarLayout, TextMetrics, ToolbarLayout, chart_scene, crosshair, sidebar_scene,
-    toolbar_scene,
+    BarSize, Holding, Input, PlotRect, Pointer, SidebarLayout, TextMetrics, ToolbarLayout,
+    sidebar_scene,
 };
-use kw_ib::backfill::{Backfill, OlderBars, OlderRequest};
+use kw_ib::backfill::{Backfill, OlderBars};
 use kw_ib::hub::Hub;
 use kw_ib::positions::PositionWorker;
 use kw_ib::prefetch::Prefetcher;
 use kw_ib::quotes::{QuoteRow, QuoteWorker};
 use kw_ib::search::{SearchResult, SearchWorker};
+use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
@@ -102,22 +111,23 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
-use crate::chart::{Axes, Change, Chart};
+use crate::chart::Chart;
 use crate::entry::{Entry, Wish, choice_of};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::lines::{Drag, ManualLines};
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
+use crate::pane::{self, Extras, Pane};
 use crate::timing;
 use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
-use crate::zuletzt::{Frame, MAX_WINDOWS, Saved, Zuletzt};
+use crate::zuletzt::{ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt};
 
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
 pub enum UserEvent {
     /// Das Grafikgerät ist verloren: das gemeinsame (`None`) oder das
-    /// eigene des Fensters mit dem Chart `chart`.
+    /// eigene des Fensters mit der Nummer `chart`.
     DeviceLost { chart: Option<u64>, reason: String },
     /// Vom Worker des Live-Charts mit der Nummer `chart`.
     Live { chart: u64, event: LiveEvent },
@@ -145,6 +155,9 @@ enum ListAction {
     Search(String),
     /// Eigene Linien geändert: speichern, alle Fenster neu zeichnen.
     Lines,
+    /// Raster des Fensters ändern (Paket 3); braucht die App für neue
+    /// Worker, die Grenze und die Watchlist.
+    Raster(Grid),
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -246,31 +259,47 @@ impl Gfx {
     }
 }
 
-/// Was das Fadenkreuz trifft: erste und letzte Kerze der Spalte, Zeile.
-type CrossKey = Option<(usize, usize, i64)>;
-
 /// Höchstens so viele Bilder folgen auf ein Bild ohne Text.
 pub const TEXT_RETRIES: u32 = 3;
 
-/// Ein Chart in seinem Fenster.
+/// Höchstens so viele Charts über alle Fenster (Paket 3 „Raster“): IB
+/// erlaubt 50 offene Historienabfragen; der Rest bleibt für Vorladen und
+/// Nachladen. Gleiche Reihen teilen ohnehin einen Stream.
+pub const MAX_CHARTS: usize = 32;
+
+/// Platz einer Trennlinie in logischen Punkten für die Mindestgröße; die
+/// Linie selbst ist gerundet `scale` physische Pixel breit
+/// ([`raster::separator_px`]), höchstens also 1,5 logische.
+const SEP_LOGICAL: f64 = 2.0;
+
+/// Ein Fenster mit seinen Charts im Raster.
 struct ChartWindow {
-    /// Nummer des Charts für die Ereignisse seines Workers.
+    /// Nummer des Fensters (eigene Grafik bei verlorenem Gerät).
     id: u64,
-    chart: Chart,
-    axes: Axes,
-    nav: Navigator,
-    /// Fadenkreuz des zuletzt gezeigten Bildes; `None`, wenn unbekannt
-    /// (noch kein Bild oder Text gescheitert).
-    drawn_cross: Option<CrossKey>,
+    /// Charts in Lesereihenfolge; immer so viele, wie das Raster Zellen
+    /// hat.
+    panes: Vec<Pane>,
+    grid: Grid,
+    /// Zelle, auf die Watchlist, Tastatur und Titel wirken.
+    active: usize,
+    /// Vorwahlen des Rasters in der Leiste der ersten Zelle offen.
+    raster_open: bool,
+    /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
+    /// Loslassen gehen bis zum Loslassen dorthin.
+    pressed: Option<usize>,
+    /// Zelle, in der die Maus zuletzt stand.
+    hover: Option<usize>,
+    /// Zelle, die die Maus beim Verlassen des Fensters zuletzt hatte; nur
+    /// sie bekommt den Wiedereintritt (sonst stünde unter Windows in jeder
+    /// Zelle ein altes Fadenkreuz).
+    left_from: Option<usize>,
+    /// Zuletzt ans Fenster gegebene Mindestgröße.
+    min_applied: Option<(f64, f64)>,
     /// Bilder ohne Text in Folge.
     text_failures: u32,
     gfx: Option<Gfx>,
     frames: u64,
-    /// `--auto-pan`: Verschieben in jedem Bild für die Messung des Bildtakts.
-    auto_pan: Option<AutoPan>,
-    /// Live-Chart (Plan S5); `None` bei Testdatei und künstlicher Reihe.
-    live: Option<Live>,
-    /// Getipptes Symbol oder Kerzengröße.
+    /// Getipptes Symbol, Kerzengröße oder Raster.
     entry: Entry,
     modifiers: ModifiersState,
     /// Lage beim Öffnen.
@@ -282,9 +311,11 @@ struct ChartWindow {
     list: bool,
     /// Letzte Mausposition im Fenster, physisch; `None` draußen.
     mouse: Option<(f64, f64)>,
+    /// Mausposition beim Verlassen des Fensters.
+    left_at: Option<(f64, f64)>,
     /// Die Maus steht auf der Leiste (Pfeil statt Fadenkreuz).
     over_list: bool,
-    /// Die Maus steht auf der Leiste der Kerzengrößen.
+    /// Die Maus steht auf einer Leiste der Kerzengrößen.
     over_bar: bool,
     /// Erste gezeigte Zeile der Leiste (Blättern in langen Listen).
     list_first: usize,
@@ -292,47 +323,37 @@ struct ChartWindow {
     list_reveal: bool,
     /// Angefangene Zeile beim Blättern mit dem Touchpad, physisch.
     list_scroll_px: f64,
-    /// Eigene Linie, die gerade gezogen wird.
-    drag_line: Option<Drag>,
-    /// Nummer der eigenen Linie unter der Maus.
-    hover_line: Option<usize>,
     /// Die Maus zeigt den Doppelpfeil einer eigenen Linie.
     over_line: bool,
 }
 
 impl ChartWindow {
-    fn new(
-        id: u64,
-        chart: Chart,
-        live: Option<Live>,
-        place: Option<Frame>,
-        metrics: TextMetrics,
-    ) -> ChartWindow {
-        let axes = Axes::new(&chart, metrics);
+    fn new(id: u64, pane: Pane, place: Option<Frame>) -> ChartWindow {
         ChartWindow {
             id,
-            nav: Navigator::with_pointer(chart.min_tick, input::pointer()),
-            axes,
-            drawn_cross: None,
+            panes: vec![pane],
+            grid: Grid::ONE,
+            active: 0,
+            raster_open: false,
+            pressed: None,
+            hover: None,
+            left_from: None,
+            min_applied: None,
             text_failures: 0,
-            chart,
             gfx: None,
             frames: 0,
-            auto_pan: None,
-            live,
             entry: Entry::default(),
             modifiers: ModifiersState::empty(),
             place,
             frame: place,
             list: true,
             mouse: None,
+            left_at: None,
             over_list: false,
             over_bar: false,
             list_first: 0,
             list_reveal: true,
             list_scroll_px: 0.0,
-            drag_line: None,
-            hover_line: None,
             over_line: false,
         }
     }
@@ -344,92 +365,227 @@ impl ChartWindow {
         }
     }
 
-    /// Schlüssel der eigenen Linien: das Symbol in der Schreibweise der
-    /// Watchlist; ohne Wechsel (Testdatei, Mitschnitt) keiner.
-    fn line_key(&self) -> Option<String> {
-        let live = self.live.as_ref().filter(|l| l.can_switch())?;
-        Some(Item::of(&live.chart_spec()).key())
+    /// Der Chart der aktiven Zelle.
+    fn current(&self) -> &Pane {
+        &self.panes[self.active]
     }
 
-    /// Ansicht der Fläche bei der aktuellen Größe des Fensters.
-    fn current_view(&mut self) -> Option<Viewport> {
-        let chart_w = self.chart_width()?;
-        let g = self.gfx.as_ref()?;
-        let plot = plot_of(&self.axes, &g.window, chart_w)?;
-        let scale = g.window.scale_factor();
-        Some(self.nav.layout(&self.chart.bars, plot, scale))
+    /// Live-Charts, die wechseln können (kein Mitschnitt, keine Testdatei).
+    fn can_switch(&self) -> bool {
+        self.panes.first().is_some_and(Pane::can_switch)
     }
 
-    /// Eigene Linie an der Maus, wenn sie in der Fläche steht.
-    fn line_hit(&mut self, lines: &ManualLines) -> Option<usize> {
-        let key = self.line_key()?;
-        let (x, y) = self.mouse?;
-        let view = self.current_view()?;
-        if x >= f64::from(view.plot.x0) + f64::from(view.plot.width) {
+    fn scale(&self) -> Option<f64> {
+        Some(self.gfx.as_ref()?.window.scale_factor())
+    }
+
+    /// Kleinste Größe in logischen Punkten, ab der jede Zelle ihre
+    /// Mindestgröße hat: bei einem Chart die des Charts, im Raster je
+    /// Spalte und Zeile die größte Mindestgröße einer Zelle.
+    fn min_size(&self) -> (f64, f64) {
+        if self.grid == Grid::ONE {
+            return self.panes[0].axes.min_window;
+        }
+        let (mut w, mut h) = (0.0_f64, 0.0_f64);
+        for p in &self.panes {
+            w = w.max(p.axes.min_cell.0);
+            h = h.max(p.axes.min_cell.1);
+        }
+        let (cols, rows) = (f64::from(self.grid.cols), f64::from(self.grid.rows));
+        let w = cols * w + (cols - 1.0) * SEP_LOGICAL;
+        let h = rows * h + (rows - 1.0) * SEP_LOGICAL;
+        (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
+    }
+
+    /// Gibt eine neue Mindestgröße ans Fenster; ist es kleiner, wächst es
+    /// mit.
+    fn apply_min_size(&mut self) {
+        let (min_w, min_h) = self.min_size();
+        if self.min_applied == Some((min_w, min_h)) {
+            return;
+        }
+        let Some(g) = self.gfx.as_ref() else {
+            return;
+        };
+        self.min_applied = Some((min_w, min_h));
+        g.window
+            .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
+        let size = g
+            .window
+            .inner_size()
+            .to_logical::<f64>(g.window.scale_factor());
+        let small = size.width + 0.5 < min_w || size.height + 0.5 < min_h;
+        if small && size.width > 0.0 && size.height > 0.0 {
+            let _ = g.window.request_inner_size(LogicalSize::new(
+                size.width.max(min_w),
+                size.height.max(min_h),
+            ));
+        }
+    }
+
+    /// Nach einem größeren Raster: Platz für alle Zellen und, wenn sie
+    /// eingeblendet ist, die Watchlist daneben. Der Bildschirm kann das
+    /// Fenster kleiner halten; dann fehlt die Leiste.
+    fn make_room(&self) {
+        let Some(g) = self.gfx.as_ref() else {
+            return;
+        };
+        let (min_w, min_h) = self.min_size();
+        let list = if self.list && self.can_switch() {
+            sidebar_width_logical(self.panes[0].axes.metrics)
+        } else {
+            0.0
+        };
+        let size = g
+            .window
+            .inner_size()
+            .to_logical::<f64>(g.window.scale_factor());
+        let want = (size.width.max(min_w + list), size.height.max(min_h));
+        if size.width > 0.0 && size.height > 0.0 && want != (size.width, size.height) {
+            let _ = g
+                .window
+                .request_inner_size(LogicalSize::new(want.0, want.1));
+        }
+    }
+
+    /// Titel des Fensters: der Chart der aktiven Zelle.
+    fn show_title(&self) {
+        if let Some(g) = self.gfx.as_ref() {
+            g.window.set_title(&self.current().chart.title);
+        }
+    }
+
+    /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,
+    /// kein Wechsel möglich (Testdatei, Mitschnitt) oder das Fenster zu
+    /// schmal, damit den Charts ihre Mindestbreite bleibt.
+    fn sidebar(&self) -> Option<SidebarLayout> {
+        if !self.list || !self.can_switch() {
             return None;
         }
-        let scale = self.gfx.as_ref()?.window.scale_factor();
-        line_at(lines.get(&key), &view, y, HIT_LOGICAL * scale)
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let l = SidebarLayout::new(size.width, size.height, scale, self.panes[0].axes.metrics)?;
+        (f64::from(l.chart_width()) / scale + 0.5 >= self.min_size().0).then_some(l)
     }
 
-    /// Preislinien des Charts: Positionen ([`position_lines`]) und eigene
-    /// Linien des Symbols.
-    fn price_lines(&self, holdings: &[Holding], lines: &ManualLines) -> Vec<PriceLine> {
-        let mut out = Vec::new();
-        if let Some(instrument) = self.live.as_ref().and_then(Live::instrument) {
-            let now = jiff::Timestamp::now();
-            let today = match instrument.exchange_time_zone() {
-                Some(tz) => now.to_zoned_datetime(tz).date(),
-                None => now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
-            };
-            let last = self.chart.bars.last().map(|b| b.close);
-            let decimals = self.axes.tick.map_or(2, |t| t.decimals().min(MAX_DECIMALS));
-            out = position_lines(instrument, holdings, last, today, decimals);
+    /// Fläche aller Charts neben der Leiste, physisch.
+    fn area(&self) -> Option<PlotRect> {
+        let size = self.gfx.as_ref()?.window.inner_size();
+        let width = self
+            .sidebar()
+            .map_or(size.width, |l| l.chart_width().min(size.width));
+        Some(PlotRect {
+            x0: 0,
+            y0: 0,
+            width,
+            height: size.height,
+        })
+    }
+
+    /// Zellen der Charts, physisch, in Lesereihenfolge; leer, wenn das
+    /// Fenster zu klein ist (etwa minimiert).
+    fn cells(&self) -> Vec<PlotRect> {
+        match (self.area(), self.scale()) {
+            (Some(area), Some(scale)) => {
+                raster::cells(area, self.grid, raster::separator_px(scale))
+            }
+            _ => Vec::new(),
         }
-        if let Some(key) = self.line_key() {
-            out.extend(lines.get(&key).iter().map(|&price| PriceLine {
-                price,
-                kind: LineKind::Manual,
-                text: String::new(),
-                dashed: false,
-            }));
+    }
+
+    /// Feld des Rasters in der Leiste der ersten Zelle.
+    fn raster_field(&self, i: usize) -> Option<RasterField> {
+        (i == 0 && self.can_switch()).then_some(RasterField {
+            grid: self.grid,
+            open: self.raster_open,
+        })
+    }
+
+    /// Leiste der Kerzengrößen der Zelle `i`; in der ersten mit dem Feld
+    /// des Rasters, wenn auch die geöffneten Vorwahlen passen (sie sind
+    /// breiter), sonst ohne (Codex Raster R1).
+    fn toolbar(&self, i: usize, cell: PlotRect, scale: f64) -> Option<ToolbarLayout> {
+        let pane = self.panes.get(i)?;
+        match self.raster_field(i) {
+            Some(r)
+                if pane
+                    .toolbar(cell, scale, Some(RasterField { open: true, ..r }))
+                    .is_some() =>
+            {
+                pane.toolbar(cell, scale, Some(r))
+            }
+            _ => pane.toolbar(cell, scale, None),
         }
-        out
+    }
+
+    /// Zelle unter der Maus mit ihrer Lage, außer über der Watchlist.
+    fn under_mouse(&self, cells: &[PlotRect]) -> Option<(usize, PlotRect)> {
+        let (x, y) = self.mouse?;
+        if self.sidebar().is_some_and(|l| l.contains(x)) {
+            return None;
+        }
+        let i = raster::cell_at(cells, x, y)?;
+        Some((i, cells[i]))
+    }
+
+    /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
+    fn activate(&mut self, i: usize) {
+        if i == self.active || i >= self.panes.len() {
+            return;
+        }
+        self.active = i;
+        self.list_reveal = true;
+        self.show_title();
+        self.want_frame();
+    }
+
+    /// Eigene Linie unter der Maus: Zelle und Nummer.
+    fn line_hit(&mut self, lines: &ManualLines, cells: &[PlotRect]) -> Option<(usize, usize)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        let scale = self.scale()?;
+        let at = pane::local_point(self.mouse?, cell);
+        let index = self.panes[i].line_hit(lines, at, cell, scale)?;
+        Some((i, index))
     }
 
     /// Eigene Linien mit der Maus: Alt + Klick setzt eine Linie oder
     /// entfernt die getroffene, Drücken auf einer Linie beginnt das Ziehen,
-    /// Loslassen beendet es. `Some`, wenn das Ereignis damit erledigt ist
-    /// (der Chart verschiebt sich dann nicht); darin die Änderung für alle
-    /// Fenster.
+    /// Loslassen beendet es. Gezogen wird in der Zelle, in der es begann.
+    /// `Some`, wenn das Ereignis damit erledigt ist (der Chart verschiebt
+    /// sich dann nicht); darin die Änderung für alle Fenster.
     fn line_input(
         &mut self,
         event: &WindowEvent,
         lines: &mut ManualLines,
+        cells: &[PlotRect],
     ) -> Option<Option<ListAction>> {
+        let scale = self.scale()?;
         match event {
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                let key = self.line_key()?;
-                let (x, y) = self.mouse?;
-                let view = self.current_view()?;
+                let (i, cell) = self.under_mouse(cells)?;
+                let (x, y) = pane::local_point(self.mouse?, cell);
+                let alt = self.modifiers.alt_key();
+                let pane = &mut self.panes[i];
+                let key = pane.line_key()?;
+                let view = pane.view(cell, scale)?;
                 let plot = view.plot;
                 let inside = x < f64::from(plot.x0) + f64::from(plot.width)
                     && y < f64::from(plot.y0) + f64::from(plot.height);
                 if !inside {
                     return None;
                 }
-                let scale = self.gfx.as_ref()?.window.scale_factor();
                 let hit = line_at(lines.get(&key), &view, y, HIT_LOGICAL * scale);
-                if self.modifiers.alt_key() {
+                if alt {
                     let changed = match hit {
-                        Some(i) => lines.remove(&key, i),
-                        None => lines.add(&key, snap(view.y_to_price(y), self.chart.min_tick)),
+                        Some(k) => lines.remove(&key, k),
+                        None => lines.add(&key, snap(view.y_to_price(y), pane.chart.min_tick)),
                     };
-                    self.hover_line = None;
+                    pane.hover_line = None;
                     if changed {
                         self.want_frame();
                     }
@@ -437,18 +593,25 @@ impl ChartWindow {
                 }
                 let index = hit?;
                 let start = *lines.get(&key).get(index)?;
-                self.drag_line = Some(Drag { key, index, start });
+                pane.drag_line = Some(Drag { key, index, start });
+                // Bewegung, Rad und Pinch bleiben bis zum Loslassen bei
+                // dieser Zelle; der Chart verschiebt sich nicht, denn sein
+                // Navigator bekommt kein Drücken (Codex Raster R1).
+                self.pressed = Some(i);
                 Some(None)
             }
             WindowEvent::CursorMoved { .. } => {
                 // Das Fadenkreuz folgt der Maus weiter: nie erledigt.
-                let d = self.drag_line.clone()?;
-                let (_, y) = self.mouse?;
-                let view = self.current_view()?;
+                let i = self.panes.iter().position(|p| p.drag_line.is_some())?;
+                let cell = *cells.get(i)?;
+                let (_, y) = pane::local_point(self.mouse?, cell);
+                let pane = &mut self.panes[i];
+                let d = pane.drag_line.clone()?;
+                let view = pane.view(cell, scale)?;
                 if lines.set(
                     &d.key,
                     d.index,
-                    snap(view.y_to_price(y), self.chart.min_tick),
+                    snap(view.y_to_price(y), pane.chart.min_tick),
                 ) {
                     self.want_frame();
                 }
@@ -460,7 +623,7 @@ impl ChartWindow {
                 ..
             }
             | WindowEvent::Focused(false) => {
-                let d = self.drag_line.take()?;
+                let d = self.panes.iter_mut().find_map(|p| p.drag_line.take())?;
                 let moved = lines
                     .get(&d.key)
                     .get(d.index)
@@ -471,61 +634,6 @@ impl ChartWindow {
         }
     }
 
-    /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,
-    /// kein Wechsel möglich (Testdatei, Mitschnitt) oder das Fenster zu
-    /// schmal, damit dem Chart seine Mindestbreite bleibt.
-    fn sidebar(&self) -> Option<SidebarLayout> {
-        if !self.list || !self.live.as_ref().is_some_and(Live::can_switch) {
-            return None;
-        }
-        let window = &self.gfx.as_ref()?.window;
-        let size = window.inner_size();
-        let scale = window.scale_factor();
-        let l = SidebarLayout::new(size.width, size.height, scale, self.axes.metrics)?;
-        (f64::from(l.chart_width()) / scale + 0.5 >= self.axes.min_window.0).then_some(l)
-    }
-
-    /// Leiste der Kerzengrößen oben links in der Fläche; `None` ohne
-    /// Wechsel (Testdatei, Mitschnitt) oder wenn die Fläche zu klein ist.
-    fn toolbar(&self) -> Option<ToolbarLayout> {
-        if !self.live.as_ref().is_some_and(Live::can_switch) {
-            return None;
-        }
-        let g = self.gfx.as_ref()?;
-        let plot = plot_of(&self.axes, &g.window, self.chart_width()?)?;
-        ToolbarLayout::new(
-            plot.width,
-            plot.height,
-            g.window.scale_factor(),
-            self.axes.metrics,
-        )
-    }
-
-    /// Kerzengröße des Charts im Fenster.
-    fn bar_size(&self) -> Option<BarSize> {
-        self.live.as_ref().map(|l| l.request().2)
-    }
-
-    /// Breite des Charts neben der Leiste, physisch.
-    fn chart_width(&self) -> Option<u32> {
-        let g = self.gfx.as_ref()?;
-        Some(
-            self.sidebar()
-                .map_or(g.window.inner_size().width, |l| l.chart_width()),
-        )
-    }
-
-    /// Das Symbol des Fensters für die Watchlist; `None` bei festem
-    /// Kontraktmonat (`--month`), denn die Liste zeigt den vorderen
-    /// Kontrakt (Codex Watchlist R1).
-    fn current_item(&self) -> Option<Item> {
-        let live = self.live.as_ref()?;
-        if live.request().1.is_some() {
-            return None;
-        }
-        Item::parse(&Item::of(&live.chart_spec()).key())
-    }
-
     /// Blättert die Leiste um `rows` Zeilen (positiv: nach unten).
     fn scroll_list(&mut self, rows: i64, list: &Watchlist) {
         let Some(l) = self.sidebar() else { return };
@@ -534,9 +642,7 @@ impl ChartWindow {
         let first = l.first_row(n, usize::try_from(first.max(0)).unwrap_or(0), None);
         if first != self.list_first {
             self.list_first = first;
-            if let Some(g) = self.gfx.as_mut() {
-                g.want_frame();
-            }
+            self.want_frame();
         }
     }
 
@@ -551,71 +657,163 @@ impl ChartWindow {
         }
     }
 
-    /// Fenster für `zuletzt.txt`; ohne Live-Chart keins.
+    /// Fenster für `zuletzt.txt`; ohne Live-Chart keins. Ein Fenster mit
+    /// einem Chart gilt erst mit seinem ersten Snapshot (Tippfehler von der
+    /// Kommandozeile); im Raster zählen Zellen ohne Snapshot mit ihrer
+    /// Anfrage, damit die anderen nicht verloren gehen (Codex Raster R1).
     fn saved(&self) -> Option<Saved> {
+        let spec = |p: &Pane| {
+            let live = p.live.as_ref()?;
+            Some(live.kept().cloned().unwrap_or_else(|| live.chart_spec()))
+        };
+        let first = self.panes.first()?.live.as_ref()?;
+        let chart = match first.kept() {
+            Some(c) => c.clone(),
+            None if self.grid != Grid::ONE
+                && self
+                    .panes
+                    .iter()
+                    .any(|p| p.live.as_ref().is_some_and(|l| l.kept().is_some())) =>
+            {
+                first.chart_spec()
+            }
+            None => return None,
+        };
+        let cells = self.panes[1..].iter().map(spec).collect();
         Some(Saved {
             list: self.list,
-            chart: self.live.as_ref()?.kept()?.clone(),
+            chart,
             frame: self.frame,
+            grid: self.grid,
+            active: self.active,
+            cells,
         })
     }
 
-    /// Fadenkreuz der aktuellen Ansicht an der aktuellen Mausposition.
-    fn cross_key(&self) -> CrossKey {
-        let view = self.nav.view()?;
-        crosshair::cross_key(&self.chart.bars, view, self.cursor())
+    /// Fadenkreuze aller Zellen gleich denen des letzten Bildes.
+    fn crosses_drawn(&self, cells: &[PlotRect], scale: f64) -> bool {
+        self.panes
+            .iter()
+            .zip(cells)
+            .all(|(p, c)| Some(p.cross_key(*c, scale)) == p.drawn_cross)
     }
 
-    /// Mausposition für das Fadenkreuz; `None` unter der Mindestgröße.
-    fn cursor(&self) -> Option<(f64, f64)> {
-        let g = self.gfx.as_ref()?;
-        if at_least_min(&self.axes, &g.window) {
-            self.nav.cursor()
-        } else {
-            None
+    /// Eingabe an die Zelle `i`, in deren Koordinaten. Ohne Zellen (Fenster
+    /// minimiert) kommen Loslassen, Verlassen und Betreten trotzdem an,
+    /// sonst zöge der Chart danach ohne gedrückte Taste (Codex Raster R1).
+    fn send(&mut self, i: usize, input: Input, cells: &[PlotRect], scale: f64) -> bool {
+        let Some(p) = self.panes.get_mut(i) else {
+            return false;
+        };
+        match cells.get(i) {
+            Some(c) => p.input(pane::local(input, *c), *c, scale),
+            None if matches!(
+                input,
+                Input::Release | Input::CursorLeft | Input::CursorEntered
+            ) =>
+            {
+                p.nav.input(&p.chart.bars, input)
+            }
+            None => false,
         }
     }
 
-    /// Achsen nach neuen Daten, Tick oder Zeitzone; die Mindestgröße folgt.
-    /// Die Schriftmaße bleiben (Codex und Gemini S5 R1: kein neues
-    /// `FontSystem` je Update). Ein Update der laufenden Kerze oder eine
-    /// neue am Ende rechnet nur diese nach ([`Axes::update`]). Nur wenn
-    /// sich die Mindestgröße ändert, geht sie ans Fenster; ist es dann
-    /// kleiner, wächst es mit.
-    fn data_changed(&mut self, change: Change) {
-        let before = self.axes.min_window;
-        self.axes.update(&self.chart, change);
-        let Some(g) = self.gfx.as_ref() else { return };
-        let (min_w, min_h) = self.axes.min_window;
-        if (min_w, min_h) == before {
-            return;
+    /// Nach einem neuen Raster: Jede Zelle vergisst die Maus, dann bekommt
+    /// die Zelle unter ihr die Lage neu (Codex Raster R1).
+    fn rehit(&mut self) {
+        let cells = self.cells();
+        let scale = self.scale().unwrap_or(1.0);
+        for i in 0..self.panes.len() {
+            self.send(i, Input::CursorLeft, &cells, scale);
         }
-        g.window
-            .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
-        if !at_least_min(&self.axes, &g.window) {
-            let size = g
-                .window
-                .inner_size()
-                .to_logical::<f64>(g.window.scale_factor());
-            if size.width > 0.0 && size.height > 0.0 {
-                let _ = g.window.request_inner_size(LogicalSize::new(
-                    size.width.max(min_w),
-                    size.height.max(min_h),
-                ));
+        self.hover = None;
+        self.left_from = None;
+        if let Some((x, y)) = self.mouse {
+            let under = self.under_mouse(&cells).map(|(i, _)| i);
+            self.route(Input::CursorMoved { x, y }, under, &cells, scale);
+        }
+    }
+
+    /// Verteilt eine Eingabe auf die Zellen (Modulkopf von [`crate::pane`]):
+    /// Bewegung, Rad und Pinch an die Zelle unter der Maus, beim Ziehen an
+    /// die, in der es begann; verlässt die Maus eine Zelle, verliert diese
+    /// ihr Fadenkreuz. `true`, wenn sich eine Ansicht änderte.
+    fn route(
+        &mut self,
+        input: Input,
+        under: Option<usize>,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> bool {
+        let n = self.panes.len();
+        let mut changed = false;
+        match input {
+            Input::CursorMoved { .. } => {
+                let target = self.pressed.or(under);
+                if let Some(h) = self.hover.filter(|h| Some(*h) != target) {
+                    changed |= self.send(h, Input::CursorLeft, cells, scale);
+                }
+                if let Some(t) = target {
+                    changed |= self.send(t, input, cells, scale);
+                }
+                self.hover = target;
+            }
+            Input::CursorLeft => {
+                self.left_from = self.hover.take().or(self.left_from);
+                for i in 0..n {
+                    changed |= self.send(i, Input::CursorLeft, cells, scale);
+                }
+            }
+            Input::CursorEntered => {
+                if let Some(i) = self.left_from.take() {
+                    changed |= self.send(i, Input::CursorEntered, cells, scale);
+                    self.hover = Some(i);
+                }
+            }
+            Input::Press => {
+                self.pressed = under;
+                if let Some(i) = under {
+                    changed |= self.send(i, Input::Press, cells, scale);
+                }
+            }
+            Input::Release => {
+                let pressed = self.pressed.take();
+                for i in 0..n {
+                    changed |= self.send(i, Input::Release, cells, scale);
+                }
+                // Endet ein Ziehen außerhalb des Fensters oder in einer
+                // anderen Zelle, gilt die Maus dort als draußen, auch wenn
+                // das System beim Ziehen kein Verlassen gemeldet hat; sonst
+                // stünde das Fadenkreuz nach einem Vergrößern an der alten
+                // Stelle (Codex S4 R3). Die Zelle unter der Maus bekommt
+                // die Lage.
+                if let Some(p) = pressed.filter(|p| Some(*p) != under) {
+                    changed |= self.send(p, Input::CursorLeft, cells, scale);
+                    if let (Some(u), Some((x, y))) = (under, self.mouse) {
+                        changed |= self.send(u, Input::CursorMoved { x, y }, cells, scale);
+                    }
+                }
+                self.hover = under;
+            }
+            Input::Lines { .. } | Input::Pixels { .. } | Input::Pinch(_) => {
+                if let Some(t) = self.pressed.or(under) {
+                    changed |= self.send(t, input, cells, scale);
+                }
             }
         }
+        changed
     }
 
     /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste; ohne
-    /// laufende Eingabe auch ↑/↓, `+` und `-` für die Watchlist.
+    /// laufende Eingabe auch ↑/↓, `+` und `-` für die Watchlist. Alles
+    /// wirkt auf die aktive Zelle; Entf auf die eigene Linie unter der Maus.
     fn key(
         &mut self,
         event: &KeyEvent,
         list: &Watchlist,
         lines: &mut ManualLines,
     ) -> Option<ListAction> {
-        if event.state != ElementState::Pressed || !self.live.as_ref().is_some_and(Live::can_switch)
-        {
+        if event.state != ElementState::Pressed || !self.can_switch() {
             return None;
         }
         let m = self.modifiers;
@@ -631,16 +829,17 @@ impl ChartWindow {
         // anderes Fenster kann die Linien geändert haben). Nicht während
         // eines Ziehens: Die gezogene Linie würde sonst die Nummer einer
         // anderen tragen (Codex Optionen R1).
+        let cells = self.cells();
         if !self.entry.is_active()
-            && self.drag_line.is_none()
+            && self.panes.iter().all(|p| p.drag_line.is_none())
             && matches!(
                 event.logical_key,
                 Key::Named(NamedKey::Delete | NamedKey::Backspace)
             )
-            && let Some(key) = self.line_key()
-            && let Some(index) = self.line_hit(lines)
+            && let Some((i, index)) = self.line_hit(lines, &cells)
+            && let Some(key) = self.panes[i].line_key()
         {
-            self.hover_line = None;
+            self.panes[i].hover_line = None;
             if lines.remove(&key, index) {
                 self.want_frame();
                 return Some(ListAction::Lines);
@@ -648,7 +847,7 @@ impl ChartWindow {
             return None;
         }
         if !self.entry.is_active() {
-            let current = self.current_item();
+            let current = self.current().current_item();
             match &event.logical_key {
                 Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
                     let down = *named == NamedKey::ArrowDown;
@@ -659,7 +858,6 @@ impl ChartWindow {
                 }
                 Key::Character(c) if c == "+" => return current.map(ListAction::Add),
                 Key::Character(c) if c == "-" => return current.map(ListAction::Remove),
-                // Eigene Linie unter der Maus entfernen.
                 _ => {}
             }
         }
@@ -670,6 +868,10 @@ impl ChartWindow {
                     Some(Wish::Group(name)) => {
                         self.want_frame();
                         return Some(ListAction::Group(name));
+                    }
+                    Some(Wish::Raster(grid)) => {
+                        self.want_frame();
+                        return Some(ListAction::Raster(grid));
                     }
                     Some(wish) => self.switch(wish),
                     None => {}
@@ -705,91 +907,78 @@ impl ChartWindow {
     /// Ein neues Bild, falls die Leiste zu sehen ist (neue Kurse oder
     /// Liste).
     fn list_changed(&mut self) {
-        if self.sidebar().is_some()
-            && let Some(g) = self.gfx.as_mut()
-        {
-            g.want_frame();
+        if self.sidebar().is_some() {
+            self.want_frame();
         }
     }
 
-    /// Neuer leerer Chart für Symbol oder Kerzengröße; die Maus bleibt, wo
-    /// sie ist.
+    /// Neuer leerer Chart für Symbol oder Kerzengröße in der aktiven Zelle.
     fn switch(&mut self, wish: Wish) {
-        let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
+        self.switch_pane(self.active, wish);
+    }
+
+    /// Neuer leerer Chart für Symbol oder Kerzengröße in der Zelle `i`.
+    fn switch_pane(&mut self, i: usize, wish: Wish) {
+        let Some(pane) = self.panes.get_mut(i) else {
             return;
         };
-        self.list_reveal = true;
-        self.drag_line = None;
-        self.hover_line = None;
-        let cursor = self.nav.cursor();
-        self.chart = chart;
-        self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
-        if let Some((x, y)) = cursor {
-            self.nav
-                .input(&self.chart.bars, Input::CursorMoved { x, y });
+        if !pane.switch(wish) {
+            return;
         }
-        self.drawn_cross = None;
-        self.data_changed(Change::Full);
-        if let Some(g) = self.gfx.as_mut() {
-            g.window.set_title(&self.chart.title);
-            g.want_frame();
+        if i == self.active {
+            self.list_reveal = true;
+            self.show_title();
         }
+        self.apply_min_size();
+        self.want_frame();
     }
 
-    /// `true`, wenn der Chart zum Speichern neu ist.
-    fn live_event(&mut self, event: LiveEvent) -> bool {
-        let Some(live) = self.live.as_mut() else {
+    /// Ereignis des Workers der Zelle `i`; `true`, wenn der Chart zum
+    /// Speichern neu ist.
+    fn live_event(&mut self, i: usize, event: LiveEvent) -> bool {
+        let Some(pane) = self.panes.get_mut(i) else {
             return false;
         };
-        let applied = live.apply(event, &mut self.chart, &mut self.nav);
-        if let Some(change) = applied.data {
-            self.data_changed(change);
+        let changed = pane.live_event(event);
+        if changed.min_size {
+            self.apply_min_size();
         }
-        if let Some(g) = self.gfx.as_mut() {
-            if applied.title {
-                g.window.set_title(&self.chart.title);
-            }
-            if applied.frame {
-                g.want_frame();
-            }
+        if changed.title && i == self.active {
+            self.show_title();
         }
-        applied.kept
+        if changed.frame {
+            self.want_frame();
+        }
+        changed.kept
     }
 
-    /// Anfrage nach älteren Kerzen, wenn die Ansicht nah am Anfang ist.
-    fn older_request(&mut self) -> Option<OlderRequest> {
-        let near = self.nav.near_start(&self.chart.bars);
-        self.live.as_mut()?.older_request(self.id, near)
-    }
-
-    /// Ältere Kerzen in den Chart.
-    fn older(&mut self, answer: OlderBars) {
-        let Some(live) = self.live.as_mut() else {
+    /// Ältere Kerzen in den Chart der Zelle `i`.
+    fn older(&mut self, i: usize, answer: OlderBars) {
+        let Some(pane) = self.panes.get_mut(i) else {
             return;
         };
-        let applied = live.older(answer, &mut self.chart, &mut self.nav);
-        if let Some(change) = applied.data {
-            self.data_changed(change);
+        let changed = pane.older(answer);
+        if changed.min_size {
+            self.apply_min_size();
         }
-        if applied.frame
-            && let Some(g) = self.gfx.as_mut()
-        {
-            g.want_frame();
+        if changed.frame {
+            self.want_frame();
         }
     }
 
     /// Fenster und Grafik; das gemeinsame Gerät `shared` entsteht mit dem
     /// ersten Fenster.
     fn start(
-        &self,
+        &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<UserEvent>,
         shared: &mut Option<Rc<Gpu>>,
     ) -> Result<Gfx, String> {
-        let (min_w, min_h) = self.axes.min_window;
+        let (min_w, min_h) = self.min_size();
+        self.min_applied = Some((min_w, min_h));
         let (width, height) = self.place.map_or(DEFAULT_SIZE, |f| (f.width, f.height));
         let mut attrs = Window::default_attributes()
-            .with_title(self.chart.title.clone())
+            .with_title(self.current().chart.title.clone())
             .with_inner_size(LogicalSize::new(width.max(min_w), height.max(min_h)))
             .with_min_inner_size(LogicalSize::new(min_w, min_h));
         if let Some(f) = self.place.filter(|f| on_screen(event_loop, f)) {
@@ -818,7 +1007,7 @@ impl ChartWindow {
             Some(g) if g.adapter.is_surface_supported(&surface) => g.clone(),
             Some(_) => {
                 log::warn!(
-                    "Chart {}: Oberfläche passt nicht zum gemeinsamen Adapter, eigene Grafik",
+                    "Fenster {}: Oberfläche passt nicht zum gemeinsamen Adapter, eigene Grafik",
                     self.id
                 );
                 Rc::new(Gpu::new(instance, &surface, proxy, Some(self.id))?)
@@ -861,10 +1050,30 @@ impl ChartWindow {
         lines: &ManualLines,
         holdings: &[Holding],
     ) -> Result<(), String> {
-        let price_lines = self.price_lines(holdings, lines);
+        let Some(scale) = self.scale() else {
+            return Ok(());
+        };
         let sidebar = self.sidebar();
-        let toolbar = self.toolbar().zip(self.bar_size());
-        let shown = self.current_item();
+        let area = self.area();
+        let cells = self.cells();
+        let typed = self.entry.overlay_text();
+        let extras: Vec<Extras> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let p = &self.panes[i];
+                Extras {
+                    toolbar: self.toolbar(i, *c, scale).zip(p.bar_size()),
+                    // Die Eingabe steht in der aktiven Zelle.
+                    status: typed
+                        .clone()
+                        .filter(|_| i == self.active)
+                        .or_else(|| p.live.as_ref().and_then(Live::overlay_text)),
+                    lines: p.price_lines(holdings, lines),
+                }
+            })
+            .collect();
+        let shown = self.current().current_item();
         if let Some(l) = sidebar {
             let reveal = shown
                 .as_ref()
@@ -908,40 +1117,20 @@ impl ChartWindow {
             _ => None,
         };
         if let (true, Some(frame)) = (reaction.draw, frame) {
-            let scale = g.window.scale_factor();
-            let chart_w = sidebar.map_or(g.config.width, |l| l.chart_width().min(g.config.width));
-            let layout = self.axes.layout(chart_w, g.config.height, scale);
-            // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
-            // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
-            let (scene, cross) = if layout.plot.is_drawable() {
-                let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
-                let cursor = if at_least_min(&self.axes, &g.window) {
-                    self.nav.cursor()
-                } else {
-                    None
-                };
-                let status = self
-                    .entry
-                    .overlay_text()
-                    .or_else(|| self.live.as_ref().and_then(Live::overlay_text));
-                let decor = Decor {
-                    status: status.as_deref(),
-                    gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
-                    top: toolbar.map_or(0, |(t, _)| t.height),
-                    lines: &price_lines,
-                    ..self.axes.decor()
-                };
-                (
-                    chart_scene(&self.chart.bars, &view, &layout, decor, cursor),
-                    crosshair::cross_key(&self.chart.bars, &view, cursor),
-                )
-            } else {
-                (Scene::default(), None)
-            };
-            let mut scene = scene;
-            if let Some((t, size)) = toolbar.filter(|_| layout.plot.is_drawable()) {
-                toolbar_scene(&t, size, &mut scene);
-            }
+            let (mut scene, crosses) = pane::compose(
+                &mut self.panes,
+                &cells,
+                // Ohne Fläche gibt es keine Zellen.
+                area.unwrap_or(PlotRect {
+                    x0: 0,
+                    y0: 0,
+                    width: 0,
+                    height: 0,
+                }),
+                self.active,
+                scale,
+                &extras,
+            );
             if let Some(l) = sidebar {
                 let entries = list.entries(shown.as_ref());
                 sidebar_scene(
@@ -963,12 +1152,16 @@ impl ChartWindow {
                 &scene,
             ) {
                 Ok(()) => {
-                    self.drawn_cross = Some(cross);
+                    for (p, cross) in self.panes.iter_mut().zip(&crosses) {
+                        p.drawn_cross = Some(*cross);
+                    }
                     self.text_failures = 0;
                 }
                 Err(e) => {
                     log::error!("{e}");
-                    self.drawn_cross = None;
+                    for p in &mut self.panes {
+                        p.drawn_cross = None;
+                    }
                     self.text_failures += 1;
                     retry = self.text_failures <= TEXT_RETRIES;
                 }
@@ -994,26 +1187,31 @@ impl ChartWindow {
             log::debug!("Bild {} gezeigt", self.frames);
             if self.frames == 1 {
                 log::info!(
-                    "Chart {}: erstes Bild nach {} seit Programmstart",
+                    "Fenster {}: erstes Bild nach {} seit Programmstart",
                     self.id,
                     timing::ms(timing::start().elapsed())
                 );
             }
-            if let Some(live) = self.live.as_mut() {
-                live.frame_drawn(!self.chart.bars.is_empty());
+            for p in &mut self.panes {
+                let with_bars = !p.chart.bars.is_empty();
+                if let Some(live) = p.live.as_mut() {
+                    live.frame_drawn(with_bars);
+                }
             }
             if retry {
                 g.want_frame();
             }
-            if let Some(auto) = self.auto_pan.as_mut() {
+            // `--auto-pan` gibt es nur im Fenster mit einem festen Chart.
+            let pane = &mut self.panes[0];
+            if let Some(auto) = pane.auto_pan.as_mut() {
                 let mut stuck = false;
                 if auto.presented(Instant::now()) {
                     // Dauerndes Verschieben; an einer Grenze dreht die Richtung.
                     let step = pace::STEP_LOGICAL * scale * auto.direction();
-                    let bars = &self.chart.bars;
-                    let moved = self.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) || {
+                    let bars = &pane.chart.bars;
+                    let moved = pane.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) || {
                         auto.turn();
-                        self.nav.input(bars, Input::Pixels { x: -step, y: 0.0 })
+                        pane.nav.input(bars, Input::Pixels { x: -step, y: 0.0 })
                     };
                     if moved {
                         g.want_frame();
@@ -1025,8 +1223,8 @@ impl ChartWindow {
                     }
                 }
                 if stuck {
-                    self.auto_pan = None;
-                } else if let Some(auto) = self.auto_pan.as_ref().filter(|a| a.is_finished()) {
+                    pane.auto_pan = None;
+                } else if let Some(auto) = pane.auto_pan.as_ref().filter(|a| a.is_finished()) {
                     if let Some(mhz) = g
                         .window
                         .current_monitor()
@@ -1039,7 +1237,7 @@ impl ChartWindow {
                         None => log::info!("Bildtakt: zu wenige Bilder"),
                     }
                     log::info!("Verschieben beendet, ab jetzt Leerlauf");
-                    self.auto_pan = None;
+                    pane.auto_pan = None;
                 }
             }
         }
@@ -1068,7 +1266,7 @@ impl ChartWindow {
     }
 
     /// Ereignis dieses Fensters außer Schließen; `Err` beendet das
-    /// Programm, `Some` ändert die Watchlist.
+    /// Programm, `Some` ändert die Watchlist, die Linien oder das Raster.
     fn window_event(
         &mut self,
         event: WindowEvent,
@@ -1080,31 +1278,52 @@ impl ChartWindow {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = Some((position.x, position.y));
             }
-            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            WindowEvent::CursorLeft { .. } => self.left_at = self.mouse.take(),
+            // Windows meldet beim Wiedereintritt auf denselben Pixel keine
+            // Bewegung; die letzte Lage gilt dann weiter (Modulkopf von
+            // `kw_core::nav`, Codex Raster R1).
+            WindowEvent::CursorEntered { .. } if input::pointer() == Pointer::Physical => {
+                self.mouse = self.left_at;
+            }
             _ => {}
         }
+        let scale = self.scale().unwrap_or(1.0);
+        let cells = self.cells();
         let sidebar = self.sidebar();
         let on_list = match (sidebar, self.mouse) {
             (Some(l), Some((x, _))) => l.contains(x),
             _ => false,
         };
-        let toolbar = self.toolbar();
-        let on_bar = match (toolbar, self.mouse) {
-            (Some(t), Some((x, y))) => t.contains(x, y),
-            _ => false,
-        };
+        let under = self.under_mouse(&cells);
+        // Leiste der Kerzengrößen der Zelle unter der Maus, in deren
+        // Koordinaten.
+        let bar = under.and_then(|(i, cell)| {
+            let t = self.toolbar(i, cell, scale)?;
+            let (x, y) = pane::local_point(self.mouse?, cell);
+            t.contains(x, y).then_some((i, t, x, y))
+        });
+        let on_bar = bar.is_some();
+        let dragging = self.panes.iter().any(|p| p.drag_line.is_some());
         match &event {
-            WindowEvent::CursorMoved { .. } if self.drag_line.is_none() => {
-                self.hover_line = if on_list || on_bar {
-                    None
-                } else {
-                    self.line_hit(lines)
-                };
+            WindowEvent::CursorMoved { .. } if !dragging => {
+                for p in &mut self.panes {
+                    p.hover_line = None;
+                }
+                if !on_list
+                    && !on_bar
+                    && let Some((i, index)) = self.line_hit(lines, &cells)
+                {
+                    self.panes[i].hover_line = Some(index);
+                }
             }
-            WindowEvent::CursorLeft { .. } => self.hover_line = None,
+            WindowEvent::CursorLeft { .. } => {
+                for p in &mut self.panes {
+                    p.hover_line = None;
+                }
+            }
             _ => {}
         }
-        let on_line = self.hover_line.is_some() || self.drag_line.is_some();
+        let on_line = dragging || self.panes.iter().any(|p| p.hover_line.is_some());
         if (on_list, on_bar, on_line) != (self.over_list, self.over_bar, self.over_line) {
             self.over_list = on_list;
             self.over_bar = on_bar;
@@ -1119,28 +1338,43 @@ impl ChartWindow {
                 });
             }
         }
-        // Klick auf eine Kerzengröße wechselt sie; er beginnt kein Ziehen.
-        // Rad und Pinch wirken dort weiter auf den Chart.
-        if on_bar
-            && let WindowEvent::MouseInput {
+        let press = matches!(
+            event,
+            WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } = &event
-        {
-            let size = match (toolbar, self.mouse) {
-                (Some(t), Some((x, y))) => t.size_at(x, y),
-                _ => None,
-            };
-            if let Some(size) = size.filter(|s| Some(*s) != self.bar_size()) {
-                self.switch(Wish::BarSize(size));
+            }
+        );
+        // Ein Klick in eine Zelle macht sie aktiv.
+        if press && let Some((i, _)) = under {
+            self.activate(i);
+        }
+        // Klick auf die Leiste: Kerzengröße der Zelle, Vorwahlen auf oder
+        // zu, Raster wählen. Er beginnt kein Ziehen; Rad und Pinch wirken
+        // dort weiter auf den Chart.
+        if press && let Some((i, t, x, y)) = bar {
+            match t.hit(x, y) {
+                Some(ToolbarHit::Size(size)) if Some(size) != self.panes[i].bar_size() => {
+                    self.switch_pane(i, Wish::BarSize(size));
+                }
+                Some(ToolbarHit::RasterToggle) => {
+                    self.raster_open = !self.raster_open;
+                    self.want_frame();
+                }
+                Some(ToolbarHit::Raster(grid)) => {
+                    self.raster_open = false;
+                    self.want_frame();
+                    return Ok(Some(ListAction::Raster(grid)));
+                }
+                _ => {}
             }
             return Ok(None);
         }
         if on_list {
             match &event {
-                // Klick auf eine Zeile wechselt den Chart; er beginnt kein
-                // Ziehen.
+                // Klick auf eine Zeile wechselt den Chart der aktiven
+                // Zelle; er beginnt kein Ziehen.
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     button: MouseButton::Left,
@@ -1159,7 +1393,8 @@ impl ChartWindow {
                     }
                     let item = slot.and_then(|s| list.item_at(s));
                     // Die Zeile des eigenen Charts lädt ihn nicht neu.
-                    if let Some(item) = item.filter(|i| Some(*i) != self.current_item().as_ref()) {
+                    let current = self.current().current_item();
+                    if let Some(item) = item.filter(|i| Some(*i) != current.as_ref()) {
                         self.switch(item.wish());
                     }
                     return Ok(None);
@@ -1186,51 +1421,21 @@ impl ChartWindow {
         }
         // Ein Ziehen endet auch, wenn die Maus über der Leiste losgelassen
         // wird.
-        if (self.drag_line.is_some() || (!on_list && !on_bar))
-            && let Some(action) = self.line_input(&event, lines)
+        if (dragging || (!on_list && !on_bar))
+            && let Some(action) = self.line_input(&event, lines, &cells)
         {
+            // Nach dem Ziehen einer Linie wie nach jedem Ziehen: Zelle
+            // freigeben, Fadenkreuz in die Zelle unter der Maus.
+            if matches!(input::translate(&event), Some(Input::Release)) {
+                self.route(Input::Release, under.map(|(i, _)| i), &cells, scale);
+                self.want_frame();
+            }
             return Ok(action);
         }
         if let Some(input) = input::translate(&event) {
-            // Erst die Ansicht auf die aktuelle Fenstergröße und Skalierung
-            // bringen: Die Eingabe soll auf die Fläche wirken, die der
-            // Nutzer gerade sieht, nicht auf die des letzten Bildes. Bei
-            // Größe 0 (etwa minimiert) bleibt die Ansicht stehen; nur
-            // Loslassen und Verlassen wirken.
-            let chart_w = self.chart_width();
-            if let (Some(g), Some(chart_w)) = (self.gfx.as_ref(), chart_w) {
-                match plot_of(&self.axes, &g.window, chart_w) {
-                    Some(plot) => {
-                        self.nav
-                            .layout(&self.chart.bars, plot, g.window.scale_factor());
-                    }
-                    None if !matches!(
-                        input,
-                        Input::Release | Input::CursorLeft | Input::CursorEntered
-                    ) =>
-                    {
-                        return Ok(None);
-                    }
-                    None => {}
-                }
-            }
-            let changed = self.nav.input(&self.chart.bars, input);
-            // Endet ein Ziehen außerhalb des Fensters, gilt die Maus als
-            // draußen, auch wenn das System beim Ziehen kein Verlassen
-            // gemeldet hat; sonst stünde das Fadenkreuz nach einem
-            // Vergrößern an der alten Stelle (Codex S4 R3).
-            if matches!(input, Input::Release)
-                && let (Some((x, y)), Some(g)) = (self.nav.cursor(), self.gfx.as_ref())
-            {
-                let size = g.window.inner_size();
-                let inside = (0.0..f64::from(size.width)).contains(&x)
-                    && (0.0..f64::from(size.height)).contains(&y);
-                if !inside {
-                    self.nav.input(&self.chart.bars, Input::CursorLeft);
-                }
-            }
+            let changed = self.route(input, under.map(|(i, _)| i), &cells, scale);
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
-            let cross_moved = Some(self.cross_key()) != self.drawn_cross;
+            let cross_moved = !self.crosses_drawn(&cells, scale);
             let Some(g) = self.gfx.as_mut() else {
                 return Ok(None);
             };
@@ -1455,14 +1660,30 @@ impl App {
         Ok(())
     }
 
-    /// Fragt für das Fenster `i` ältere Kerzen an, wenn es sie braucht.
+    /// Fragt für die Charts des Fensters `i` ältere Kerzen an, wenn sie
+    /// sie brauchen.
     fn ask_older(&mut self, i: usize) {
-        let Some(b) = self.backfill.as_ref() else {
+        let (Some(b), Some(w)) = (self.backfill.as_ref(), self.windows.get_mut(i)) else {
             return;
         };
-        if let Some(r) = self.windows.get_mut(i).and_then(ChartWindow::older_request) {
-            b.request(r);
+        for p in &mut w.panes {
+            if let Some(r) = p.older_request() {
+                b.request(r);
+            }
         }
+    }
+
+    /// Charts in allen Fenstern.
+    pub fn charts(&self) -> usize {
+        self.windows.iter().map(|w| w.panes.len()).sum()
+    }
+
+    /// Fenster und Zelle des Charts mit der Nummer `id`.
+    fn find_pane(&self, id: u64) -> Option<(usize, usize)> {
+        self.windows.iter().enumerate().find_map(|(i, w)| {
+            let k = w.panes.iter().position(|p| p.id == id)?;
+            Some((i, k))
+        })
     }
 
     /// Gibt dem Vorladen Watchlist und Kerzengrößen der offenen Fenster,
@@ -1472,8 +1693,8 @@ impl App {
             return;
         };
         let mut sizes: Vec<BarSize> = Vec::new();
-        for w in &self.windows {
-            if let Some(b) = w.bar_size()
+        for p in self.windows.iter().flat_map(|w| &w.panes) {
+            if let Some(b) = p.bar_size()
                 && !sizes.contains(&b)
             {
                 sizes.push(b);
@@ -1514,6 +1735,8 @@ impl App {
                 }
                 return;
             }
+            // Gilt einem Fenster ([`App::set_grid`]).
+            ListAction::Raster(_) => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1550,8 +1773,9 @@ impl App {
     /// (Beweis 7).
     pub fn add_chart(&mut self, chart: Chart, auto_pan: Option<Duration>) {
         let id = self.next_id();
-        let mut w = ChartWindow::new(id, chart, None, None, self.metrics);
-        w.auto_pan = auto_pan.map(AutoPan::new);
+        let mut pane = Pane::new(id, chart, None, self.metrics);
+        pane.auto_pan = auto_pan.map(AutoPan::new);
+        let w = ChartWindow::new(self.next_id(), pane, None);
         self.windows.push(w);
     }
 
@@ -1560,11 +1784,20 @@ impl App {
     /// schon läuft.
     pub fn add_live(
         &mut self,
-        mut live: Live,
+        live: Live,
         request: LiveRequest,
         place: Option<Frame>,
         list: bool,
     ) -> Result<(), String> {
+        let pane = self.live_pane(live, request)?;
+        let mut w = ChartWindow::new(self.next_id(), pane, place);
+        w.list = list;
+        self.windows.push(w);
+        Ok(())
+    }
+
+    /// Chart mit seinem Worker an der gemeinsamen Verbindung.
+    fn live_pane(&mut self, mut live: Live, request: LiveRequest) -> Result<Pane, String> {
         let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
             return Err("Live-Fenster ohne Verbindung".into());
         };
@@ -1583,10 +1816,149 @@ impl App {
         .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
         live.set_worker(worker);
         let chart = live.empty_chart();
-        let mut w = ChartWindow::new(id, chart, Some(live), place, self.metrics);
-        w.list = list;
-        self.windows.push(w);
+        Ok(Pane::new(id, chart, Some(live), self.metrics))
+    }
+
+    /// Chart für `spec` (aus `zuletzt.txt` oder der Watchlist), vorderer
+    /// Kontrakt.
+    fn spec_pane(&mut self, spec: &ChartSpec) -> Result<Pane, String> {
+        let instrument = InstrumentSpec::parse(&spec.symbol, spec.exchange.as_deref());
+        let live = Live::new(&spec.symbol, spec.bar_size, None)
+            .with_request(instrument.clone(), None)
+            .with_kept(Some(spec.clone()));
+        let request = LiveRequest {
+            spec: instrument,
+            month: None,
+            bar_size: spec.bar_size,
+        };
+        self.live_pane(live, request)
+    }
+
+    /// Chart wie der in `pane`: dieselbe Anfrage, derselbe Monat.
+    fn copy_pane(&mut self, pane: PaneRequest) -> Result<Pane, String> {
+        let (spec, month, bar_size, kept) = pane;
+        let live = Live::new(&spec_symbol(&spec), bar_size, None)
+            .with_request(spec.clone(), month.clone())
+            .with_kept(kept);
+        let request = LiveRequest {
+            spec,
+            month,
+            bar_size,
+        };
+        self.live_pane(live, request)
+    }
+
+    /// Raster des zuletzt angelegten Fensters aus `zuletzt.txt`, vor dem
+    /// Öffnen. Fehlende Zellen wiederholen die erste; reicht die Grenze
+    /// ([`MAX_CHARTS`]) nicht, bleibt das Fenster bei einem Chart.
+    pub fn restore_raster(
+        &mut self,
+        grid: Grid,
+        active: usize,
+        cells: &[Option<ChartSpec>],
+    ) -> Result<(), String> {
+        let Some(i) = self.windows.len().checked_sub(1) else {
+            return Ok(());
+        };
+        if grid == Grid::ONE || !self.windows[i].can_switch() {
+            return Ok(());
+        }
+        if self.charts() + grid.count() - 1 > MAX_CHARTS {
+            log::warn!(
+                "Höchstens {MAX_CHARTS} Charts: Raster {} nicht wiederhergestellt",
+                grid.label()
+            );
+            return Ok(());
+        }
+        let first = pane_request(&self.windows[i].panes[0]);
+        for k in 1..grid.count() {
+            let pane = match cells.get(k - 1).and_then(Option::as_ref) {
+                Some(spec) => self.spec_pane(spec)?,
+                None => self.copy_pane(first.clone())?,
+            };
+            self.windows[i].panes.push(pane);
+        }
+        let w = &mut self.windows[i];
+        w.grid = grid;
+        w.active = active.min(grid.count() - 1);
+        for p in &mut w.panes {
+            p.raster = true;
+        }
         Ok(())
+    }
+
+    /// Neues Raster für das Fenster `i`. Neue Zellen nehmen die nächsten
+    /// Symbole der Watchlist nach dem der aktiven Zelle, die im Fenster
+    /// noch fehlen, in deren Kerzengröße; reicht die Liste nicht, wiederholt
+    /// sich der Chart der aktiven Zelle. Beim Schrumpfen fallen die hinteren
+    /// Zellen weg.
+    fn set_grid(&mut self, i: usize, grid: Grid) {
+        let Some(w) = self.windows.get(i) else { return };
+        if grid == w.grid || !w.can_switch() {
+            return;
+        }
+        let (n, have) = (grid.count(), w.panes.len());
+        if n > have {
+            if self.charts() + n - have > MAX_CHARTS {
+                log::warn!(
+                    "Höchstens {MAX_CHARTS} Charts: Raster {} geht nicht",
+                    grid.label()
+                );
+                return;
+            }
+            let active = w.current();
+            let bar_size = active.bar_size().unwrap_or(BarSize::M5);
+            let shown: Vec<Item> = w.panes.iter().filter_map(Pane::current_item).collect();
+            let items = self
+                .watchlist
+                .fill(active.current_item().as_ref(), &shown, n - have);
+            let copy = pane_request(active);
+            for k in 0..n - have {
+                let pane = match items.get(k) {
+                    Some(item) => self.spec_pane(&ChartSpec {
+                        symbol: item.symbol.clone(),
+                        exchange: item.exchange.clone(),
+                        bar_size,
+                    }),
+                    None => self.copy_pane(copy.clone()),
+                };
+                match pane {
+                    Ok(p) => self.windows[i].panes.push(p),
+                    Err(e) => {
+                        log::error!("{e}");
+                        // Zurück auf die Zellen, die es schon gibt.
+                        for mut p in self.windows[i].panes.drain(have..) {
+                            close_pane(&mut p);
+                        }
+                        return;
+                    }
+                }
+            }
+        } else {
+            for mut p in self.windows[i].panes.drain(n..) {
+                close_pane(&mut p);
+            }
+        }
+        let w = &mut self.windows[i];
+        log::info!("Fenster {}: Raster {}", w.id, grid.label());
+        w.grid = grid;
+        w.active = w.active.min(n - 1);
+        w.pressed = None;
+        w.hover = None;
+        w.left_from = None;
+        w.raster_open = false;
+        w.list_reveal = true;
+        for p in &mut w.panes {
+            p.raster = grid != Grid::ONE;
+            p.drawn_cross = None;
+        }
+        w.apply_min_size();
+        w.make_room();
+        w.rehit();
+        w.show_title();
+        w.want_frame();
+        self.save();
+        self.sync_prefetch(false);
     }
 
     fn next_id(&mut self) -> u64 {
@@ -1616,8 +1988,8 @@ impl App {
             s.close();
         }
         let mut result = Ok(());
-        for w in &mut self.windows {
-            if let Some(live) = w.live.as_mut()
+        for p in self.windows.iter_mut().flat_map(|w| &mut w.panes) {
+            if let Some(live) = p.live.as_mut()
                 && let Err(e) = live.close()
             {
                 log::error!("{e}");
@@ -1682,29 +2054,30 @@ impl App {
             log::warn!("Höchstens {MAX_WINDOWS} Fenster");
             return;
         }
-        let source = &self.windows[i];
-        let Some(live) = source.live.as_ref().filter(|l| l.can_switch()) else {
+        if self.charts() >= MAX_CHARTS {
+            log::warn!("Höchstens {MAX_CHARTS} Charts");
             return;
-        };
-        let (spec, month, bar_size) = live.request();
-        // Ohne geladenen Chart (Tippfehler von der Kommandozeile) gilt das
-        // neue Fenster erst mit seinem ersten Snapshot (Codex Mehrere
-        // Charts R1).
-        let kept = live.kept().cloned();
+        }
+        let source = &self.windows[i];
+        if !source.can_switch() {
+            return;
+        }
+        // Der Chart der aktiven Zelle, allein. Ohne geladenen Chart
+        // (Tippfehler von der Kommandozeile) gilt das neue Fenster erst mit
+        // seinem ersten Snapshot (Codex Mehrere Charts R1).
+        let copy = pane_request(source.current());
         let place = source.frame.map(|f| Frame {
             x: f.x + CASCADE,
             y: f.y + CASCADE,
             ..f
         });
-        let new = Live::new(&spec_symbol(&spec), bar_size, None)
-            .with_request(spec.clone(), month.clone())
-            .with_kept(kept);
-        let request = LiveRequest {
-            spec,
-            month,
-            bar_size,
-        };
-        match self.add_live(new, request, place, source.list) {
+        let list = source.list;
+        let added = self.copy_pane(copy).map(|pane| {
+            let mut w = ChartWindow::new(self.next_id(), pane, place);
+            w.list = list;
+            self.windows.push(w);
+        });
+        match added {
             Ok(()) => {
                 self.open(event_loop, self.windows.len() - 1);
                 self.save();
@@ -1721,8 +2094,10 @@ impl App {
             // Nur anhalten; gespeichert wird nach der Schleife, damit das
             // Fenster sofort zugeht (Codex S5 R1).
             let w = &mut self.windows[i];
-            if let Some(live) = w.live.as_mut() {
-                live.stop();
+            for p in &mut w.panes {
+                if let Some(live) = p.live.as_mut() {
+                    live.stop();
+                }
             }
             w.gfx = None;
             event_loop.exit();
@@ -1730,38 +2105,13 @@ impl App {
         }
         let mut w = self.windows.remove(i);
         w.gfx = None;
-        if let Some(live) = w.live.as_mut()
-            && let Err(e) = live.close()
-        {
-            log::error!("{e}");
+        for p in &mut w.panes {
+            close_pane(p);
         }
-        log::info!("Chart {} geschlossen", w.id);
+        log::info!("Fenster {} geschlossen", w.id);
         self.save();
         self.sync_prefetch(false);
     }
-}
-
-/// `true`, wenn das Fenster mindestens die Mindestgröße hat; ein halbes
-/// logisches Pixel Spiel deckt die Rundung der physischen Größe.
-fn at_least_min(axes: &Axes, window: &Window) -> bool {
-    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-    let (min_w, min_h) = axes.min_window;
-    size.width + 0.5 >= min_w && size.height + 0.5 >= min_h
-}
-
-/// Aufteilung in der aktuellen Höhe des Fensters und der Breite
-/// `chart_w` neben der Watchlist.
-fn layout_of(axes: &Axes, window: &Window, chart_w: u32) -> ChartLayout {
-    let size = window.inner_size();
-    axes.layout(chart_w, size.height, window.scale_factor())
-}
-
-/// Fläche der Kerzen in der aktuellen Größe des Fensters; `None`, wenn sie
-/// leer ist (etwa minimiert oder kleiner als die Achsen), dann bleibt die
-/// Ansicht unverändert.
-fn plot_of(axes: &Axes, window: &Window, chart_w: u32) -> Option<PlotRect> {
-    let plot = layout_of(axes, window, chart_w).plot;
-    plot.is_drawable().then_some(plot)
 }
 
 /// sRGB-Format (bevorzugt [`TARGET_FORMAT`]), Vsync über `Fifo`, deckend.
@@ -1844,6 +2194,34 @@ fn on_screen(event_loop: &ActiveEventLoop, f: &Frame) -> bool {
     })
 }
 
+/// Anfrage eines Charts zum Kopieren: Instrument, Monat, Kerzengröße und
+/// der Chart zum Speichern.
+type PaneRequest = (InstrumentSpec, Option<String>, BarSize, Option<ChartSpec>);
+
+fn pane_request(p: &Pane) -> PaneRequest {
+    match p.live.as_ref() {
+        Some(live) => {
+            let (spec, month, bar_size) = live.request();
+            (spec, month, bar_size, live.kept().cloned())
+        }
+        None => (
+            InstrumentSpec::parse(DEFAULT_SYMBOL, None),
+            None,
+            BarSize::M5,
+            None,
+        ),
+    }
+}
+
+/// Beendet den Worker eines Charts, ohne zu warten.
+fn close_pane(p: &mut Pane) {
+    if let Some(live) = p.live.as_mut()
+        && let Err(e) = live.close()
+    {
+        log::error!("{e}");
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started || self.failure.is_some() {
@@ -1884,19 +2262,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Live { chart, event } => {
-                let Some(i) = self.windows.iter().position(|w| w.id == chart) else {
+                let Some((i, k)) = self.find_pane(chart) else {
                     return;
                 };
-                if self.windows[i].live_event(event) {
+                if self.windows[i].live_event(k, event) {
                     self.save();
                 }
                 self.ask_older(i);
             }
             UserEvent::Older(answer) => {
-                let Some(i) = self.windows.iter().position(|w| w.id == answer.chart) else {
+                let Some((i, k)) = self.find_pane(answer.chart) else {
                     return;
                 };
-                self.windows[i].older(answer);
+                self.windows[i].older(k, answer);
                 // Reicht es noch nicht über eine Bildbreite, gleich weiter.
                 self.ask_older(i);
             }
@@ -1958,8 +2336,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Destroyed => {
                 let w = &mut self.windows[i];
                 w.gfx = None;
-                if let Some(live) = w.live.as_mut() {
-                    live.stop();
+                for p in &mut w.panes {
+                    if let Some(live) = p.live.as_mut() {
+                        live.stop();
+                    }
                 }
                 if self.windows.iter().all(|w| w.gfx.is_none()) {
                     event_loop.exit();
@@ -1977,7 +2357,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let w = &mut self.windows[i];
                     // Nicht beim Mitschnitt: Dort gibt es keine Leiste, und
                     // der nächste normale Start soll sie zeigen.
-                    if w.live.as_ref().is_some_and(Live::can_switch) {
+                    if w.can_switch() {
                         w.list = !w.list;
                         if let Some(g) = w.gfx.as_mut() {
                             g.want_frame();
@@ -1992,6 +2372,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match self.windows[i].window_event(event, &self.watchlist, &mut self.lines, &self.holdings)
         {
+            Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),
@@ -2065,7 +2446,10 @@ mod tests {
             width: 800.0,
             height: 500.0,
         };
-        let plain = ChartWindow::new(1, Chart::synthetic(), None, Some(frame), METRICS);
+        let window = |id: u64, chart: Chart, live: Option<Live>| {
+            ChartWindow::new(id + 100, Pane::new(id, chart, live, METRICS), Some(frame))
+        };
+        let plain = window(1, Chart::synthetic(), None);
         assert_eq!(plain.saved(), None);
         let chart = ChartSpec {
             symbol: "VX".into(),
@@ -2073,21 +2457,34 @@ mod tests {
             bar_size: BarSize::M5,
         };
         let live = Live::new("VX", BarSize::M5, None);
-        let unknown = ChartWindow::new(2, live.empty_chart(), Some(live), Some(frame), METRICS);
+        let unknown = window(2, live.empty_chart(), Some(live));
         assert_eq!(
             unknown.saved(),
             None,
             "von der Kommandozeile, noch kein Snapshot"
         );
         let live = Live::new("VX", BarSize::M5, None).with_kept(Some(chart.clone()));
-        let w = ChartWindow::new(3, live.empty_chart(), Some(live), Some(frame), METRICS);
+        let mut w = window(3, live.empty_chart(), Some(live));
         assert_eq!(
             w.saved(),
             Some(Saved {
-                list: true,
-                chart,
-                frame: Some(frame)
+                chart: chart.clone(),
+                frame: Some(frame),
+                ..Saved::default()
             })
+        );
+        // Raster: weitere Zellen ohne Snapshot zählen mit ihrer Anfrage.
+        let rty = Live::new("RTY", BarSize::H1, None);
+        w.panes
+            .push(Pane::new(4, rty.empty_chart(), Some(rty), METRICS));
+        w.grid = Grid::new(2, 1).unwrap();
+        w.active = 1;
+        let saved = w.saved().unwrap();
+        assert_eq!((saved.grid, saved.active), (w.grid, 1));
+        assert_eq!(saved.cells.len(), 1);
+        assert_eq!(
+            saved.cells[0].as_ref().map(|c| c.bar_size),
+            Some(BarSize::H1)
         );
     }
 }

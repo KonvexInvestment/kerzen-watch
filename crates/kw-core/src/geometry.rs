@@ -27,7 +27,10 @@
 //! der Mitte.
 //!
 //! [`scene`] fasst das Bild einer Plotfläche zusammen: die Rechtecke und,
-//! wenn es keine Kerzen gibt, einen Hinweis mittig in der Fläche.
+//! wenn es keine Kerzen gibt, einen Hinweis mittig in der Fläche. Mehrere
+//! Bilder (die Zellen eines Rasters, [`crate::raster`]) setzt
+//! [`Scene::translate`] an ihren Platz und [`Scene::append`] zu einem
+//! zusammen.
 
 use crate::bar::Bar;
 use crate::price_lines::LineKind;
@@ -233,16 +236,131 @@ pub struct Label {
 }
 
 /// Alles, was zu zeichnen ist: Unterlagen, darüber Kerzen, darüber
-/// Zusatzrechtecke, darüber Text.
+/// Zusatzrechtecke, darüber Text (erst die Hinweise, dann die Zeilen).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scene {
     /// Rechtecke unter den Kerzen, etwa Lückenlinien: Sie dürfen keine
     /// Kerze verdecken (Codex S5 R1).
     pub underlays: Vec<Overlay>,
     pub rects: Vec<Rect>,
-    pub hint: Option<Hint>,
+    /// Hinweise mittig in einer Fläche ohne Kerzen; [`scene`] legt
+    /// höchstens einen hinein, ein Raster einen je leerer Zelle.
+    pub hints: Vec<Hint>,
     pub overlays: Vec<Overlay>,
     pub labels: Vec<Label>,
+}
+
+impl Scene {
+    /// Verschiebt alles um `dx`, `dy` physische Pixel: Rechtecke, Unterlagen,
+    /// Zusatzrechtecke, Hinweise und Textzeilen samt ihren Ausschnitten.
+    /// Ganzzahlige Koordinaten bleiben am Rand von `i32` stehen, statt
+    /// überzulaufen.
+    pub fn translate(&mut self, dx: i32, dy: i32) {
+        let shift = |clip: &mut PlotRect| {
+            clip.x0 = clip.x0.saturating_add(dx);
+            clip.y0 = clip.y0.saturating_add(dy);
+        };
+        for o in self.underlays.iter_mut().chain(self.overlays.iter_mut()) {
+            o.x = o.x.saturating_add(dx);
+            o.y = o.y.saturating_add(dy);
+        }
+        for r in &mut self.rects {
+            r.x = r.x.saturating_add(dx);
+            r.y = r.y.saturating_add(dy);
+        }
+        for h in &mut self.hints {
+            h.center_x += f64::from(dx);
+            h.center_y += f64::from(dy);
+            shift(&mut h.clip);
+        }
+        for l in &mut self.labels {
+            l.left = l.left.saturating_add(dx);
+            l.top = l.top.saturating_add(dy);
+            shift(&mut l.clip);
+        }
+    }
+
+    /// Beschneidet alles auf `area` (physisch): Rechtecke werden kleiner
+    /// oder fallen weg, die Ausschnitte von Text und Hinweisen werden enger;
+    /// was ganz draußen liegt, fällt weg. So malt eine Zelle im Raster
+    /// nicht in ihre Nachbarn, etwa mit Preislinien-Kästen über dem oberen
+    /// Rand (Codex Raster R1).
+    pub fn clip_to(&mut self, area: PlotRect) {
+        let (ax0, ay0) = (i64::from(area.x0), i64::from(area.y0));
+        let (ax1, ay1) = (ax0 + i64::from(area.width), ay0 + i64::from(area.height));
+        // Schnitt mit der Fläche als (x, y, w, h); `None`, wenn leer.
+        let cut = |x: i32, y: i32, w: u32, h: u32| -> Option<(i32, i32, u32, u32)> {
+            let (x0, y0) = (i64::from(x).max(ax0), i64::from(y).max(ay0));
+            let x1 = (i64::from(x) + i64::from(w)).min(ax1);
+            let y1 = (i64::from(y) + i64::from(h)).min(ay1);
+            (x1 > x0 && y1 > y0).then(|| {
+                (
+                    i32::try_from(x0).unwrap_or(i32::MAX),
+                    i32::try_from(y0).unwrap_or(i32::MAX),
+                    u32::try_from(x1 - x0).unwrap_or(u32::MAX),
+                    u32::try_from(y1 - y0).unwrap_or(u32::MAX),
+                )
+            })
+        };
+        let cut_rect = |c: PlotRect| {
+            cut(c.x0, c.y0, c.width, c.height).map(|(x0, y0, width, height)| PlotRect {
+                x0,
+                y0,
+                width,
+                height,
+            })
+        };
+        let cut_overlays = |list: &mut Vec<Overlay>| {
+            list.retain_mut(|o| match cut(o.x, o.y, o.w, o.h) {
+                Some((x, y, w, h)) => {
+                    (o.x, o.y, o.w, o.h) = (x, y, w, h);
+                    true
+                }
+                None => false,
+            });
+        };
+        cut_overlays(&mut self.underlays);
+        cut_overlays(&mut self.overlays);
+        self.rects.retain_mut(|r| match cut(r.x, r.y, r.w, r.h) {
+            Some((x, y, w, h)) => {
+                (r.x, r.y, r.w, r.h) = (x, y, w, h);
+                true
+            }
+            None => false,
+        });
+        self.hints.retain_mut(|h| match cut_rect(h.clip) {
+            Some(c) => {
+                h.clip = c;
+                true
+            }
+            None => false,
+        });
+        self.labels.retain_mut(|l| match cut_rect(l.clip) {
+            Some(c) => {
+                l.clip = c;
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Hängt `other` an. Gezeichnet wird je Ebene: alle Unterlagen vor allen
+    /// Kerzen vor allen Zusatzrechtecken vor allem Text; innerhalb einer
+    /// Ebene kommt `other` nach dem, was schon da ist.
+    pub fn append(&mut self, other: Scene) {
+        let Scene {
+            underlays,
+            rects,
+            hints,
+            overlays,
+            labels,
+        } = other;
+        self.underlays.extend(underlays);
+        self.rects.extend(rects);
+        self.hints.extend(hints);
+        self.overlays.extend(overlays);
+        self.labels.extend(labels);
+    }
 }
 
 /// Bild der Plotfläche: Rechtecke der sichtbaren Kerzen; ohne Kerzen eine
@@ -256,7 +374,7 @@ pub fn scene(bars: &[Bar], view: &Viewport) -> Scene {
     });
     Scene {
         rects: rects(bars, view),
-        hint,
+        hints: hint.into_iter().collect(),
         ..Scene::default()
     }
 }
@@ -486,17 +604,163 @@ mod tests {
         let empty = scene(&[], &view(0.0, 8.0, 100, 1.0));
         assert!(empty.rects.is_empty());
         assert_eq!(
-            empty.hint,
-            Some(Hint {
+            empty.hints,
+            [Hint {
                 text: EMPTY_HINT.into(),
                 center_x: 50.0,
                 center_y: 50.0,
                 clip: view(0.0, 8.0, 100, 1.0).plot,
-            })
+            }]
         );
         let one = scene(&[b(50.0, 60.0, 40.0, 55.0)], &view(0.0, 8.0, 8, 1.0));
         assert_eq!(one.rects.len(), 2);
-        assert_eq!(one.hint, None);
+        assert!(one.hints.is_empty());
+    }
+
+    /// Eine Szene mit je einem Eintrag auf jeder Ebene, alle mit `tag`
+    /// unterscheidbar.
+    fn every_layer(tag: i32) -> Scene {
+        let clip = PlotRect {
+            x0: tag,
+            y0: 2 * tag,
+            width: 30,
+            height: 40,
+        };
+        let o = |ink| Overlay {
+            x: tag,
+            y: tag + 1,
+            w: 3,
+            h: 4,
+            ink,
+        };
+        Scene {
+            underlays: vec![o(Ink::Axis)],
+            rects: vec![r(tag, tag + 2, 1, 5, Direction::Up, Part::Wick)],
+            hints: vec![Hint {
+                text: format!("Hinweis {tag}"),
+                center_x: f64::from(tag) + 0.5,
+                center_y: f64::from(tag) + 1.5,
+                clip,
+            }],
+            overlays: vec![o(Ink::Crosshair)],
+            labels: vec![Label {
+                text: format!("Text {tag}"),
+                left: tag + 3,
+                top: tag + 4,
+                style: TextStyle::Normal,
+                clip,
+            }],
+        }
+    }
+
+    #[test]
+    fn clip_to_keeps_everything_inside_the_area() {
+        let area = PlotRect {
+            x0: 10,
+            y0: 20,
+            width: 100,
+            height: 50,
+        };
+        let o = |x, y, w, h| Overlay {
+            x,
+            y,
+            w,
+            h,
+            ink: Ink::Axis,
+        };
+        let clip = |x0, y0, width, height| PlotRect {
+            x0,
+            y0,
+            width,
+            height,
+        };
+        let mut s = Scene {
+            underlays: vec![o(0, 30, 50, 5)],
+            overlays: vec![o(20, 5, 30, 20), o(200, 30, 5, 5), o(60, 60, 100, 100)],
+            labels: vec![
+                Label {
+                    text: "über dem Rand".into(),
+                    left: 20,
+                    top: 5,
+                    style: TextStyle::Normal,
+                    clip: clip(0, 0, 200, 30),
+                },
+                Label {
+                    text: "draußen".into(),
+                    left: 20,
+                    top: 0,
+                    style: TextStyle::Normal,
+                    clip: clip(0, 0, 200, 15),
+                },
+            ],
+            hints: vec![Hint {
+                text: "Keine Kerzen".into(),
+                center_x: 60.0,
+                center_y: 45.0,
+                clip: clip(0, 0, 500, 500),
+            }],
+            ..Scene::default()
+        };
+        s.clip_to(area);
+        assert_eq!(s.underlays, vec![o(10, 30, 40, 5)]);
+        // Oben abgeschnitten, rechts draußen weg, rechts unten gekürzt.
+        assert_eq!(s.overlays, vec![o(20, 20, 30, 5), o(60, 60, 50, 10)]);
+        assert_eq!(s.labels.len(), 1);
+        assert_eq!(s.labels[0].clip, clip(10, 20, 100, 10));
+        assert_eq!(s.hints[0].clip, area);
+    }
+
+    #[test]
+    fn translate_moves_every_layer_and_every_clip() {
+        let mut s = every_layer(10);
+        s.translate(100, -7);
+        let clip = PlotRect {
+            x0: 110,
+            y0: 13,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!((s.underlays[0].x, s.underlays[0].y), (110, 4));
+        assert_eq!((s.underlays[0].w, s.underlays[0].h), (3, 4));
+        assert_eq!(s.rects[0], r(110, 5, 1, 5, Direction::Up, Part::Wick));
+        assert_eq!((s.overlays[0].x, s.overlays[0].y), (110, 4));
+        assert_eq!(s.overlays[0].ink, Ink::Crosshair);
+        let h = &s.hints[0];
+        assert_eq!((h.center_x, h.center_y, h.clip), (110.5, 4.5, clip));
+        let l = &s.labels[0];
+        assert_eq!((l.left, l.top, l.clip), (113, 7, clip));
+        // Zurück ergibt wieder dieselbe Szene.
+        s.translate(-100, 7);
+        assert_eq!(s, every_layer(10));
+    }
+
+    #[test]
+    fn translate_stops_at_the_edge_of_i32() {
+        // 10 + i32::MAX läuft über; 12 + i32::MIN noch nicht, erst ein
+        // zweites Mal.
+        let mut s = every_layer(10);
+        s.translate(i32::MAX, i32::MIN);
+        assert_eq!((s.rects[0].x, s.rects[0].y), (i32::MAX, i32::MIN + 12));
+        s.translate(0, i32::MIN);
+        assert_eq!((s.rects[0].x, s.rects[0].y), (i32::MAX, i32::MIN));
+        assert_eq!(s.labels[0].clip.x0, i32::MAX);
+        assert_eq!(s.labels[0].clip.y0, i32::MIN);
+    }
+
+    #[test]
+    fn append_keeps_the_order_within_each_layer() {
+        let mut s = every_layer(1);
+        s.append(every_layer(2));
+        let (a, b) = (every_layer(1), every_layer(2));
+        assert_eq!(s.underlays, [a.underlays[0], b.underlays[0]]);
+        assert_eq!(s.rects, [a.rects[0], b.rects[0]]);
+        assert_eq!(s.hints, [a.hints[0].clone(), b.hints[0].clone()]);
+        assert_eq!(s.overlays, [a.overlays[0], b.overlays[0]]);
+        assert_eq!(s.labels, [a.labels[0].clone(), b.labels[0].clone()]);
+        // An eine leere Szene angehängt bleibt die Szene gleich.
+        let mut empty = Scene::default();
+        empty.append(every_layer(3));
+        assert_eq!(empty, every_layer(3));
     }
 
     #[test]

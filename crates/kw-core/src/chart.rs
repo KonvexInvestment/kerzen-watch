@@ -44,6 +44,11 @@ pub const MAX_PRICE_CHARS: usize = 24;
 
 /// Untergrenze der Fenstergröße in logischen Pixeln.
 pub const MIN_WINDOW_LOGICAL: (f64, f64) = (360.0, 240.0);
+/// Untergrenze einer Zelle im Raster ([`crate::raster`]) in logischen
+/// Pixeln: kleiner als ein Fenster, damit 4 × 4 Charts auf einen
+/// Laptop-Bildschirm passen; die Texte des Fadenkreuzes bleiben ganz
+/// ([`min_cell_logical`]).
+pub const MIN_CELL_LOGICAL: (f64, f64) = (240.0, 160.0);
 
 /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +139,29 @@ pub fn min_window_logical(
     time_line_chars: usize,
     metrics: TextMetrics,
 ) -> (f64, f64) {
+    let (w, h) = text_min(price_chars, legend_part_chars, time_line_chars, metrics);
+    (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
+}
+
+/// Wie [`min_window_logical`], für eine Zelle im Raster: mindestens
+/// [`MIN_CELL_LOGICAL`].
+pub fn min_cell_logical(
+    price_chars: usize,
+    legend_part_chars: usize,
+    time_line_chars: usize,
+    metrics: TextMetrics,
+) -> (f64, f64) {
+    let (w, h) = text_min(price_chars, legend_part_chars, time_line_chars, metrics);
+    (w.max(MIN_CELL_LOGICAL.0), h.max(MIN_CELL_LOGICAL.1))
+}
+
+/// Platz für die Texte des Fadenkreuzes, ohne Untergrenze.
+fn text_min(
+    price_chars: usize,
+    legend_part_chars: usize,
+    time_line_chars: usize,
+    metrics: TextMetrics,
+) -> (f64, f64) {
     const SLACK: f64 = 4.0;
     let (adv, line) = (metrics.advance, metrics.line_height);
     let axis_w = price_chars.min(MAX_PRICE_CHARS) as f64 * adv + 2.0 * PAD_X_LOGICAL + 1.0;
@@ -142,7 +170,7 @@ pub fn min_window_logical(
     let w = (axis_w + legend_w).max(time_w) + SLACK;
     let axis_h = line + 2.0 * PAD_Y_LOGICAL + 1.0;
     let h = axis_h + 4.0 * line + 2.0 * PAD_Y_LOGICAL + line + SLACK;
-    (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
+    (w, h)
 }
 
 /// Was neben den Kerzen zum Bild gehört.
@@ -209,6 +237,59 @@ struct LineLabels {
     /// Hintergründe zeichnet [`chart_scene`] erst, wenn klar ist, welche
     /// Texte dem Fadenkreuz weichen.
     plot: Vec<((i64, i64, i64, i64), Label)>,
+}
+
+/// Bricht jede Zeile von `text`, die breiter als `inner` Pixel ist
+/// (`width_of`), an Leerzeichen um; Zwischenräume innerhalb einer Zeile
+/// bleiben. Ein Wort, das allein zu breit ist, steht allein in seiner
+/// Zeile. Passt jede Zeile, bleibt `text` unverändert.
+fn wrap_rows(text: &str, inner: i64, width_of: impl Fn(&str) -> i64) -> String {
+    if text.lines().all(|r| width_of(r) <= inner) {
+        return text.to_owned();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for row in text.lines() {
+        let mut rest = row;
+        while width_of(rest) > inner {
+            // Letztes Leerzeichen nach dem ersten Wort, vor dem der Anfang
+            // passt; passt schon das erste Wort nicht, das Leerzeichen danach.
+            let start = rest.len() - rest.trim_start().len();
+            let mut cut = None;
+            for (i, _) in rest
+                .char_indices()
+                .filter(|&(i, c)| i > start && c.is_whitespace())
+            {
+                let fits = width_of(rest[..i].trim_end()) <= inner;
+                if fits || cut.is_none() {
+                    cut = Some(i);
+                }
+                if !fits {
+                    break;
+                }
+            }
+            let Some(i) = cut else {
+                break;
+            };
+            out.push(rest[..i].trim_end());
+            rest = rest[i..].trim_start();
+        }
+        out.push(rest);
+    }
+    out.join("\n")
+}
+
+/// Kürzt den Text einer Preislinie von hinten um ganze Teile „ · …“, bis
+/// er höchstens `inner` Pixel breit ist (`width_of`); der erste Teil bleibt
+/// immer. So steht in einer schmalen Fläche kein halber Teil wie „-4“ von
+/// „-4.2%“ (Bildprüfung Raster).
+fn drop_parts(text: &str, inner: i64, width_of: impl Fn(&str) -> i64) -> String {
+    let mut end = text.len();
+    while width_of(&text[..end]) > inner
+        && let Some(i) = text[..end].rfind(" · ")
+    {
+        end = i;
+    }
+    text[..end].to_owned()
 }
 
 /// Überschneiden sich zwei Rechtecke (links, oben, Breite, Höhe)?
@@ -329,6 +410,9 @@ fn draw_lines(
         if top < 0 || top + box_h > ph {
             continue;
         }
+        let text = drop_parts(&text, pw - 2 * pad_x, |t| {
+            i64::from(metrics.box_width(t, scale))
+        });
         let box_w = (i64::from(metrics.box_width(&text, scale)) + 2 * pad_x).min(pw);
         let left = (pw - box_w - pad_x).max(0);
         out.plot.extend(
@@ -349,8 +433,19 @@ pub fn chart_scene(
     cursor: Option<(f64, f64)>,
 ) -> Scene {
     let mut scene = geometry::scene(bars, view);
-    if let (Some(hint), Some(status)) = (scene.hint.as_mut(), decor.status) {
-        hint.text = status.to_owned();
+    if let Some(status) = decor.status {
+        for hint in &mut scene.hints {
+            hint.text = status.to_owned();
+        }
+    }
+    // Breiter als die Fläche, etwa ein Zustand in einer kleinen Zelle des
+    // Rasters: umbrechen statt links und rechts abschneiden (Bildprüfung
+    // Raster).
+    let hint_inner = i64::from(layout.plot.width) - 2 * i64::from(layout.pad_x);
+    for hint in &mut scene.hints {
+        hint.text = wrap_rows(&hint.text, hint_inner, |t| {
+            i64::from(decor.metrics.box_width(t, layout.scale))
+        });
     }
     let p = layout.plot;
     // Fenster über i32::MAX Pixel gibt es nicht; so passt jede Rechnung
@@ -822,12 +917,10 @@ mod tests {
             let tick = Tick::of(tick_f);
             let index = TimeIndex::new(&data, tz.clone(), 300);
             let pc = price_chars(&data, tick);
-            let (wl, hl) = min_window_logical(
-                pc,
-                crosshair::legend_part_chars(&data, tick),
-                index.crosshair_line_chars(),
-                METRICS,
-            );
+            let legend = crosshair::legend_part_chars(&data, tick);
+            let (wl, hl) = min_window_logical(pc, legend, index.crosshair_line_chars(), METRICS);
+            // Auch die kleinere Mindestgröße einer Zelle im Raster.
+            let (cl, rl) = min_cell_logical(pc, legend, index.crosshair_line_chars(), METRICS);
             let decor = Decor {
                 index: &index,
                 tick,
@@ -839,7 +932,8 @@ mod tests {
             };
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let (wmin, hmin) = ((wl * scale).ceil() as u32, (hl * scale).ceil() as u32);
-                for (w, h) in [(wmin, hmin), (wmin + 37, hmin + 11), (1800, 1050)] {
+                let cell = ((cl * scale).ceil() as u32, (rl * scale).ceil() as u32);
+                for (w, h) in [(wmin, hmin), cell, (wmin + 37, hmin + 11), (1800, 1050)] {
                     let layout = ChartLayout::new(w, h, scale, METRICS, pc);
                     let (pw, ph) = (f64::from(layout.plot.width), f64::from(layout.plot.height));
                     let mut nav = Navigator::new(tick_f);
@@ -925,6 +1019,12 @@ mod tests {
     #[test]
     fn the_minimum_window_has_a_floor() {
         assert_eq!(min_window_logical(7, 9, 23, METRICS), MIN_WINDOW_LOGICAL);
+        assert_eq!(min_cell_logical(7, 9, 23, METRICS), MIN_CELL_LOGICAL);
+        // Viel Text: Zelle und Fenster brauchen gleich viel Breite.
+        assert_eq!(
+            min_cell_logical(24, 60, 40, METRICS).0,
+            min_window_logical(24, 60, 40, METRICS).0
+        );
         let (w, _) = min_window_logical(24, 30, 23, METRICS);
         assert!(w > MIN_WINDOW_LOGICAL.0);
     }
@@ -1008,7 +1108,8 @@ mod tests {
             lines: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
-        assert_eq!(scene.hint.map(|h| h.text).as_deref(), Some("lädt"));
+        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["lädt"]);
         // Ohne Kerzen kein Kasten oben rechts.
         assert!(scene.labels.iter().all(|l| l.text != "lädt"));
         let plain = Decor {
@@ -1016,10 +1117,107 @@ mod tests {
             ..decor
         };
         let scene = chart_scene(&[], &view, &layout, plain, None);
+        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, [geometry::EMPTY_HINT]);
+    }
+
+    #[test]
+    fn a_wide_status_wraps_in_a_narrow_plot() {
+        // Fläche 220 − (32 + 17) = 171 breit, innen 155: 19 Zeichen.
+        let index = TimeIndex::new(&[], chicago(), 300);
+        let layout = ChartLayout::new(220, 300, 1.0, METRICS, 4);
+        let view = Navigator::new(0.25).layout(&[], layout.plot, 1.0);
+        let decor = Decor {
+            index: &index,
+            tick: Tick::of(0.25),
+            metrics: METRICS,
+            status: Some("getrennt, neuer Versuch in 5 s"),
+            gaps: &[],
+            top: 0,
+            lines: &[],
+        };
+        let scene = chart_scene(&[], &view, &layout, decor, None);
+        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, ["getrennt, neuer\nVersuch in 5 s"]);
+        // Breit genug: unverändert.
+        let wide = ChartLayout::new(1200, 300, 1.0, METRICS, 4);
+        let view = Navigator::new(0.25).layout(&[], wide.plot, 1.0);
+        let scene = chart_scene(&[], &view, &wide, decor, None);
+        assert_eq!(scene.hints[0].text, "getrennt, neuer Versuch in 5 s");
+    }
+
+    #[test]
+    fn wrap_rows_breaks_at_spaces_and_keeps_inner_gaps() {
+        let len = |t: &str| t.chars().count() as i64;
+        assert_eq!(wrap_rows("abc def ghi", 7, len), "abc def\nghi");
+        assert_eq!(wrap_rows("abc def ghi", 11, len), "abc def ghi");
+        // Ein zu langes Wort steht allein.
+        assert_eq!(wrap_rows("abcdefghij kl", 5, len), "abcdefghij\nkl");
+        assert_eq!(wrap_rows("abcdefghij", 5, len), "abcdefghij");
+        // Spalten der Tickersuche bleiben, führende Leerzeichen auch.
+        assert_eq!(wrap_rows("> AB   CD   EFGH", 11, len), "> AB   CD\nEFGH");
+        assert_eq!(wrap_rows("  ab cd", 4, len), "  ab\ncd");
+        // Nur zu breite Zeilen werden umbrochen.
         assert_eq!(
-            scene.hint.map(|h| h.text).as_deref(),
-            Some(geometry::EMPTY_HINT)
+            wrap_rows("Eingabe: X\n> ABCD STK NASDAQ", 12, len),
+            "Eingabe: X\n> ABCD STK\nNASDAQ"
         );
+        assert_eq!(wrap_rows("a\nb c", 10, len), "a\nb c");
+        assert_eq!(wrap_rows("", 0, len), "");
+    }
+
+    #[test]
+    fn line_texts_drop_whole_parts_in_a_narrow_plot() {
+        use crate::price_lines::{LineKind, PriceLine};
+        let len = |t: &str| t.chars().count() as i64;
+        let full = "-2 P 540 · 19.12. · 17 T · -4.2%";
+        assert_eq!(drop_parts(full, 32, len), full);
+        assert_eq!(drop_parts(full, 31, len), "-2 P 540 · 19.12. · 17 T");
+        assert_eq!(drop_parts(full, 24, len), "-2 P 540 · 19.12. · 17 T");
+        assert_eq!(drop_parts(full, 10, len), "-2 P 540");
+        // Der erste Teil bleibt, auch wenn er nicht passt.
+        assert_eq!(drop_parts(full, 3, len), "-2 P 540");
+        assert_eq!(drop_parts("xxxxx", 2, len), "xxxxx");
+
+        // In der Szene: In einer schmalen Fläche steht der Text gekürzt
+        // und ganz sichtbar, in einer breiten ungekürzt.
+        let data = bars(40);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let text = "-2 P 4005 · 19.12. · 17 T · -0.1%";
+        let lines = [PriceLine {
+            price: 4005.0,
+            kind: LineKind::ShortPut,
+            text: text.into(),
+            dashed: false,
+        }];
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &lines,
+        };
+        for (width, whole) in [(1200, true), (260, false)] {
+            let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
+            let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+            let scene = chart_scene(&data, &view, &layout, decor, None);
+            let l = scene
+                .labels
+                .iter()
+                .find(|l| l.style == TextStyle::Line(LineKind::ShortPut))
+                .expect("Text der Linie");
+            assert_eq!(l.text == text, whole, "{width}: {}", l.text);
+            assert!(text.starts_with(&l.text));
+            assert!(text[l.text.len()..].is_empty() || text[l.text.len()..].starts_with(" · "));
+            let right = l.left + METRICS.box_width(&l.text, 1.0) as i32;
+            assert!(
+                right <= l.clip.x0 + l.clip.width as i32,
+                "{width}: ganz sichtbar"
+            );
+        }
     }
 
     #[test]
@@ -1159,7 +1357,7 @@ mod tests {
         let (pw, ph) = (layout.plot.width as i32, layout.plot.height as f64);
         for cursor in [None, Some((f64::from(pw) / 2.0, ph / 2.0))] {
             let scene = chart_scene(&data, &view, &layout, decor, cursor);
-            assert!(scene.hint.is_none());
+            assert!(scene.hints.is_empty());
             let l = scene.labels.iter().find(|l| l.text == status).unwrap();
             let width = METRICS.box_width(status, 2.0) as i32;
             assert_eq!(l.left + width + layout.pad_x as i32, pw);

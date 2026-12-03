@@ -4,9 +4,10 @@
 //! Kerzen und ihre Prüfregeln, Instrumente, Handelszeitpläne und -zeiten, die
 //! Ansicht mit der Kerzenform in physischen Pixeln, Verschieben und Zoomen
 //! ([`nav`]), Achsen und Fadenkreuz ([`chart`]), die Live-Zusammenführung
-//! ([`live`]) und das gemeinsame JSON-Schema der Testdateien. Kein Modul hier darf Ein- oder
-//! Ausgabe machen, außer den ausdrücklich benannten Lese- und
-//! Schreibhilfen für Testdateien in [`fixture`].
+//! ([`live`]), die Aufteilung eines Fensters in mehrere Charts
+//! ([`raster`]) und das gemeinsame JSON-Schema der Testdateien. Kein Modul
+//! hier darf Ein- oder Ausgabe machen, außer den ausdrücklich benannten
+//! Lese- und Schreibhilfen für Testdateien in [`fixture`].
 
 pub mod bar;
 pub mod cache;
@@ -23,6 +24,7 @@ pub mod live;
 pub mod nav;
 pub mod price_axis;
 pub mod price_lines;
+pub mod raster;
 pub mod schedule;
 pub mod sidebar;
 pub mod text;
@@ -43,11 +45,12 @@ pub use instrument::{Instrument, InstrumentKind};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use price_lines::{LineKind, PriceLine};
+pub use raster::Grid;
 pub use schedule::{Session, TradingSchedule};
 pub use sidebar::{
     SidebarEntry, SidebarHeader, SidebarLayout, SidebarRow, sidebar_scene, sidebar_width_logical,
 };
 pub use text::TextMetrics;
 pub use time_axis::TimeIndex;
-pub use toolbar::{ToolbarLayout, toolbar_scene};
+pub use toolbar::{RasterField, ToolbarHit, ToolbarLayout, toolbar_scene};
 pub use view::{PlotRect, Viewport};

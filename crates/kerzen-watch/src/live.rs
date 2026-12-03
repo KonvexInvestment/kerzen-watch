@@ -229,7 +229,7 @@ impl Live {
                 self.series.bar_size(),
             ),
             // Betrifft die Watchlist, nicht den Chart.
-            Wish::Group(_) => return None,
+            Wish::Group(_) | Wish::Raster(_) => return None,
         };
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {

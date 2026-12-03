@@ -36,8 +36,16 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
   - Escape bricht eine Eingabe ab.
   - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
-  - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart. Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
+  - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart (im Raster dem aktiven). Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
   - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
+- **Raster:** Ein Fenster zeigt bis zu 4 × 4 Charts nebeneinander.
+  - Das Feld am Ende der Kerzengrößen-Leiste oben links, etwa `1×1`, öffnet die Vorwahlen `1×1 2×1 2×2 3×2 3×3 4×3 4×4` (Spalten × Zeilen); ein Klick wählt eine. Getippt geht jede Größe bis 4 × 4, etwa `3x2` und Enter.
+  - Jeder Chart hat seine Leiste der Kerzengrößen, Achsen, Fadenkreuz, Linien und seinen Zustand.
+  - Ein Klick macht einen Chart aktiv; bei mehreren hat er einen hellen Rahmen. Watchlist, ↑/↓, `+`/`-`, Tippen und der Fenstertitel gelten dem aktiven Chart.
+  - Neue Charts nehmen die nächsten Symbole der Watchlist, die im Fenster noch fehlen, in der Kerzengröße des aktiven. Ein kleineres Raster schließt die hinteren Charts.
+  - Das Fenster wächst, bis jeder Chart seine Mindestgröße hat und die Watchlist daneben passt, soweit der Bildschirm reicht.
+  - Höchstens 32 Charts über alle Fenster, damit die Abfragen bei IB unter deren Grenze bleiben.
+  - Raster und Charts jedes Fensters kommen beim nächsten Start wieder.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
   - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).

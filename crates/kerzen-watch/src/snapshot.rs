@@ -325,3 +325,463 @@ fn snapshot_watchlist() {
         }
     }
 }
+
+/// Zeichnet `scene` offscreen in `w × h` physischen Pixeln und schreibt
+/// das Bild nach `path`.
+fn render_ppm(g: &Headless, w: u32, h: u32, scale: f64, scene: &kw_core::Scene, path: &Path) {
+    let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, Palette::default());
+    r.prepare(&g.device, &g.queue, w, h, scale, scene).unwrap();
+    let target = Offscreen::new(&g.device, w, h, TARGET_FORMAT);
+    let mut encoder = g
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    r.render(&mut encoder, target.view()).unwrap();
+    let image = target.read(&g.device, &g.queue, encoder).unwrap();
+    write_ppm(path, &image);
+}
+
+/// Raster (Paket 3): mehrere Charts in einem Fenster, zusammengesetzt wie
+/// in `ChartWindow::redraw`: Fläche neben der Watchlist, Zellen aus
+/// `raster::cells`, Szenen aus `pane::compose`, darüber die Leiste rechts.
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_raster`
+/// legt Bilder unter `captures/raster/` ab und meldet Teile einer Zelle,
+/// die über sie hinausreichen. Nur Reihen aus der künstlichen
+/// (`Chart::synthetic`), umgerechnet auf andere Preise und Kerzengrößen;
+/// erfundene Symbole, keine Positionen.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/raster/ ab"]
+fn snapshot_raster() {
+    use kw_core::chart::MIN_WINDOW_LOGICAL;
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        Bar, BarSize, Direction, LineKind, PlotRect, PriceLine, RasterField, SidebarEntry,
+        SidebarHeader, SidebarLayout, SidebarRow, ToolbarLayout, sidebar_scene,
+        sidebar_width_logical,
+    };
+    use kw_ib::live::Status;
+
+    use crate::pane::{self, Extras, Pane};
+
+    /// Wie `SEP_LOGICAL` in `app.rs`: Trennlinie in der Mindestgröße.
+    const SEP_LOGICAL: f64 = 2.0;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/raster");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+
+    // Reihe `kind` aus den letzten Kerzen der künstlichen: Preise mal
+    // `factor` auf den Tick gerundet, Abstand der Kerzengröße.
+    let series = |kind: usize| -> Chart {
+        let (factor, tick, size, zone, name) = [
+            (1.0, 0.25, BarSize::M1, "US/Central", "AAAZ6"),
+            (0.01, 0.01, BarSize::M5, "US/Eastern", "BBBB"),
+            (5.0, 0.25, BarSize::H1, "US/Eastern", "CCCZ6"),
+            (0.001, 0.0001, BarSize::M15, "US/Eastern", "DDDD"),
+            (0.25, 0.05, BarSize::M30, "US/Central", "EEEE"),
+        ][kind % 5];
+        // Durch die Ticks je Einheit teilen statt mit dem Tick malnehmen:
+        // So ist jeder Preis die nächste Zahl zu seinem Dezimaltext, wie
+        // beim Lesen einer Antwort der TWS.
+        let per_unit = (1.0_f64 / tick).round();
+        let snap = |p: f64| (p * factor * per_unit).round() / per_unit;
+        let n = 3000;
+        let bars = base.bars[base.bars.len() - n..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| Bar {
+                // Ab Mitternacht UTC, damit jede Kerzengröße auf runden
+                // Zeiten liegt.
+                time: 1_699_920_000 + size.seconds() * i as i64,
+                open: snap(b.open),
+                high: snap(b.high),
+                low: snap(b.low),
+                close: snap(b.close),
+            })
+            .collect();
+        Chart {
+            title: format!("kerzen-watch – {name} {}", size.label()),
+            bars,
+            min_tick: tick,
+            time_zone: kw_core::tz::exchange_zone(zone).unwrap(),
+            bar_size: size,
+        }
+    };
+    let empty = |size: BarSize| Chart {
+        title: "kerzen-watch – leer".into(),
+        bars: Vec::new(),
+        min_tick: 0.01,
+        time_zone: kw_core::tz::exchange_zone("US/Eastern").unwrap(),
+        bar_size: size,
+    };
+
+    let header = |title: &str, count, active| {
+        SidebarEntry::Header(SidebarHeader {
+            title: title.into(),
+            count,
+            collapsed: false,
+            active,
+        })
+    };
+    let row = |symbol: &str, price: &str, change: &str, direction, current| {
+        SidebarEntry::Row(SidebarRow {
+            symbol: symbol.into(),
+            price: price.into(),
+            change: change.into(),
+            direction,
+            current,
+            stale: false,
+            held: false,
+        })
+    };
+
+    /// Ein Fall: Name, logische Größe (`None`: genau die Mindestgröße mit
+    /// Leiste), Skalierung, Raster, aktive Zelle, Vorwahlen offen,
+    /// Fadenkreuz (Zelle und Ort als Anteil der Fläche), leere Zellen mit
+    /// Zustand, Zelle mit Zustand über Kerzen, Zelle mit Preislinien, ob
+    /// in der aktiven Zelle getippt wird (Eingabe mit Treffern der Suche).
+    struct Case {
+        tag: &'static str,
+        size: Option<(f64, f64)>,
+        scale: f64,
+        grid: Grid,
+        active: usize,
+        open: bool,
+        cross: (usize, f64, f64),
+        empty: &'static [(usize, Option<Status>)],
+        stale: Option<usize>,
+        lines: Option<usize>,
+        typing: bool,
+    }
+    let grid = |c, r| Grid::new(c, r).unwrap();
+    let cases = [
+        Case {
+            tag: "2x2-2x",
+            size: Some((1600.0, 900.0)),
+            scale: 2.0,
+            grid: grid(2, 2),
+            active: 1,
+            open: false,
+            cross: (2, 0.93, 0.9),
+            empty: &[(3, Some(Status::Loading))],
+            stale: Some(1),
+            lines: Some(0),
+            typing: false,
+        },
+        Case {
+            tag: "4x4-2x",
+            size: Some((1440.0, 900.0)),
+            scale: 2.0,
+            grid: grid(4, 4),
+            active: 6,
+            open: false,
+            cross: (9, 0.9, 0.85),
+            empty: &[(5, Some(Status::Disconnected { retry_in: 5 })), (14, None)],
+            stale: Some(7),
+            lines: Some(10),
+            typing: false,
+        },
+        Case {
+            tag: "4x4-min-2x",
+            size: None,
+            scale: 2.0,
+            grid: grid(4, 4),
+            active: 15,
+            open: false,
+            cross: (9, 0.9, 0.85),
+            empty: &[
+                (5, Some(Status::Disconnected { retry_in: 5 })),
+                (14, Some(Status::CompetingSession { retry_in: 10 })),
+            ],
+            stale: Some(7),
+            lines: Some(10),
+            typing: true,
+        },
+        Case {
+            tag: "3x2-1x",
+            size: Some((1280.0, 800.0)),
+            scale: 1.0,
+            grid: grid(3, 2),
+            active: 0,
+            open: false,
+            cross: (5, 0.95, 0.1),
+            empty: &[(1, Some(Status::NoData))],
+            stale: Some(3),
+            lines: Some(4),
+            typing: false,
+        },
+        Case {
+            tag: "1x1-2x",
+            size: Some((1200.0, 700.0)),
+            scale: 2.0,
+            grid: Grid::ONE,
+            active: 0,
+            open: false,
+            cross: (0, 0.6, 0.4),
+            empty: &[],
+            stale: None,
+            lines: Some(0),
+            typing: false,
+        },
+        Case {
+            tag: "2x2-offen-1.5x",
+            size: Some((1400.0, 850.0)),
+            scale: 1.5,
+            grid: grid(2, 2),
+            active: 0,
+            open: true,
+            cross: (3, 0.5, 0.5),
+            empty: &[(2, Some(Status::Loading))],
+            stale: None,
+            lines: None,
+            typing: false,
+        },
+    ];
+
+    for case in &cases {
+        let scale = case.scale;
+        let n = case.grid.count();
+        let mut panes: Vec<Pane> = (0..n)
+            .map(|i| {
+                let chart = match case.empty.iter().find(|(c, _)| *c == i) {
+                    Some(_) => empty(BarSize::M5),
+                    None => series(i),
+                };
+                let mut p = Pane::new(i as u64, chart, None, metrics);
+                p.raster = case.grid != Grid::ONE;
+                p
+            })
+            .collect();
+
+        // Mindestgröße wie `ChartWindow::min_size`.
+        let (min_w, min_h) = if case.grid == Grid::ONE {
+            panes[0].axes.min_window
+        } else {
+            let (mut w, mut h) = (0.0_f64, 0.0_f64);
+            for p in &panes {
+                w = w.max(p.axes.min_cell.0);
+                h = h.max(p.axes.min_cell.1);
+            }
+            let (cols, rows) = (f64::from(case.grid.cols), f64::from(case.grid.rows));
+            (
+                (cols * w + (cols - 1.0) * SEP_LOGICAL).max(MIN_WINDOW_LOGICAL.0),
+                (rows * h + (rows - 1.0) * SEP_LOGICAL).max(MIN_WINDOW_LOGICAL.1),
+            )
+        };
+        let list_w = sidebar_width_logical(metrics);
+        let (lw, lh) = case.size.unwrap_or(((min_w + list_w).ceil(), min_h.ceil()));
+        let (w, h) = ((lw * scale).round() as u32, (lh * scale).round() as u32);
+
+        // Leiste und Fläche wie `ChartWindow::sidebar` und `area`.
+        let sidebar = SidebarLayout::new(w, h, scale, metrics)
+            .filter(|l| f64::from(l.chart_width()) / scale + 0.5 >= min_w);
+        let area = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: sidebar.map_or(w, |l| l.chart_width().min(w)),
+            height: h,
+        };
+        let cells = raster::cells(area, case.grid, raster::separator_px(scale));
+        assert_eq!(cells.len(), n, "{}", case.tag);
+
+        // Fadenkreuz in Koordinaten seiner Zelle.
+        let (ci, fx, fy) = case.cross;
+        let plot = panes[ci].plot(cells[ci], scale).expect("Fläche");
+        let at = (f64::from(plot.width) * fx, f64::from(plot.height) * fy);
+        panes[ci].input(
+            kw_core::Input::CursorMoved { x: at.0, y: at.1 },
+            cells[ci],
+            scale,
+        );
+
+        let mut fallback = false;
+        let extras: Vec<Extras> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let p = &mut panes[i];
+                // Wie `ChartWindow::toolbar` und `Pane::toolbar` für einen
+                // Live-Chart, der wechseln kann.
+                let toolbar = p.plot(*c, scale).and_then(|plot| {
+                    let plain = || ToolbarLayout::new(plot.width, plot.height, scale, metrics);
+                    if i == 0 {
+                        let field = RasterField {
+                            grid: case.grid,
+                            open: case.open,
+                        };
+                        ToolbarLayout::with_raster(plot.width, plot.height, scale, metrics, field)
+                            .or_else(|| {
+                                fallback = true;
+                                plain()
+                            })
+                    } else {
+                        plain()
+                    }
+                });
+                // Wie `ChartWindow::redraw`: die Eingabe in der aktiven
+                // Zelle, sonst der Zustand der Verbindung.
+                let typed = (case.typing && i == case.active).then(|| {
+                    "Eingabe: ABC\n\
+                     > ABCD      STK NASDAQ   ABC HOLDINGS INC\n  \
+                     ABCE      STK NYSE     ABC ENERGY CORP"
+                        .to_owned()
+                });
+                let status = typed.or_else(|| {
+                    case.empty
+                        .iter()
+                        .find(|(e, _)| *e == i)
+                        .and_then(|(_, s)| s.as_ref().map(Status::text))
+                        .or_else(|| (case.stale == Some(i)).then(|| Status::Stale.text()))
+                });
+                let lines = match (case.lines == Some(i), p.view(*c, scale)) {
+                    (true, Some(view)) => {
+                        let (lo, hi) = (
+                            view.y_to_price(f64::from(view.plot.height)),
+                            view.y_to_price(0.0),
+                        );
+                        let at = |t: f64| lo + (hi - lo) * t;
+                        vec![
+                            PriceLine {
+                                price: at(0.3),
+                                kind: LineKind::ShortPut,
+                                text: "-2 P 540 · 19.12. · 17 T · -4.2%".into(),
+                                dashed: false,
+                            },
+                            PriceLine {
+                                price: at(0.7),
+                                kind: LineKind::Manual,
+                                text: String::new(),
+                                dashed: false,
+                            },
+                        ]
+                    }
+                    _ => Vec::new(),
+                };
+                Extras {
+                    toolbar: toolbar.zip(Some(p.chart.bar_size)),
+                    status,
+                    lines,
+                }
+            })
+            .collect();
+
+        // Jede Zelle für sich: Was über ihren Rand reicht, steht im Protokoll.
+        for (i, (p, c)) in panes.iter_mut().zip(&cells).enumerate() {
+            let e = &extras[i];
+            let (part, _) = p.scene(*c, scale, e.toolbar, e.status.as_deref(), &e.lines);
+            let (cw, ch) = (i64::from(c.width), i64::from(c.height));
+            let outside =
+                |x: i64, y: i64, ww: i64, hh: i64| x < 0 || y < 0 || x + ww > cw || y + hh > ch;
+            let mut bad = Vec::new();
+            for o in part.underlays.iter().chain(&part.overlays) {
+                if outside(o.x.into(), o.y.into(), o.w.into(), o.h.into()) {
+                    bad.push(format!(
+                        "Rechteck {:?} {},{} {}×{}",
+                        o.ink, o.x, o.y, o.w, o.h
+                    ));
+                }
+            }
+            for r in &part.rects {
+                if outside(r.x.into(), r.y.into(), r.w.into(), r.h.into()) {
+                    bad.push(format!("Kerze {},{} {}×{}", r.x, r.y, r.w, r.h));
+                }
+            }
+            for l in &part.labels {
+                let k = l.clip;
+                if outside(k.x0.into(), k.y0.into(), k.width.into(), k.height.into()) {
+                    bad.push(format!("Text {:?} Ausschnitt {k:?}", l.text));
+                }
+            }
+            for t in &part.hints {
+                let k = t.clip;
+                if outside(k.x0.into(), k.y0.into(), k.width.into(), k.height.into()) {
+                    bad.push(format!("Hinweis {:?} Ausschnitt {k:?}", t.text));
+                }
+            }
+            for b in &bad {
+                println!("{} Zelle {i}: über den Rand: {b}", case.tag);
+            }
+        }
+
+        let (mut scene, crosses) =
+            pane::compose(&mut panes, &cells, area, case.active, scale, &extras);
+        if let Some(l) = sidebar {
+            let symbols = ["AAAZ6", "BBBB", "CCCZ6", "DDDD", "EEEE"];
+            let shown = symbols[case.active % 5];
+            let mut entries = vec![header("Watchlist", symbols.len(), true)];
+            for (k, s) in symbols.iter().enumerate() {
+                let (change, dir) = if k % 2 == 0 {
+                    ("+0.42%", Direction::Up)
+                } else {
+                    ("-1.10%", Direction::Down)
+                };
+                entries.push(row(s, "123.45", change, dir, *s == shown));
+            }
+            let first = l.first_row(entries.len(), 0, None);
+            sidebar_scene(
+                &l,
+                crate::watchlist::TITLE,
+                &entries,
+                first,
+                Some(crate::watchlist::HINT),
+                &mut scene,
+            );
+        }
+        let toolbars = extras.iter().filter(|e| e.toolbar.is_some()).count();
+        let c0 = cells[0];
+        // Breite der Leisten ohne Grenze gegen die Fläche der Zelle 0,
+        // logisch.
+        let need = |raster: Option<RasterField>| {
+            let l = match raster {
+                Some(r) => ToolbarLayout::with_raster(100_000, 100_000, scale, metrics, r),
+                None => ToolbarLayout::new(100_000, 100_000, scale, metrics),
+            };
+            l.map_or(0.0, |l| l.width() as f64 / scale)
+        };
+        let field = |open| {
+            Some(RasterField {
+                grid: case.grid,
+                open,
+            })
+        };
+        println!(
+            "{}: Fläche der Zelle 0 {:.0} breit; Leiste braucht {:.0}, mit Rasterfeld \
+             {:.0}, offen {:.0} (logisch)",
+            case.tag,
+            panes[0]
+                .plot(c0, scale)
+                .map_or(0.0, |p| f64::from(p.width) / scale),
+            need(None),
+            need(field(false)),
+            need(field(true)),
+        );
+        println!(
+            "{}: {w}×{h} physisch ({lw}×{lh} logisch, Skalierung {scale}), Mindestgröße \
+             {min_w:.0}×{min_h:.0} logisch, Watchlist {}, Zelle 0 {}×{} physisch \
+             ({:.0}×{:.0} logisch), Leisten {toolbars} von {n}, Rasterfeld {}, \
+             Fadenkreuz in Zelle {ci}: {}",
+            case.tag,
+            if sidebar.is_some() { "ja" } else { "nein" },
+            c0.width,
+            c0.height,
+            f64::from(c0.width) / scale,
+            f64::from(c0.height) / scale,
+            if fallback {
+                "fehlt (passt nicht)"
+            } else {
+                "ja"
+            },
+            if crosses[ci].is_some() { "ja" } else { "nein" },
+        );
+        render_ppm(
+            &g,
+            w,
+            h,
+            scale,
+            &scene,
+            &out.join(format!("raster-{}.ppm", case.tag)),
+        );
+    }
+}
