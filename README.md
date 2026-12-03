@@ -48,6 +48,10 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Das Fenster wächst, bis jeder Chart seine Mindestgröße hat und die Watchlist daneben passt, soweit der Bildschirm reicht.
   - Höchstens 32 Charts über alle Fenster, damit die Abfragen bei IB unter deren Grenze bleiben.
   - Raster, Charts und `alle` jedes Fensters kommen beim nächsten Start wieder.
+- **Einstellungen:** Befehl + Komma (Windows: Strg + Komma) oder ein Klick auf `≡` oben rechts in der Watchlist öffnet ein kleines Menü mitten im Fenster.
+  - Farben: „Standard“ (dunkelblaugrau) oder „Schwarz (OLED)“ mit echtem Schwarz als Hintergrund. Ein Klick gilt sofort für alle Fenster.
+  - Esc, `×` oder ein Klick daneben schließt das Menü.
+  - Gespeichert in `einstellungen.txt` im Benutzerordner, neben `zuletzt.txt`.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
   - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).

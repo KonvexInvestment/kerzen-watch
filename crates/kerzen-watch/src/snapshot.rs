@@ -313,6 +313,7 @@ fn snapshot_watchlist() {
                 Some(crate::watchlist::HINT),
                 &mut scene,
             );
+            kw_core::menu_mark_scene(&sidebar, false, &mut scene);
             let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, Palette::default());
             r.prepare(&g.device, &g.queue, w, h, scale, &scene).unwrap();
             let target = Offscreen::new(&g.device, w, h, TARGET_FORMAT);
@@ -328,8 +329,14 @@ fn snapshot_watchlist() {
 
 /// Zeichnet `scene` offscreen in `w × h` physischen Pixeln und schreibt
 /// das Bild nach `path`.
-fn render_ppm(g: &Headless, w: u32, h: u32, scale: f64, scene: &kw_core::Scene, path: &Path) {
-    let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, Palette::default());
+fn render_ppm(
+    g: &Headless,
+    (w, h, scale): (u32, u32, f64),
+    palette: Palette,
+    scene: &kw_core::Scene,
+    path: &Path,
+) {
+    let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, palette);
     r.prepare(&g.device, &g.queue, w, h, scale, scene).unwrap();
     let target = Offscreen::new(&g.device, w, h, TARGET_FORMAT);
     let mut encoder = g
@@ -756,6 +763,7 @@ fn snapshot_raster() {
                 Some(crate::watchlist::HINT),
                 &mut scene,
             );
+            kw_core::menu_mark_scene(&l, false, &mut scene);
         }
         let toolbars = extras.iter().filter(|e| e.toolbar.is_some()).count();
         let c0 = cells[0];
@@ -806,11 +814,33 @@ fn snapshot_raster() {
         );
         render_ppm(
             &g,
-            w,
-            h,
-            scale,
+            (w, h, scale),
+            Palette::default(),
             &scene,
             &out.join(format!("raster-{}.ppm", case.tag)),
         );
+        // Einstellungen: derselbe Fall in Schwarz mit offenem Menü und
+        // hellem Feld im Kopf der Watchlist.
+        if case.tag == "2x2-2x" || case.tag == "4x4-min-2x" {
+            let black = kw_core::Settings {
+                theme: kw_core::Theme::Black,
+            };
+            if let Some(l) = sidebar {
+                scene
+                    .labels
+                    .retain(|t| t.text != kw_core::settings::MENU_MARK);
+                kw_core::menu_mark_scene(&l, true, &mut scene);
+            }
+            let menu =
+                kw_core::SettingsLayout::new(w, h, scale, metrics, &black).expect("Menü passt");
+            kw_core::settings_scene(&menu, &mut scene);
+            render_ppm(
+                &g,
+                (w, h, scale),
+                Palette::of_theme(black.theme),
+                &scene,
+                &out.join(format!("raster-{}-schwarz-menue.ppm", case.tag)),
+            );
+        }
     }
 }
