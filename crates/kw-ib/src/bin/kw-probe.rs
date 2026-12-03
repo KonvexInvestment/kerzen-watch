@@ -1442,8 +1442,9 @@ fn run_positions(conn: &Conn) -> ExitCode {
                 |tz| Timestamp::now().to_zoned_datetime(tz),
             )
             .date();
-        let decimals = kw_core::decimal::Tick::of(instrument.min_tick).map_or(2, |t| t.decimals());
-        let lines = position_lines(&instrument, &holdings, None, today, decimals);
+        let format = kw_core::decimal::Tick::of(instrument.min_tick)
+            .map_or(kw_core::PriceFormat::Decimal(2), kw_core::PriceFormat::of);
+        let lines = position_lines(&instrument, &holdings, None, today, format);
         say(format!(
             "Chart {symbol} ({}, conId {}): {} Linien",
             instrument.local_symbol,

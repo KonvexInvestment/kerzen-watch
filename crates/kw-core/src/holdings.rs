@@ -25,6 +25,7 @@ use jiff::civil::Date;
 
 use crate::decimal::format_fixed;
 use crate::instrument::{Instrument, InstrumentKind};
+use crate::price_format::PriceFormat;
 use crate::price_lines::{LineKind, PriceLine};
 
 /// Put oder Call.
@@ -333,14 +334,20 @@ fn distance_text(price: f64, last: Option<f64>) -> Option<String> {
 
 /// Linien der Positionen im Chart von `chart`. `last` ist der letzte
 /// Kurs (für den Abstand), `today` das Datum in Börsenzeit (für die Tage
-/// bis zum Verfall), `decimals` die Stellen der Preise im Chart.
+/// bis zum Verfall), `format` die Schreibweise der Preise im Chart.
+/// Strikes stehen bei Anleihe-Futures in Zweiunddreißigsteln wie die Achse
+/// (`111'16`), sonst ohne überflüssige Stellen ([`strike_text`]).
 pub fn position_lines(
     chart: &Instrument,
     holdings: &[Holding],
     last: Option<f64>,
     today: Date,
-    decimals: u32,
+    format: PriceFormat,
 ) -> Vec<PriceLine> {
+    let strike_text = |s: f64| match format {
+        PriceFormat::ThirtySeconds { .. } if format.is_exact(s) => format.text(s),
+        _ => strike_text(s),
+    };
     let mut out = Vec::new();
     for h in holdings.iter().filter(|h| belongs_to(h, chart)) {
         match h.option {
@@ -414,7 +421,7 @@ pub fn position_lines(
                     text: format!(
                         "{} @ {}",
                         quantity_text(h.quantity),
-                        format_fixed(entry, decimals)
+                        format.exact_text(entry)
                     ),
                     dashed: false,
                 });
@@ -490,7 +497,7 @@ mod tests {
             235.0,
             Some(756_733),
         );
-        let lines = position_lines(&spy, &[h], Some(563.7), TODAY, 2);
+        let lines = position_lines(&spy, &[h], Some(563.7), TODAY, PriceFormat::Decimal(2));
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].price, 540.0);
         assert_eq!(lines[0].kind, LineKind::ShortPut);
@@ -500,6 +507,24 @@ mod tests {
         assert!(lines[1].dashed);
         assert_eq!(lines[1].kind, LineKind::ShortPut);
         assert_eq!(lines[1].text, "BE P 540 · -4.6%");
+        // Im Chart eines Anleihe-Futures stehen Strike und Einstand in
+        // Zweiunddreißigsteln wie die Achse.
+        let mut zn = instrument(756_733, InstrumentKind::Stock, "SPY");
+        zn.min_tick = 1.0 / 64.0;
+        let h = option(
+            1,
+            "SPY",
+            Right::Put,
+            111.5,
+            date(2026, 12, 19),
+            -2.0,
+            50.0,
+            Some(756_733),
+        );
+        let format = PriceFormat::ThirtySeconds { parts: 2 };
+        let lines = position_lines(&zn, &[h], None, TODAY, format);
+        assert_eq!(lines[0].text, "-2 P 111'16 · 19.12. · 17 T");
+        assert_eq!(lines[1].text, "BE P 111'16");
     }
 
     #[test]
@@ -535,7 +560,13 @@ mod tests {
             100.0,
             Some(756_733),
         );
-        let lines = position_lines(&spx, &[call, long, elsewhere], None, TODAY, 2);
+        let lines = position_lines(
+            &spx,
+            &[call, long, elsewhere],
+            None,
+            TODAY,
+            PriceFormat::Decimal(2),
+        );
         let kinds: Vec<_> = lines.iter().map(|l| (l.kind, l.dashed)).collect();
         assert_eq!(
             kinds,
@@ -557,7 +588,7 @@ mod tests {
         let spy = instrument(756_733, InstrumentKind::Stock, "SPY");
         let h = option(1, "SPY", Right::Put, 540.0, TODAY, -1.0, 100.0, None);
         assert!(h.needs_underlying());
-        assert!(position_lines(&spy, &[h], None, TODAY, 2).is_empty());
+        assert!(position_lines(&spy, &[h], None, TODAY, PriceFormat::Decimal(2)).is_empty());
     }
 
     #[test]
@@ -575,14 +606,32 @@ mod tests {
             95.0,
             Some(13_455_763),
         );
-        let lines = position_lines(&vx, std::slice::from_ref(&h), Some(18.2), TODAY, 2);
+        let lines = position_lines(
+            &vx,
+            std::slice::from_ref(&h),
+            Some(18.2),
+            TODAY,
+            PriceFormat::Decimal(2),
+        );
         assert_eq!(lines[0].text, "-3 P 17.5 · 16.12. · 14 T · -3.8%");
         // Anderer Monat: nicht.
         vx.last_trade_date = Some(date(2027, 1, 20));
-        assert!(position_lines(&vx, std::slice::from_ref(&h), None, TODAY, 2).is_empty());
+        assert!(
+            position_lines(
+                &vx,
+                std::slice::from_ref(&h),
+                None,
+                TODAY,
+                PriceFormat::Decimal(2)
+            )
+            .is_empty()
+        );
         // Und im Chart des Index über den Basiswert.
         let vix = instrument(13_455_763, InstrumentKind::Index, "VIX");
-        assert_eq!(position_lines(&vix, &[h], None, TODAY, 2).len(), 2);
+        assert_eq!(
+            position_lines(&vix, &[h], None, TODAY, PriceFormat::Decimal(2)).len(),
+            2
+        );
     }
 
     #[test]
@@ -600,7 +649,7 @@ mod tests {
             option: None,
             underlying: None,
         };
-        let lines = position_lines(&es, &[fut], None, TODAY, 2);
+        let lines = position_lines(&es, &[fut], None, TODAY, PriceFormat::Decimal(2));
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].price, 6012.25);
         assert_eq!(lines[0].kind, LineKind::Entry);
@@ -683,7 +732,7 @@ mod tests {
                 Some(spy.con_id),
             ),
         ];
-        let lines = position_lines(&spy, &fly, None, TODAY, 2);
+        let lines = position_lines(&spy, &fly, None, TODAY, PriceFormat::Decimal(2));
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().all(|l| !l.dashed));
         // Gekaufte Option mit anderem Verfall oder anderer Art: Breakeven bleibt.
@@ -719,7 +768,7 @@ mod tests {
                 Some(spy.con_id),
             ),
         ];
-        let lines = position_lines(&spy, &naked, None, TODAY, 2);
+        let lines = position_lines(&spy, &naked, None, TODAY, PriceFormat::Decimal(2));
         assert_eq!(lines.iter().filter(|l| l.dashed).count(), 1);
     }
 

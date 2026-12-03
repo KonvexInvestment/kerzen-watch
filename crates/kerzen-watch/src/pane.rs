@@ -9,7 +9,7 @@
 //! verschoben ([`kw_core::Scene::translate`]). So bleiben Navigator,
 //! Achsen und Fadenkreuz genau wie beim Fenster mit einem Chart.
 
-use kw_core::decimal::MAX_DECIMALS;
+use kw_core::PriceFormat;
 use kw_core::holdings::position_lines;
 use kw_core::price_lines::{HIT_LOGICAL, line_at};
 use kw_core::raster;
@@ -178,8 +178,11 @@ impl Pane {
                 None => now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
             };
             let last = self.chart.bars.last().map(|b| b.close);
-            let decimals = self.axes.tick.map_or(2, |t| t.decimals().min(MAX_DECIMALS));
-            out = position_lines(instrument, holdings, last, today, decimals);
+            let format = self
+                .axes
+                .tick
+                .map_or(PriceFormat::Decimal(2), PriceFormat::of);
+            out = position_lines(instrument, holdings, last, today, format);
         }
         if let Some(key) = self.line_key() {
             out.extend(lines.get(&key).iter().map(|&price| PriceLine {

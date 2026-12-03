@@ -16,8 +16,14 @@
 //! - Jede Beschriftung ist ein exakter Dezimaltext; ihr Wert ist dieser
 //!   Text als `f64` gelesen und liegt in `price_lo ..= price_hi`. Gezeigt
 //!   wird nur, was ganz in die Fläche passt, mittig auf der Zeile des Werts.
+//! - Anleihe-Futures ([`PriceFormat::ThirtySeconds`]): Schritte vom Tick an
+//!   je verdoppelt bis 1/2 Punkt (1/64, 1/32, 1/16 … 1/2), dann
+//!   `{1, 2, 5} · 10^k` Punkte; Beschriftungen in Zweiunddreißigsteln
+//!   (`112'16`). Ein solcher Schritt ist `2^−k` und darum exakt ein `f64`,
+//!   seine Vielfachen ebenso (Paket „ZN-Preisformat“).
 
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed, scaled};
+use crate::price_format::{PriceFormat, thirty_second_parts};
 use crate::view::Viewport;
 
 /// Mindestabstand zweier Beschriftungen in Zeilenhöhen.
@@ -63,6 +69,10 @@ pub struct PriceAxis {
     pub step: Option<Step>,
     /// Nachkommastellen der Beschriftungen und des Preises an der Maus.
     pub decimals: u32,
+    /// Schreibweise der Beschriftungen und des Preises an der Maus: bei
+    /// Anleihe-Futures Zweiunddreißigstel, sonst dezimal mit `decimals`
+    /// Stellen.
+    pub format: PriceFormat,
     /// Von unten nach oben (steigende Werte).
     pub labels: Vec<PriceLabel>,
 }
@@ -77,10 +87,25 @@ pub fn axis_decimals(tick: Option<Tick>, step: Option<Step>) -> u32 {
 }
 
 /// Mögliche Schritte in steigender Reihenfolge.
-pub fn candidates(tick: Tick) -> impl Iterator<Item = Step> {
+pub fn candidates(tick: Tick) -> Box<dyn Iterator<Item = Step>> {
+    if let Some(parts) = thirty_second_parts(tick) {
+        // 2^−k = 5^k · 10^−k Punkte, von 1/(32 · parts) bis 1/2.
+        let finest = 5 + parts.trailing_zeros();
+        let binary = (1..=finest).rev().map(|k| Step {
+            n: 5u128.pow(k),
+            exp: -(k as i32),
+        });
+        let points = (0..=MAX_EXP).flat_map(|e| {
+            [1u128, 2, 5].into_iter().map(move |c| Step {
+                n: c,
+                exp: e as i32,
+            })
+        });
+        return Box::new(binary.chain(points));
+    }
     let friendly = tick.is_decimal_friendly();
     let d = tick.decimals() as i32;
-    (0..=MAX_EXP).flat_map(move |e| {
+    Box::new((0..=MAX_EXP).flat_map(move |e| {
         [1u128, 2, 5].into_iter().filter_map(move |c| {
             let exp = e as i32 - d;
             if friendly {
@@ -94,7 +119,7 @@ pub fn candidates(tick: Tick) -> impl Iterator<Item = Step> {
                 })
             }
         })
-    })
+    }))
 }
 
 /// Abstand eines Schritts in physischen Pixeln.
@@ -129,7 +154,7 @@ const EXACT_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 /// Beschriftungen für einen Schritt; `None`, wenn die Werte nicht streng
 /// steigen oder zwei Kästen einander näher als `h` kommen.
-fn labels_for(view: &Viewport, step: Step, decimals: u32, h: i64) -> Option<Vec<PriceLabel>> {
+fn labels_for(view: &Viewport, step: Step, format: PriceFormat, h: i64) -> Option<Vec<PriceLabel>> {
     let height = i64::from(view.plot.height);
     let s = step.value();
     let (lo, hi) = (view.price_lo, view.price_hi);
@@ -148,15 +173,33 @@ fn labels_for(view: &Viewport, step: Step, decimals: u32, h: i64) -> Option<Vec<
         let Some(n) = i128::from(j).checked_mul(step.n as i128) else {
             continue;
         };
-        let text = scaled(n, step.exp, decimals);
-        let Ok(value) = text.parse::<f64>() else {
-            continue;
+        let (text, value) = match format {
+            PriceFormat::Decimal(decimals) => {
+                let text = scaled(n, step.exp, decimals);
+                let Ok(value) = text.parse::<f64>() else {
+                    continue;
+                };
+                (text, value)
+            }
+            // Wert aus dem exakten Vielfachen; ist es kein f64, taugt der
+            // Schritt nicht, wie dezimal (Codex ZN R1).
+            PriceFormat::ThirtySeconds { parts } => {
+                let d = 5 + parts.trailing_zeros();
+                let exact = scaled(n, step.exp, d);
+                let Ok(value) = exact.parse::<f64>() else {
+                    continue;
+                };
+                if format_fixed(value, d) != exact {
+                    return None;
+                }
+                (format.text(value), value)
+            }
         };
         // Der Text muss der Text seines f64 sein, wie ihn das Fadenkreuz in
         // dieser Zeile zeigt; sonst stünden zwei Preise für einen Wert da,
         // etwa „…000.04“ für den f64 mit der Darstellung „…000.05“ (Codex
         // S4 R3). Dann taugt der Schritt nicht.
-        if format_fixed(value, decimals) != text {
+        if format.text(value) != text {
             return None;
         }
         if !(lo <= value && value <= hi) {
@@ -183,6 +226,7 @@ pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis 
     let empty = |step| PriceAxis {
         step,
         decimals: axis_decimals(tick, step),
+        format: PriceFormat::with_decimals(tick, axis_decimals(tick, step)),
         labels: Vec::new(),
     };
     let (Some(tick), true) = (tick, view.plot.is_drawable()) else {
@@ -198,29 +242,32 @@ pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis 
     // Fläche liegt, kann nur noch der nächste einen haben: Die Vielfachen
     // jedes späteren Schritts sind Vielfache dieses (Schritte 1, 2, 5 je
     // Dekade). Er wird noch versucht, dann bleibt die Achse leer (Codex S4 R2).
-    let mut none_inside: Option<(Step, u32)> = None;
+    let mut none_inside: Option<(Step, u32, PriceFormat)> = None;
     for step in candidates(tick).skip_while(|c| *c != first) {
         if !step.value().is_finite() {
             break;
         }
         let decimals = axis_decimals(Some(tick), Some(step));
-        match labels_for(view, step, decimals, h) {
+        let format = PriceFormat::with_decimals(Some(tick), decimals);
+        match labels_for(view, step, format, h) {
             Some(labels) if !labels.is_empty() => {
                 return PriceAxis {
                     step: Some(step),
                     decimals,
+                    format,
                     labels,
                 };
             }
             _ if none_inside.is_some() => break,
-            Some(_) => none_inside = Some((step, decimals)),
+            Some(_) => none_inside = Some((step, decimals, format)),
             None => {}
         }
     }
     match none_inside {
-        Some((step, decimals)) => PriceAxis {
+        Some((step, decimals, format)) => PriceAxis {
             step: Some(step),
             decimals,
+            format,
             labels: Vec::new(),
         },
         None => empty(None),
@@ -309,6 +356,85 @@ mod tests {
         assert_eq!(texts(&axis), ["10.20", "10.80"]);
     }
 
+    /// Wie [`check_axis`] für Anleihe-Futures: Werte im Bereich, Vielfache
+    /// eines Teils, Text wie am Fadenkreuz, Kästen getrennt.
+    fn check_thirty_seconds(axis: &PriceAxis, v: &Viewport, parts: u32, h: i64) {
+        assert_eq!(axis.format, PriceFormat::ThirtySeconds { parts });
+        let per_point = f64::from(32 * parts);
+        for l in &axis.labels {
+            assert!(v.price_lo <= l.value && l.value <= v.price_hi, "{}", l.text);
+            assert!(l.top >= 0 && l.top + h <= i64::from(v.plot.height));
+            assert_eq!((l.value * per_point).fract(), 0.0, "{}", l.text);
+            assert_eq!(axis.format.text(l.value), l.text);
+        }
+        for p in axis.labels.windows(2) {
+            assert!(p[0].value < p[1].value, "{} / {}", p[0].text, p[1].text);
+            assert!(p[0].top - p[1].top >= h, "{} / {}", p[0].text, p[1].text);
+        }
+    }
+
+    #[test]
+    fn bond_futures_step_in_thirty_seconds() {
+        let zn = Tick::of(1.0 / 64.0).unwrap();
+        let first: Vec<f64> = candidates(zn).take(9).map(|s| s.value()).collect();
+        assert_eq!(
+            first,
+            [
+                1.0 / 64.0,
+                1.0 / 32.0,
+                1.0 / 16.0,
+                0.125,
+                0.25,
+                0.5,
+                1.0,
+                2.0,
+                5.0
+            ]
+        );
+        // 400 Zeilen für einen Punkt: 1/16 sind 25 px, 1/8 sind 50 px ≥ 32.
+        let v = view(112.0, 113.0, 400);
+        let axis = price_axis(&v, Some(zn), 16);
+        assert_eq!(axis.format, PriceFormat::ThirtySeconds { parts: 2 });
+        assert_eq!(axis.step.map(|s| s.value()), Some(0.125));
+        assert_eq!(
+            texts(&axis),
+            [
+                "112'04", "112'08", "112'12", "112'16", "112'20", "112'24", "112'28"
+            ]
+        );
+        check_axis(&axis, &v, zn, 16);
+        // Fein genug für halbe Zweiunddreißigstel.
+        let axis = price_axis(&view(112.0, 112.0625, 400), Some(zn), 16);
+        assert_eq!(texts(&axis), ["112'00.5", "112'01", "112'01.5"]);
+        // ZB ohne Teile, ZT mit Achteln.
+        let zb = Tick::of(1.0 / 32.0).unwrap();
+        assert_eq!(candidates(zb).next().map(|s| s.value()), Some(1.0 / 32.0));
+        let zt = Tick::of(1.0 / 256.0).unwrap();
+        let axis = price_axis(&view(103.0, 103.015625, 400), Some(zt), 16);
+        assert_eq!(texts(&axis), ["103'00.125", "103'00.25", "103'00.375"]);
+    }
+
+    #[test]
+    fn huge_bond_prices_skip_steps_a_f64_cannot_hold() {
+        // Bei 10¹⁶ ist 10¹⁶ + 5 kein f64; der Schritt 5 ergäbe ungleiche
+        // Abstände, also gilt 10 (Codex ZN R1).
+        let zb = Tick::of(1.0 / 32.0).unwrap();
+        let v = view(1e16, 1e16 + 100.0, 1000);
+        let axis = price_axis(&v, Some(zb), 16);
+        assert_eq!(axis.step.map(|s| s.value()), Some(10.0));
+        assert!(!axis.labels.is_empty());
+        for p in axis.labels.windows(2) {
+            assert_eq!(
+                p[1].value - p[0].value,
+                10.0,
+                "{} / {}",
+                p[0].text,
+                p[1].text
+            );
+        }
+        check_axis(&axis, &v, zb, 16);
+    }
+
     #[test]
     fn without_a_readable_tick_the_axis_is_empty() {
         let axis = price_axis(&view(10.0, 11.0, 100), None, 16);
@@ -325,6 +451,9 @@ mod tests {
     /// Prüft, was jede Achse erfüllen muss: Werte im Bereich und streng
     /// steigend, exakte Vielfache des Ticks, Kästen getrennt und in der Fläche.
     fn check_axis(axis: &PriceAxis, v: &Viewport, tick: Tick, h: i64) {
+        if let Some(parts) = thirty_second_parts(tick) {
+            return check_thirty_seconds(axis, v, parts, h);
+        }
         let d = axis.decimals;
         let tick_units = (tick.units() as i128) * 10i128.pow(d - tick.decimals());
         for l in &axis.labels {
@@ -460,19 +589,38 @@ mod tests {
             let axis = price_axis(&v, Some(tick), h);
             let d = axis.decimals;
             prop_assert_eq!(d, tick.decimals().max(axis.step.map_or(0, |s| s.decimals())));
-            let tick_units = (tick.units() as i128) * 10i128.pow(d - tick.decimals());
+            // Anleihe-Futures zählen in Teilen eines Zweiunddreißigstels,
+            // alle anderen in Einheiten der letzten Stelle.
+            let thirty = thirty_second_parts(tick);
+            let tick_units = match thirty {
+                Some(_) => 1,
+                None => (tick.units() as i128) * 10i128.pow(d - tick.decimals()),
+            };
             let mut prev: Option<(&PriceLabel, i128)> = None;
             for l in &axis.labels {
                 prop_assert!(lo <= l.value && l.value <= hi, "{} außerhalb", l.text);
                 prop_assert!(l.top >= 0 && l.top + i64::from(h) <= i64::from(height));
-                let frac = l.text.split_once('.').map_or(0, |(_, f)| f.len());
-                prop_assert_eq!(frac as u32, d, "{}", l.text);
-                let units = parse_units(&l.text, d).unwrap();
+                let units = match thirty {
+                    Some(parts) => {
+                        let n = l.value * f64::from(32 * parts);
+                        prop_assert_eq!(n.fract(), 0.0, "{} kein Vielfaches", l.text);
+                        prop_assert_eq!(axis.format.text(l.value), l.text.clone());
+                        n as i128
+                    }
+                    None => {
+                        let frac = l.text.split_once('.').map_or(0, |(_, f)| f.len());
+                        prop_assert_eq!(frac as u32, d, "{}", l.text);
+                        prop_assert_eq!(l.text.parse::<f64>().unwrap(), l.value);
+                        parse_units(&l.text, d).unwrap()
+                    }
+                };
                 prop_assert_eq!(units % tick_units, 0, "{} kein Vielfaches", l.text);
-                prop_assert_eq!(l.text.parse::<f64>().unwrap(), l.value);
                 if let Some((p, pu)) = prev {
                     let step = axis.step.unwrap();
-                    let step_units = parse_units(&scaled(step.n as i128, step.exp, d), d).unwrap();
+                    let step_units = match thirty {
+                        Some(parts) => (step.value() * f64::from(32 * parts)) as i128,
+                        None => parse_units(&scaled(step.n as i128, step.exp, d), d).unwrap(),
+                    };
                     prop_assert_eq!(units - pu, step_units, "Lücke zwischen {} und {}", p.text, l.text);
                     // Höherer Wert weiter oben, Kästen getrennt.
                     prop_assert!(p.top - l.top >= i64::from(h), "{} und {} überlappen", p.text, l.text);
@@ -495,7 +643,8 @@ mod tests {
                     .take_while(|c| *c != step)
                 {
                     let d = axis_decimals(Some(tick), Some(c));
-                    let labels = labels_for(&v, c, d, i64::from(h));
+                    let format = PriceFormat::with_decimals(Some(tick), d);
+                    let labels = labels_for(&v, c, format, i64::from(h));
                     prop_assert!(labels.is_none_or(|l| l.is_empty()), "{c:?} vor {step:?}");
                 }
                 prop_assert!(axis.labels.len() as f64 <= f64::from(height) / pitch + 1.0);
