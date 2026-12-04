@@ -19,6 +19,7 @@ use kw_core::{
     BarSize, ChartLayout, Decor, Holding, Input, LineKind, Navigator, PlotRect, PriceLine, Scene,
     TextMetrics, ToolbarLayout, chart_scene, crosshair, toolbar_scene,
 };
+use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
 use kw_ib::worker::LiveEvent;
 
@@ -312,6 +313,41 @@ impl Pane {
         }
     }
 
+    /// Beschreibung für den Wochenend-Worker (Hyperliquid).
+    pub fn chart_watch(&self) -> Option<ChartWatch> {
+        self.live.as_ref()?.chart_watch(self.id)
+    }
+
+    /// Ereignis des Wochenend-Workers.
+    pub fn weekend_event(&mut self, event: WeekendEvent) -> Changed {
+        let Some(live) = self.live.as_mut() else {
+            return Changed::default();
+        };
+        let applied = live.apply_weekend(event, &mut self.chart, &mut self.nav);
+        let min_size = applied.data.is_some_and(|c| self.data_changed(c));
+        Changed {
+            min_size,
+            title: applied.title,
+            frame: applied.frame,
+            kept: applied.kept,
+        }
+    }
+
+    /// Entfernt eine aktive Wochenendüberlagerung sofort.
+    pub fn clear_weekend(&mut self) -> Changed {
+        let Some(live) = self.live.as_mut() else {
+            return Changed::default();
+        };
+        let applied = live.clear_weekend(&mut self.chart, &mut self.nav);
+        let min_size = applied.data.is_some_and(|c| self.data_changed(c));
+        Changed {
+            min_size,
+            title: applied.title,
+            frame: applied.frame,
+            kept: applied.kept,
+        }
+    }
+
     /// Anfrage nach älteren Kerzen, wenn die Ansicht nah am Anfang ist.
     pub fn older_request(&mut self) -> Option<OlderRequest> {
         let near = self.nav.near_start(&self.chart.bars);
@@ -357,6 +393,7 @@ impl Pane {
         let decor = Decor {
             status,
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
+            weekend_from: self.live.as_ref().and_then(Live::weekend_from),
             top: toolbar.map_or(0, |(t, _)| t.height),
             lines,
             name,

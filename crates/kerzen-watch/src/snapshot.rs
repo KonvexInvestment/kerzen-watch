@@ -827,6 +827,7 @@ fn snapshot_raster() {
         if case.tag == "2x2-2x" || case.tag == "4x4-min-2x" {
             let black = kw_core::Settings {
                 theme: kw_core::Theme::Black,
+                ..kw_core::Settings::default()
             };
             if let Some(l) = sidebar {
                 scene

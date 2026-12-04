@@ -1,0 +1,30 @@
+[package]
+name = "kw-hl"
+description = "Nur lesende Anbindung an die öffentliche Hyperliquid-API (HIP-3) für den Wochenendhandel."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kw-core.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+clap.workspace = true
+crossbeam-channel = "0.5.17"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+
+[[bin]]
+name = "kw-hl-probe"
+path = "src/bin/kw-hl-probe.rs"
+
+[lints]
+workspace = true

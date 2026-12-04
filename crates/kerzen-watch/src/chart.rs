@@ -160,6 +160,7 @@ impl Axes {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         }
     }
 }

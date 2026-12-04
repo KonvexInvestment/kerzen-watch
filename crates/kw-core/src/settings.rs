@@ -31,9 +31,14 @@ const OTHER: &str = "○";
 const TITLE: &str = "Einstellungen";
 const CLOSE: &str = "×";
 const THEME_TITLE: &str = "Farben";
+const WEEKEND_TITLE: &str = "Wochenendhandel";
+const WEEKEND_ON: &str = "Ein (Hyperliquid)";
+const WEEKEND_OFF: &str = "Aus";
 const FOOTER: &str = "Esc schließt";
 /// Schlüssel der Farben in `einstellungen.txt`.
 const THEME_KEY: &str = "farben";
+/// Schlüssel für den Wochenendhandel über Hyperliquid in `einstellungen.txt`.
+const WEEKEND_KEY: &str = "wochenende";
 
 /// Farben des Programms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -72,9 +77,28 @@ impl Theme {
 }
 
 /// Alle Einstellungen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub theme: Theme,
+    /// Wochenendhandel über Hyperliquid (HIP-3) einblenden.
+    pub weekend: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            theme: Theme::default(),
+            weekend: true,
+        }
+    }
+}
+
+fn parse_bool_word(word: &str) -> Option<bool> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "an" | "ein" | "true" | "1" => Some(true),
+        "aus" | "false" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 impl Settings {
@@ -91,10 +115,18 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if key.trim() == THEME_KEY
-                && let Some(theme) = Theme::parse(value)
-            {
-                out.theme = theme;
+            match key.trim() {
+                THEME_KEY => {
+                    if let Some(theme) = Theme::parse(value) {
+                        out.theme = theme;
+                    }
+                }
+                WEEKEND_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.weekend = on;
+                    }
+                }
+                _ => {}
             }
         }
         out
@@ -104,9 +136,12 @@ impl Settings {
         format!(
             "# kerzen-watch Einstellungen; das Programm schreibt diese Datei bei jeder Änderung neu.\n\
              # {THEME_KEY}: {}\n\
-             {THEME_KEY}={}\n",
+             {THEME_KEY}={}\n\
+             # {WEEKEND_KEY}: an oder aus (Hyperliquid)\n\
+             {WEEKEND_KEY}={}\n",
             Theme::ALL.map(Theme::word).join(" oder "),
-            self.theme.word()
+            self.theme.word(),
+            if self.weekend { "an" } else { "aus" }
         )
     }
 }
@@ -115,6 +150,7 @@ impl Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsHit {
     Theme(Theme),
+    Weekend(bool),
     Close,
 }
 
@@ -191,6 +227,29 @@ impl SettingsLayout {
                     TextStyle::Normal
                 },
                 hit: Some(SettingsHit::Theme(theme)),
+            });
+        }
+        top += row_h + pad_y;
+        rows.push(Row {
+            top,
+            indent: 0,
+            text: WEEKEND_TITLE.to_owned(),
+            style: TextStyle::Normal,
+            hit: None,
+        });
+        for (on, label) in [(true, WEEKEND_ON), (false, WEEKEND_OFF)] {
+            top += row_h;
+            let chosen = on == settings.weekend;
+            rows.push(Row {
+                top,
+                indent,
+                text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, label),
+                style: if chosen {
+                    TextStyle::Crosshair
+                } else {
+                    TextStyle::Normal
+                },
+                hit: Some(SettingsHit::Weekend(on)),
             });
         }
         top += row_h + pad_y;
@@ -357,13 +416,19 @@ mod tests {
     fn the_file_keeps_the_theme_and_ignores_the_unknown() {
         let black = Settings {
             theme: Theme::Black,
+            weekend: false,
         };
         assert_eq!(Settings::parse(&black.to_text()), black);
         assert!(black.to_text().contains("\nfarben=schwarz\n"));
+        assert!(black.to_text().contains("\nwochenende=aus\n"));
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::default().theme, Theme::Standard);
-        let odd = Settings::parse("# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\n");
+        assert!(Settings::default().weekend);
+        let odd = Settings::parse(
+            "# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\nwochenende=aus\nwochenende=vielleicht\n",
+        );
         assert_eq!(odd.theme, Theme::Black, "lila ist keine Farbe");
+        assert!(!odd.weekend);
     }
 
     #[test]
@@ -386,6 +451,9 @@ mod tests {
                 ("Farben", TextStyle::Normal),
                 ("● Standard", TextStyle::Crosshair),
                 ("○ Schwarz (OLED)", TextStyle::Normal),
+                ("Wochenendhandel", TextStyle::Normal),
+                ("● Ein (Hyperliquid)", TextStyle::Crosshair),
+                ("○ Aus", TextStyle::Normal),
                 ("Esc schließt", TextStyle::Normal),
                 ("×", TextStyle::Strong),
             ]
@@ -396,6 +464,9 @@ mod tests {
             None,
             Some(SettingsHit::Theme(Theme::Standard)),
             Some(SettingsHit::Theme(Theme::Black)),
+            None,
+            Some(SettingsHit::Weekend(true)),
+            Some(SettingsHit::Weekend(false)),
             None,
             Some(SettingsHit::Close),
         ]) {
@@ -426,6 +497,7 @@ mod tests {
             METRICS,
             &Settings {
                 theme: Theme::Black,
+                weekend: false,
             },
         )
         .unwrap();
@@ -436,6 +508,12 @@ mod tests {
                 .labels
                 .iter()
                 .any(|t| t.text == "● Schwarz (OLED)" && t.style == TextStyle::Crosshair)
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|t| t.text == "● Aus" && t.style == TextStyle::Crosshair)
         );
     }
 

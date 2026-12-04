@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use kw_core::{BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
+use kw_core::weekend::{MatchKind, compose_bars};
+use kw_core::{Bar, BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
+use kw_hl::worker::{ChartWatch, QuoteRef, WeekendEvent, WeekendInfo};
 use kw_ib::backfill::{OlderBars, OlderOutcome, OlderRequest};
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
@@ -103,6 +105,15 @@ pub struct Live {
     clock: Stopwatch,
     /// Nachladen älterer Kerzen (Funktion „Schneller“).
     older: Older,
+    /// Zeitpunkt (Unix-Sekunden), bis zu dem IB-Daten diese Reihe abdecken
+    /// (Snapshot/Update oder `CachedSeries::saved_at`).
+    ib_covered_at: Option<i64>,
+    /// Implizite Wochenendkerzen aus Hyperliquid; bleiben strikt getrennt von
+    /// `series`, damit IB-Cache und `--record` rein bleiben.
+    weekend_bars: Vec<Bar>,
+    weekend_info: Option<WeekendInfo>,
+    /// Zeit der ersten sichtbaren Wochenendkerze in `chart.bars`.
+    weekend_from: Option<i64>,
 }
 
 /// Nach einem Fehler beim Nachladen älterer Kerzen erst so viel später
@@ -154,6 +165,10 @@ impl Live {
             kept: None,
             clock: Stopwatch::new(timing::start()),
             older: Older::default(),
+            ib_covered_at: None,
+            weekend_bars: Vec::new(),
+            weekend_info: None,
+            weekend_from: None,
         }
     }
 
@@ -250,7 +265,274 @@ impl Live {
         self.month = month;
         self.clock = Stopwatch::new(Instant::now());
         self.older = Older::default();
+        self.ib_covered_at = None;
+        self.clear_weekend_state();
         Some(self.empty_chart())
+    }
+
+    fn clear_weekend_state(&mut self) {
+        self.weekend_bars.clear();
+        self.weekend_info = None;
+        self.weekend_from = None;
+    }
+
+    /// Baut `chart.bars` aus der reinen IB-Reihe und einer aktiven
+    /// Wochenendüberlagerung zusammen. Sobald IB nach dem Wochenende eine neue
+    /// Kerze liefert, verschwindet die Überlagerung von selbst.
+    fn sync_display_bars(&mut self, chart: &mut Chart) {
+        if self.status == Status::NoData {
+            self.clear_weekend_state();
+            chart.bars.clear();
+            return;
+        }
+        if self.record.is_some() {
+            self.clear_weekend_state();
+            chart.bars = self.series.bars().to_vec();
+            return;
+        }
+        let window = self.weekend_info.as_ref().map(|i| i.window);
+        let (bars, from) = compose_bars(self.series.bars(), &self.weekend_bars, window);
+        chart.bars = bars;
+        self.weekend_from = from;
+        if from.is_none()
+            && let Some(info) = &self.weekend_info
+            && self
+                .series
+                .bars()
+                .last()
+                .is_some_and(|b| b.time >= info.window.start)
+        {
+            self.weekend_bars.clear();
+            self.weekend_info = None;
+        }
+    }
+
+    /// Beschreibung dieses Charts für den Wochenend-Worker; `None`, solange
+    /// kein Instrument vorliegt, bei `--record`, bei Wechsel oder „keine Daten“.
+    pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
+        if self.record.is_some()
+            || self.stopped.is_some()
+            || self.awaiting.is_some()
+            || self.status == Status::NoData
+        {
+            return None;
+        }
+        let instrument = self.instrument.clone()?;
+        Some(ChartWatch {
+            chart,
+            generation: self.generation,
+            instrument,
+            bar_size: self.series.bar_size(),
+            last_ib_bar: self.series.bars().last().copied(),
+            ib_covered_at: self.ib_covered_at,
+            ib_live: self.status == Status::Live && self.series.session() > 0,
+        })
+    }
+
+    /// `true`, wenn dieser Chart denselben vorderen Kontrakt ohne festen Monat
+    /// anfragt wie `spec` (ohne Klonen).
+    pub fn matches_front_spec(&self, spec: &InstrumentSpec) -> bool {
+        self.month.is_none() && self.spec == *spec
+    }
+
+    /// Letzte reine IB-Kerze samt Abdeckungsnachweis für den Watchlist-Anker
+    /// (`None` bei `1W`, leerer Reihe, `--record`, Wechsel oder „keine Daten“).
+    pub fn quote_ref(&self) -> Option<QuoteRef> {
+        if self.record.is_some()
+            || self.stopped.is_some()
+            || self.awaiting.is_some()
+            || self.status == Status::NoData
+        {
+            return None;
+        }
+        let bar_size = self.series.bar_size();
+        if bar_size == BarSize::W1 {
+            return None;
+        }
+        let instrument = self.instrument.clone()?;
+        let bar = *self.series.bars().last()?;
+        Some(QuoteRef {
+            instrument,
+            bar,
+            bar_size,
+            ib_covered_at: self.ib_covered_at,
+            ib_live: self.status == Status::Live && self.series.session() > 0,
+        })
+    }
+
+    /// Zeitstempel der ersten angezeigten Wochenendkerze (für die Tönung im Plot).
+    pub fn weekend_from(&self) -> Option<i64> {
+        self.weekend_from
+    }
+
+    /// Entfernt eine laufende Wochenendüberlagerung sofort (z. B. beim
+    /// Ausschalten im Einstellungsmenü).
+    pub fn clear_weekend(&mut self, chart: &mut Chart, nav: &mut Navigator) -> Applied {
+        if self.weekend_info.is_none()
+            && self.weekend_bars.is_empty()
+            && self.weekend_from.is_none()
+        {
+            return Applied::default();
+        }
+        let mark = nav.mark(&chart.bars);
+        self.clear_weekend_state();
+        self.sync_display_bars(chart);
+        nav.restore(&chart.bars, mark);
+        chart.title = self.title();
+        Applied {
+            title: true,
+            data: Some(Change::Full),
+            frame: true,
+            kept: false,
+        }
+    }
+
+    /// Übernimmt ein Ereignis des Wochenend-Workers (Hyperliquid) ausschließlich
+    /// in die Anzeige (`chart.bars`), niemals in `self.series`.
+    pub fn apply_weekend(
+        &mut self,
+        event: WeekendEvent,
+        chart: &mut Chart,
+        nav: &mut Navigator,
+    ) -> Applied {
+        if self.stopped.is_some()
+            || self.record.is_some()
+            || self.awaiting.is_some()
+            || self.status == Status::NoData
+        {
+            return Applied::default();
+        }
+        match event {
+            WeekendEvent::ChartSnapshot {
+                generation,
+                info,
+                bars,
+                ..
+            } => {
+                if generation != self.generation {
+                    return Applied::default();
+                }
+                if self
+                    .series
+                    .bars()
+                    .last()
+                    .is_some_and(|b| b.time >= info.window.start)
+                {
+                    return Applied::default();
+                }
+                let mark = nav.mark(&chart.bars);
+                self.weekend_info = Some(info);
+                self.weekend_bars = bars;
+                self.sync_display_bars(chart);
+                nav.restore(&chart.bars, mark);
+                chart.title = self.title();
+                Applied {
+                    title: true,
+                    data: Some(Change::Full),
+                    frame: true,
+                    kept: false,
+                }
+            }
+            WeekendEvent::ChartUpdate {
+                generation,
+                bar,
+                stale,
+                ..
+            } => {
+                if generation != self.generation {
+                    return Applied::default();
+                }
+                let Some(info) = self.weekend_info.as_mut() else {
+                    return Applied::default();
+                };
+                let window = info.window;
+                let stale_changed = info.stale != stale;
+                info.stale = stale;
+                let Some(last_ib) = self.series.bars().last().map(|b| b.time) else {
+                    return Applied::default();
+                };
+                if last_ib >= window.start || bar.time <= last_ib || bar.time >= window.end {
+                    if stale_changed {
+                        chart.title = self.title();
+                        return Applied {
+                            title: true,
+                            data: None,
+                            frame: true,
+                            kept: false,
+                        };
+                    }
+                    return Applied::default();
+                }
+                let mark = nav.mark(&chart.bars);
+                let in_sync =
+                    chart.bars.len() == self.series.bars().len() + self.weekend_bars.len();
+                if let Some(last) = self.weekend_bars.last_mut()
+                    && last.time == bar.time
+                {
+                    if *last == bar && !stale_changed {
+                        return Applied::default();
+                    }
+                    *last = bar;
+                    if in_sync && chart.bars.last().is_some_and(|b| b.time == bar.time) {
+                        if let Some(tail) = chart.bars.last_mut() {
+                            *tail = bar;
+                        }
+                        nav.restore(&chart.bars, mark);
+                        if stale_changed {
+                            chart.title = self.title();
+                        }
+                        return Applied {
+                            title: stale_changed,
+                            data: Some(Change::LastBar),
+                            frame: true,
+                            kept: false,
+                        };
+                    }
+                } else if self.weekend_bars.last().is_none_or(|b| b.time < bar.time) {
+                    let was_empty = self.weekend_from.is_none();
+                    self.weekend_bars.push(bar);
+                    if in_sync && chart.bars.last().is_some_and(|b| b.time < bar.time) {
+                        chart.bars.push(bar);
+                        self.weekend_from.get_or_insert(bar.time);
+                        nav.restore(&chart.bars, mark);
+                        let title = was_empty || stale_changed;
+                        if title {
+                            chart.title = self.title();
+                        }
+                        return Applied {
+                            title,
+                            data: Some(Change::Appended),
+                            frame: true,
+                            kept: false,
+                        };
+                    }
+                } else {
+                    match self
+                        .weekend_bars
+                        .binary_search_by_key(&bar.time, |b| b.time)
+                    {
+                        Ok(i) => self.weekend_bars[i] = bar,
+                        Err(i) => self.weekend_bars.insert(i, bar),
+                    }
+                }
+                self.sync_display_bars(chart);
+                nav.restore(&chart.bars, mark);
+                chart.title = self.title();
+                Applied {
+                    title: true,
+                    data: Some(Change::Full),
+                    frame: true,
+                    kept: false,
+                }
+            }
+            WeekendEvent::ChartClear { generation, .. } => {
+                if generation != self.generation {
+                    return Applied::default();
+                }
+                self.clear_weekend(chart, nav)
+            }
+            WeekendEvent::Quotes(_) => Applied::default(),
+        }
     }
 
     /// Anfrage nach älteren Kerzen für das Fenster `chart`, wenn die
@@ -323,7 +605,7 @@ impl Live {
         match self.series.prepend(bars) {
             Ok(0) => Applied::default(),
             Ok(_) => {
-                chart.bars = self.series.bars().to_vec();
+                self.sync_display_bars(chart);
                 self.gaps = self.series.gaps();
                 nav.restore(&chart.bars, mark);
                 Applied {
@@ -423,7 +705,41 @@ impl Live {
         self.worker = Some(worker);
     }
 
+    /// IB-Fehler, die Handeln des Nutzers verlangen und auch während einer
+    /// aktiven Wochenendüberlagerung sichtbar bleiben müssen.
+    fn actionable_ib_status(&self) -> Option<String> {
+        matches!(
+            self.status,
+            Status::NoPermission
+                | Status::UnknownContract
+                | Status::ClientIdInUse
+                | Status::ClientIdWait { .. }
+                | Status::CompetingSession { .. }
+        )
+        .then(|| self.status.text())
+    }
+
     pub fn title(&self) -> String {
+        if let Some(info) = self
+            .weekend_info
+            .as_ref()
+            .filter(|_| self.weekend_from.is_some())
+        {
+            let basis = match (info.kind, info.anchor.basis_percent()) {
+                (MatchKind::Direct | MatchKind::Future, Some(b)) => {
+                    format!(", Basis {b:+.2}%")
+                }
+                _ => String::new(),
+            };
+            let stale = if info.stale { ", veraltet" } else { "" };
+            let ib = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" – IB: {s}"));
+            return format!(
+                "kerzen-watch – {} – Wochenende ({}{basis}{stale}){ib}",
+                self.label, info.coin
+            );
+        }
         format!("kerzen-watch – {} – {}", self.label, self.status.text())
     }
 
@@ -433,8 +749,20 @@ impl Live {
         self.label.rsplit_once(' ').map_or(&self.label, |(n, _)| n)
     }
 
-    /// Text im Bild: der Zustand, außer bei „live“.
+    /// Text im Bild: der Zustand, außer bei „live“; am Wochenende der aktive
+    /// Hyperliquid-Markt (plus handlungsbedürftige IB-Fehler).
     pub fn overlay_text(&self) -> Option<String> {
+        if let Some(info) = self
+            .weekend_info
+            .as_ref()
+            .filter(|_| self.weekend_from.is_some())
+        {
+            let stale = if info.stale { " · veraltet" } else { "" };
+            let ib = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" · IB: {s}"));
+            return Some(format!("Wochenende · {}{stale}{ib}", info.coin));
+        }
         (self.status != Status::Live).then(|| self.status.text())
     }
 
@@ -490,6 +818,8 @@ impl Live {
                     log::info!("Anderer Kontrakt, Reihe beginnt neu");
                     self.series = LiveSeries::new(self.series.bar_size());
                     self.older = Older::default();
+                    self.ib_covered_at = None;
+                    self.clear_weekend_state();
                     chart.bars.clear();
                     self.gaps.clear();
                     self.rejected = 0;
@@ -523,15 +853,18 @@ impl Live {
                     return Applied::default();
                 }
                 self.status = status;
-                chart.title = self.title();
                 // „keine Daten“: leere Fläche mit Leerhinweis (Plan S5.3).
-                let clear = status == Status::NoData && !chart.bars.is_empty();
+                let clear = status == Status::NoData
+                    && (!chart.bars.is_empty() || self.weekend_info.is_some());
                 if clear {
                     let mark = nav.mark(&chart.bars);
+                    self.ib_covered_at = None;
+                    self.clear_weekend_state();
                     chart.bars.clear();
                     self.gaps.clear();
                     nav.restore(&chart.bars, mark);
                 }
+                chart.title = self.title();
                 Applied {
                     title: true,
                     data: clear.then_some(Change::Full),
@@ -539,7 +872,11 @@ impl Live {
                     kept: false,
                 }
             }
-            LiveEvent::Cached { bars, epoch } => {
+            LiveEvent::Cached {
+                bars,
+                epoch,
+                saved_at,
+            } => {
                 // Nur bis zum ersten Snapshot.
                 if self.series.session() > 0 {
                     return Applied::default();
@@ -549,17 +886,23 @@ impl Live {
                     Ok(series) => {
                         self.series = series;
                         self.epoch = Some(epoch);
+                        self.ib_covered_at = saved_at;
                     }
                     Err(e) => {
                         log::warn!("Cache verworfen: {e}");
                         return Applied::default();
                     }
                 }
-                chart.bars = self.series.bars().to_vec();
+                let had_weekend = self.weekend_from.is_some();
+                self.sync_display_bars(chart);
                 self.gaps = self.series.gaps();
                 nav.restore(&chart.bars, mark);
+                let title = had_weekend != self.weekend_from.is_some();
+                if title {
+                    chart.title = self.title();
+                }
                 Applied {
-                    title: false,
+                    title,
                     data: Some(Change::Full),
                     frame: true,
                     kept: false,
@@ -592,6 +935,7 @@ impl Live {
                 };
                 let mut kept = false;
                 if result.is_ok() {
+                    self.ib_covered_at = Some(Timestamp::now().as_second());
                     let now = self.chart_spec();
                     if self.kept.as_ref() != Some(&now) {
                         self.kept = Some(now);
@@ -619,9 +963,11 @@ impl Live {
             }
             LiveEvent::Update { session, bar } => {
                 let mark = nav.mark(&chart.bars);
+                let had_weekend = self.weekend_from.is_some();
                 // Die Kopie im Chart gleicht der Reihe, außer nach „keine
-                // Daten“ (leere Fläche); nur dann wird sie ganz neu gebaut.
-                let synced = chart.bars.len() == self.series.bars().len();
+                // Daten“ (leere Fläche) oder bei aktiver Wochenendüberlagerung;
+                // nur dann wird sie ganz neu gebaut.
+                let synced = chart.bars.len() == self.series.bars().len() && !had_weekend;
                 let edit = match self.series.apply_update(session, bar) {
                     Ok(Edit::Unchanged) => return Applied::default(),
                     Ok(edit) => edit,
@@ -630,12 +976,13 @@ impl Live {
                         return Applied::default();
                     }
                 };
+                self.ib_covered_at = Some(Timestamp::now().as_second());
                 // Laufende Kerze ersetzt oder neue am Ende: an derselben
                 // Stelle ändern statt die ganze Reihe zu kopieren.
                 let last = self.series.bars().len() - 1;
                 let change = match edit {
                     _ if !synced => {
-                        chart.bars = self.series.bars().to_vec();
+                        self.sync_display_bars(chart);
                         Change::Full
                     }
                     Edit::Replaced(i) => {
@@ -660,8 +1007,12 @@ impl Live {
                     self.gaps = self.series.gaps();
                 }
                 nav.restore(&chart.bars, mark);
+                let title = had_weekend != self.weekend_from.is_some();
+                if title {
+                    chart.title = self.title();
+                }
                 Applied {
-                    title: false,
+                    title,
                     data: Some(change),
                     frame: true,
                     kept: false,
@@ -679,11 +1030,16 @@ impl Live {
     ) -> Applied {
         match result {
             Ok(true) => {
-                chart.bars = self.series.bars().to_vec();
+                let had_weekend = self.weekend_from.is_some();
+                self.sync_display_bars(chart);
                 self.gaps = self.series.gaps();
                 nav.restore(&chart.bars, mark);
+                let title = had_weekend != self.weekend_from.is_some();
+                if title {
+                    chart.title = self.title();
+                }
                 Applied {
-                    title: false,
+                    title,
                     data: Some(Change::Full),
                     frame: true,
                     kept: false,
@@ -940,6 +1296,7 @@ mod tests {
             LiveEvent::Cached {
                 bars: cached.clone(),
                 epoch: 0,
+                saved_at: None,
             },
             &mut chart,
             &mut nav,
@@ -972,6 +1329,7 @@ mod tests {
             LiveEvent::Cached {
                 bars: cached,
                 epoch: 0,
+                saved_at: None,
             },
             &mut chart,
             &mut nav,
@@ -987,6 +1345,7 @@ mod tests {
             LiveEvent::Cached {
                 bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
                 epoch: 0,
+                saved_at: None,
             },
             &mut chart,
             &mut nav,
@@ -1044,6 +1403,7 @@ mod tests {
             LiveEvent::Cached {
                 bars: (1..=5).map(|i| bar(300 * i, 10.0)).collect(),
                 epoch: 0,
+                saved_at: None,
             },
             &mut chart,
             &mut nav,
@@ -1564,5 +1924,152 @@ mod tests {
             Closing::parse(&std::fs::read_to_string(rec.join(CLOSING_FILE)).unwrap()).unwrap();
         assert_eq!(closing.status, "keine Daten");
         assert!(rec.join("chart.json").exists());
+    }
+
+    #[test]
+    fn weekend_overlay_stays_out_of_ib_series_and_drops_on_ib_reopen() {
+        use kw_core::weekend::{Anchor, WeekendWindow};
+
+        let flat = |time: i64, price: f64| Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+        };
+        let (mut live, mut chart, mut nav) = setup();
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        // Freitag: zwei IB-Kerzen vor Wochenendbeginn (t = 900, 5m-Raster).
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 600),
+                bars: vec![flat(300, 6045.0), flat(600, 6050.0)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let window = WeekendWindow {
+            start: 900,
+            end: 4800,
+        };
+        let anchor = Anchor::new(900, 6050.0, 6000.0, false).unwrap();
+        let info = WeekendInfo {
+            coin: "xyz:SP500".into(),
+            kind: MatchKind::Future,
+            anchor,
+            window,
+            stale: false,
+        };
+        // Snapshot vom Wochenende überlagert nur chart.bars, niemals self.series.
+        let a = live.apply_weekend(
+            WeekendEvent::ChartSnapshot {
+                chart: 1,
+                generation: 0,
+                info,
+                bars: vec![flat(900, 6020.0), flat(1200, 5989.5)],
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.title && a.frame && a.data == Some(Change::Full));
+        assert_eq!(chart.bars.len(), 4);
+        assert_eq!(live.series().len(), 2, "IB-Reihe bleibt rein");
+        assert_eq!(live.weekend_from(), Some(900));
+        assert!(live.title().contains("Wochenende (xyz:SP500"));
+        assert_eq!(
+            live.overlay_text().as_deref(),
+            Some("Wochenende · xyz:SP500")
+        );
+        // Handlungsbedürftige IB-Fehler bleiben neben dem Wochenendhinweis sichtbar.
+        live.apply(
+            LiveEvent::Status(Status::ClientIdInUse),
+            &mut chart,
+            &mut nav,
+        );
+        let id_err = Status::ClientIdInUse.text();
+        assert!(live.title().contains(&id_err));
+        assert_eq!(
+            live.overlay_text().as_deref(),
+            Some(format!("Wochenende · xyz:SP500 · IB: {id_err}").as_str())
+        );
+        live.apply(
+            LiveEvent::Status(Status::NoPermission),
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.title().contains("IB: keine Berechtigung"));
+        assert_eq!(
+            live.overlay_text().as_deref(),
+            Some("Wochenende · xyz:SP500 · IB: keine Berechtigung")
+        );
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        assert_eq!(
+            live.overlay_text().as_deref(),
+            Some("Wochenende · xyz:SP500")
+        );
+        let fx = live.fixture(Timestamp::from_second(2000).unwrap()).unwrap();
+        assert_eq!(fx.bars.len(), 2, "chart.json enthält keine Wochenendkerzen");
+
+        // Live-Update ersetzt letzte Wochenendkerze und hängt eine neue an.
+        let a = live.apply_weekend(
+            WeekendEvent::ChartUpdate {
+                chart: 1,
+                generation: 0,
+                bar: flat(1200, 5995.0),
+                stale: false,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a.data, Some(Change::LastBar));
+        assert_eq!(chart.bars.last().unwrap().close, 5995.0);
+
+        let a = live.apply_weekend(
+            WeekendEvent::ChartUpdate {
+                chart: 1,
+                generation: 0,
+                bar: flat(1500, 6005.0),
+                stale: false,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a.data, Some(Change::Appended));
+        assert_eq!(chart.bars.len(), 5);
+
+        // Falsche Generation wird verworfen.
+        let a = live.apply_weekend(
+            WeekendEvent::ChartClear {
+                chart: 1,
+                generation: 99,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(a, Applied::default());
+        assert_eq!(chart.bars.len(), 5);
+
+        // Sobald IB nach dem Wochenende eine Kerze >= window.start liefert,
+        // verschwindet die Wochenendüberlagerung automatisch.
+        let a = live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: flat(4800, 6010.0),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.title && a.frame);
+        assert_eq!(live.weekend_from(), None);
+        assert_eq!(chart.bars.len(), 3);
+        assert_eq!(chart.bars.last().unwrap().time, 4800);
+        assert_eq!(live.series().len(), 3);
     }
 }

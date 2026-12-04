@@ -54,6 +54,7 @@ mod tests {
         assert_eq!(load_from(dir.path()), Settings::default());
         let black = Settings {
             theme: Theme::Black,
+            weekend: false,
         };
         let sub = dir.path().join("neu");
         save_to(&black, &sub).unwrap();

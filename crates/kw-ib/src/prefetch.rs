@@ -142,7 +142,7 @@ fn fetch(hub: &Hub, session: &mut Session, instrument: Instrument, key: SeriesKe
     // ist bestätigt ([`crate::feed`]).
     let verified = bars.last().map_or(i64::MIN, |b| b.time);
     let series = match CachedSeries::new(key.bar_size, bars, verified) {
-        Ok(s) => s,
+        Ok(s) => s.with_saved_at(Some(jiff::Timestamp::now().as_second())),
         Err(e) => {
             log::warn!("Vorladen {key}: {e}");
             return false;

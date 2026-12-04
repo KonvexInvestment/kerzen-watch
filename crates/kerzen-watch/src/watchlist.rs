@@ -32,6 +32,7 @@ use std::path::Path;
 use kw_core::PriceFormat;
 use kw_core::holdings::{DepotKey, DepotTarget};
 use kw_core::{Direction, SidebarEntry, SidebarHeader, SidebarRow, Tick};
+use kw_hl::worker::WeekendQuote;
 use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus};
 use kw_ib::select::InstrumentSpec;
 
@@ -216,6 +217,9 @@ pub struct Watchlist {
     /// Ziele der Gruppe „Depot“, aus den Positionen.
     depot: Vec<DepotRow>,
     quotes: Vec<QuoteRow>,
+    /// Implizite Wochenendkurse aus Hyperliquid; überschreiben am Wochenende
+    /// die Anzeige passender Symbole, ohne IB-Kurse zu verändern.
+    weekend_quotes: Vec<WeekendQuote>,
     /// Symbole mit offener Position (Funktion „Optionen im Chart“).
     held: Vec<String>,
     /// Die Datei war da, aber nicht lesbar: nicht überschreiben.
@@ -664,6 +668,12 @@ impl Watchlist {
         self.quotes = rows;
     }
 
+    /// Setzt die impliziten Wochenendkurse aus Hyperliquid (leer außerhalb des
+    /// Wochenendes oder wenn ausgeschaltet).
+    pub fn set_weekend_quotes(&mut self, rows: Vec<WeekendQuote>) {
+        self.weekend_quotes = rows;
+    }
+
     /// Symbole mit offener Position, bei Optionen das des Basiswerts.
     pub fn set_held(&mut self, symbols: Vec<String>) {
         self.held = symbols;
@@ -723,6 +733,19 @@ impl Watchlist {
 
     fn row(&self, item: &Item, current: Option<&Item>, depot: bool) -> SidebarRow {
         let key = item.key();
+        if let Some(wq) = self.weekend_quotes.iter().find(|q| q.key == key) {
+            let (price, change, direction) = weekend_quote_texts(wq);
+            return SidebarRow {
+                symbol: key,
+                price,
+                change,
+                direction,
+                current: current == Some(item),
+                stale: wq.stale,
+                // In der Gruppe „Depot“ sagt der Punkt nichts Neues.
+                held: !depot && self.held.contains(&item.symbol),
+            };
+        }
         let quote = self.quotes.iter().find(|q| q.key == key);
         let (price, change, direction) = quote_texts(quote);
         SidebarRow {
@@ -802,6 +825,33 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
         return (format.exact_text(price), "verz.".into(), Direction::Flat);
     }
     (format.exact_text(price), change, direction)
+}
+
+/// Impliziter Wochenendkurs aus Hyperliquid: Tilde markiert den berechneten
+/// Kurs, Prozentänderung bezieht sich auf den IB-Freitagsschluss.
+fn weekend_quote_texts(wq: &WeekendQuote) -> (String, String, Direction) {
+    let format = Tick::of(wq.min_tick).map_or(PriceFormat::Decimal(2), PriceFormat::of);
+    let (change, direction) = if wq.change_percent.is_finite() {
+        let text = format!("{:+.2}%", wq.change_percent);
+        let direction = match text.as_str() {
+            "+0.00%" | "-0.00%" => Direction::Flat,
+            t if t.starts_with('-') => Direction::Down,
+            _ => Direction::Up,
+        };
+        let text = if direction == Direction::Flat {
+            "0.00%".to_owned()
+        } else {
+            text
+        };
+        (text, direction)
+    } else {
+        (String::new(), Direction::Flat)
+    };
+    (
+        format!("~{}", format.exact_text(wq.price)),
+        change,
+        direction,
+    )
 }
 
 #[cfg(test)]
@@ -1350,5 +1400,41 @@ mod tests {
             std::fs::read(&path).unwrap(),
             [0xff, 0xfe, b'V', 0, b'X', 0]
         );
+    }
+
+    #[test]
+    fn weekend_quotes_override_display_with_tilde_and_clear_cleanly() {
+        let mut list = Watchlist::parse("ES\nSPY\n");
+        list.set_quotes(vec![
+            quote("ES", Some(6050.0), Some(6000.0), 0.25),
+            quote("SPY", Some(605.0), Some(600.0), 0.01),
+        ]);
+        list.set_weekend_quotes(vec![WeekendQuote {
+            key: "ES".into(),
+            coin: "xyz:SP500".into(),
+            price: 5989.5,
+            change_percent: -1.0,
+            min_tick: 0.25,
+            stale: false,
+        }]);
+        let entries = list.entries(None);
+        let SidebarEntry::Row(es) = &entries[1] else {
+            panic!("ES-Zeile erwartet")
+        };
+        assert_eq!(es.price, "~5989.50");
+        assert_eq!(es.change, "-1.00%");
+        assert_eq!(es.direction, Direction::Down);
+        assert!(!es.stale);
+        // SPY ohne Wochenendkurs bleibt bei IB.
+        let SidebarEntry::Row(spy) = &entries[2] else {
+            panic!("SPY-Zeile erwartet")
+        };
+        assert_eq!(spy.price, "605.00");
+
+        list.set_weekend_quotes(Vec::new());
+        let SidebarEntry::Row(es_after) = &list.entries(None)[1] else {
+            panic!("ES-Zeile erwartet")
+        };
+        assert_eq!(es_after.price, "6050.00");
     }
 }

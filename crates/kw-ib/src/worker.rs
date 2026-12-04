@@ -78,9 +78,11 @@ pub enum LiveEvent {
     /// Kerzen der Reihe aus dem Cache, bis der Snapshot kommt; kommt
     /// höchstens einmal je Start und Wechsel, nach [`Self::Instrument`].
     /// `epoch`: höchstens diese Epoche der Reihe ([`Hub::epoch`]).
+    /// `saved_at`: Zeitpunkt der letzten IB-Abfrage (`None` bei älterem Cache).
     Cached {
         bars: Vec<Bar>,
         epoch: u64,
+        saved_at: Option<i64>,
     },
     /// Vollständiger, geprüfter Snapshot der Sitzung `session` über den
     /// Zeitraum `span`; `rejected` Kerzen verletzten eine Prüfregel und
@@ -431,6 +433,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             self.send(LiveEvent::Cached {
                 bars: cached.bars().to_vec(),
                 epoch,
+                saved_at: cached.saved_at(),
             });
         }
     }
@@ -1305,7 +1308,14 @@ mod tests {
             .any(|e| matches!(e, LiveEvent::Status(_)))));
         let seen = events.lock().unwrap().clone();
         assert_eq!(seen[0], LiveEvent::Instrument(Box::new(instrument)));
-        assert_eq!(seen[1], LiveEvent::Cached { bars, epoch: 0 });
+        assert_eq!(
+            seen[1],
+            LiveEvent::Cached {
+                bars,
+                epoch: 0,
+                saved_at: None,
+            }
+        );
         assert_eq!(seen[2], LiveEvent::Status(Status::Loading));
         // Ein Wechsel gilt ab dem Ergebnis des Verbindungsversuchs; unter
         // Windows dauert die Ablehnung auf 127.0.0.1 etwa 2 s

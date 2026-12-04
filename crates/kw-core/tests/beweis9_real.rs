@@ -116,6 +116,7 @@ fn axes_on_real_files_are_ticks_in_range_without_overlap() {
                 top: 0,
                 lines: &[],
                 name: None,
+                weekend_from: None,
             };
             let scene = chart_scene(bars, &view, &layout, decor, None);
             let times: Vec<_> = scene

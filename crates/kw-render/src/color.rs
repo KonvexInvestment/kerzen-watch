@@ -60,6 +60,8 @@ pub struct Palette {
     pub crosshair: Srgb8,
     /// Hintergrund der Kästen des Fadenkreuzes.
     pub label_back: Srgb8,
+    /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
+    pub weekend_back: Srgb8,
     /// Preislinien: verkaufte Puts, verkaufte Calls, gekaufte Optionen,
     /// Einstand, eigene Linien.
     pub short_put: Srgb8,
@@ -81,6 +83,7 @@ impl Default for Palette {
             axis: Srgb8::new(0x2a, 0x2e, 0x39),
             crosshair: Srgb8::new(0x75, 0x86, 0x96),
             label_back: Srgb8::new(0x36, 0x3a, 0x45),
+            weekend_back: Srgb8::new(0x18, 0x1e, 0x2c),
             short_put: Srgb8::new(0xff, 0xb7, 0x4d),
             short_call: Srgb8::new(0xb3, 0x9d, 0xdb),
             long_option: Srgb8::new(0x81, 0xd4, 0xfa),
@@ -107,6 +110,7 @@ impl Palette {
             background: Srgb8::new(0x00, 0x00, 0x00),
             axis: Srgb8::new(0x26, 0x29, 0x30),
             label_back: Srgb8::new(0x1c, 0x1e, 0x24),
+            weekend_back: Srgb8::new(0x0c, 0x10, 0x18),
             ..Palette::default()
         }
     }
@@ -126,6 +130,7 @@ impl Palette {
             Ink::Axis => self.axis,
             Ink::Crosshair => self.crosshair,
             Ink::LabelBack => self.label_back,
+            Ink::WeekendBack => self.weekend_back,
             Ink::Line(kind) => self.line(kind),
         }
     }
@@ -207,7 +212,7 @@ mod tests {
 
     fn decorations_differ(p: Palette) {
         let candles = [p.background, p.up, p.down, p.flat];
-        for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack] {
+        for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack, Ink::WeekendBack] {
             assert!(!candles.contains(&p.ink(ink)), "{ink:?}");
         }
         // Preislinien: unterscheidbar von Kerzen, Achsen und voneinander.
@@ -219,6 +224,7 @@ mod tests {
             p.axis,
             p.crosshair,
             p.label_back,
+            p.weekend_back,
         ];
         for kind in LineKind::ALL {
             let c = p.ink(Ink::Line(kind));
