@@ -13,6 +13,8 @@ kw-core.workspace = true
 kw-render.workspace = true
 # Live-Daten (S5): Worker-Thread und Mitschnitt; den ibapi-Client fasst nur kw-ib an.
 kw-ib.workspace = true
+# Wochenendhandel über die öffentliche Hyperliquid-API (HIP-3, nur lesend).
+kw-hl.workspace = true
 jiff.workspace = true
 wgpu.workspace = true
 winit.workspace = true

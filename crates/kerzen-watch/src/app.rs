@@ -83,17 +83,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::holdings::{depot_targets, held_symbols};
 use kw_core::price_lines::{HIT_LOGICAL, line_at, snap};
 use kw_core::raster::{self, Grid};
 use kw_core::sidebar::sidebar_width_logical;
 use kw_core::toolbar::{RasterField, ToolbarHit};
+use kw_core::weekend::{anchor_time_of, weekend_window};
 use kw_core::{
     BarSize, Holding, Input, PlotRect, Pointer, Settings, SettingsHit, SettingsLayout,
     SidebarLayout, TextMetrics, Theme, ToolbarLayout, menu_mark_scene, settings_scene,
     sidebar_scene,
 };
+use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
 use kw_ib::backfill::{Backfill, OlderBars};
 use kw_ib::hub::Hub;
 use kw_ib::positions::PositionWorker;
@@ -140,6 +144,8 @@ pub enum UserEvent {
     Holdings(Vec<Holding>),
     /// Treffer der Tickersuche (Paket 2).
     Search(SearchResult),
+    /// Wochenenddaten aus Hyperliquid (Charts und Watchlist).
+    Weekend(WeekendEvent),
 }
 
 /// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
@@ -163,6 +169,8 @@ enum ListAction {
     SameSize,
     /// Farben im Menü der Einstellungen gewählt: gilt für alle Fenster.
     Theme(Theme),
+    /// Wochenendhandel im Menü der Einstellungen umgeschaltet.
+    Weekend(bool),
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -335,6 +343,9 @@ struct ChartWindow {
     list_scroll_px: f64,
     /// Die Maus zeigt den Doppelpfeil einer eigenen Linie.
     over_line: bool,
+    /// Zählt jeden Symbol- oder Kerzengrößenwechsel einer Zelle (vermeidet
+    /// Watch-Scans bei bloßer Mausbewegung oder Neuzeichnen).
+    switch_seq: u64,
 }
 
 impl ChartWindow {
@@ -367,6 +378,7 @@ impl ChartWindow {
             list_reveal: true,
             list_scroll_px: 0.0,
             over_line: false,
+            switch_seq: 0,
         }
     }
 
@@ -991,6 +1003,7 @@ impl ChartWindow {
         if !pane.switch(wish) {
             return;
         }
+        self.switch_seq = self.switch_seq.wrapping_add(1);
         if i == self.active {
             self.list_reveal = true;
             self.show_title();
@@ -1016,6 +1029,45 @@ impl ChartWindow {
             self.want_frame();
         }
         changed.kept
+    }
+
+    /// Ereignis des Wochenend-Workers für die Zelle `i`.
+    fn weekend_event(&mut self, i: usize, event: WeekendEvent) {
+        let Some(pane) = self.panes.get_mut(i) else {
+            return;
+        };
+        let changed = pane.weekend_event(event);
+        if changed.min_size {
+            self.apply_min_size();
+        }
+        if changed.title && i == self.active {
+            self.show_title();
+        }
+        if changed.frame {
+            self.want_frame();
+        }
+    }
+
+    /// Entfernt laufende Wochenendüberlagerungen in allen Zellen des Fensters.
+    fn clear_weekend(&mut self) {
+        let mut min_size = false;
+        let mut title = false;
+        let mut frame = false;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            let changed = pane.clear_weekend();
+            min_size |= changed.min_size;
+            title |= changed.title && i == self.active;
+            frame |= changed.frame;
+        }
+        if min_size {
+            self.apply_min_size();
+        }
+        if title {
+            self.show_title();
+        }
+        if frame {
+            self.want_frame();
+        }
     }
 
     /// Ältere Kerzen in den Chart der Zelle `i`.
@@ -1407,6 +1459,7 @@ impl ChartWindow {
                 } => {
                     match self.mouse.and_then(|(x, y)| m.hit(x, y)) {
                         Some(SettingsHit::Theme(t)) => return Ok(Some(ListAction::Theme(t))),
+                        Some(SettingsHit::Weekend(on)) => return Ok(Some(ListAction::Weekend(on))),
                         Some(SettingsHit::Close) => self.toggle_settings(),
                         None if !on_menu => self.toggle_settings(),
                         None => {}
@@ -1726,6 +1779,12 @@ pub struct App {
     positions: Option<PositionWorker>,
     /// Tickersuche (Paket 2); nicht beim Mitschnitt.
     search: Option<SearchWorker>,
+    /// Wochenendhandel über Hyperliquid (HIP-3); nicht bei `--record`.
+    weekend: Option<WeekendWorker>,
+    /// Zuletzt an den Wochenend-Worker gemeldete Charts (vermeidet unnötige Nachrichten).
+    weekend_charts: Vec<ChartWatch>,
+    /// Zuletzt an den Wochenend-Worker gemeldete Watchlist-Referenzen.
+    weekend_quotes: Vec<QuoteWatch>,
 }
 
 impl App {
@@ -1749,6 +1808,9 @@ impl App {
             holdings: Vec::new(),
             positions: None,
             search: None,
+            weekend: None,
+            weekend_charts: Vec::new(),
+            weekend_quotes: Vec::new(),
         }
     }
 
@@ -1777,6 +1839,33 @@ impl App {
                 g.renderer.set_palette(Palette::of_theme(theme));
             }
             w.want_frame();
+        }
+    }
+
+    /// Wochenendhandel (Hyperliquid) ein- oder ausschalten, gespeichert in
+    /// `einstellungen.txt`.
+    fn set_weekend(&mut self, enabled: bool) {
+        if self.settings.weekend == enabled {
+            return;
+        }
+        self.settings.weekend = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Wochenendhandel: {}", if enabled { "ein" } else { "aus" });
+        if let Some(worker) = self.weekend.as_ref() {
+            worker.set_enabled(enabled);
+        }
+        if !enabled {
+            self.watchlist.set_weekend_quotes(Vec::new());
+            for w in &mut self.windows {
+                w.clear_weekend();
+                w.want_frame();
+            }
+        } else {
+            self.sync_weekend_charts();
+            self.sync_weekend_quotes();
+            for w in &mut self.windows {
+                w.want_frame();
+            }
         }
     }
 
@@ -1831,7 +1920,124 @@ impl App {
                 Err(e) => log::warn!("Tickersuche nicht gestartet: {e}"),
             }
         }
+        {
+            let proxy = self.proxy.clone();
+            let hub_cache = self.setup.as_ref().map(|s| s.hub.clone());
+            // Plattencache-Lesen läuft ausschließlich im Hintergrund-Thread des
+            // Wochenend-Workers (nur im Wochenendfenster, nie auf dem UI-Thread).
+            let lookup_cache = move |key: &str, wall: Timestamp| {
+                const CACHE_SIZES: [BarSize; 7] = [
+                    BarSize::M1,
+                    BarSize::M5,
+                    BarSize::M15,
+                    BarSize::M30,
+                    BarSize::H1,
+                    BarSize::H4,
+                    BarSize::D1,
+                ];
+                let hub = hub_cache.as_ref()?;
+                let item = Item::parse(key)?;
+                let instrument = hub.instrument(&item.spec(), None)?;
+                let window = weekend_window(instrument.kind, &instrument.currency, wall)?;
+                let tz = instrument.exchange_time_zone().unwrap_or(TimeZone::UTC);
+                // Erste Kerzengröße (kleinste zuerst), deren jüngste gecachte
+                // Kerze tatsächlich den letzten Sitzungsschluss vor `window` bildet.
+                for bs in CACHE_SIZES {
+                    let Some((series, _)) = hub.cached_series(&Hub::series_key(&instrument, bs))
+                    else {
+                        continue;
+                    };
+                    let Some(&bar) = series.bars().last() else {
+                        continue;
+                    };
+                    let saved_at = series.saved_at();
+                    if anchor_time_of(
+                        &bar,
+                        bs,
+                        instrument.kind,
+                        &instrument.currency,
+                        &tz,
+                        saved_at,
+                        window,
+                    )
+                    .is_some()
+                    {
+                        return Some(QuoteRef {
+                            instrument,
+                            bar,
+                            bar_size: bs,
+                            ib_covered_at: saved_at,
+                            ib_live: false,
+                        });
+                    }
+                }
+                None
+            };
+            match WeekendWorker::start(self.settings.weekend, lookup_cache, move |ev| {
+                proxy.send_event(UserEvent::Weekend(ev)).is_ok()
+            }) {
+                Ok(w) => self.weekend = Some(w),
+                Err(e) => log::warn!("Wochenend-Thread nicht gestartet: {e}"),
+            }
+        }
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
         Ok(())
+    }
+
+    /// Meldet dem Wochenend-Worker alle offenen Live-Charts, wenn sich der
+    /// Stand geändert hat.
+    fn sync_weekend_charts(&mut self) {
+        if !self.settings.weekend {
+            return;
+        }
+        let Some(worker) = self.weekend.as_ref() else {
+            return;
+        };
+        let charts: Vec<ChartWatch> = self
+            .windows
+            .iter()
+            .flat_map(|w| &w.panes)
+            .filter_map(Pane::chart_watch)
+            .collect();
+        if charts != self.weekend_charts {
+            worker.set_charts(charts.clone());
+            self.weekend_charts = charts;
+        }
+    }
+
+    /// Meldet dem Wochenend-Worker die Watchlist-Symbole rein aus dem Speicher
+    /// (offene Charts liefern ihre datierte IB-Kerze mit; alle anderen schlägt
+    /// der Worker im Wochenendfenster selbst im Hintergrund-Cache nach).
+    fn sync_weekend_quotes(&mut self) {
+        if !self.settings.weekend {
+            return;
+        }
+        let Some(worker) = self.weekend.as_ref() else {
+            return;
+        };
+        let listed = self.watchlist.listed();
+        let mut watches = Vec::with_capacity(listed.len());
+        for l in listed {
+            // Offener Chart mit genau dieser Anfrage (vorderer Kontrakt, != 1W);
+            // kleinste Kerzengröße gewinnt für den genauesten Freitagsanker.
+            let open_pane = self
+                .windows
+                .iter()
+                .flat_map(|w| &w.panes)
+                .filter_map(|p| p.live.as_ref())
+                .filter(|live| live.matches_front_spec(&l.spec))
+                .filter_map(Live::quote_ref)
+                .min_by_key(|r| r.bar_size.seconds());
+            watches.push(QuoteWatch {
+                key: l.key,
+                open_pane,
+            });
+        }
+        if watches != self.weekend_quotes {
+            worker.set_quotes(watches.clone());
+            self.weekend_quotes = watches;
+        }
     }
 
     /// Fragt für die Charts des Fensters `i` ältere Kerzen an, wenn sie
@@ -1910,8 +2116,11 @@ impl App {
                 return;
             }
             // Gilt einem Fenster oder allen ([`App::set_grid`],
-            // [`App::save`], [`App::set_theme`]).
-            ListAction::Raster(_) | ListAction::SameSize | ListAction::Theme(_) => return,
+            // [`App::save`], [`App::set_theme`], [`App::set_weekend`]).
+            ListAction::Raster(_)
+            | ListAction::SameSize
+            | ListAction::Theme(_)
+            | ListAction::Weekend(_) => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1925,6 +2134,7 @@ impl App {
             q.set_list(self.watchlist.listed());
         }
         self.sync_prefetch(true);
+        self.sync_weekend_quotes();
         for w in &mut self.windows {
             w.list_changed();
         }
@@ -2143,6 +2353,8 @@ impl App {
         w.want_frame();
         self.save();
         self.sync_prefetch(false);
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
     }
 
     fn next_id(&mut self) -> u64 {
@@ -2170,6 +2382,9 @@ impl App {
         }
         if let Some(s) = self.search.as_mut() {
             s.close();
+        }
+        if let Some(w) = self.weekend.as_mut() {
+            w.close();
         }
         let mut result = Ok(());
         for p in self.windows.iter_mut().flat_map(|w| &mut w.panes) {
@@ -2268,6 +2483,8 @@ impl App {
                 self.open(event_loop, self.windows.len() - 1);
                 self.save();
                 self.sync_prefetch(false);
+                self.sync_weekend_charts();
+                self.sync_weekend_quotes();
             }
             Err(e) => log::error!("{e}"),
         }
@@ -2297,6 +2514,8 @@ impl App {
         log::info!("Fenster {} geschlossen", w.id);
         self.save();
         self.sync_prefetch(false);
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
     }
 }
 
@@ -2451,11 +2670,40 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some((i, k)) = self.find_pane(chart) else {
                     return;
                 };
+                let refresh_weekend = !matches!(event, LiveEvent::Rejected { .. });
                 if self.windows[i].live_event(k, event) {
                     self.save();
                 }
+                if refresh_weekend {
+                    self.sync_weekend_charts();
+                    self.sync_weekend_quotes();
+                }
                 self.ask_older(i);
             }
+            UserEvent::Weekend(event) => match event {
+                WeekendEvent::Quotes(rows) => {
+                    if self.settings.weekend {
+                        self.watchlist.set_weekend_quotes(rows);
+                        for w in &mut self.windows {
+                            w.list_changed();
+                        }
+                    }
+                }
+                other => {
+                    if !self.settings.weekend {
+                        return;
+                    }
+                    let chart = match &other {
+                        WeekendEvent::ChartSnapshot { chart, .. }
+                        | WeekendEvent::ChartUpdate { chart, .. }
+                        | WeekendEvent::ChartClear { chart, .. } => *chart,
+                        WeekendEvent::Quotes(_) => return,
+                    };
+                    if let Some((i, k)) = self.find_pane(chart) {
+                        self.windows[i].weekend_event(k, other);
+                    }
+                }
+            },
             UserEvent::Older(answer) => {
                 let Some((i, k)) = self.find_pane(answer.chart) else {
                     return;
@@ -2497,6 +2745,7 @@ impl ApplicationHandler<UserEvent> for App {
                         q.set_list(self.watchlist.listed());
                     }
                     self.sync_prefetch(true);
+                    self.sync_weekend_quotes();
                 }
                 self.holdings = holdings;
                 for w in &mut self.windows {
@@ -2560,6 +2809,7 @@ impl ApplicationHandler<UserEvent> for App {
             },
             _ => {}
         }
+        let switched_before = self.windows[i].switch_seq;
         match self.windows[i].window_event(
             event,
             &self.watchlist,
@@ -2570,12 +2820,18 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
             Ok(Some(ListAction::SameSize)) => self.save(),
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
+            Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),
         }
-        // Ein Wechsel der Kerzengröße ändert, was vorgeladen wird.
-        self.sync_prefetch(false);
+        // Nur nach einem tatsächlichen Symbol-/Kerzengrößenwechsel nachziehen
+        // (nicht bei Mausbewegung oder Neuzeichnen).
+        if self.windows[i].switch_seq != switched_before {
+            self.sync_prefetch(false);
+            self.sync_weekend_charts();
+            self.sync_weekend_quotes();
+        }
         // Verschieben, Zoomen oder Größe: vielleicht nah am Anfang.
         self.ask_older(i);
     }

@@ -99,6 +99,9 @@ pub struct CachedSeries {
     /// Kerzen mit früherer Zeit kamen aus einem Snapshot und waren dort
     /// nicht die letzte.
     verified: i64,
+    /// Zeitpunkt (Unix-Sekunden), zu dem die Reihe zuletzt aus IB-Live- oder
+    /// Snapshot-Daten aktualisiert wurde (`None` bei älteren Cache-Dateien).
+    saved_at: Option<i64>,
 }
 
 /// Datei eines Caches nicht lesbar.
@@ -131,6 +134,8 @@ struct File {
     key: String,
     bar_size: BarSize,
     verified: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_at: Option<i64>,
     bars: Vec<(i64, f64, f64, f64, f64)>,
 }
 
@@ -142,6 +147,7 @@ impl CachedSeries {
             bar_size,
             bars: series.bars().to_vec(),
             verified,
+            saved_at: None,
         })
     }
 
@@ -151,8 +157,19 @@ impl CachedSeries {
             bar_size: series.bar_size(),
             bars: series.bars().to_vec(),
             verified,
+            saved_at: None,
         }
         .trimmed()
+    }
+
+    /// Zeitpunkt (Unix-Sekunden), bis zu dem IB-Daten diese Reihe abdecken.
+    pub fn with_saved_at(mut self, saved_at: Option<i64>) -> CachedSeries {
+        self.saved_at = saved_at;
+        self
+    }
+
+    pub fn saved_at(&self) -> Option<i64> {
+        self.saved_at
     }
 
     pub fn bar_size(&self) -> BarSize {
@@ -207,6 +224,7 @@ impl CachedSeries {
             key: key.to_owned(),
             bar_size: self.bar_size,
             verified: self.verified,
+            saved_at: self.saved_at,
             bars: self
                 .bars
                 .iter()
@@ -241,7 +259,7 @@ impl CachedSeries {
             })
             .collect();
         CachedSeries::new(bar_size, bars, file.verified)
-            .map(CachedSeries::trimmed)
+            .map(|c| c.with_saved_at(file.saved_at).trimmed())
             .map_err(CacheError::Series)
     }
 }

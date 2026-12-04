@@ -190,6 +190,8 @@ pub enum Ink {
     Crosshair,
     /// Hintergrund eines Kastens mit Text des Fadenkreuzes.
     LabelBack,
+    /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
+    WeekendBack,
     /// Preislinie und ihr Kasten an der Achse ([`crate::price_lines`]).
     Line(LineKind),
 }

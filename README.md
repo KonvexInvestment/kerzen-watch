@@ -50,8 +50,14 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Raster, Charts und `alle` jedes Fensters kommen beim nächsten Start wieder.
 - **Einstellungen:** Befehl + Komma (Windows: Strg + Komma) oder ein Klick auf `≡` oben rechts in der Watchlist öffnet ein kleines Menü mitten im Fenster.
   - Farben: „Standard“ (dunkelblaugrau) oder „Schwarz (OLED)“ mit echtem Schwarz als Hintergrund. Ein Klick gilt sofort für alle Fenster.
+  - Wochenendhandel: „Ein (Hyperliquid)“ oder „Aus“; schaltet implizite Wochenendkerzen und -kurse sofort ein oder aus.
   - Esc, `×` oder ein Klick daneben schließt das Menü.
   - Gespeichert in `einstellungen.txt` im Benutzerordner, neben `zuletzt.txt`.
+- **Wochenendhandel:** Nach Handelsschluss am Freitagabend (US-Futures ab Fr 16:00 CT bis So 17:00 CT; US-Aktien, ETFs und Indizes ab Fr 16:00 ET bis Mo 09:30 ET) ergänzt das Programm passende Charts und Watchlist-Zeilen live über die öffentliche Hyperliquid-API (inkl. HIP-3-Märkte wie `xyz:SP500`, `xyz:XYZ100`, `xyz:GOLD`, `xyz:CL`, `xyz:NVDA` usw.).
+  - Weil Perpetuals anders notieren als Futures oder ETFs, bleibt die Basis zum letzten IB-Freitagsschluss erhalten: `P_impl(t) = P_IB · (P_HL(t) / P_HL(t_Freitag))` (bei reziproken FX-Futures wie `6J` gegen `xyz:JPY` entsprechend umgekehrt).
+  - Wochenendkerzen sind im Chart durch eine dezente Hintergrundtönung, eine senkrechte Trennlinie am Übergang und den Hinweis „Wochenende · <Coin>“ gekennzeichnet; in der Watchlist markiert ein `~` vor dem Preis den impliziten Kurs.
+  - Instrumente ohne aktives Hyperliquid-Pendant (z. B. `RTY`, `YM`, `VX`, Anleihe-Futures) zeigen weiter unverändert den IB-Freitagsschluss.
+  - Wochenenddaten berühren den IB-Cache und Mitschnitte (`--record`) nicht; sobald IB nach dem Wochenende wieder Daten liefert, verschwindet die Überlagerung automatisch. Unter der Woche bleibt die Hyperliquid-Verbindung komplett inaktiv.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
   - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).

@@ -114,6 +114,8 @@ struct Ready {
     span: Span,
     epoch: u64,
     verified: i64,
+    /// Zeitpunkt (Unix-Sekunden) der jüngsten IB-Live-/Snapshot-Antwort.
+    fetched_at: i64,
     /// Zählt jede Änderung; `saved` ist der zuletzt sicher gespeicherte.
     revision: u64,
     saved: u64,
@@ -315,6 +317,7 @@ impl Feed {
             span,
             epoch,
             verified,
+            fetched_at: jiff::Timestamp::now().as_second(),
             revision: 1,
             saved: 0,
         });
@@ -326,6 +329,7 @@ impl Feed {
         if let Some(r) = st.ready.as_mut()
             && r.series.update(1, bar) == Ok(true)
         {
+            r.fetched_at = jiff::Timestamp::now().as_second();
             r.revision += 1;
         }
         Feed::send_all(&mut st, &Tapped::Update(bar));
@@ -357,14 +361,19 @@ impl Feed {
     pub(crate) fn current(&self) -> Option<CachedSeries> {
         let st = self.lock();
         let r = st.ready.as_ref()?;
-        Some(CachedSeries::of(&r.series, r.verified))
+        Some(CachedSeries::of(&r.series, r.verified).with_saved_at(Some(r.fetched_at)))
     }
 
     /// Stand mit seiner Nummer, wenn er noch nicht gespeichert ist.
     pub(crate) fn unsaved(&self) -> Option<(CachedSeries, u64)> {
         let st = self.lock();
         let r = st.ready.as_ref()?;
-        (r.revision != r.saved).then(|| (CachedSeries::of(&r.series, r.verified), r.revision))
+        (r.revision != r.saved).then(|| {
+            (
+                CachedSeries::of(&r.series, r.verified).with_saved_at(Some(r.fetched_at)),
+                r.revision,
+            )
+        })
     }
 
     /// Der Stand `revision` ist gespeichert; erst nach Erfolg (Codex

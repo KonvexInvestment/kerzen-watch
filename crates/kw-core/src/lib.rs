@@ -34,6 +34,7 @@ pub mod time_axis;
 pub mod toolbar;
 pub mod tz;
 pub mod view;
+pub mod weekend;
 
 pub use bar::{Bar, BarError, BarSize, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
@@ -59,3 +60,4 @@ pub use text::TextMetrics;
 pub use time_axis::TimeIndex;
 pub use toolbar::{RasterField, ToolbarHit, ToolbarLayout, toolbar_scene};
 pub use view::{PlotRect, Viewport};
+pub use weekend::{Anchor, MarketMatch, MatchKind, WeekendWindow};

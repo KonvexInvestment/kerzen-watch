@@ -199,6 +199,10 @@ pub struct Decor<'a> {
     /// Name des Charts, etwa `SPY` (Zellen im Raster): links oben in der
     /// Fläche unter der Leiste, mit Fadenkreuz vor dessen Werten.
     pub name: Option<&'a str>,
+    /// Zeitstempel der ersten impliziten Wochenendkerze (Hyperliquid):
+    /// ab dort liegt ein dezenter Hintergrund ([`Ink::WeekendBack`]) samt
+    /// Trennlinie unter den Kerzen.
+    pub weekend_from: Option<i64>,
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -477,6 +481,29 @@ pub fn chart_scene(
     // Trennlinien; die senkrechte endet an der Zeitachse.
     scene.overlays.extend(overlay(pw, 0, 1, ph, Ink::Axis));
     scene.overlays.extend(overlay(0, ph, w, 1, Ink::Axis));
+    // Wochenendbereich: dezente Unterlage ab der Grenze zur ersten
+    // Hyperliquid-Kerze, darunter keine Kerze verdeckend.
+    if let Some(from) = decor.weekend_from {
+        let i = bars.partition_point(|b| b.time < from);
+        if i < bars.len() {
+            let edge = if i > 0 {
+                (view.local_column(i - 1) + view.local_column(i)).div_euclid(2)
+            } else {
+                view.local_column(0)
+            };
+            let left = edge.clamp(0, i128::from(pw)) as i64;
+            if left < pw {
+                scene
+                    .underlays
+                    .extend(overlay(left, 0, pw - left, ph, Ink::WeekendBack));
+            }
+            if i > 0 && (0..i128::from(pw)).contains(&edge) {
+                scene
+                    .underlays
+                    .extend(overlay(edge as i64, 0, 1, ph, Ink::Axis));
+            }
+        }
+    }
     // Lücken: Linie mittig zwischen der Kerze davor und der danach, unter
     // den Kerzen; bei einem Pixel je Kerze fiele sie sonst auf eine Kerze.
     for &gap in decor.gaps {
@@ -1005,6 +1032,7 @@ mod tests {
                 top: 0,
                 lines: &[],
                 name: None,
+                weekend_from: None,
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2).
             for (scale, decor) in [1.0, 1.25, 1.5, 2.0].into_iter().flat_map(|s| {
@@ -1135,6 +1163,7 @@ mod tests {
                 top: 0,
                 lines: &[],
                 name: None,
+                weekend_from: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -1196,6 +1225,7 @@ mod tests {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1226,6 +1256,7 @@ mod tests {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1291,6 +1322,7 @@ mod tests {
             top: 0,
             lines: &lines,
             name: None,
+            weekend_from: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -1327,6 +1359,7 @@ mod tests {
             top: 40,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1371,6 +1404,7 @@ mod tests {
             top: 40,
             lines: &[],
             name: Some("TESTZ6"),
+            weekend_from: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1475,6 +1509,7 @@ mod tests {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -1547,6 +1582,7 @@ mod tests {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1622,6 +1658,7 @@ mod tests {
             top: 0,
             lines: &lines,
             name: None,
+            weekend_from: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1697,6 +1734,7 @@ mod tests {
             top: 0,
             lines: &lines,
             name: None,
+            weekend_from: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1797,6 +1835,7 @@ mod tests {
             top: 0,
             lines: &[],
             name: None,
+            weekend_from: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1820,5 +1859,43 @@ mod tests {
         assert_eq!((lines[0].y, lines[0].h), (0, layout.plot.height));
         let x = i128::from(lines[0].x);
         assert!(view.local_column(19) < x && x < view.local_column(20));
+    }
+
+    #[test]
+    fn weekend_from_draws_underlay_and_boundary_line() {
+        let data = bars(40);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &[],
+            name: None,
+            weekend_from: Some(data[30].time),
+        };
+        let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let back: Vec<_> = scene
+            .underlays
+            .iter()
+            .filter(|o| o.ink == Ink::WeekendBack)
+            .collect();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].x + back[0].w as i32, layout.plot.width as i32);
+        assert_eq!(back[0].h, layout.plot.height);
+        let sep: Vec<_> = scene
+            .underlays
+            .iter()
+            .filter(|o| o.ink == Ink::Axis && o.w == 1)
+            .collect();
+        assert_eq!(sep.len(), 1);
+        assert_eq!(sep[0].x, back[0].x);
+        let x = i128::from(sep[0].x);
+        assert!(view.local_column(29) < x && x < view.local_column(30));
     }
 }
