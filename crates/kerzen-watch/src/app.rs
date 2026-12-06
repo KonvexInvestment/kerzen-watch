@@ -146,6 +146,9 @@ pub enum UserEvent {
     Search(SearchResult),
     /// Wochenenddaten aus Hyperliquid (Charts und Watchlist).
     Weekend(WeekendEvent),
+    /// Vorlader hat eine IB-Cache-Reihe (`!= 1W`) für `con_id` gespeichert
+    /// oder am Wochenende aufgefrischt.
+    Prefetched(i64),
 }
 
 /// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
@@ -1785,6 +1788,9 @@ pub struct App {
     weekend_charts: Vec<ChartWatch>,
     /// Zuletzt an den Wochenend-Worker gemeldete Watchlist-Referenzen.
     weekend_quotes: Vec<QuoteWatch>,
+    /// Aktive Hyperliquid-Perps aus `allPerpMetas` für die gezielte
+    /// Wochenend-Auffrischung von Watchlist und Depot im IB-Vorlader.
+    weekend_active_coins: Vec<String>,
 }
 
 impl App {
@@ -1811,6 +1817,7 @@ impl App {
             weekend: None,
             weekend_charts: Vec::new(),
             weekend_quotes: Vec::new(),
+            weekend_active_coins: Vec::new(),
         }
     }
 
@@ -1867,6 +1874,7 @@ impl App {
                 w.want_frame();
             }
         }
+        self.sync_weekend_prefetch();
     }
 
     /// Watchlist aller Fenster.
@@ -1890,7 +1898,10 @@ impl App {
         if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone())
             && hub.has_cache()
         {
-            match Prefetcher::start(hub) {
+            let proxy = self.proxy.clone();
+            match Prefetcher::start_with_notify(hub, move |con_id| {
+                let _ = proxy.send_event(UserEvent::Prefetched(con_id));
+            }) {
                 Ok(p) => self.prefetch = Some(p),
                 Err(e) => log::warn!("Vorladen nicht gestartet: {e}"),
             }
@@ -1925,54 +1936,78 @@ impl App {
             let hub_cache = self.setup.as_ref().map(|s| s.hub.clone());
             // Plattencache-Lesen läuft ausschließlich im Hintergrund-Thread des
             // Wochenend-Workers (nur im Wochenendfenster, nie auf dem UI-Thread).
-            let lookup_cache = move |key: &str, wall: Timestamp| {
-                const CACHE_SIZES: [BarSize; 7] = [
-                    BarSize::M1,
-                    BarSize::M5,
-                    BarSize::M15,
-                    BarSize::M30,
-                    BarSize::H1,
-                    BarSize::H4,
-                    BarSize::D1,
-                ];
-                let hub = hub_cache.as_ref()?;
-                let item = Item::parse(key)?;
-                let instrument = hub.instrument(&item.spec(), None)?;
-                let window = weekend_window(instrument.kind, &instrument.currency, wall)?;
-                let tz = instrument.exchange_time_zone().unwrap_or(TimeZone::UTC);
-                // Erste Kerzengröße (kleinste zuerst), deren jüngste gecachte
-                // Kerze tatsächlich den letzten Sitzungsschluss vor `window` bildet.
-                for bs in CACHE_SIZES {
-                    let Some((series, _)) = hub.cached_series(&Hub::series_key(&instrument, bs))
-                    else {
-                        continue;
-                    };
-                    let Some(&bar) = series.bars().last() else {
-                        continue;
-                    };
-                    let saved_at = series.saved_at();
-                    if anchor_time_of(
-                        &bar,
-                        bs,
-                        instrument.kind,
-                        &instrument.currency,
-                        &tz,
-                        saved_at,
-                        window,
-                    )
-                    .is_some()
-                    {
-                        return Some(QuoteRef {
-                            instrument,
-                            bar,
-                            bar_size: bs,
-                            ib_covered_at: saved_at,
-                            ib_live: false,
-                        });
+            struct HubCacheLookup {
+                hub: Option<Arc<Hub>>,
+            }
+
+            impl HubCacheLookup {
+                fn find_for(
+                    &self,
+                    instrument: &kw_core::Instrument,
+                    wall: Timestamp,
+                ) -> Option<QuoteRef> {
+                    const CACHE_SIZES: [BarSize; 7] = [
+                        BarSize::M1,
+                        BarSize::M5,
+                        BarSize::M15,
+                        BarSize::M30,
+                        BarSize::H1,
+                        BarSize::H4,
+                        BarSize::D1,
+                    ];
+                    let hub = self.hub.as_ref()?;
+                    let window = weekend_window(instrument.kind, &instrument.currency, wall)?;
+                    let tz = instrument.exchange_time_zone().unwrap_or(TimeZone::UTC);
+                    // Erste Kerzengröße (kleinste zuerst), deren jüngste gecachte
+                    // Kerze tatsächlich den letzten Sitzungsschluss vor `window` bildet.
+                    for bs in CACHE_SIZES {
+                        let Some((bar, saved_at, _, _)) =
+                            hub.series_tail(&Hub::series_key(instrument, bs))
+                        else {
+                            continue;
+                        };
+                        if anchor_time_of(
+                            &bar,
+                            bs,
+                            instrument.kind,
+                            &instrument.currency,
+                            &tz,
+                            saved_at,
+                            window,
+                        )
+                        .is_some()
+                        {
+                            return Some(QuoteRef {
+                                instrument: instrument.clone(),
+                                bar,
+                                bar_size: bs,
+                                ib_covered_at: saved_at,
+                                ib_live: false,
+                            });
+                        }
                     }
+                    None
                 }
-                None
-            };
+            }
+
+            impl kw_hl::worker::QuoteCacheLookup for HubCacheLookup {
+                fn lookup(&mut self, key: &str, wall: Timestamp) -> Option<QuoteRef> {
+                    let hub = self.hub.as_ref()?;
+                    let item = Item::parse(key)?;
+                    let instrument = hub.instrument(&item.spec(), None)?;
+                    self.find_for(&instrument, wall)
+                }
+
+                fn lookup_instrument(
+                    &mut self,
+                    instrument: &kw_core::Instrument,
+                    wall: Timestamp,
+                ) -> Option<QuoteRef> {
+                    self.find_for(instrument, wall)
+                }
+            }
+
+            let lookup_cache = HubCacheLookup { hub: hub_cache };
             match WeekendWorker::start(self.settings.weekend, lookup_cache, move |ev| {
                 proxy.send_event(UserEvent::Weekend(ev)).is_ok()
             }) {
@@ -2001,8 +2036,15 @@ impl App {
             .filter_map(Pane::chart_watch)
             .collect();
         if charts != self.weekend_charts {
+            let contracts_changed = charts
+                .iter()
+                .map(|c| c.instrument.con_id)
+                .ne(self.weekend_charts.iter().map(|c| c.instrument.con_id));
             worker.set_charts(charts.clone());
             self.weekend_charts = charts;
+            if contracts_changed {
+                self.sync_weekend_prefetch();
+            }
         }
     }
 
@@ -2091,6 +2133,40 @@ impl App {
             .collect();
         p.set_wanted(specs, sizes.clone());
         self.prefetch_sizes = sizes;
+        if list {
+            self.sync_weekend_prefetch();
+        }
+    }
+
+    /// Übergibt dem Vorlader Watchlist- und Depot-Symbole (eigene Gruppen zuerst)
+    /// samt aktiven Hyperliquid-Perps für die Wochenend-Anker-Auffrischung.
+    fn sync_weekend_prefetch(&mut self) {
+        let Some(p) = self.prefetch.as_ref() else {
+            return;
+        };
+        if !self.settings.weekend || self.weekend_active_coins.is_empty() {
+            p.set_weekend(false, Vec::new(), Vec::new());
+            return;
+        }
+        let listed = self.watchlist.listed();
+        let mut specs = Vec::with_capacity(listed.len());
+        for l in listed.iter().filter(|l| !l.background) {
+            specs.push(l.spec.clone());
+        }
+        for l in listed.iter().filter(|l| l.background) {
+            specs.push(l.spec.clone());
+        }
+        // Auch offen gezeigte Live-Charts (z. B. grober 1h-Futures-Chart an
+        // einem verkürzten Feiertag, der einen feinen 5m-Anker braucht).
+        for pane in self.windows.iter().flat_map(|w| &w.panes) {
+            if let Some(live) = pane.live.as_ref() {
+                let (spec, month, _) = live.request();
+                if month.is_none() && !specs.contains(&spec) {
+                    specs.push(spec);
+                }
+            }
+        }
+        p.set_weekend(true, specs, self.weekend_active_coins.clone());
     }
 
     /// Übernimmt eine Änderung der Watchlist: speichern, Kurse und alle
@@ -2689,6 +2765,12 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 }
+                WeekendEvent::ActiveCoins(coins) => {
+                    if self.weekend_active_coins != coins {
+                        self.weekend_active_coins = coins;
+                        self.sync_weekend_prefetch();
+                    }
+                }
                 other => {
                     if !self.settings.weekend {
                         return;
@@ -2697,13 +2779,31 @@ impl ApplicationHandler<UserEvent> for App {
                         WeekendEvent::ChartSnapshot { chart, .. }
                         | WeekendEvent::ChartUpdate { chart, .. }
                         | WeekendEvent::ChartClear { chart, .. } => *chart,
-                        WeekendEvent::Quotes(_) => return,
+                        WeekendEvent::Quotes(_) | WeekendEvent::ActiveCoins(_) => return,
                     };
                     if let Some((i, k)) = self.find_pane(chart) {
                         self.windows[i].weekend_event(k, other);
                     }
                 }
             },
+            UserEvent::Prefetched(con_id) => {
+                if self.settings.weekend
+                    && let Some(worker) = self.weekend.as_ref()
+                    && let Some(hub) = self.setup.as_ref().map(|s| &s.hub)
+                {
+                    let keys: Vec<String> = self
+                        .watchlist
+                        .listed()
+                        .into_iter()
+                        .filter(|l| {
+                            hub.instrument_in_memory(&l.spec, None)
+                                .is_some_and(|i| i.con_id == con_id)
+                        })
+                        .map(|l| l.key)
+                        .collect();
+                    worker.refresh_cache_for(con_id, keys);
+                }
+            }
             UserEvent::Older(answer) => {
                 let Some((i, k)) = self.find_pane(answer.chart) else {
                     return;

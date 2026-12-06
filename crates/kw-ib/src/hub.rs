@@ -182,6 +182,10 @@ struct Inner {
     /// geändert). Ein Chart mit Daten einer älteren ersetzt beim nächsten
     /// Snapshot alles (Codex Leistung R2).
     epochs: Vec<(SeriesKey, u64)>,
+    /// Schreib-Revision je Reihe, hochgezählt bei jedem Speichern (Stream,
+    /// Vorladen, Nachladen älterer Kerzen) und Verwerfen, damit ein
+    /// Hintergrund-Refresh nie zwischenzeitliche Backfills überschreibt.
+    revisions: Vec<(SeriesKey, u64)>,
     /// Verworfene Reihen, deren Datei nicht mehr gelesen wird, bis ein
     /// neuer Stand gespeichert ist; auch wenn das Löschen scheiterte
     /// (Codex Leistung R3).
@@ -271,6 +275,20 @@ impl Inner {
     fn epoch(&self, key: &SeriesKey) -> u64 {
         self.epochs.iter().find(|e| e.0 == *key).map_or(0, |e| e.1)
     }
+
+    fn revision(&self, key: &SeriesKey) -> u64 {
+        self.revisions
+            .iter()
+            .find(|r| r.0 == *key)
+            .map_or(0, |r| r.1)
+    }
+
+    fn bump_revision(&mut self, key: &SeriesKey) -> u64 {
+        let next = self.revision(key) + 1;
+        self.revisions.retain(|r| r.0 != *key);
+        self.revisions.push((*key, next));
+        next
+    }
 }
 
 /// Nimmt gespeicherte Kontrakte auf, die gültig sind und noch fehlen; ein
@@ -337,6 +355,7 @@ impl Hub {
                 feeds: Vec::new(),
                 writers: Vec::new(),
                 epochs: Vec::new(),
+                revisions: Vec::new(),
                 unread: Vec::new(),
                 forgotten: Vec::new(),
             }),
@@ -687,6 +706,22 @@ impl Hub {
             .retain(|(s, m, _)| !(s == spec && m.as_deref() == month));
     }
 
+    /// Aufgelöstes Instrument aus dem Speicher (ohne Plattenzugriff), für
+    /// schnelle Zuordnungen auf dem UI-Thread.
+    pub fn instrument_in_memory(
+        &self,
+        spec: &InstrumentSpec,
+        month: Option<&str>,
+    ) -> Option<Instrument> {
+        let key = spec_key(spec);
+        let now = Timestamp::now();
+        self.inner()
+            .instruments
+            .iter()
+            .find(|k| k.spec == key && k.month.as_deref() == month && k.until > now)
+            .map(|k| k.instrument.clone())
+    }
+
     /// Schlüssel der Reihe eines Instruments.
     pub fn series_key(instrument: &Instrument, bar_size: BarSize) -> SeriesKey {
         SeriesKey {
@@ -706,11 +741,79 @@ impl Hub {
         }
     }
 
+    /// Stand der Reihe aus dem Cache samt Epoche und Schreib-Revision.
+    pub fn cached_series_versioned(&self, key: &SeriesKey) -> Option<(CachedSeries, u64, u64)> {
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (series, epoch) = self.cached_locked(key);
+        let rev = self.inner().revision(key);
+        series.map(|s| (s, epoch, rev))
+    }
+
+    /// Letzte Kerze, `saved_at`, Epoche und Schreib-Revision einer Reihe aus
+    /// dem Cache, ohne im Speicher den ganzen Kerzenvektor zu klonen.
+    pub fn series_tail(&self, key: &SeriesKey) -> Option<(Bar, Option<i64>, u64, u64)> {
+        let cache = self.cache.as_ref()?;
+        {
+            let inner = self.inner();
+            let epoch = inner.epoch(key);
+            let rev = inner.revision(key);
+            let writer = inner.writer(key);
+            if let Some((last, fetched_at)) = inner
+                .feeds
+                .iter()
+                .filter(|f| f.key() == *key && Some(f.id()) == writer)
+                .find_map(|f| f.tail())
+            {
+                return Some((last, Some(fetched_at), epoch, rev));
+            }
+            if let Some(e) = inner.series.iter().find(|e| e.0 == *key) {
+                return e
+                    .1
+                    .bars()
+                    .last()
+                    .copied()
+                    .map(|b| (b, e.1.saved_at(), epoch, rev));
+            }
+            if inner.unread.contains(key) {
+                return None;
+            }
+        }
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (epoch, rev, unread, mem) = {
+            let inner = self.inner();
+            let epoch = inner.epoch(key);
+            let rev = inner.revision(key);
+            let mem = inner
+                .series
+                .iter()
+                .find(|e| e.0 == *key)
+                .map(|e| (e.1.bars().last().copied(), e.1.saved_at()));
+            (epoch, rev, inner.unread.contains(key), mem)
+        };
+        if let Some((last, saved_at)) = mem {
+            return last.map(|b| (b, saved_at, epoch, rev));
+        }
+        if unread {
+            return None;
+        }
+        let loaded = cache.load_series(key)?;
+        let tail = loaded.bars().last().copied();
+        let saved_at = loaded.saved_at();
+        self.keep_series(key, loaded);
+        tail.map(|b| (b, saved_at, epoch, rev))
+    }
+
     /// Wie [`Self::cached_series`], die Epoche auch ohne Stand.
     fn cached(&self, key: &SeriesKey) -> (Option<CachedSeries>, u64) {
-        let Some(cache) = self.cache.as_ref() else {
+        if self.cache.is_none() {
             return (None, self.epoch(key));
-        };
+        }
         if let Some(found) = self.in_memory(key) {
             return found;
         }
@@ -721,6 +824,13 @@ impl Hub {
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.cached_locked(key)
+    }
+
+    fn cached_locked(&self, key: &SeriesKey) -> (Option<CachedSeries>, u64) {
+        let Some(cache) = self.cache.as_ref() else {
+            return (None, self.epoch(key));
+        };
         if let Some(found) = self.in_memory(key) {
             return found;
         }
@@ -783,8 +893,10 @@ impl Hub {
         };
         let saved = cache.save_series(key, &series);
         self.keep_series(key, series);
+        let mut inner = self.inner();
+        inner.bump_revision(key);
         if saved {
-            self.inner().unread.retain(|k| k != key);
+            inner.unread.retain(|k| k != key);
         }
         saved
     }
@@ -828,6 +940,93 @@ impl Hub {
         // Ein verworfener Stand auf der Platte zählt nicht.
         if !unread && cache.load_series(key).is_some() {
             return false;
+        }
+        self.store_series(key, series)
+    }
+
+    /// Verwirft einen nachweislich geänderten Cache aus dem Hintergrund
+    /// (`Mismatch::Changed`), solange kein Stream die Reihe lädt und weder
+    /// Epoche noch Revision sich seit dem Lesen geändert haben. Gibt bei
+    /// Erfolg die neue `(Epoche, Revision)` zurück; so bleibt kein
+    /// nachweislich falscher Cache erhalten, auch wenn ein anschließendes
+    /// volles Nachladen scheitert.
+    pub fn invalidate_series(
+        &self,
+        key: &SeriesKey,
+        seen_epoch: u64,
+        seen_rev: u64,
+    ) -> Option<(u64, u64)> {
+        let cache = self.cache.as_ref()?;
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (epoch, rev) = {
+            let mut inner = self.inner();
+            if inner.epoch(key) != seen_epoch
+                || inner.revision(key) != seen_rev
+                || inner.feeds.iter().any(|f| f.key() == *key)
+            {
+                return None;
+            }
+            let epoch = seen_epoch + 1;
+            inner.epochs.retain(|e| e.0 != *key);
+            inner.epochs.push((*key, epoch));
+            let rev = inner.bump_revision(key);
+            inner.writers.retain(|w| w.0 != *key);
+            inner.series.retain(|e| e.0 != *key);
+            if !inner.unread.contains(key) {
+                inner.unread.push(*key);
+            }
+            (epoch, rev)
+        };
+        cache.remove_series(key);
+        Some((epoch, rev))
+    }
+
+    /// Aktualisiert eine zwischengespeicherte Reihe aus dem Hintergrund (z. B.
+    /// Wochenend-Anker-Auffrischung im Vorlader), solange kein Stream sie lädt
+    /// und weder Epoche noch Schreib-Revision (inkl. Backfill durch
+    /// [`Self::extend_older`]) sich seit dem Lesen geändert haben. Bei
+    /// `invalidated` (Überlapp abgewichen) wird die Epoche hochgezählt und
+    /// der alte Stand verworfen.
+    pub fn refresh_series(
+        &self,
+        key: &SeriesKey,
+        series: CachedSeries,
+        seen_epoch: u64,
+        seen_rev: u64,
+        invalidated: bool,
+    ) -> bool {
+        let Some(cache) = self.cache.as_ref() else {
+            return false;
+        };
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut inner = self.inner();
+            if inner.epoch(key) != seen_epoch
+                || inner.revision(key) != seen_rev
+                || inner.feeds.iter().any(|f| f.key() == *key)
+            {
+                return false;
+            }
+            if invalidated {
+                let epoch = seen_epoch + 1;
+                inner.epochs.retain(|e| e.0 != *key);
+                inner.epochs.push((*key, epoch));
+                inner.bump_revision(key);
+                inner.writers.retain(|w| w.0 != *key);
+                inner.series.retain(|e| e.0 != *key);
+                if !inner.unread.contains(key) {
+                    inner.unread.push(*key);
+                }
+            }
+        }
+        if invalidated {
+            cache.remove_series(key);
         }
         self.store_series(key, series)
     }
@@ -944,6 +1143,12 @@ impl Hub {
         self.inner().epoch(key)
     }
 
+    /// Monotone Schreib-Revision der Reihe (steigt bei jedem Speichern, Backfill
+    /// und Verwerfen).
+    pub fn series_revision(&self, key: &SeriesKey) -> u64 {
+        self.inner().revision(key)
+    }
+
     /// Der Stream `feed` hat die Reihe in der Epoche `epoch` geladen: Er
     /// schreibt ab jetzt ihren Cache, wenn das die laufende ist; ein Stream
     /// einer älteren schreibt nie mehr (Codex Leistung R2).
@@ -976,6 +1181,7 @@ impl Hub {
             let epoch = current + 1;
             inner.epochs.retain(|e| e.0 != *key);
             inner.epochs.push((*key, epoch));
+            inner.bump_revision(key);
             inner.writers.retain(|w| w.0 != *key);
             inner.series.retain(|e| e.0 != *key);
             if !inner.unread.contains(key) {
@@ -1687,5 +1893,82 @@ mod tests {
             b,
             "lost mit alter Nummer bewirkt nichts"
         );
+    }
+
+    #[test]
+    fn refresh_series_updates_stale_cache_without_overwriting_newer_or_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let key = SeriesKey {
+            con_id: 2,
+            bar_size: BarSize::H1,
+            use_rth: true,
+        };
+        let bar = |time, close| Bar {
+            time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+        };
+        // Alter Cache ohne `saved_at` (vor Wochenend-Update).
+        let old =
+            CachedSeries::new(BarSize::H1, vec![bar(1_796_200_000, 100.0)], 1_796_200_000).unwrap();
+        assert!(hub.store_series(&key, old));
+        let (_, epoch0, rev0) = hub.cached_series_versioned(&key).unwrap();
+
+        // Auffrischung mit passender Revision wird übernommen.
+        let fresh = CachedSeries::new(
+            BarSize::H1,
+            vec![bar(1_796_200_000, 100.0), bar(1_796_414_400, 105.0)],
+            1_796_414_400,
+        )
+        .unwrap()
+        .with_saved_at(Some(1_796_500_000));
+        assert!(hub.refresh_series(&key, fresh.clone(), epoch0, rev0, false));
+        let (loaded, ep, rev1) = hub.cached_series_versioned(&key).unwrap();
+        assert_eq!(ep, epoch0);
+        assert!(rev1 > rev0);
+        assert_eq!(loaded.bars().len(), 2);
+        assert_eq!(loaded.saved_at(), Some(1_796_500_000));
+
+        // Ein Backfill (`extend_older`) erhöht die Revision: weder normaler noch
+        // invalidierender Refresh aus einer älteren Revision darf ihn überschreiben.
+        assert_eq!(
+            hub.extend_older(&key, ep, 1_796_200_000, &[bar(1_796_196_400, 99.5)]),
+            1
+        );
+        let stale = CachedSeries::new(BarSize::H1, vec![bar(1_796_200_000, 99.0)], 1_796_200_000)
+            .unwrap()
+            .with_saved_at(Some(1_796_500_050));
+        assert!(!hub.refresh_series(&key, stale.clone(), ep, rev1, false));
+        assert!(!hub.refresh_series(&key, stale, ep, rev1, true));
+        let (after_backfill, _, rev2) = hub.cached_series_versioned(&key).unwrap();
+        assert_eq!(after_backfill.bars().len(), 3);
+        assert_eq!(after_backfill.bars()[0].time, 1_796_196_400);
+
+        // `invalidate_series` verwirft den Cache sofort (auch ohne anschließendes
+        // Voll-Laden) und zählt Epoche + Revision hoch.
+        let (ep1, rev3) = hub.invalidate_series(&key, ep, rev2).unwrap();
+        assert_eq!(ep1, ep + 1);
+        assert!(rev3 > rev2);
+        assert!(hub.cached_series(&key).is_none());
+        assert!(hub.series_tail(&key).is_none());
+
+        // Voll-Ersatz in der neuen Epoche wird gespeichert.
+        let split = CachedSeries::new(BarSize::H1, vec![bar(1_796_414_400, 52.5)], 1_796_414_400)
+            .unwrap()
+            .with_saved_at(Some(1_796_500_100));
+        assert!(hub.refresh_series(&key, split, ep1, rev3, false));
+        let (tail_bar, tail_saved, tail_ep, tail_rev) = hub.series_tail(&key).unwrap();
+        assert_eq!(tail_ep, ep1);
+        assert_eq!(tail_bar.close, 52.5);
+        assert_eq!(tail_saved, Some(1_796_500_100));
+
+        // Solange ein Stream läuft, schreibt `refresh_series` nicht.
+        let feed = Arc::new(Feed::new(key, 1));
+        hub.inner().feeds.push(feed);
+        assert!(!hub.refresh_series(&key, fresh, ep1, tail_rev, false));
+        assert!(hub.invalidate_series(&key, ep1, tail_rev).is_none());
     }
 }
