@@ -51,7 +51,6 @@ const NON_STOCK_TICKERS: &[&str] = &[
     "30Y",
     "ALUMINIUM",
     "ANSEM",
-    "ANT",
     "ANTH",
     "ANTHROPIC",
     "BOT",
@@ -465,7 +464,9 @@ pub fn hl_interval(bar_size: BarSize) -> Option<&'static str> {
 /// Freitagmorgen um 10:00 ET gespeicherte Tageskerze) gibt `None` zurück:
 /// - `ib_covered_at`: Zeitpunkt (Unix-Sekunden), bis zu dem IB-Daten die Reihe
 ///   nachweislich abdeckten (laufender Live-Stream oder `CachedSeries::saved_at`);
-///   muss mindestens `anchor` erreichen (`ib_covered_at >= anchor`).
+///   muss mindestens den offiziellen Sitzungsschluss `window.start` erreichen
+///   (`ib_covered_at >= window.start`), damit eine vorzeitig abgebrochene Reihe
+///   (etwa 15:45-Kerze um 15:46 gecacht) nicht als Freitagsschluss gilt.
 /// - `1D`: Handelstag wird in `exchange_tz` bestimmt (wichtig z. B. für
 ///   COMEX-Futures wie `GC` in `US/Eastern`, deren Mitternacht in Chicago noch
 ///   auf dem Vortag liegt) und muss dem Schlusstag von `window` entsprechen.
@@ -500,9 +501,14 @@ pub fn anchor_time_of(
     let bar_ts = Timestamp::from_second(last_bar.time).ok()?;
 
     // Verkürzter Futures-Handelstag (Black Friday, 3. Juli Mo–Do, 24. Dez Mo–Do):
-    // Produkt-Schlusszeiten liegen je Börse zwischen 12:15 und 13:45 Chicago.
+    // Produkt-Schlusszeiten liegen je Börse zwischen 12:15 und 13:45 Chicago
+    // (Viertelstunden-Raster); nur 1m/5m/15m treffen den echten Schluss exakt,
+    // während 30m/1h/4h/1D bis zu 45 min daneben lägen.
     let anchor = if kind == InstrumentKind::Future && is_us_early_close_day(close_date) {
-        if matches!(bar_size, BarSize::H4 | BarSize::D1) {
+        if matches!(
+            bar_size,
+            BarSize::M30 | BarSize::H1 | BarSize::H4 | BarSize::D1
+        ) {
             return None;
         }
         let bar_end = last_bar
@@ -531,7 +537,22 @@ pub fn anchor_time_of(
             }
         }
     };
-    (covered_at >= anchor).then_some(anchor)
+    (covered_at >= window.start).then_some(anchor)
+}
+
+/// Kerzengröße, die der IB-Vorlader am Wochenende für einen fehlenden
+/// Freitagsanker abfragt: normal `1h`, an verkürzten Futures-Feiertagen
+/// (Black Friday, 3.7., 24.12.) `5m`, damit Viertelstundenschlüsse wie 12:15
+/// oder 13:15 Chicago exakt verankert werden.
+pub fn weekend_refresh_bar_size(kind: InstrumentKind, window: WeekendWindow) -> BarSize {
+    if kind == InstrumentKind::Future
+        && let Some(tz) = schedule_zone(kind)
+        && let Ok(ts) = Timestamp::from_second(window.start)
+        && is_us_early_close_day(tz.to_datetime(ts).date())
+    {
+        return BarSize::M5;
+    }
+    BarSize::H1
 }
 
 /// Basis-Anker zwischen IB-Freitagsschluss und Hyperliquid-Referenzpreis.
@@ -950,6 +971,7 @@ mod tests {
             "xyz:TLT",
             "xyz:SMH",
             "xyz:ANT",
+            "para:ANTH",
             "para:SMH",
             "para:MELI",
             "para:10Y",
@@ -1057,8 +1079,12 @@ mod tests {
             match_instrument(&inst(InstrumentKind::Stock, "IONQ", "IONQ", "USD"), &coins),
             Some(MarketMatch::of("io:IONQ", MatchKind::Direct, false))
         );
-        // Kollisionsschutz: Colgate-Palmolive (CL), Barrick (GOLD), Pre-IPO (ANT), Krypto (BTC)
-        for bad_stock in ["CL", "GOLD", "ANT", "BTC", "ETH", "EUR", "10Y"] {
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Stock, "ANT", "ANT", "USD"), &coins),
+            Some(MarketMatch::of("xyz:ANT", MatchKind::Direct, false))
+        );
+        // Kollisionsschutz: Colgate-Palmolive (CL), Barrick (GOLD), Pre-IPO (ANTH), Krypto (BTC)
+        for bad_stock in ["CL", "GOLD", "ANTH", "BTC", "ETH", "EUR", "10Y"] {
             assert_eq!(
                 match_instrument(
                     &inst(InstrumentKind::Stock, bad_stock, bad_stock, "USD"),
@@ -1112,6 +1138,26 @@ mod tests {
         assert!(spy.sanity_check(MatchKind::Proxy));
         assert!(!spy.sanity_check(MatchKind::Direct));
         assert_eq!(spy.implied_price(5940.0, 2), Some(598.95));
+
+        // Bitcoin-ETF-Proxy (synthetische Preise): IBIT 50.00 gegen BTC 100 000.0
+        // (Umrechnungsfaktor 0.0005 BTC/Anteil); -10 % auf BTC ergibt exakt 45.00.
+        let ibit = Anchor::new(1_796_000_000, 50.0, 100_000.0, false).unwrap();
+        assert!(ibit.sanity_check(MatchKind::Proxy));
+        assert_eq!(ibit.implied_price(90_000.0, 2), Some(45.0));
+        assert!((ibit.change_percent(90_000.0).unwrap() - (-10.0)).abs() < 1e-12);
+        let btc_bar = Bar {
+            time: 1_796_000_300,
+            open: 100_000.0,
+            high: 102_000.0,
+            low: 88_000.0,
+            close: 90_000.0,
+        };
+        let imp_ibit = ibit.implied_bar(&btc_bar, 2).unwrap();
+        assert!(imp_ibit.validate().is_ok());
+        assert_eq!(imp_ibit.open, 50.0);
+        assert_eq!(imp_ibit.high, 51.0);
+        assert_eq!(imp_ibit.low, 44.0);
+        assert_eq!(imp_ibit.close, 45.0);
 
         // Kehrwert (6J in USD/JPY gegen xyz:JPY in JPY/USD): High und Low tauschen.
         let jpy = Anchor::new(1_796_000_000, 0.00625, 160.0, true).unwrap();
@@ -1305,6 +1351,33 @@ mod tests {
             ),
             None
         );
+        // Dünn gehandelte Aktie: letzte 5m-Kerze 15:40–15:45 EST.
+        // Vor 16:00 EST gecacht (15:46 EST) → noch kein Schlussnachweis → abgelehnt!
+        assert_eq!(
+            anchor_time_of(
+                &mk("2026-12-04T20:40:00Z"),
+                BarSize::M5,
+                InstrumentKind::Stock,
+                "USD",
+                &ny,
+                Some(ts("2026-12-04T20:46:00Z").as_second()),
+                sw
+            ),
+            None
+        );
+        // Erst wenn IB mindestens bis 16:00 EST abdeckte, gilt 15:45 EST als Schlussanker.
+        assert_eq!(
+            anchor_time_of(
+                &mk("2026-12-04T20:40:00Z"),
+                BarSize::M5,
+                InstrumentKind::Stock,
+                "USD",
+                &ny,
+                Some(sw.start),
+                sw
+            ),
+            Some(ts("2026-12-04T20:45:00Z").as_second())
+        );
         // Black Friday 2026-11-27: US-Aktien schließen um 13:00 EST (18:00 UTC).
         let bf_sw =
             weekend_window(InstrumentKind::Stock, "USD", ts("2026-11-28T12:00:00Z")).unwrap();
@@ -1346,9 +1419,22 @@ mod tests {
             ),
             Some(ts("2026-11-27T18:00:00Z").as_second())
         );
-        // Black Friday Futures: 5m bis 12:15 CST (18:15 UTC) ankert exakt, grobe 1D/4h werden abgelehnt.
+        // Black Friday Futures: 5m bis 12:15 CST (18:15 UTC) ankert exakt;
+        // 30m/1h/4h/1D werden abgelehnt, weil sie 12:15 nicht treffen.
         let bf_fw =
             weekend_window(InstrumentKind::Future, "USD", ts("2026-11-28T12:00:00Z")).unwrap();
+        assert_eq!(
+            weekend_refresh_bar_size(InstrumentKind::Future, bf_fw),
+            BarSize::M5
+        );
+        assert_eq!(
+            weekend_refresh_bar_size(InstrumentKind::Future, fw),
+            BarSize::H1
+        );
+        assert_eq!(
+            weekend_refresh_bar_size(InstrumentKind::Stock, bf_sw),
+            BarSize::H1
+        );
         assert_eq!(
             anchor_time_of(
                 &mk("2026-11-27T18:10:00Z"),
@@ -1356,10 +1442,47 @@ mod tests {
                 InstrumentKind::Future,
                 "USD",
                 &chi,
-                Some(ts("2026-11-27T18:15:00Z").as_second()),
+                Some(bf_fw.start),
                 bf_fw
             ),
             Some(ts("2026-11-27T18:15:00Z").as_second())
+        );
+        // Vor 16:00 CST gecacht (z. B. 12:16 CST) genügt noch nicht als Schlussnachweis.
+        assert_eq!(
+            anchor_time_of(
+                &mk("2026-11-27T18:10:00Z"),
+                BarSize::M5,
+                InstrumentKind::Future,
+                "USD",
+                &chi,
+                Some(ts("2026-11-27T18:16:00Z").as_second()),
+                bf_fw
+            ),
+            None
+        );
+        assert_eq!(
+            anchor_time_of(
+                &mk("2026-11-27T18:00:00Z"),
+                BarSize::H1,
+                InstrumentKind::Future,
+                "USD",
+                &chi,
+                Some(bf_fw.start),
+                bf_fw
+            ),
+            None
+        );
+        assert_eq!(
+            anchor_time_of(
+                &mk("2026-11-27T18:00:00Z"),
+                BarSize::M30,
+                InstrumentKind::Future,
+                "USD",
+                &chi,
+                Some(bf_fw.start),
+                bf_fw
+            ),
+            None
         );
         assert_eq!(
             anchor_time_of(

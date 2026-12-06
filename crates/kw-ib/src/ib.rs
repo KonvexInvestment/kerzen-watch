@@ -28,7 +28,7 @@ use ibapi::{Error, Notice};
 use jiff::Timestamp;
 use kw_core::{
     Bar, BarSize, Holding, HoldingKind, Instrument, InstrumentKind, MarketHours, OptionTerms,
-    Right, Series, Session as KwSession, TradingSchedule,
+    Right, Series, Session as KwSession, Span, TradingSchedule,
 };
 
 use crate::classify::{ErrorClass, classify};
@@ -264,6 +264,7 @@ impl Connecting {
 #[derive(Debug, Clone)]
 pub struct History {
     pub series: Series,
+    pub span: Span,
     pub rejected: u32,
 }
 
@@ -534,7 +535,13 @@ impl Session {
             .fetch()
             .map_err(|e| IbError::from_api(e, "Historie"))?;
         let zone = request.instrument.exchange_time_zone();
-        to_history(request.bar_size, &data.bars, zone.as_ref())
+        let mut history = to_history(request.bar_size, &data.bars, zone.as_ref())?;
+        let from = data.start.unix_timestamp();
+        let to = data.end.unix_timestamp();
+        if to >= from {
+            history.span = Span { from, to };
+        }
+        Ok(history)
     }
 
     /// Wie [`Self::history`], für Abfragen im Hintergrund an der
@@ -1337,8 +1344,11 @@ pub fn to_history(
 ) -> Result<History, IbError> {
     let mapped = map_bars(bars, bar_size, zone);
     let series = Series::new(bar_size, mapped.bars).map_err(|e| IbError::Data(e.to_string()))?;
+    let from = series.bars().first().map_or(0, |b| b.time);
+    let to = series.bars().last().map_or(from, |b| b.time);
     Ok(History {
         series,
+        span: Span { from, to },
         rejected: mapped.rejected,
     })
 }

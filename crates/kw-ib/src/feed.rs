@@ -364,6 +364,14 @@ impl Feed {
         Some(CachedSeries::of(&r.series, r.verified).with_saved_at(Some(r.fetched_at)))
     }
 
+    /// Letzte Kerze und Zeitpunkt der jüngsten IB-Antwort, ohne den ganzen
+    /// Kerzenvektor zu kopieren.
+    pub(crate) fn tail(&self) -> Option<(Bar, i64)> {
+        let st = self.lock();
+        let r = st.ready.as_ref()?;
+        Some((*r.series.bars().last()?, r.fetched_at))
+    }
+
     /// Stand mit seiner Nummer, wenn er noch nicht gespeichert ist.
     pub(crate) fn unsaved(&self) -> Option<(CachedSeries, u64)> {
         let st = self.lock();

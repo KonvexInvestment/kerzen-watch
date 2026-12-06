@@ -28,7 +28,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::weekend::{
     Anchor, MarketMatch, MatchKind, WeekendWindow, anchor_time_of, hl_interval, match_instrument,
-    transform_weekend_bars, transform_weekend_bucket, weekend_window,
+    transform_weekend_bars, transform_weekend_bucket, weekend_refresh_bar_size, weekend_window,
 };
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Tick};
 
@@ -168,12 +168,25 @@ pub enum WeekendEvent {
     ChartClear { chart: u64, generation: u64 },
     /// Implizite Wochenendkurse der Watchlist (leer außerhalb des Wochenendes).
     Quotes(Vec<WeekendQuote>),
+    /// Geladene aktive Hyperliquid-Perps (`allPerpMetas`), etwa damit der
+    /// IB-Vorlader am Wochenende gezielt passende Watchlist-Anker auffrischt.
+    ActiveCoins(Vec<String>),
 }
 
 /// Hintergrund-Nachschlagen datierter IB-Referenzen aus dem Plattencache
 /// (läuft nur im Worker-Thread und nur im Wochenendfenster).
 pub trait QuoteCacheLookup: Send {
     fn lookup(&mut self, key: &str, wall: Timestamp) -> Option<QuoteRef>;
+
+    /// Nachschlagen direkt über ein aufgelöstes Instrument (z. B. feiner
+    /// `5m`-Feiertagsanker für einen groben `1h`-Futures-Chart am Black Friday).
+    fn lookup_instrument(
+        &mut self,
+        _instrument: &Instrument,
+        _wall: Timestamp,
+    ) -> Option<QuoteRef> {
+        None
+    }
 }
 
 impl<F> QuoteCacheLookup for F
@@ -199,6 +212,7 @@ enum Command {
     Enabled(bool),
     Charts(Vec<ChartWatch>),
     Quotes(Vec<QuoteWatch>),
+    RefreshCacheFor { con_id: i64, keys: Vec<String> },
     Close,
 }
 
@@ -240,6 +254,16 @@ impl WeekendWorker {
     /// Aktuelle Liste der Watchlist-Symbole (mit optionaler offener Chart-Kerze).
     pub fn set_quotes(&self, quotes: Vec<QuoteWatch>) {
         let _ = self.commands.send(Command::Quotes(quotes));
+    }
+
+    /// Verwirft gezielt nur den Feiertags-Chart-Anker von `con_id` und die
+    /// genannten Watchlist-Schlüssel im lokalen Hintergrund-Cache, damit frisch
+    /// von IB nachgeladene Freitagsanker ohne Neu-Lesen der gesamten Liste
+    /// übernommen werden.
+    pub fn refresh_cache_for(&self, con_id: i64, keys: Vec<String>) {
+        let _ = self
+            .commands
+            .send(Command::RefreshCacheFor { con_id, keys });
     }
 
     /// Beendet den Thread, ohne zu warten.
@@ -327,6 +351,8 @@ pub struct Engine<S: MarketDataSource, C: QuoteCacheLookup = NoCacheLookup> {
     quotes: Vec<QuoteWatch>,
     /// Hintergrund-Cache für `QuoteWatch` ohne offenen Chart: `(Ergebnis, Stand)`.
     quote_cache: HashMap<String, (Option<QuoteRef>, Instant)>,
+    /// Hintergrund-Cache für feine Feiertagsanker grober Futures-Charts je `con_id`.
+    chart_anchor_cache: HashMap<i64, (Option<QuoteRef>, Instant)>,
     active_coins: Option<(Vec<String>, Instant)>,
     meta_retry_at: Option<Instant>,
     anchors: HashMap<(String, i64), AnchorCache>,
@@ -362,6 +388,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             charts: Vec::new(),
             quotes: Vec::new(),
             quote_cache: HashMap::new(),
+            chart_anchor_cache: HashMap::new(),
             active_coins: None,
             meta_retry_at: None,
             anchors: HashMap::new(),
@@ -402,6 +429,8 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             .retain(|(id, g), _| current.get(id) == Some(g));
         self.rejected_charts
             .retain(|id, (g, _, _)| current.get(id) == Some(g));
+        let con_ids: HashSet<i64> = charts.iter().map(|c| c.instrument.con_id).collect();
+        self.chart_anchor_cache.retain(|id, _| con_ids.contains(id));
         self.charts = charts;
         let _ = events;
     }
@@ -411,6 +440,23 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             let keys: HashSet<&str> = quotes.iter().map(|q| q.key.as_str()).collect();
             self.quote_cache.retain(|k, _| keys.contains(k.as_str()));
             self.quotes = quotes;
+            self.quotes_dirty = true;
+        }
+    }
+
+    /// Entfernt gezielt nur `con_id` (Feiertags-Chart-Anker) und die
+    /// betroffenen Watchlist-Schlüssel aus dem Zwischenspeicher, damit ein
+    /// aktualisiertes Symbol sofort neu gelesen wird, ohne Plattenzugriffe für
+    /// alle übrigen Zeilen auszulösen.
+    pub fn refresh_cache_for(&mut self, con_id: i64, keys: &[String]) {
+        self.chart_anchor_cache.remove(&con_id);
+        let mut hit = false;
+        for key in keys {
+            if self.quote_cache.remove(key).is_some() || self.quotes.iter().any(|q| q.key == *key) {
+                hit = true;
+            }
+        }
+        if hit {
             self.quotes_dirty = true;
         }
     }
@@ -626,7 +672,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             self.clear_all(events);
             return;
         }
-        if !self.ensure_meta(now) {
+        if !self.ensure_meta(now, events) {
             return;
         }
         self.sync_charts(wall, now, events);
@@ -648,6 +694,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         self.chart_retry.clear();
         self.rejected_charts.clear();
         self.quote_cache.clear();
+        self.chart_anchor_cache.clear();
         self.mids.clear();
         self.mids_loaded.clear();
         self.mids_retry.clear();
@@ -659,7 +706,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         self.quotes_dirty = false;
     }
 
-    fn ensure_meta(&mut self, now: Instant) -> bool {
+    fn ensure_meta(&mut self, now: Instant, events: &mut Vec<WeekendEvent>) -> bool {
         let fresh = self
             .active_coins
             .as_ref()
@@ -673,6 +720,10 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         match self.source.active_coins() {
             Ok(coins) => {
                 log::info!("Hyperliquid: {} aktive Perps geladen", coins.len());
+                let changed = self.active_coins.as_ref().map(|(old, _)| old) != Some(&coins);
+                if changed {
+                    events.push(WeekendEvent::ActiveCoins(coins.clone()));
+                }
                 self.active_coins = Some((coins, now));
                 self.meta_retry_at = None;
                 self.quotes_dirty = true;
@@ -762,6 +813,26 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         self.quote_cache.get(&q.key).and_then(|(v, _)| v.clone())
     }
 
+    fn resolve_holiday_anchor(
+        &mut self,
+        instrument: &Instrument,
+        wall: Timestamp,
+        now: Instant,
+    ) -> Option<QuoteRef> {
+        let needs_refresh = match self.chart_anchor_cache.get(&instrument.con_id) {
+            Some((_, at)) => now.saturating_duration_since(*at) >= CACHE_LOOKUP_TTL,
+            None => true,
+        };
+        if needs_refresh {
+            let fresh = self.cache_lookup.lookup_instrument(instrument, wall);
+            self.chart_anchor_cache
+                .insert(instrument.con_id, (fresh, now));
+        }
+        self.chart_anchor_cache
+            .get(&instrument.con_id)
+            .and_then(|(v, _)| v.clone())
+    }
+
     fn sync_charts(&mut self, wall: Timestamp, now: Instant, events: &mut Vec<WeekendEvent>) {
         let Some((coins, _)) = self.active_coins.clone() else {
             return;
@@ -794,7 +865,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 .instrument
                 .exchange_time_zone()
                 .unwrap_or(TimeZone::UTC);
-            let Some(anchor_time) = anchor_time_of(
+            let (anchor_time, ib_close) = match anchor_time_of(
                 &last_ib,
                 watch.bar_size,
                 watch.instrument.kind,
@@ -802,15 +873,46 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 &tz,
                 watch.covered_at(wall),
                 window,
-            ) else {
-                clear(&mut self.chart_states, events);
-                continue;
+            ) {
+                Some(t) => (t, last_ib.close),
+                // Verkürzter Futures-Feiertag (z. B. Black Friday 12:15 CST):
+                // grobe 30m/1h/4h/1D-Charts nutzen den validierten feinen
+                // Cache-Anker (5m/1m/15m) desselben Kontrakts und zeichnen
+                // dennoch in ihrer gewählten Kerzengröße weiter.
+                None if weekend_refresh_bar_size(watch.instrument.kind, window) != BarSize::H1 => {
+                    let Some(fine) = self.resolve_holiday_anchor(&watch.instrument, wall, now)
+                    else {
+                        clear(&mut self.chart_states, events);
+                        continue;
+                    };
+                    let fine_tz = fine
+                        .instrument
+                        .exchange_time_zone()
+                        .unwrap_or(TimeZone::UTC);
+                    let Some(t) = anchor_time_of(
+                        &fine.bar,
+                        fine.bar_size,
+                        fine.instrument.kind,
+                        &fine.instrument.currency,
+                        &fine_tz,
+                        fine.covered_at(wall),
+                        window,
+                    ) else {
+                        clear(&mut self.chart_states, events);
+                        continue;
+                    };
+                    (t, fine.bar.close)
+                }
+                None => {
+                    clear(&mut self.chart_states, events);
+                    continue;
+                }
             };
             let Some(matched) = match_instrument(&watch.instrument, &coins) else {
                 clear(&mut self.chart_states, events);
                 continue;
             };
-            let sig = ChartSignature::of(watch, anchor_time, last_ib.close, window);
+            let sig = ChartSignature::of(watch, anchor_time, ib_close, window);
             let same_identity = self.chart_states.get(&watch.chart).is_some_and(|st| {
                 st.generation == watch.generation && st.signature == sig && st.matched == matched
             });
@@ -896,7 +998,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             let Some(hl_anchor) = self.lookup_anchor(&matched.coin, anchor_time, now) else {
                 continue;
             };
-            let Some(anchor) = Anchor::new(anchor_time, last_ib.close, hl_anchor, matched.inverted)
+            let Some(anchor) = Anchor::new(anchor_time, ib_close, hl_anchor, matched.inverted)
             else {
                 clear(&mut self.chart_states, events);
                 continue;
@@ -906,7 +1008,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     "Hyperliquid Basis-Prüfung abgelehnt für {} → {} (IB {}, HL {})",
                     watch.instrument.symbol,
                     matched.coin,
-                    last_ib.close,
+                    ib_close,
                     hl_anchor
                 );
                 self.rejected_charts
@@ -963,7 +1065,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 matched.coin,
                 interval,
                 implied.len(),
-                last_ib.close,
+                ib_close,
                 hl_anchor
             );
             self.chart_states.insert(
@@ -1154,6 +1256,9 @@ fn run(
                 Command::Enabled(on) => engine.set_enabled(on, &mut events),
                 Command::Charts(charts) => engine.set_charts(charts, &mut events),
                 Command::Quotes(quotes) => engine.set_quotes(quotes),
+                Command::RefreshCacheFor { con_id, keys } => {
+                    engine.refresh_cache_for(con_id, &keys);
+                }
             }
         }
 
@@ -1425,9 +1530,10 @@ mod tests {
         // schließt die Lücke per Tail-Abgleich und setzt stale=false.
         let sat = ts("2026-12-05T12:00:00Z");
         engine.step(sat, t0, &mut events);
-        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[0], WeekendEvent::ActiveCoins(_)));
         assert!(matches!(
-            &events[0],
+            &events[1],
             WeekendEvent::ChartSnapshot { info, .. } if info.stale
         ));
         events.clear();
@@ -1593,10 +1699,10 @@ mod tests {
 
         let t0 = Instant::now();
         engine.step(sat, t0, &mut events);
-        assert!(matches!(
-            &events[0],
+        assert!(events.iter().any(|e| matches!(
+            e,
             WeekendEvent::ChartSnapshot { info, .. } if info.coin == "xyz:NVDA"
-        ));
+        )));
         // Watchlist-Cache war beim 1. Versuch noch leer → keine Quotes.
         assert!(!events.iter().any(|e| matches!(e, WeekendEvent::Quotes(_))));
         events.clear();
@@ -1776,5 +1882,200 @@ mod tests {
             }
             other => panic!("ChartSnapshot mit geschlossener Lücke erwartet: {other:?}"),
         }
+    }
+
+    #[test]
+    fn active_coins_emitted_and_refresh_cache_for_evicts_only_affected_symbol() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let sat: Timestamp = "2026-12-05T15:00:00Z".parse().unwrap();
+        let fri_close: i64 = "2026-12-04T21:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        // Rein synthetische Kontrakt-IDs und Preise (keine Marktdaten).
+        let ibit = stock(101, "IBIT");
+        let ant = stock(102, "ANT");
+        let src = FakeSource {
+            coins: Mutex::new(vec!["BTC".into(), "xyz:ANT".into()]),
+            anchors: Mutex::new(HashMap::from([
+                ("BTC".into(), 100_000.0),
+                ("xyz:ANT".into(), 100.0),
+            ])),
+            candles: Mutex::new(HashMap::new()),
+            fail_candles: Mutex::new(false),
+            mids: HashMap::from([("BTC".into(), 90_000.0), ("xyz:ANT".into(), 102.0)]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
+        let ant_lookups = std::sync::Arc::new(AtomicUsize::new(0));
+        let ready_cb = ready.clone();
+        let ant_lookups_cb = ant_lookups.clone();
+        let ibit_cb = ibit.clone();
+        let ant_cb = ant.clone();
+        let mut engine = Engine::with_cache(
+            src,
+            move |key: &str, _wall: Timestamp| match key {
+                "ANT" => {
+                    ant_lookups_cb.fetch_add(1, Ordering::Relaxed);
+                    Some(QuoteRef {
+                        instrument: ant_cb.clone(),
+                        bar: Bar {
+                            time: fri_close - 3600,
+                            open: 100.0,
+                            high: 100.0,
+                            low: 100.0,
+                            close: 100.0,
+                        },
+                        bar_size: BarSize::H1,
+                        ib_covered_at: Some(fri_close + 60),
+                        ib_live: false,
+                    })
+                }
+                "IBIT" if ready_cb.load(Ordering::Relaxed) => Some(QuoteRef {
+                    instrument: ibit_cb.clone(),
+                    bar: Bar {
+                        time: fri_close - 3600,
+                        open: 50.0,
+                        high: 50.0,
+                        low: 50.0,
+                        close: 50.0,
+                    },
+                    bar_size: BarSize::H1,
+                    ib_covered_at: Some(fri_close + 60),
+                    ib_live: false,
+                }),
+                _ => None,
+            },
+            true,
+        );
+        engine.set_quotes(vec![
+            QuoteWatch {
+                key: "ANT".into(),
+                open_pane: None,
+            },
+            QuoteWatch {
+                key: "IBIT".into(),
+                open_pane: None,
+            },
+        ]);
+        let mut events = Vec::new();
+        let t0 = Instant::now();
+        engine.step(sat, t0, &mut events);
+        // ActiveCoins wird gemeldet; ANT ist sofort da, IBIT hat noch keinen IB-Cache.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WeekendEvent::ActiveCoins(c)
+                if c.contains(&"BTC".to_owned()) && c.contains(&"xyz:ANT".to_owned())
+        )));
+        assert_eq!(ant_lookups.load(Ordering::Relaxed), 1);
+        events.clear();
+
+        // IB-Vorlader frischt nur IBIT auf und invalidiert gezielt nur con_id 101 / "IBIT":
+        // IBIT erscheint sofort (ohne 30s CACHE_LOOKUP_TTL), ANT wird NICHT erneut
+        // von der Platte nachgeschlagen!
+        ready.store(true, Ordering::Relaxed);
+        engine.refresh_cache_for(101, &["IBIT".to_owned()]);
+        engine.step(sat, t0 + EMIT_QUOTES_EVERY, &mut events);
+        assert_eq!(ant_lookups.load(Ordering::Relaxed), 1);
+        let quotes = events
+            .iter()
+            .find_map(|e| match e {
+                WeekendEvent::Quotes(q) => Some(q),
+                _ => None,
+            })
+            .expect("WeekendEvent::Quotes nach refresh_cache_for erwartet");
+        let ibit_q = quotes.iter().find(|q| q.key == "IBIT").unwrap();
+        assert_eq!(ibit_q.coin, "BTC");
+        assert_eq!(ibit_q.price, 45.0);
+    }
+
+    #[test]
+    fn coarse_future_chart_uses_fine_holiday_anchor_on_early_close() {
+        struct HolidayCache {
+            es: Instrument,
+            fine: QuoteRef,
+        }
+        impl QuoteCacheLookup for HolidayCache {
+            fn lookup(&mut self, _key: &str, _wall: Timestamp) -> Option<QuoteRef> {
+                None
+            }
+            fn lookup_instrument(
+                &mut self,
+                instrument: &Instrument,
+                _wall: Timestamp,
+            ) -> Option<QuoteRef> {
+                (instrument.con_id == self.es.con_id).then(|| self.fine.clone())
+            }
+        }
+        // Black Friday 2026-11-27: ES schließt um 12:15 CST (18:15 UTC),
+        // Wochenendfenster beginnt 16:00 CST (22:00 UTC).
+        let sat = ts("2026-11-28T12:00:00Z");
+        let anchor_sec = ts("2026-11-27T18:15:00Z").as_second();
+        let win_start = ts("2026-11-27T22:00:00Z").as_second();
+        let es = es_instrument();
+        let src = FakeSource {
+            coins: Mutex::new(vec!["xyz:SP500".into()]),
+            anchors: Mutex::new(HashMap::from([("xyz:SP500".into(), 6000.0)])),
+            candles: Mutex::new(HashMap::from([(
+                ("xyz:SP500".into(), "1h".into()),
+                vec![Bar {
+                    time: win_start,
+                    open: 6000.0,
+                    high: 6060.0,
+                    low: 5940.0,
+                    close: 6060.0,
+                }],
+            )])),
+            fail_candles: Mutex::new(false),
+            mids: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let cache = HolidayCache {
+            es: es.clone(),
+            fine: QuoteRef {
+                instrument: es.clone(),
+                bar: Bar {
+                    time: anchor_sec - 300,
+                    open: 6050.0,
+                    high: 6050.0,
+                    low: 6050.0,
+                    close: 6050.0,
+                },
+                bar_size: BarSize::M5,
+                ib_covered_at: Some(win_start + 60),
+                ib_live: false,
+            },
+        };
+        let mut engine = Engine::with_cache(src, cache, true);
+        let mut events = Vec::new();
+        // 1h-Chart endet mit der 12:00-CST-Kerze; ohne 5m-Cache würde anchor_time_of ablehnen.
+        engine.set_charts(
+            vec![ChartWatch {
+                chart: 1,
+                generation: 1,
+                instrument: es,
+                bar_size: BarSize::H1,
+                last_ib_bar: Some(Bar {
+                    time: ts("2026-11-27T18:00:00Z").as_second(),
+                    open: 6040.0,
+                    high: 6055.0,
+                    low: 6040.0,
+                    close: 6050.0,
+                }),
+                ib_covered_at: Some(win_start + 60),
+                ib_live: true,
+            }],
+            &mut events,
+        );
+        engine.step(sat, Instant::now(), &mut events);
+        let snap = events.iter().find_map(|e| match e {
+            WeekendEvent::ChartSnapshot { info, bars, .. } => Some((info, bars)),
+            _ => None,
+        });
+        let (info, bars) = snap.expect("1h-Chart muss feinen 5m-Feiertagsanker übernehmen");
+        assert_eq!(info.anchor.time, anchor_sec);
+        assert_eq!(bars.len(), 1);
+        // +1 % auf HL (6000 -> 6060) skaliert 6050 -> 6110.50.
+        assert_eq!(bars[0].close, 6110.5);
     }
 }

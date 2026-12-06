@@ -531,7 +531,7 @@ impl Live {
                 }
                 self.clear_weekend(chart, nav)
             }
-            WeekendEvent::Quotes(_) => Applied::default(),
+            WeekendEvent::Quotes(_) | WeekendEvent::ActiveCoins(_) => Applied::default(),
         }
     }
 

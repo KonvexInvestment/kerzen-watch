@@ -24,7 +24,7 @@ struct Stderr {
     file: Option<Mutex<File>>,
 }
 
-const OWN: [&str; 4] = ["kerzen_watch", "kw_render", "kw_core", "kw_ib"];
+const OWN: [&str; 5] = ["kerzen_watch", "kw_render", "kw_core", "kw_ib", "kw_hl"];
 
 fn is_module(target: &str, module: &str) -> bool {
     target == module || target.starts_with(&format!("{module}::"))
@@ -110,6 +110,7 @@ mod tests {
         assert!(is_own("kerzen_watch"));
         assert!(is_own("kw_render::gpu"));
         assert!(is_own("kw_ib::worker"));
+        assert!(is_own("kw_hl::worker"));
         assert!(!is_own("kw_renderer"));
         assert!(!is_own("wgpu_core::device"));
     }
