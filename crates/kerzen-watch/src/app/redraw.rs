@@ -1,0 +1,430 @@
+//! Ein Bild eines Fensters zeichnen.
+
+use super::*;
+
+impl ChartWindow {
+    /// Zeichnet ein Bild; `Err` beendet das Programm.
+    pub(super) fn redraw(
+        &mut self,
+        list: &Watchlist,
+        drawings: &DrawingStore,
+        holdings: &[Holding],
+        settings: Settings,
+    ) -> Result<(), String> {
+        let Some(scale) = self.scale() else {
+            return Ok(());
+        };
+        let topbar = self.topbar();
+        let top_h = topbar.as_ref().map_or(0, |t| t.height);
+        let toolrail = self.toolrail(top_h);
+        let sidebar = self.sidebar();
+        let area = self.area();
+        let cells = self.cells();
+        let layout_pop = self.layout_popover(topbar.as_ref());
+        let search_dd = self.search_dropdown(topbar.as_ref());
+        let draw_bar = self.drawing_bar(&cells, drawings);
+        let menu = if self.settings_open {
+            self.settings_layout(&settings)
+        } else {
+            None
+        };
+        let preview = self.draft_preview(&cells, scale);
+        let draft_preview = preview.drawing;
+        let measure_preview = preview.measure;
+        let magnet_snap = preview.magnet;
+        let fallback_typed = search_dd
+            .is_none()
+            .then(|| self.entry.overlay_text())
+            .flatten();
+        let tool_hint = match &self.draft {
+            Some(DraftState::ChannelWidth { .. }) => Some("Kanal: Breite anklicken (Esc)"),
+            _ => self.tool.hint(),
+        };
+        let several = cells.len() > 1;
+        let has_chrome = self.has_chrome();
+        let extras: Vec<Extras> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let p = &self.panes[i];
+                let status = fallback_typed
+                    .clone()
+                    .filter(|_| i == self.active)
+                    .or_else(|| p.live.as_ref().and_then(Live::overlay_text))
+                    .or_else(|| {
+                        (has_chrome && i == self.active)
+                            .then_some(tool_hint)
+                            .flatten()
+                            .map(str::to_owned)
+                    });
+                let mut lines = p.position_lines(holdings);
+                if several {
+                    kw_core::plain_lines(&mut lines);
+                }
+                let name = if has_chrome {
+                    Some(format!(
+                        "{} · {}",
+                        p.display_name(),
+                        p.bar_size_effective().label()
+                    ))
+                } else {
+                    p.live
+                        .as_ref()
+                        .filter(|_| several)
+                        .map(|l| l.name().to_owned())
+                };
+                let pane_drawings = p.drawing_key().map(|key| PaneDrawings {
+                    bar_seconds: p.bar_size_effective().seconds(),
+                    drawings: drawings.get(&key).to_vec(),
+                    draft: draft_preview
+                        .as_ref()
+                        .filter(|(pi, _)| *pi == i)
+                        .map(|(_, d)| d.clone()),
+                    selected: self
+                        .selected_drawing
+                        .as_ref()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, id)| *id),
+                    hovered: self
+                        .hovered_drawing
+                        .as_ref()
+                        .filter(|(pi, _)| *pi == i)
+                        .map(|(_, h)| h.id),
+                    measure: measure_preview.filter(|(pi, _)| *pi == i).map(|(_, m)| m),
+                    magnet_snap: magnet_snap.filter(|(pi, _)| *pi == i).map(|(_, a)| a),
+                    hidden: self.drawings_hidden,
+                });
+                Extras {
+                    status,
+                    lines,
+                    name,
+                    drawings: pane_drawings,
+                    auto_hover: self.hover_auto == Some(i),
+                }
+            })
+            .collect();
+        let shown = self.current().current_item();
+        if let Some(l) = sidebar {
+            let reveal = shown
+                .as_ref()
+                .filter(|_| self.list_reveal)
+                .and_then(|c| list.slot_of(c));
+            self.list_first = l.first_row(list.slots().len(), self.list_first, reveal);
+            self.list_reveal = false;
+        }
+        let list_first = self.list_first;
+        let active_sym = self.current().display_name();
+        let search_text_owned = self.entry.is_open().then(|| self.entry.text().to_owned());
+        let top_state = TopBarState {
+            symbol: &active_sym,
+            search_text: search_text_owned.as_deref(),
+            search_invalid: self.entry.is_invalid(),
+            bar_size: Some(self.current().bar_size_effective()),
+            grid: self.grid,
+            layout_open: self.layout_open,
+            same_size: self.same_size,
+            list_open: self.list && self.can_switch(),
+            settings_open: self.settings_open,
+            can_switch: self.can_switch(),
+        };
+        let rail_state = self.rail_state(drawings);
+        let metrics = self.panes[0].axes.metrics;
+        let hover_top = self.hover_top;
+        let hover_rail = self.hover_rail;
+        let hover_layout = self.hover_layout;
+        let hover_search = self.hover_search;
+        let hover_draw_bar = self.hover_draw_bar;
+        let hover_list_row = self.hover_list_row;
+        let hover_list_add = self.hover_list_add;
+        let auto_tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> =
+            self.hover_auto.and_then(|i| {
+                let cell = *cells.get(i)?;
+                let pane = self.panes.get(i)?;
+                if !pane.nav.manual_price() {
+                    return None;
+                }
+                let (bx, by, bw, bh) = pane.layout(cell, scale).auto_button()?;
+                Some((
+                    (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+                    "Preisskala automatisch (Doppelklick auf Achse)".to_owned(),
+                    TooltipSide::Above,
+                ))
+            });
+        let mouse = self.mouse;
+        let show_tooltip = menu.is_none()
+            && layout_pop.is_none()
+            && search_dd.is_none()
+            && self.drag_drawing.is_none()
+            && self.draft.is_none()
+            && !self.is_price_dragging();
+        let search_choices: Vec<String> = self
+            .entry
+            .choice_texts()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let search_selected = self.entry.selected();
+        let grid = self.grid;
+        let same_size = self.same_size;
+        let active = self.active;
+
+        let Some(g) = self.gfx.as_mut() else {
+            return Ok(());
+        };
+        g.policy.redraw_started();
+        // Größe aus dem Fenster selbst: nach einem Skalierungswechsel ist
+        // so nicht entscheidend, ob und wann `Resized` folgt.
+        let size = g.window.inner_size();
+        if (size.width, size.height) != (g.config.width, g.config.height) {
+            g.config.width = size.width;
+            g.config.height = size.height;
+            g.configured = false;
+        }
+        let ready = g.configured || g.configure();
+        if g.device_lost() {
+            // Vor jedem Holen einer Textur: eine nie konfigurierte Oberfläche
+            // führte in wgpu sonst in den Abbruch.
+            return Err("Grafikgerät verloren, Programm endet".to_string());
+        }
+        if !ready {
+            // Größe 0 oder Konfiguration gescheitert: kein Bild, keine
+            // Selbstanforderung. Das nächste Ereignis versucht es erneut.
+            return Ok(());
+        }
+        let current = g.surface.get_current_texture();
+        let reaction = g.policy.on_acquire(Acquire::of(&current));
+        if let Some(message) = reaction.log {
+            log::warn!("{message}");
+        }
+        let frame = match current {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+            _ => None,
+        };
+        if let (true, Some(frame)) = (reaction.draw, frame) {
+            let (mut scene, crosses) = pane::compose(
+                &mut self.panes,
+                &cells,
+                // Ohne Fläche gibt es keine Zellen.
+                area.unwrap_or(PlotRect {
+                    x0: 0,
+                    y0: 0,
+                    width: 0,
+                    height: 0,
+                }),
+                active,
+                scale,
+                &extras,
+            );
+            // Einheitlicher Rahmen: Kopfleiste oben, Werkzeugleiste links,
+            // Watchlist rechts.
+            if let Some(tb) = topbar.as_ref() {
+                topbar_scene(tb, &top_state, hover_top, &mut scene);
+            }
+            if let Some(rail) = toolrail.as_ref() {
+                toolrail_scene(rail, rail_state, hover_rail, &mut scene);
+            }
+            if let Some(l) = sidebar {
+                let entries = list.entries(shown.as_ref());
+                sidebar_scene_hover(
+                    &l,
+                    watchlist::TITLE,
+                    &entries,
+                    list_first,
+                    Some(watchlist::HINT),
+                    hover_list_row,
+                    &mut scene,
+                );
+                add_mark_scene(&l, hover_list_add, &mut scene);
+            }
+            // Schwebende Kontextleiste der markierten Zeichnung.
+            if let Some((ref bar_l, _, ref bar_d)) = draw_bar {
+                drawing_bar_scene(bar_l, bar_d, hover_draw_bar, &mut scene);
+            }
+            // Aufklappbare Menüs über den Charts.
+            if let Some(pop) = layout_pop.as_ref() {
+                layout_popover_scene(pop, grid, same_size, hover_layout, &mut scene);
+            }
+            if let Some((dd, ref header, is_err)) = search_dd {
+                let refs: Vec<&str> = search_choices.iter().map(String::as_str).collect();
+                search_dropdown_scene(
+                    &dd,
+                    header,
+                    is_err,
+                    &refs,
+                    search_selected,
+                    hover_search,
+                    &mut scene,
+                );
+            }
+            // Das Menü der Einstellungen liegt über allem.
+            if let Some(m) = menu.as_ref() {
+                settings_scene(m, &mut scene);
+            }
+            // Schwebender Tooltip als oberste Ebene (nur ohne offenes Popover/Menü).
+            if show_tooltip && let Some((mx, my)) = mouse {
+                let tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> = draw_bar
+                    .as_ref()
+                    .and_then(|(b, _, d)| b.tooltip_at(mx, my, d))
+                    .map(|(a, t)| (a, t, TooltipSide::Below))
+                    .or_else(|| {
+                        toolrail
+                            .as_ref()
+                            .and_then(|r| r.tooltip_at(mx, my, rail_state))
+                            .map(|(a, t)| (a, t, TooltipSide::Right))
+                    })
+                    .or_else(|| {
+                        topbar
+                            .as_ref()
+                            .and_then(|t| t.tooltip_at(mx, my, &top_state))
+                            .map(|(a, t)| (a, t.to_owned(), TooltipSide::Below))
+                    })
+                    .or_else(|| {
+                        sidebar.and_then(|l| {
+                            l.add_at(mx, my).then(|| {
+                                let (ax, aw) = l.add_field();
+                                (
+                                    (ax, l.y0, aw, l.row_h),
+                                    "Aktuelles Symbol in Watchlist aufnehmen (+)".to_owned(),
+                                    TooltipSide::Below,
+                                )
+                            })
+                        })
+                    })
+                    .or(auto_tip);
+                if let Some((anchor, text, side)) = tip {
+                    tooltip_scene(
+                        anchor,
+                        &text,
+                        side,
+                        g.config.width,
+                        g.config.height,
+                        scale,
+                        metrics,
+                        &mut scene,
+                    );
+                }
+            }
+            let mut retry = false;
+            match g.renderer.prepare(
+                &g.gpu.device,
+                &g.gpu.queue,
+                g.config.width,
+                g.config.height,
+                scale,
+                &scene,
+            ) {
+                Ok(()) => {
+                    for (p, cross) in self.panes.iter_mut().zip(&crosses) {
+                        p.drawn_cross = Some(*cross);
+                    }
+                    self.text_failures = 0;
+                }
+                Err(e) => {
+                    log::error!("{e}");
+                    for p in &mut self.panes {
+                        p.drawn_cross = None;
+                    }
+                    self.text_failures += 1;
+                    retry = self.text_failures <= TEXT_RETRIES;
+                }
+            }
+            let target = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder =
+                g.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bild"),
+                    });
+            if let Err(e) = g.renderer.render(&mut encoder, &target) {
+                log::error!("{e}");
+            }
+            g.gpu.queue.submit(Some(encoder.finish()));
+            g.window.pre_present_notify();
+            g.gpu.queue.present(frame);
+            g.renderer.after_frame();
+            g.policy.presented(reaction.request_redraw);
+            self.frames += 1;
+            log::debug!("Bild {} gezeigt", self.frames);
+            if self.frames == 1 {
+                log::info!(
+                    "Fenster {}: erstes Bild nach {} seit Programmstart",
+                    self.id,
+                    timing::ms(timing::start().elapsed())
+                );
+            }
+            for p in &mut self.panes {
+                let with_bars = !p.chart.bars.is_empty();
+                if let Some(live) = p.live.as_mut() {
+                    live.frame_drawn(with_bars);
+                }
+            }
+            if retry {
+                g.want_frame();
+            }
+            // `--auto-pan` gibt es nur im Fenster mit einem festen Chart.
+            let pane = &mut self.panes[0];
+            if let Some(auto) = pane.auto_pan.as_mut() {
+                let mut stuck = false;
+                if auto.presented(Instant::now()) {
+                    // Dauerndes Verschieben; an einer Grenze dreht die Richtung.
+                    let step = pace::STEP_LOGICAL * scale * auto.direction();
+                    let bars = &pane.chart.bars;
+                    let moved = pane.nav.pan_px(bars, step) || {
+                        auto.turn();
+                        pane.nav.pan_px(bars, -step)
+                    };
+                    if moved {
+                        g.want_frame();
+                    } else {
+                        // Weder vor noch zurück (eine Kerze, leere Reihe):
+                        // keine Messung eines stehenden Bildes.
+                        log::warn!("Ansicht lässt sich nicht verschieben, Messung abgebrochen");
+                        stuck = true;
+                    }
+                }
+                if stuck {
+                    pane.auto_pan = None;
+                } else if let Some(auto) = pane.auto_pan.as_ref().filter(|a| a.is_finished()) {
+                    if let Some(mhz) = g
+                        .window
+                        .current_monitor()
+                        .and_then(|m| m.refresh_rate_millihertz())
+                    {
+                        log::info!("Bildschirm meldet {:.1} Hz", f64::from(mhz) / 1000.0);
+                    }
+                    match auto.describe() {
+                        Some(p) => log::info!("{}", p.text()),
+                        None => log::info!("Bildtakt: zu wenige Bilder"),
+                    }
+                    log::info!("Verschieben beendet, ab jetzt Leerlauf");
+                    pane.auto_pan = None;
+                }
+            }
+        }
+        // Die Textur ist gezeigt oder verworfen; erst jetzt neu erzeugen und konfigurieren.
+        if reaction.recreate {
+            match g.gpu.instance.create_surface(g.window.clone()) {
+                Ok(s) => {
+                    g.surface = s;
+                    g.configured = false;
+                }
+                Err(e) => {
+                    return Err(format!("Oberfläche nicht wiederherstellbar: {e}"));
+                }
+            }
+        }
+        if reaction.reconfigure {
+            g.configure();
+        }
+        if !g.configured {
+            g.policy.surface_not_ready();
+        }
+        if reaction.request_redraw && g.configured {
+            g.window.request_redraw();
+        }
+        Ok(())
+    }
+}

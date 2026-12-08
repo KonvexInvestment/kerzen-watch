@@ -1,0 +1,1184 @@
+//! Lebenszyklus nach winit 0.30 und wgpu 30 (Plan S2.3).
+//!
+//! - Fenster und Oberfläche entstehen bei `Resumed`; danach wird das erste
+//!   Bild angefordert.
+//! - Gezeichnet wird nur bei `RedrawRequested`, auch nach Invalidierung
+//!   durch das System. Ein neues Bild verlangen Start, Größenänderung,
+//!   Skalierungswechsel, Sichtbarkeit, jede Wiederherstellung der
+//!   Oberfläche und jede Eingabe, die die Ansicht ändert (Plan S3); andere
+//!   Ereignisse fordern nur an, solange ein Bild aussteht
+//!   ([`crate::frame`]). Sonst bleibt die Schleife still
+//!   (`ControlFlow::Wait`).
+//! - Die Ansicht lebt im [`Navigator`], unabhängig von Fenster und
+//!   Oberfläche; jedes Bild holt sie mit der aktuellen Größe und Skalierung.
+//! - Achsen und Fadenkreuz (Plan S4): Das Fenster teilt sich in Fläche,
+//!   Preisachse rechts und Zeitachse unten ([`kw_core::ChartLayout`]). Eine
+//!   Mausbewegung fordert nur dann ein Bild an, wenn das Fadenkreuz eine
+//!   andere Spalte oder Zeile trifft oder verschwindet; der Vergleich kostet
+//!   zwei Binärsuchen ([`crosshair::cross_key`]). Das Fenster hat eine
+//!   Mindestgröße, ab der jeder Text des Fadenkreuzes ganz zu sehen ist.
+//! - Ist die Fläche leer (Fenster kleiner als die Achsen), bleibt die
+//!   Ansicht unverändert, und das Bild ist leer (Codex S4 R1).
+//! - Unter der Mindestgröße (nur von außen erzwingbar, etwa mit
+//!   `SetWindowPos`) entfällt das Fadenkreuz; Kerzen und Achsen bleiben.
+//!   So überdeckt kein Kasten einen anderen.
+//! - Live (Plan S5): Ereignisse des Workers kommen als [`UserEvent::Live`]
+//!   und gehen durch [`Live::apply`]; danach Achsen und Mindestgröße neu,
+//!   der Zustand in den Titel und, außer bei „live“, ins Bild. Schließen
+//!   beendet den Worker, ohne zu warten.
+//! - Tastatur im Live-Chart ([`crate::entry`]): Symbol oder Kerzengröße
+//!   tippen, Enter wechselt, Escape bricht ab. Die Eingabe steht im Bild
+//!   statt des Zustands. Mit Befehls-, Steuerungs- oder Wahltaste zählt
+//!   kein Tastendruck (Menükürzel wie Befehl + Q).
+//! - Mehrere Charts: Jedes Fenster hat seine Charts, seine Grafik und je
+//!   Chart einen Live-Worker ([`ChartWindow`]); die Worker teilen sich
+//!   eine TWS-Verbindung ([`kw_ib::hub::Hub`]). Befehl + N (Windows Strg +
+//!   N) öffnet ein neues Fenster mit demselben Chart, leicht versetzt;
+//!   Befehl + W bzw. Strg + W schließt eines. Das letzte Fenster beendet das
+//!   Programm. Gespeichert werden alle Fenster mit Lage und Größe
+//!   ([`crate::zuletzt`]): bei jedem neu geladenen Chart, beim Öffnen und
+//!   Schließen eines Fensters und am Ende.
+//! - Watchlist ([`crate::watchlist`]): eine Leiste rechts in jedem
+//!   Live-Fenster ([`kw_core::sidebar`]); der Chart wird um sie schmaler.
+//!   Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters, `+` und
+//!   `-` nehmen ihn auf oder entfernen ihn, Befehl + L bzw. Strg + L blendet
+//!   die Leiste aus. Ist das Fenster zu schmal für Chart und Leiste, fehlt
+//!   die Leiste. Die Liste und ihre Kurse ([`kw_ib::quotes::QuoteWorker`])
+//!   gehören der App und gelten für alle Fenster.
+//! - Optionen im Chart: Der Thread der Positionen
+//!   ([`kw_ib::positions::PositionWorker`]) meldet den Stand als
+//!   [`UserEvent::Holdings`]; jedes Bild zeichnet die Positionen seines
+//!   Charts ([`kw_core::holdings::position_lines`]) und die eigenen Linien
+//!   des Symbols ([`crate::lines`]). Alt + Klick in die Fläche setzt oder
+//!   entfernt eine eigene Linie, Ziehen verschiebt sie, Entf oder die
+//!   Rücktaste entfernt die Linie unter der Maus. Die Maus zeigt über einer
+//!   eigenen Linie einen senkrechten Doppelpfeil. Positionen, Linien und
+//!   die Markierung in der Watchlist gelten für alle Fenster.
+//! - Raster (Paket 3): Ein Fenster zeigt bis zu 4 × 4 Charts
+//!   ([`crate::pane`], [`kw_core::raster`]). Jede Zelle hat Navigator,
+//!   Achsen, Leiste und Worker wie früher ein Fenster; Eingaben verteilt
+//!   [`ChartWindow::route`]. Watchlist, Tastatur und Titel gelten der
+//!   aktiven Zelle, ein Klick macht eine Zelle aktiv. Das Raster wählt das
+//!   Feld am Ende der Leiste der ersten Zelle oder eine Eingabe wie `2x2`
+//!   ([`App::set_grid`]); höchstens [`MAX_CHARTS`] Charts über alle Fenster.
+//! - Scheitert das Vorbereiten des Texts, gilt das Fadenkreuz als nicht
+//!   gezeichnet, und es folgen höchstens [`TEXT_RETRIES`] weitere Bilder.
+//! - Größe 0 × 0 wird übersprungen: keine Konfiguration, kein Bild.
+//! - Jede Konfiguration läuft geprüft ([`gpu::configure_surface`]); eine
+//!   Textur wird nur von einer erfolgreich konfigurierten Oberfläche geholt.
+//! - Instanz, Adapter, Gerät und Warteschlange entstehen mit dem ersten
+//!   Fenster und gelten für alle weiteren ([`Gpu`], Funktion „Leistung“);
+//!   jedes Fenster hat nur seine Oberfläche und seinen Renderer. Kann der
+//!   Adapter die Oberfläche eines Fensters nicht bedienen, bekommt dieses
+//!   eine eigene Grafik. Die Textmaße misst die App einmal.
+//! - Fehler des Geräts landen im Log statt im Abbruch
+//!   (`on_uncaptured_error`, vor dem ersten Bild gesetzt). Ein verlorenes
+//!   Gerät beendet das Programm mit klarer Meldung. wgpu meldet den Verlust
+//!   nur über den Rückruf, nicht über die Fehlerbereiche der Konfiguration;
+//!   der Rückruf setzt deshalb sofort eine Marke, die vor jedem Holen einer
+//!   Textur geprüft wird.
+//!
+//! Gliederung: hier die App ([`App`]) mit Watchlist, Threads und Fenstern;
+//! das Fenster selbst in `window` (Leisten, Raster, Weiterreichen, Wechsel),
+//! `events` (Ereignisse des Fensters), `keys` (Tastatur und Kürzel),
+//! `draw_tools` (Zeichentools), `redraw` (ein Bild), `gfx` (Gerät und
+//! Oberfläche) und `handler` (Ereignisschleife).
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use kw_core::chart::MIN_WINDOW_LOGICAL;
+use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
+use kw_core::holdings::{depot_targets, held_symbols};
+use kw_core::price_lines::snap;
+use kw_core::raster::{self, Grid};
+use kw_core::sidebar::sidebar_width_logical;
+use kw_core::weekend::{anchor_time_of, weekend_window};
+use kw_core::{
+    BarSize, DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingColor,
+    DrawingDrag, DrawingHit, DrawingShape, HandleKind, Holding, Input, LayoutPopoverHit,
+    LayoutPopoverLayout, LineStyle, MeasureOverlay, PlotRect, Pointer, RailHit, RailState,
+    SearchDropdownLayout, Settings, SettingsHit, SettingsLayout, SidebarLayout, StrokeWidth,
+    TextMetrics, Theme, ToolRailLayout, TooltipSide, TopBarHit, TopBarLayout, TopBarState,
+    add_mark_scene, drawing_bar_scene, layout_popover_scene, search_dropdown_scene, settings_scene,
+    sidebar_scene_hover, toolrail_scene, toolrail_width_logical, tooltip_scene,
+    topbar_height_logical, topbar_scene,
+};
+use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
+use kw_ib::backfill::{Backfill, OlderBars};
+use kw_ib::hub::Hub;
+use kw_ib::positions::PositionWorker;
+use kw_ib::prefetch::Prefetcher;
+use kw_ib::quotes::{QuoteRow, QuoteWorker};
+use kw_ib::search::{SearchResult, SearchWorker};
+use kw_ib::select::InstrumentSpec;
+use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
+use kw_render::gpu::{self, Configured};
+use kw_render::{Palette, Renderer, TARGET_FORMAT};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{ElementState, KeyEvent, MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::window::{CursorIcon, Window, WindowId};
+
+use crate::chart::Chart;
+use crate::drawings_store::DrawingStore;
+use crate::entry::{Entry, Wish, choice_of};
+use crate::frame::{Acquire, FramePolicy};
+use crate::input;
+use crate::live::{Live, spec_symbol};
+use crate::pace::{self, AutoPan};
+use crate::pane::{self, Extras, Pane, PaneDrawings};
+use crate::timing;
+use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
+use crate::zuletzt::{ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt};
+
+mod draw_tools;
+mod events;
+mod gfx;
+mod handler;
+mod keys;
+mod redraw;
+#[cfg(test)]
+mod tests;
+mod window;
+
+use draw_tools::{DraftState, tool_shortcut};
+use gfx::{Gfx, Gpu, surface_config};
+#[cfg(test)]
+use keys::shortcut_for;
+use keys::{Shortcut, shortcut};
+use window::ChartWindow;
+
+/// Ereignisse von außerhalb der Schleife.
+#[derive(Debug)]
+pub enum UserEvent {
+    /// Das Grafikgerät ist verloren: das gemeinsame (`None`) oder das
+    /// eigene des Fensters mit der Nummer `chart`.
+    DeviceLost { chart: Option<u64>, reason: String },
+    /// Vom Worker des Live-Charts mit der Nummer `chart`.
+    Live { chart: u64, event: LiveEvent },
+    /// Stand der Kurse der Watchlist.
+    Quotes(Vec<QuoteRow>),
+    /// Ältere Kerzen für ein Fenster (Funktion „Schneller“).
+    Older(OlderBars),
+    /// Stand der offenen Positionen (Funktion „Optionen im Chart“).
+    Holdings(Vec<Holding>),
+    /// Treffer der Tickersuche (Paket 2).
+    Search(SearchResult),
+    /// Wochenenddaten aus Hyperliquid (Charts und Watchlist).
+    Weekend(WeekendEvent),
+    /// Vorlader hat eine IB-Cache-Reihe (`!= 1W`) für `con_id` gespeichert
+    /// oder am Wochenende aufgefrischt.
+    Prefetched(i64),
+}
+
+/// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
+/// gilt für alle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListAction {
+    Add(Item),
+    Remove(Item),
+    /// Gruppe aktiv machen, neu, falls es sie nicht gibt (`#Name`).
+    Group(String),
+    /// Klick auf eine Überschrift der Leiste.
+    Toggle(GroupId),
+    /// Tickersuche nach dem getippten Text; ändert die Watchlist nicht.
+    Search(String),
+    /// Zeichnungen geändert: speichern (bei Live) und alle Fenster neu zeichnen.
+    Drawings,
+    /// Raster des Fensters ändern (Paket 3); braucht die App für neue
+    /// Worker, die Grenze und die Watchlist.
+    Raster(Grid),
+    /// Feld „alle“ umgeschaltet: `zuletzt.txt` neu schreiben.
+    SameSize,
+    /// Watchlist über die Kopfleiste ein-/ausgeblendet: `zuletzt.txt` neu schreiben.
+    ToggleList,
+    /// Farben im Menü der Einstellungen gewählt: gilt für alle Fenster.
+    Theme(Theme),
+    /// Wochenendhandel im Menü der Einstellungen umgeschaltet.
+    Weekend(bool),
+}
+
+/// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
+pub const CASCADE: f64 = 30.0;
+/// Größe eines Fensters ohne gespeicherte Größe.
+pub const DEFAULT_SIZE: (f64, f64) = (1200.0, 700.0);
+
+/// Höchstens so viele Bilder folgen auf ein Bild ohne Text.
+pub const TEXT_RETRIES: u32 = 3;
+
+/// Höchstens so viele Charts über alle Fenster (Paket 3 „Raster“): IB
+/// erlaubt 50 offene Historienabfragen; der Rest bleibt für Vorladen und
+/// Nachladen. Gleiche Reihen teilen ohnehin einen Stream.
+pub const MAX_CHARTS: usize = 32;
+
+/// Platz einer Trennlinie in logischen Punkten für die Mindestgröße; die
+/// Linie selbst ist gerundet `scale` physische Pixel breit
+/// ([`raster::separator_px`]), höchstens also 1,5 logische.
+const SEP_LOGICAL: f64 = 2.0;
+
+/// Mindest-Ziehweg in logischen Pixeln, ab dem Loslassen einen 2-Punkt-Entwurf
+/// direkt abschließt (unterstützt sowohl Klick-Klick als auch Ziehen-Loslassen).
+const DRAG_DRAW_THRESHOLD_LOGICAL: f64 = 6.0;
+
+/// Zeitfenster und Abstand für einen Doppelklick auf die Preisachse.
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_DIST_LOGICAL: f64 = 6.0;
+
+fn within_double_click_dist(a: (f64, f64), b: (f64, f64), scale: f64) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= DOUBLE_CLICK_DIST_LOGICAL * scale
+}
+
+/// Gemeinsames aller Live-Fenster.
+pub struct LiveSetup {
+    /// Die eine TWS-Verbindung.
+    pub hub: Arc<Hub>,
+    /// Adresse der TWS für `zuletzt.txt`.
+    pub host: String,
+    pub port: u16,
+}
+
+/// Alle Fenster des Programms.
+pub struct App {
+    windows: Vec<ChartWindow>,
+    proxy: EventLoopProxy<UserEvent>,
+    /// Ohne: Testdatei oder künstliche Reihe, nur ein Fenster.
+    setup: Option<LiveSetup>,
+    failure: Option<String>,
+    next_chart: u64,
+    started: bool,
+    /// Watchlist aller Fenster.
+    watchlist: Watchlist,
+    /// Thread der Kurse; ohne Live-Verbindung und bei `--record` keiner.
+    quotes: Option<QuoteWorker>,
+    /// Vorladen der Watchlist (Funktion „Schneller“), mit den Kursen.
+    prefetch: Option<Prefetcher>,
+    /// Ältere Kerzen beim Verschieben nach links (Funktion „Schneller“).
+    backfill: Option<Backfill>,
+    /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
+    prefetch_sizes: Vec<BarSize>,
+    /// Gemeinsame Grafik, ab dem ersten Fenster.
+    gpu: Option<Rc<Gpu>>,
+    /// Textmaße, einmal gemessen.
+    metrics: TextMetrics,
+    /// Zeichnungen aller Fenster samt Rückgängig-/Wiederholen-Verlauf.
+    drawings: DrawingStore,
+    /// Einstellungen aller Fenster ([`crate::einstellungen`]).
+    settings: Settings,
+    /// Offene Positionen, zuletzt gemeldet.
+    holdings: Vec<Holding>,
+    /// Thread der Positionen; wie die Kurse nicht bei `--record`.
+    positions: Option<PositionWorker>,
+    /// Tickersuche (Paket 2); nicht beim Mitschnitt.
+    search: Option<SearchWorker>,
+    /// Wochenendhandel über Hyperliquid (HIP-3); nicht bei `--record`.
+    weekend: Option<WeekendWorker>,
+    /// Zuletzt an den Wochenend-Worker gemeldete Charts (vermeidet unnötige Nachrichten).
+    weekend_charts: Vec<ChartWatch>,
+    /// Zuletzt an den Wochenend-Worker gemeldete Watchlist-Referenzen.
+    weekend_quotes: Vec<QuoteWatch>,
+    /// Aktive Hyperliquid-Perps aus `allPerpMetas` für die gezielte
+    /// Wochenend-Auffrischung von Watchlist und Depot im IB-Vorlader.
+    weekend_active_coins: Vec<String>,
+}
+
+impl App {
+    pub fn new(proxy: EventLoopProxy<UserEvent>) -> App {
+        App {
+            windows: Vec::new(),
+            proxy,
+            setup: None,
+            failure: None,
+            next_chart: 1,
+            started: false,
+            watchlist: Watchlist::default(),
+            quotes: None,
+            prefetch: None,
+            prefetch_sizes: Vec::new(),
+            backfill: None,
+            gpu: None,
+            metrics: kw_render::metrics(),
+            drawings: DrawingStore::default(),
+            settings: Settings::default(),
+            holdings: Vec::new(),
+            positions: None,
+            search: None,
+            weekend: None,
+            weekend_charts: Vec::new(),
+            weekend_quotes: Vec::new(),
+            weekend_active_coins: Vec::new(),
+        }
+    }
+
+    /// Zeichnungen aller Fenster (aus `zeichnungen.json` bzw. `linien.txt`).
+    pub fn with_drawings(mut self, drawings: DrawingStore) -> App {
+        self.drawings = drawings;
+        self
+    }
+
+    /// Einstellungen aus `einstellungen.txt`.
+    pub fn with_settings(mut self, settings: Settings) -> App {
+        self.settings = settings;
+        self
+    }
+
+    /// Neue Farben für alle Fenster, gespeichert in `einstellungen.txt`.
+    fn set_theme(&mut self, theme: Theme) {
+        if self.settings.theme == theme {
+            return;
+        }
+        self.settings.theme = theme;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Farben: {}", theme.label());
+        for w in &mut self.windows {
+            if let Some(g) = w.gfx.as_mut() {
+                g.renderer.set_palette(Palette::of_theme(theme));
+            }
+            w.want_frame();
+        }
+    }
+
+    /// Wochenendhandel (Hyperliquid) ein- oder ausschalten, gespeichert in
+    /// `einstellungen.txt`.
+    fn set_weekend(&mut self, enabled: bool) {
+        if self.settings.weekend == enabled {
+            return;
+        }
+        self.settings.weekend = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Wochenendhandel: {}", if enabled { "ein" } else { "aus" });
+        if let Some(worker) = self.weekend.as_ref() {
+            worker.set_enabled(enabled);
+        }
+        if !enabled {
+            self.watchlist.set_weekend_quotes(Vec::new());
+            for w in &mut self.windows {
+                w.clear_weekend();
+                w.want_frame();
+            }
+        } else {
+            self.sync_weekend_charts();
+            self.sync_weekend_quotes();
+            for w in &mut self.windows {
+                w.want_frame();
+            }
+        }
+        self.sync_weekend_prefetch();
+    }
+
+    /// Watchlist aller Fenster.
+    pub fn with_watchlist(mut self, list: Watchlist) -> App {
+        self.watchlist = list;
+        self
+    }
+
+    /// Startet die Threads an der gemeinsamen Verbindung: Kurse, Vorladen,
+    /// Nachladen und Positionen.
+    pub fn start_quotes(&mut self) -> Result<(), String> {
+        let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
+            return Err("Kurse ohne Verbindung".into());
+        };
+        let proxy = self.proxy.clone();
+        let worker = QuoteWorker::start(hub, self.watchlist.listed(), move |rows| {
+            proxy.send_event(UserEvent::Quotes(rows)).is_ok()
+        })
+        .map_err(|e| format!("Kurs-Thread nicht gestartet: {e}"))?;
+        self.quotes = Some(worker);
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone())
+            && hub.has_cache()
+        {
+            let proxy = self.proxy.clone();
+            match Prefetcher::start_with_notify(hub, move |con_id| {
+                let _ = proxy.send_event(UserEvent::Prefetched(con_id));
+            }) {
+                Ok(p) => self.prefetch = Some(p),
+                Err(e) => log::warn!("Vorladen nicht gestartet: {e}"),
+            }
+        }
+        self.sync_prefetch(true);
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match Backfill::start(hub, move |a| proxy.send_event(UserEvent::Older(a)).is_ok()) {
+                Ok(b) => self.backfill = Some(b),
+                Err(e) => log::warn!("Nachladen nicht gestartet: {e}"),
+            }
+        }
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match PositionWorker::start(hub, move |h| {
+                proxy.send_event(UserEvent::Holdings(h)).is_ok()
+            }) {
+                Ok(p) => self.positions = Some(p),
+                Err(e) => log::warn!("Positionen nicht gestartet: {e}"),
+            }
+        }
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
+            match SearchWorker::start(hub, move |r| proxy.send_event(UserEvent::Search(r)).is_ok())
+            {
+                Ok(s) => self.search = Some(s),
+                Err(e) => log::warn!("Tickersuche nicht gestartet: {e}"),
+            }
+        }
+        {
+            let proxy = self.proxy.clone();
+            let hub_cache = self.setup.as_ref().map(|s| s.hub.clone());
+            // Plattencache-Lesen läuft ausschließlich im Hintergrund-Thread des
+            // Wochenend-Workers (nur im Wochenendfenster, nie auf dem UI-Thread).
+            struct HubCacheLookup {
+                hub: Option<Arc<Hub>>,
+            }
+
+            impl HubCacheLookup {
+                fn find_for(
+                    &self,
+                    instrument: &kw_core::Instrument,
+                    wall: Timestamp,
+                ) -> Option<QuoteRef> {
+                    const CACHE_SIZES: [BarSize; 7] = [
+                        BarSize::M1,
+                        BarSize::M5,
+                        BarSize::M15,
+                        BarSize::M30,
+                        BarSize::H1,
+                        BarSize::H4,
+                        BarSize::D1,
+                    ];
+                    let hub = self.hub.as_ref()?;
+                    let window = weekend_window(instrument.kind, &instrument.currency, wall)?;
+                    let tz = instrument.exchange_time_zone().unwrap_or(TimeZone::UTC);
+                    // Erste Kerzengröße (kleinste zuerst), deren jüngste gecachte
+                    // Kerze tatsächlich den letzten Sitzungsschluss vor `window` bildet.
+                    for bs in CACHE_SIZES {
+                        let Some((bar, saved_at, _, _)) =
+                            hub.series_tail(&Hub::series_key(instrument, bs))
+                        else {
+                            continue;
+                        };
+                        if anchor_time_of(
+                            &bar,
+                            bs,
+                            instrument.kind,
+                            &instrument.currency,
+                            &tz,
+                            saved_at,
+                            window,
+                        )
+                        .is_some()
+                        {
+                            return Some(QuoteRef {
+                                instrument: instrument.clone(),
+                                bar,
+                                bar_size: bs,
+                                ib_covered_at: saved_at,
+                                ib_live: false,
+                            });
+                        }
+                    }
+                    None
+                }
+            }
+
+            impl kw_hl::worker::QuoteCacheLookup for HubCacheLookup {
+                fn lookup(&mut self, key: &str, wall: Timestamp) -> Option<QuoteRef> {
+                    let hub = self.hub.as_ref()?;
+                    let item = Item::parse(key)?;
+                    let instrument = hub.instrument(&item.spec(), None)?;
+                    self.find_for(&instrument, wall)
+                }
+
+                fn lookup_instrument(
+                    &mut self,
+                    instrument: &kw_core::Instrument,
+                    wall: Timestamp,
+                ) -> Option<QuoteRef> {
+                    self.find_for(instrument, wall)
+                }
+            }
+
+            let lookup_cache = HubCacheLookup { hub: hub_cache };
+            match WeekendWorker::start(self.settings.weekend, lookup_cache, move |ev| {
+                proxy.send_event(UserEvent::Weekend(ev)).is_ok()
+            }) {
+                Ok(w) => self.weekend = Some(w),
+                Err(e) => log::warn!("Wochenend-Thread nicht gestartet: {e}"),
+            }
+        }
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
+        Ok(())
+    }
+
+    /// Meldet dem Wochenend-Worker alle offenen Live-Charts, wenn sich der
+    /// Stand geändert hat.
+    fn sync_weekend_charts(&mut self) {
+        if !self.settings.weekend {
+            return;
+        }
+        let Some(worker) = self.weekend.as_ref() else {
+            return;
+        };
+        let charts: Vec<ChartWatch> = self
+            .windows
+            .iter()
+            .flat_map(|w| &w.panes)
+            .filter_map(Pane::chart_watch)
+            .collect();
+        if charts != self.weekend_charts {
+            let contracts_changed = charts
+                .iter()
+                .map(|c| c.instrument.con_id)
+                .ne(self.weekend_charts.iter().map(|c| c.instrument.con_id));
+            worker.set_charts(charts.clone());
+            self.weekend_charts = charts;
+            if contracts_changed {
+                self.sync_weekend_prefetch();
+            }
+        }
+    }
+
+    /// Meldet dem Wochenend-Worker die Watchlist-Symbole rein aus dem Speicher
+    /// (offene Charts liefern ihre datierte IB-Kerze mit; alle anderen schlägt
+    /// der Worker im Wochenendfenster selbst im Hintergrund-Cache nach).
+    fn sync_weekend_quotes(&mut self) {
+        if !self.settings.weekend {
+            return;
+        }
+        let Some(worker) = self.weekend.as_ref() else {
+            return;
+        };
+        let listed = self.watchlist.listed();
+        let mut watches = Vec::with_capacity(listed.len());
+        for l in listed {
+            // Offener Chart mit genau dieser Anfrage (vorderer Kontrakt, != 1W);
+            // kleinste Kerzengröße gewinnt für den genauesten Freitagsanker.
+            let open_pane = self
+                .windows
+                .iter()
+                .flat_map(|w| &w.panes)
+                .filter_map(|p| p.live.as_ref())
+                .filter(|live| live.matches_front_spec(&l.spec))
+                .filter_map(Live::quote_ref)
+                .min_by_key(|r| r.bar_size.seconds());
+            watches.push(QuoteWatch {
+                key: l.key,
+                open_pane,
+            });
+        }
+        if watches != self.weekend_quotes {
+            worker.set_quotes(watches.clone());
+            self.weekend_quotes = watches;
+        }
+    }
+
+    /// Fragt für die Charts des Fensters `i` ältere Kerzen an, wenn sie
+    /// sie brauchen.
+    fn ask_older(&mut self, i: usize) {
+        let (Some(b), Some(w)) = (self.backfill.as_ref(), self.windows.get_mut(i)) else {
+            return;
+        };
+        for p in &mut w.panes {
+            if let Some(r) = p.older_request() {
+                b.request(r);
+            }
+        }
+    }
+
+    /// Charts in allen Fenstern.
+    pub fn charts(&self) -> usize {
+        self.windows.iter().map(|w| w.panes.len()).sum()
+    }
+
+    /// Fenster und Zelle des Charts mit der Nummer `id`.
+    fn find_pane(&self, id: u64) -> Option<(usize, usize)> {
+        self.windows.iter().enumerate().find_map(|(i, w)| {
+            let k = w.panes.iter().position(|p| p.id == id)?;
+            Some((i, k))
+        })
+    }
+
+    /// Gibt dem Vorladen Watchlist und Kerzengrößen der offenen Fenster,
+    /// wenn sich etwas geändert hat (`list`: die Watchlist).
+    fn sync_prefetch(&mut self, list: bool) {
+        let Some(p) = self.prefetch.as_ref() else {
+            return;
+        };
+        let mut sizes: Vec<BarSize> = Vec::new();
+        for p in self.windows.iter().flat_map(|w| &w.panes) {
+            if let Some(b) = p.bar_size()
+                && !sizes.contains(&b)
+            {
+                sizes.push(b);
+            }
+        }
+        if !list && sizes == self.prefetch_sizes {
+            return;
+        }
+        let specs = self
+            .watchlist
+            .listed()
+            .into_iter()
+            .map(|l| l.spec)
+            .collect();
+        p.set_wanted(specs, sizes.clone());
+        self.prefetch_sizes = sizes;
+        if list {
+            self.sync_weekend_prefetch();
+        }
+    }
+
+    /// Übergibt dem Vorlader Watchlist- und Depot-Symbole (eigene Gruppen zuerst)
+    /// samt aktiven Hyperliquid-Perps für die Wochenend-Anker-Auffrischung.
+    fn sync_weekend_prefetch(&mut self) {
+        let Some(p) = self.prefetch.as_ref() else {
+            return;
+        };
+        if !self.settings.weekend || self.weekend_active_coins.is_empty() {
+            p.set_weekend(false, Vec::new(), Vec::new());
+            return;
+        }
+        let listed = self.watchlist.listed();
+        let mut specs = Vec::with_capacity(listed.len());
+        for l in listed.iter().filter(|l| !l.background) {
+            specs.push(l.spec.clone());
+        }
+        for l in listed.iter().filter(|l| l.background) {
+            specs.push(l.spec.clone());
+        }
+        // Auch offen gezeigte Live-Charts (z. B. grober 1h-Futures-Chart an
+        // einem verkürzten Feiertag, der einen feinen 5m-Anker braucht).
+        for pane in self.windows.iter().flat_map(|w| &w.panes) {
+            if let Some(live) = pane.live.as_ref() {
+                let (spec, month, _) = live.request();
+                if month.is_none() && !specs.contains(&spec) {
+                    specs.push(spec);
+                }
+            }
+        }
+        p.set_weekend(true, specs, self.weekend_active_coins.clone());
+    }
+
+    /// Übernimmt eine Änderung der Watchlist: speichern, Kurse und alle
+    /// Leisten nachziehen.
+    fn list_action(&mut self, action: ListAction) {
+        let changed = match &action {
+            ListAction::Add(item) => self.watchlist.add(item.clone()),
+            ListAction::Remove(item) => self.watchlist.remove(item),
+            ListAction::Group(name) => self.watchlist.select_group(name),
+            ListAction::Search(text) => {
+                self.search_for(text);
+                return;
+            }
+            ListAction::Toggle(group) => {
+                self.watchlist.toggle(*group);
+                true
+            }
+            ListAction::Drawings => {
+                if self.setup.is_some() {
+                    self.drawings.save();
+                }
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+                return;
+            }
+            // Gilt einem Fenster oder allen ([`App::set_grid`],
+            // [`App::save`], [`App::set_theme`], [`App::set_weekend`]).
+            ListAction::Raster(_)
+            | ListAction::SameSize
+            | ListAction::ToggleList
+            | ListAction::Theme(_)
+            | ListAction::Weekend(_) => return,
+        };
+        log::info!(
+            "Watchlist: {action:?}{}",
+            if changed { "" } else { " (ohne Änderung)" }
+        );
+        if !changed {
+            return;
+        }
+        self.watchlist.save();
+        if let Some(q) = self.quotes.as_ref() {
+            q.set_list(self.watchlist.listed());
+        }
+        self.sync_prefetch(true);
+        self.sync_weekend_quotes();
+        for w in &mut self.windows {
+            w.list_changed();
+        }
+    }
+
+    /// Tickersuche nach `text`; der Thread entprellt und fragt nur die
+    /// jüngste Eingabe an.
+    fn search_for(&mut self, text: &str) {
+        if let Some(s) = self.search.as_ref() {
+            s.search(text);
+        }
+    }
+
+    pub fn with_live_setup(mut self, setup: LiveSetup) -> App {
+        self.setup = Some(setup);
+        self
+    }
+
+    /// Fenster mit fester Reihe (Testdatei, künstliche Reihe); mit
+    /// `auto_pan` verschiebt es nach dem ersten Bild so lange in jedem Bild
+    /// (Beweis 7).
+    pub fn add_chart(&mut self, chart: Chart, auto_pan: Option<Duration>) {
+        let id = self.next_id();
+        let mut pane = Pane::new(id, chart, None, self.metrics);
+        pane.auto_pan = auto_pan.map(AutoPan::new);
+        let w = ChartWindow::new(self.next_id(), pane, None);
+        self.windows.push(w);
+    }
+
+    /// Live-Fenster: startet den Worker an der gemeinsamen Verbindung; das
+    /// Fenster selbst entsteht mit `Resumed` bzw. sofort, wenn die Schleife
+    /// schon läuft.
+    pub fn add_live(
+        &mut self,
+        live: Live,
+        request: LiveRequest,
+        place: Option<Frame>,
+        list: bool,
+    ) -> Result<(), String> {
+        let pane = self.live_pane(live, request)?;
+        let mut w = ChartWindow::new(self.next_id(), pane, place);
+        w.list = list;
+        self.windows.push(w);
+        Ok(())
+    }
+
+    /// Chart mit seinem Worker an der gemeinsamen Verbindung.
+    fn live_pane(&mut self, mut live: Live, request: LiveRequest) -> Result<Pane, String> {
+        let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
+            return Err("Live-Fenster ohne Verbindung".into());
+        };
+        let id = self.next_id();
+        log::info!(
+            "Chart {id}: {} {}",
+            spec_symbol(&request.spec),
+            request.bar_size.as_str()
+        );
+        let proxy = self.proxy.clone();
+        let worker = Worker::start(hub, request, move |event| {
+            proxy
+                .send_event(UserEvent::Live { chart: id, event })
+                .is_ok()
+        })
+        .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
+        live.set_worker(worker);
+        let chart = live.empty_chart();
+        Ok(Pane::new(id, chart, Some(live), self.metrics))
+    }
+
+    /// Chart für `spec` (aus `zuletzt.txt` oder der Watchlist), vorderer
+    /// Kontrakt.
+    fn spec_pane(&mut self, spec: &ChartSpec) -> Result<Pane, String> {
+        let instrument = InstrumentSpec::parse(&spec.symbol, spec.exchange.as_deref());
+        let live = Live::new(&spec.symbol, spec.bar_size, None)
+            .with_request(instrument.clone(), None)
+            .with_kept(Some(spec.clone()));
+        let request = LiveRequest {
+            spec: instrument,
+            month: None,
+            bar_size: spec.bar_size,
+        };
+        self.live_pane(live, request)
+    }
+
+    /// Chart wie der in `pane`: dieselbe Anfrage, derselbe Monat.
+    fn copy_pane(&mut self, pane: PaneRequest) -> Result<Pane, String> {
+        let (spec, month, bar_size, kept) = pane;
+        let live = Live::new(&spec_symbol(&spec), bar_size, None)
+            .with_request(spec.clone(), month.clone())
+            .with_kept(kept);
+        let request = LiveRequest {
+            spec,
+            month,
+            bar_size,
+        };
+        self.live_pane(live, request)
+    }
+
+    /// Raster des zuletzt angelegten Fensters aus `zuletzt.txt`, vor dem
+    /// Öffnen. Fehlende Zellen wiederholen die erste; reicht die Grenze
+    /// ([`MAX_CHARTS`]) nicht, bleibt das Fenster bei einem Chart.
+    pub fn restore_raster(
+        &mut self,
+        grid: Grid,
+        active: usize,
+        cells: &[Option<ChartSpec>],
+        same_size: bool,
+    ) -> Result<(), String> {
+        let Some(i) = self.windows.len().checked_sub(1) else {
+            return Ok(());
+        };
+        if grid == Grid::ONE || !self.windows[i].can_switch() {
+            return Ok(());
+        }
+        if self.charts() + grid.count() - 1 > MAX_CHARTS {
+            log::warn!(
+                "Höchstens {MAX_CHARTS} Charts: Raster {} nicht wiederhergestellt",
+                grid.label()
+            );
+            return Ok(());
+        }
+        let first = pane_request(&self.windows[i].panes[0]);
+        for k in 1..grid.count() {
+            let pane = match cells.get(k - 1).and_then(Option::as_ref) {
+                // Mit „alle“ gilt die Kerzengröße der ersten Zelle: Eine
+                // Zelle kann beim Schließen noch die alte bestätigt haben
+                // (Codex Raster R2).
+                Some(spec) if same_size => self.spec_pane(&ChartSpec {
+                    bar_size: first.2,
+                    ..spec.clone()
+                })?,
+                Some(spec) => self.spec_pane(spec)?,
+                None => self.copy_pane(first.clone())?,
+            };
+            self.windows[i].panes.push(pane);
+        }
+        let w = &mut self.windows[i];
+        w.grid = grid;
+        w.active = active.min(grid.count() - 1);
+        w.same_size = same_size;
+        for p in &mut w.panes {
+            p.raster = true;
+        }
+        Ok(())
+    }
+
+    /// Neues Raster für das Fenster `i`. Neue Zellen nehmen die nächsten
+    /// Symbole der Watchlist nach dem der aktiven Zelle, die im Fenster
+    /// noch fehlen, in deren Kerzengröße; reicht die Liste nicht, wiederholt
+    /// sich der Chart der aktiven Zelle. Beim Schrumpfen fallen die hinteren
+    /// Zellen weg.
+    fn set_grid(&mut self, i: usize, grid: Grid) {
+        let Some(w) = self.windows.get(i) else { return };
+        if grid == w.grid || !w.can_switch() {
+            return;
+        }
+        let (n, have) = (grid.count(), w.panes.len());
+        if n > have {
+            if self.charts() + n - have > MAX_CHARTS {
+                log::warn!(
+                    "Höchstens {MAX_CHARTS} Charts: Raster {} geht nicht",
+                    grid.label()
+                );
+                return;
+            }
+            let active = w.current();
+            let bar_size = active.bar_size().unwrap_or(BarSize::M5);
+            let shown: Vec<Item> = w.panes.iter().filter_map(Pane::current_item).collect();
+            let items = self
+                .watchlist
+                .fill(active.current_item().as_ref(), &shown, n - have);
+            let copy = pane_request(active);
+            for k in 0..n - have {
+                let pane = match items.get(k) {
+                    Some(item) => self.spec_pane(&ChartSpec {
+                        symbol: item.symbol.clone(),
+                        exchange: item.exchange.clone(),
+                        bar_size,
+                    }),
+                    None => self.copy_pane(copy.clone()),
+                };
+                match pane {
+                    Ok(p) => self.windows[i].panes.push(p),
+                    Err(e) => {
+                        log::error!("{e}");
+                        // Zurück auf die Zellen, die es schon gibt.
+                        for mut p in self.windows[i].panes.drain(have..) {
+                            close_pane(&mut p);
+                        }
+                        return;
+                    }
+                }
+            }
+        } else {
+            for mut p in self.windows[i].panes.drain(n..) {
+                close_pane(&mut p);
+            }
+        }
+        let w = &mut self.windows[i];
+        log::info!("Fenster {}: Raster {}", w.id, grid.label());
+        w.abort_drag(&mut self.drawings);
+        w.grid = grid;
+        w.active = w.active.min(n - 1);
+        w.pressed = None;
+        w.hover = None;
+        w.left_from = None;
+        w.layout_open = false;
+        w.hover_layout = None;
+        w.draft = None;
+        w.hovered_drawing = None;
+        w.measure = None;
+        let active_key = w.current().drawing_key();
+        if w.selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            w.selected_drawing = None;
+        }
+        w.list_reveal = true;
+        for p in &mut w.panes {
+            p.raster = grid != Grid::ONE;
+            p.drawn_cross = None;
+        }
+        w.apply_min_size();
+        w.make_room();
+        w.rehit();
+        w.show_title();
+        w.want_frame();
+        self.save();
+        self.sync_prefetch(false);
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_chart;
+        self.next_chart += 1;
+        id
+    }
+
+    /// Speichert alle Live-Fenster nach `zuletzt.txt`, beendet ihre Worker
+    /// ohne zu warten und speichert bei `--record` die Reihe; nach dem Ende
+    /// der Schleife aufrufen. `Err`, wenn ein Speichern der Reihe scheiterte.
+    pub fn close_live(&mut self) -> Result<(), String> {
+        self.save();
+        if let Some(q) = self.quotes.as_mut() {
+            q.close();
+        }
+        if let Some(p) = self.prefetch.as_mut() {
+            p.close();
+        }
+        if let Some(b) = self.backfill.as_mut() {
+            b.close();
+        }
+        if let Some(p) = self.positions.as_mut() {
+            p.close();
+        }
+        if let Some(s) = self.search.as_mut() {
+            s.close();
+        }
+        if let Some(w) = self.weekend.as_mut() {
+            w.close();
+        }
+        let mut result = Ok(());
+        for p in self.windows.iter_mut().flat_map(|w| &mut w.panes) {
+            if let Some(live) = p.live.as_mut()
+                && let Err(e) = live.close()
+            {
+                log::error!("{e}");
+                result = result.and(Err(e));
+            }
+        }
+        // Die Threads der Streams speichern beim Ende selbst; das Programm
+        // wartet nicht auf sie, also hier (Codex Leistung R1).
+        if let Some(setup) = &self.setup {
+            setup.hub.flush();
+        }
+        result
+    }
+
+    /// Meldung, falls das Programm wegen eines Fehlers endete.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Die Fenster für `zuletzt.txt`, in der Reihenfolge des Öffnens.
+    fn layout(&self) -> Option<Zuletzt> {
+        let setup = self.setup.as_ref()?;
+        let windows: Vec<Saved> = self.windows.iter().filter_map(ChartWindow::saved).collect();
+        (!windows.is_empty()).then(|| Zuletzt {
+            host: setup.host.clone(),
+            port: setup.port,
+            windows,
+        })
+    }
+
+    fn save(&self) {
+        if let Some(z) = self.layout() {
+            z.save();
+        }
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
+        log::error!("{message}");
+        self.failure.get_or_insert(message);
+        for w in &mut self.windows {
+            w.gfx = None;
+        }
+        event_loop.exit();
+    }
+
+    /// Erzeugt Fenster und Grafik des Charts an der Stelle `i`.
+    fn open(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        let w = &mut self.windows[i];
+        match w.start(event_loop, &self.proxy, &mut self.gpu) {
+            Ok(mut g) => {
+                g.renderer
+                    .set_palette(Palette::of_theme(self.settings.theme));
+                g.want_frame();
+                w.gfx = Some(g);
+                w.track_frame();
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    /// Neues Fenster mit dem Chart des Fensters `i`, leicht versetzt.
+    fn new_window(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        if self.windows.len() >= MAX_WINDOWS {
+            log::warn!("Höchstens {MAX_WINDOWS} Fenster");
+            return;
+        }
+        if self.charts() >= MAX_CHARTS {
+            log::warn!("Höchstens {MAX_CHARTS} Charts");
+            return;
+        }
+        let source = &self.windows[i];
+        if !source.can_switch() {
+            return;
+        }
+        // Der Chart der aktiven Zelle, allein. Ohne geladenen Chart
+        // (Tippfehler von der Kommandozeile) gilt das neue Fenster erst mit
+        // seinem ersten Snapshot (Codex Mehrere Charts R1).
+        let copy = pane_request(source.current());
+        let place = source.frame.map(|f| Frame {
+            x: f.x + CASCADE,
+            y: f.y + CASCADE,
+            ..f
+        });
+        let list = source.list;
+        let added = self.copy_pane(copy).map(|pane| {
+            let mut w = ChartWindow::new(self.next_id(), pane, place);
+            w.list = list;
+            self.windows.push(w);
+        });
+        match added {
+            Ok(()) => {
+                self.open(event_loop, self.windows.len() - 1);
+                self.save();
+                self.sync_prefetch(false);
+                self.sync_weekend_charts();
+                self.sync_weekend_quotes();
+            }
+            Err(e) => log::error!("{e}"),
+        }
+    }
+
+    /// Schließt das Fenster `i`. Das letzte beendet das Programm; es bleibt
+    /// dabei in `zuletzt.txt`, gespeichert wird nach der Schleife.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        if self.windows[i].abort_drag(&mut self.drawings) {
+            for w in &mut self.windows {
+                w.want_frame();
+            }
+        }
+        if self.windows.len() == 1 {
+            // Nur anhalten; gespeichert wird nach der Schleife, damit das
+            // Fenster sofort zugeht (Codex S5 R1).
+            let w = &mut self.windows[i];
+            for p in &mut w.panes {
+                if let Some(live) = p.live.as_mut() {
+                    live.stop();
+                }
+            }
+            w.gfx = None;
+            event_loop.exit();
+            return;
+        }
+        let mut w = self.windows.remove(i);
+        w.gfx = None;
+        for p in &mut w.panes {
+            close_pane(p);
+        }
+        log::info!("Fenster {} geschlossen", w.id);
+        self.save();
+        self.sync_prefetch(false);
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
+    }
+}
+
+/// Lage am Mac in logischen Punkten (ein Koordinatenraum für alle
+/// Bildschirme), unter Windows in Pixeln des Desktops: Dort hat jeder
+/// Bildschirm seine Skalierung, und winit rechnete eine logische Lage mit
+/// der Skalierung des neuen Fensters um (Codex Mehrere Charts R1).
+const LOGICAL_POSITION: bool = cfg!(target_os = "macos");
+
+/// Lage und Größe, wie sie beim Öffnen wieder gesetzt werden: am Mac die
+/// Lage der Innenfläche, unter Windows die des Rahmens (winit
+/// `with_position`); die Größe der Innenfläche in logischen Punkten.
+/// `None` bei Größe 0.
+fn frame_of(window: &Window) -> Option<Frame> {
+    let scale = window.scale_factor();
+    let position = if LOGICAL_POSITION {
+        window.inner_position().ok()?.to_logical::<f64>(scale)
+    } else {
+        let p = window.outer_position().ok()?;
+        winit::dpi::LogicalPosition::new(f64::from(p.x), f64::from(p.y))
+    };
+    let size = window.inner_size().to_logical::<f64>(scale);
+    (size.width > 0.0 && size.height > 0.0).then_some(Frame {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    })
+}
+
+/// `true`, wenn der obere Rand des Fensters auf einem der Bildschirme
+/// liegt; sonst (Bildschirm abgesteckt) wählt das System die Lage.
+fn on_screen(event_loop: &ActiveEventLoop, f: &Frame) -> bool {
+    let (x, y) = (f.x + 40.0, f.y + 10.0);
+    event_loop.available_monitors().any(|m| {
+        let scale = if LOGICAL_POSITION {
+            m.scale_factor()
+        } else {
+            1.0
+        };
+        let p = m.position().to_logical::<f64>(scale);
+        let size = m.size().to_logical::<f64>(scale);
+        (p.x..p.x + size.width).contains(&x) && (p.y..p.y + size.height).contains(&y)
+    })
+}
+
+/// Anfrage eines Charts zum Kopieren: Instrument, Monat, Kerzengröße und
+/// der Chart zum Speichern.
+type PaneRequest = (InstrumentSpec, Option<String>, BarSize, Option<ChartSpec>);
+
+fn pane_request(p: &Pane) -> PaneRequest {
+    match p.live.as_ref() {
+        Some(live) => {
+            let (spec, month, bar_size) = live.request();
+            (spec, month, bar_size, live.kept().cloned())
+        }
+        None => (
+            InstrumentSpec::parse(DEFAULT_SYMBOL, None),
+            None,
+            BarSize::M5,
+            None,
+        ),
+    }
+}
+
+/// Beendet den Worker eines Charts, ohne zu warten.
+fn close_pane(p: &mut Pane) {
+    if let Some(live) = p.live.as_mut()
+        && let Err(e) = live.close()
+    {
+        log::error!("{e}");
+    }
+}
