@@ -656,6 +656,7 @@ impl Anchor {
             high,
             low,
             close,
+            volume: 0.0,
         };
         bar.validate().ok()?;
         Some(bar)
@@ -722,6 +723,7 @@ pub fn aggregate_bars(bars: &[Bar], bucket_secs: i64, origin: i64) -> Vec<Bar> {
                 high: b.high,
                 low: b.low,
                 close: b.close,
+                volume: 0.0,
             }),
         }
     }
@@ -760,6 +762,7 @@ pub fn aggregate_daily_weekend(bars: &[Bar], tz: &TimeZone, after_time: i64) -> 
                 high: b.high,
                 low: b.low,
                 close: b.close,
+                volume: 0.0,
             }),
         }
     }
@@ -899,6 +902,7 @@ fn fold_bucket(time: i64, slice: &[Bar]) -> Option<Bar> {
                     high: b.high,
                     low: b.low,
                     close: b.close,
+                    volume: 0.0,
                 });
             }
         }
@@ -1202,6 +1206,7 @@ mod tests {
             high: 6030.0,
             low: 5940.0,
             close: 5950.0,
+            volume: 0.0,
         };
         let imp = anchor.implied_bar(&hl_bar, 2).unwrap();
         assert_eq!(
@@ -1212,6 +1217,7 @@ mod tests {
                 high: 6080.25,
                 low: 5989.5,
                 close: 5999.58,
+                volume: 0.0,
             }
         );
         assert!(imp.validate().is_ok());
@@ -1234,6 +1240,7 @@ mod tests {
             high: 102_000.0,
             low: 88_000.0,
             close: 90_000.0,
+            volume: 0.0,
         };
         let imp_ibit = ibit.implied_bar(&btc_bar, 2).unwrap();
         assert!(imp_ibit.validate().is_ok());
@@ -1252,6 +1259,7 @@ mod tests {
             high: 162.0,
             low: 158.0,
             close: 161.6,
+            volume: 0.0,
         };
         let imp_jpy = jpy.implied_bar(&jpy_bar, 6).unwrap();
         assert!(imp_jpy.validate().is_ok());
@@ -1326,6 +1334,7 @@ mod tests {
             high: 101.0,
             low: 99.0,
             close: 100.5,
+            volume: 0.0,
         };
         // SPY 5m letzter Balken Fr 15:55 EST (20:55 UTC) → 21:00 UTC.
         assert_eq!(
@@ -1665,6 +1674,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.5,
+                volume: 0.0,
             },
             Bar {
                 time: sw.start,
@@ -1672,6 +1682,7 @@ mod tests {
                 high: 102.0,
                 low: 100.0,
                 close: 101.0,
+                volume: 0.0,
             },
         ];
         let out = transform_weekend_bars(anchor, BarSize::M5, &ny, sw.start - 900, sw, &raw, 2);
@@ -1712,6 +1723,7 @@ mod tests {
                 high: 102.0 + k as f64,
                 low: 99.0 + k as f64,
                 close: 101.0 + k as f64,
+                volume: 0.0,
             })
             .collect();
         h1[1].high = 120.0;
@@ -1734,6 +1746,7 @@ mod tests {
                 high: 6020.0 + k as f64 * 10.0,
                 low: 5990.0 + k as f64 * 10.0,
                 close: 6010.0 + k as f64 * 10.0,
+                volume: 0.0,
             })
             .collect();
         let h4 = transform_weekend_bars(anchor, BarSize::H4, &ny, sw.start - 3600, sw, &h1, 2);
@@ -1748,6 +1761,7 @@ mod tests {
                 high: 6060.0,
                 low: 5980.0,
                 close: 6030.0,
+                volume: 0.0,
             },
             Bar {
                 time: ts("2026-12-05T06:00:00Z").as_second(),
@@ -1755,6 +1769,7 @@ mod tests {
                 high: 6090.0,
                 low: 6010.0,
                 close: 6060.0,
+                volume: 0.0,
             },
         ];
         let d1 = transform_weekend_bars(
@@ -1778,6 +1793,7 @@ mod tests {
             high: 605.5,
             low: 603.5,
             close: 605.0,
+            volume: 0.0,
         };
         let (both, from) = compose_bars(&[fri], &h4, Some(sw));
         assert_eq!(both.len(), 3);
@@ -1788,6 +1804,7 @@ mod tests {
             high: 607.0,
             low: 605.5,
             close: 606.5,
+            volume: 0.0,
         };
         let (only_ib, from) = compose_bars(&[fri, reopened], &h4, Some(sw));
         assert_eq!(only_ib.len(), 2);
@@ -1809,7 +1826,7 @@ mod tests {
             let open = lo + d_open;
             let close = lo + d_close;
             let high = open.max(close) + d_high;
-            let raw = Bar { time: 1_796_000_000, open, high, low: lo, close };
+            let raw = Bar { time: 1_796_000_000, open, high, low: lo, close, volume: 0.0 };
             let anchor = Anchor::new(1_795_999_700, ib_anchor, hl_anchor, inverted).unwrap();
             if let Some(bar) = anchor.implied_bar(&raw, decimals) {
                 proptest::prop_assert!(bar.validate().is_ok());

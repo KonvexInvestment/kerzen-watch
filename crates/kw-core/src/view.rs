@@ -463,6 +463,7 @@ mod tests {
             high,
             low,
             close: high,
+            volume: 0.0,
         }
     }
 
@@ -621,6 +622,7 @@ mod tests {
             high: 20.0,
             low: 20.0,
             close: 20.0,
+            volume: 0.0,
         }];
         let v = Viewport::start(&flat, plot(800, 400), 1.0, 0.05);
         assert!(
@@ -638,6 +640,7 @@ mod tests {
             high: p,
             low: p,
             close: p,
+            volume: 0.0,
         };
         for (p, tick) in [(1e16, 0.01), (100.0, 0.0), (1e300, 0.01), (5.0, f64::NAN)] {
             let v = Viewport::start(&[flat(p)], plot(800, 400), 1.0, tick);
@@ -664,6 +667,7 @@ mod tests {
             high: p,
             low: p,
             close: p,
+            volume: 0.0,
         }
     }
 

@@ -128,6 +128,11 @@ impl FromStr for BarSize {
 }
 
 /// Eine Kerze. `time` ist der Beginn der Kerze in UTC-Sekunden.
+///
+/// `volume` ist das gehandelte Volumen (IB `TRADES`: Aktien in Stück,
+/// Futures in Kontrakten); `0` heißt „unbekannt oder keins“, etwa bei
+/// Indizes oder den impliziten Wochenendkerzen. Dateien ohne das Feld
+/// lesen es als `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bar {
     pub time: i64,
@@ -135,6 +140,8 @@ pub struct Bar {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    #[serde(default)]
+    pub volume: f64,
 }
 
 /// Verletzte Prüfregel einer Kerze.
@@ -144,6 +151,8 @@ pub enum BarError {
     NotPositiveFinite(Field),
     /// `low ≤ open, close ≤ high` ist verletzt.
     OutOfRange(Field),
+    /// Das Volumen ist NaN, unendlich oder negativ.
+    BadVolume,
 }
 
 /// Preisfeld einer Kerze.
@@ -160,6 +169,7 @@ impl fmt::Display for BarError {
         match self {
             BarError::NotPositiveFinite(field) => write!(f, "{field:?} ist nicht endlich und > 0"),
             BarError::OutOfRange(field) => write!(f, "{field:?} liegt nicht zwischen Low und High"),
+            BarError::BadVolume => f.write_str("Volumen ist nicht endlich und ≥ 0"),
         }
     }
 }
@@ -197,7 +207,31 @@ impl Bar {
         if self.close > self.high {
             return Err(BarError::OutOfRange(Field::Close));
         }
+        if !(self.volume.is_finite() && self.volume >= 0.0) {
+            return Err(BarError::BadVolume);
+        }
         Ok(())
+    }
+
+    /// Gleiche Zeit und gleiche Preise; das Volumen zählt nicht. IB trägt
+    /// das Volumen geschlossener Kerzen manchmal nach (späte Meldungen),
+    /// die Preise bleiben (Cache-Prüfung, [`crate::cache::merge`]).
+    pub fn same_prices(&self, other: &Bar) -> bool {
+        self.time == other.time
+            && self.open == other.open
+            && self.high == other.high
+            && self.low == other.low
+            && self.close == other.close
+    }
+}
+
+/// Volumen aus einer Quelle, die „unbekannt“ als negativen Wert, NaN oder
+/// unendlich melden kann (IB: `-1`); solche Werte werden `0`.
+pub fn clean_volume(volume: f64) -> f64 {
+    if volume.is_finite() && volume > 0.0 {
+        volume
+    } else {
+        0.0
     }
 }
 
@@ -303,7 +337,27 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
+    }
+
+    #[test]
+    fn volume_must_be_finite_and_not_negative() {
+        let ok = bar(10.0, 12.0, 9.0, 11.0);
+        assert_eq!(Bar { volume: 5.0, ..ok }.validate(), Ok(()));
+        for v in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(Bar { volume: v, ..ok }.validate(), Err(BarError::BadVolume));
+        }
+        assert_eq!(clean_volume(-1.0), 0.0);
+        assert_eq!(clean_volume(f64::NAN), 0.0);
+        assert_eq!(clean_volume(42.0), 42.0);
+        assert!(ok.same_prices(&Bar { volume: 9.0, ..ok }));
+        // Dateien ohne Volumen (ältere Testdateien und `chart.json`).
+        let old: Bar =
+            serde_json::from_str(r#"{"time":1,"open":10.0,"high":12.0,"low":9.0,"close":11.0}"#)
+                .unwrap();
+        assert_eq!(old, Bar { time: 1, ..ok });
+        assert!(!ok.same_prices(&Bar { close: 11.5, ..ok }));
     }
 
     #[test]

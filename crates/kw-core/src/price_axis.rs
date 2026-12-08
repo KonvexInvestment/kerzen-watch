@@ -502,6 +502,7 @@ mod tests {
             high: price,
             low: price,
             close: price,
+            volume: 0.0,
         };
         let mut v = view(0.0, 1.0, 600);
         v.fit_prices(&[bar], 0.01);
@@ -524,6 +525,7 @@ mod tests {
             high: price,
             low: price,
             close: price,
+            volume: 0.0,
         };
         let mut v = view(0.0, 1.0, 600);
         v.fit_prices(&[bar], 0.01);

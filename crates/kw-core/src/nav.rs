@@ -1290,6 +1290,7 @@ mod tests {
                     high: base + if i % 10 == 0 { 20.0 } else { 1.0 },
                     low: base - 1.0,
                     close: base + 0.5,
+                    volume: 0.0,
                 }
             })
             .collect()
@@ -2511,6 +2512,7 @@ mod tests {
                 high: 100.0,
                 low: 100.0,
                 close: 100.0,
+                volume: 0.0,
             };
             20
         ];

@@ -1172,6 +1172,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close,
+            volume: 0.0,
         }
     }
 
@@ -1936,6 +1937,7 @@ mod tests {
             high: price,
             low: price,
             close: price,
+            volume: 0.0,
         };
         let (mut live, mut chart, mut nav) = setup();
         live.apply(

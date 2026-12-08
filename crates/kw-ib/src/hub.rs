@@ -1518,6 +1518,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.5,
+                volume: 0.0,
             }],
             1_800_000_000,
         )
@@ -1572,6 +1573,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.5,
+                volume: 0.0,
             }],
             1_800_000_000,
         )
@@ -1620,6 +1622,7 @@ mod tests {
             high: 2.0,
             low: 0.5,
             close: 1.5,
+            volume: 0.0,
         };
         let h = 3_600;
         let t0 = 1_800_000_000 - 1_800_000_000 % h;
@@ -1694,6 +1697,7 @@ mod tests {
                     high: 2.0,
                     low: 0.5,
                     close,
+                    volume: 0.0,
                 }],
                 0,
             )
@@ -1756,6 +1760,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.5,
+                volume: 0.0,
             },
             kw_core::Bar {
                 time: 1_800_000_060,
@@ -1763,6 +1768,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.0,
+                volume: 0.0,
             },
         ];
         series.snapshot(1, span, bars).unwrap();
@@ -1910,6 +1916,7 @@ mod tests {
             high: close,
             low: close,
             close,
+            volume: 0.0,
         };
         // Alter Cache ohne `saved_at` (vor Wochenend-Update).
         let old =

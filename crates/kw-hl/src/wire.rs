@@ -146,6 +146,7 @@ fn raw_to_bar(raw: &RawCandle) -> Option<Bar> {
         high: raw.h.parse().ok()?,
         low: raw.l.parse().ok()?,
         close: raw.c.parse().ok()?,
+        volume: 0.0,
     };
     bar.validate().ok()?;
     Some(bar)
@@ -297,6 +298,7 @@ mod tests {
                     high: 6005.0,
                     low: 5990.0,
                     close: 5995.0,
+                    volume: 0.0,
                 }
             }
         );

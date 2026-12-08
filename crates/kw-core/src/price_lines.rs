@@ -137,6 +137,7 @@ mod tests {
                 high: 110.0,
                 low: 90.0,
                 close: 100.0,
+                volume: 0.0,
             })
             .collect();
         let plot = PlotRect {

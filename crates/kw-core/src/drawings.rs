@@ -2029,6 +2029,7 @@ mod tests {
                 high: 102.0 + i as f64 * 0.5,
                 low: 98.0 + i as f64 * 0.5,
                 close: 101.0 + i as f64 * 0.5,
+                volume: 0.0,
             })
             .collect()
     }
@@ -2429,6 +2430,7 @@ mod tests {
                     high: p + 4.0,
                     low: p - 4.0,
                     close: p + 2.0,
+                    volume: 0.0,
                 }
             })
             .collect();
@@ -2561,6 +2563,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.5,
+                volume: 0.0,
             })
             .collect();
         let t_a = hourly[2].time + 300; // +5m
@@ -2582,6 +2585,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.0,
+                volume: 0.0,
             })
             .collect();
         bars[43].high = 120.0;

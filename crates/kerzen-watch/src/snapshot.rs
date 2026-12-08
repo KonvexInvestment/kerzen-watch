@@ -409,6 +409,7 @@ fn snapshot_raster() {
                 high: snap(b.high),
                 low: snap(b.low),
                 close: snap(b.close),
+                volume: 0.0,
             })
             .collect();
         Chart {

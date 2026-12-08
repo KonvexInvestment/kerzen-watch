@@ -619,6 +619,7 @@ mod tests {
                 high: 6.0,
                 low: 1.0,
                 close: 3.5,
+                volume: 0.0,
             })
             .collect();
         let chart = Chart {
@@ -713,6 +714,7 @@ mod tests {
                 high: 99_999.0,
                 low: 1.0,
                 close: 50_000.0,
+                volume: 0.0,
             })
             .collect();
         let chart = Chart {
@@ -783,6 +785,7 @@ mod tests {
                 high: 2_000_000.0,
                 low: 1_000_000.0,
                 close: 1_500_000.0,
+                volume: 0.0,
             })
             .collect();
         let chart = Chart {
@@ -872,6 +875,7 @@ mod tests {
                 high: 6.0,
                 low: 1.0,
                 close: 3.5,
+                volume: 0.0,
             })
             .collect();
         let chart = Chart {

@@ -211,6 +211,7 @@ mod tests {
                     high: 10.5,
                     low: 9.9,
                     close: 10.2,
+                    volume: 0.0,
                 },
                 Bar {
                     time: 1_799_999_700,
@@ -218,6 +219,7 @@ mod tests {
                     high: 10.3,
                     low: 10.0,
                     close: 10.0,
+                    volume: 0.0,
                 },
             ],
             schedule: Some(TradingSchedule {

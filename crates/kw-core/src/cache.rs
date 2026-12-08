@@ -34,7 +34,7 @@ use crate::bar::{Bar, BarSize, Series, SeriesError};
 use crate::live::{LiveSeries, Refused, Span};
 
 /// Version des Dateiformats ([`CachedSeries::to_json`]).
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 /// Höchstens so viele Kerzen je Reihe.
 pub const MAX_CACHED_BARS: usize = 20_000;
 /// So viele zuletzt bestätigte Kerzen werden nicht verglichen.
@@ -127,7 +127,9 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
-/// Dateiformat: Kerzen als `[Zeit, Open, High, Low, Close]`.
+/// Dateiformat: Kerzen als `[Zeit, Open, High, Low, Close, Volumen]`.
+/// Version 1 hatte kein Volumen; solche Dateien gelten nicht mehr, die
+/// Reihe wird einmal voll geladen.
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
@@ -136,7 +138,7 @@ struct File {
     verified: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_at: Option<i64>,
-    bars: Vec<(i64, f64, f64, f64, f64)>,
+    bars: Vec<(i64, f64, f64, f64, f64, f64)>,
 }
 
 impl CachedSeries {
@@ -228,7 +230,7 @@ impl CachedSeries {
             bars: self
                 .bars
                 .iter()
-                .map(|b| (b.time, b.open, b.high, b.low, b.close))
+                .map(|b| (b.time, b.open, b.high, b.low, b.close, b.volume))
                 .collect(),
         };
         serde_json::to_string(&file).unwrap_or_default()
@@ -237,10 +239,17 @@ impl CachedSeries {
     /// Liest eine Datei und prüft Version, Schlüssel, Kerzengröße und
     /// Kerzen.
     pub fn from_json(text: &str, key: &str, bar_size: BarSize) -> Result<Self, CacheError> {
-        let file: File = serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
-        if file.version != CACHE_VERSION {
-            return Err(CacheError::Version(file.version));
+        // Erst die Version: Ältere Fassungen haben ein anderes Kerzenformat.
+        #[derive(Deserialize)]
+        struct VersionOnly {
+            version: u32,
         }
+        let only: VersionOnly =
+            serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
+        if only.version != CACHE_VERSION {
+            return Err(CacheError::Version(only.version));
+        }
+        let file: File = serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
         if file.key != key || file.bar_size != bar_size {
             return Err(CacheError::Other(format!(
                 "Datei gehört zu {} {}",
@@ -250,12 +259,13 @@ impl CachedSeries {
         let bars = file
             .bars
             .into_iter()
-            .map(|(time, open, high, low, close)| Bar {
+            .map(|(time, open, high, low, close, volume)| Bar {
                 time,
                 open,
                 high,
                 low,
                 close,
+                volume,
             })
             .collect();
         CachedSeries::new(bar_size, bars, file.verified)
@@ -343,11 +353,12 @@ pub struct Merged {
     pub verified: i64,
 }
 
-/// Jede Kerze aus `cached` muss in `fresh` gleich vorkommen.
+/// Jede Kerze aus `cached` muss in `fresh` mit gleichen Preisen vorkommen;
+/// das Volumen darf sich ändern ([`Bar::same_prices`]).
 fn same(cached: &[Bar], fresh: &[Bar]) -> Result<(), Mismatch> {
     for b in cached {
         match fresh.binary_search_by_key(&b.time, |x| x.time) {
-            Ok(i) if fresh[i] == *b => {}
+            Ok(i) if fresh[i].same_prices(b) => {}
             Ok(i) => {
                 return Err(Mismatch::Changed {
                     cached: *b,
@@ -433,6 +444,7 @@ mod tests {
             high: 100.0,
             low: 9.0,
             close,
+            volume: 0.0,
         }
     }
 
@@ -600,6 +612,27 @@ mod tests {
     }
 
     #[test]
+    fn a_later_volume_keeps_the_cache_and_is_taken_over() {
+        let c = cached(20);
+        let anchor = 14 * M1;
+        let span = Span {
+            from: anchor,
+            to: 20 * M1,
+        };
+        // IB trägt das Volumen geschlossener Kerzen nach; die Preise bleiben.
+        let fresh: Vec<Bar> = c.bars()[14..]
+            .iter()
+            .map(|b| Bar {
+                volume: b.volume + 7.0,
+                ..*b
+            })
+            .collect();
+        let m = merge(&c, anchor, span, &fresh).unwrap();
+        assert_eq!(m.series.bars()[15].volume, c.bars()[15].volume + 7.0);
+        assert_eq!(agrees(&c, &fresh), Ok(()));
+    }
+
+    #[test]
     fn the_last_verified_bars_may_still_change() {
         // 17 und 18 sind die letzten bestätigten (SETTLE_BARS = 2).
         let c = cached(20);
@@ -685,6 +718,7 @@ mod tests {
                 high: 1e300,
                 low: 5e-324,
                 close: 0.3,
+                volume: 1_234_567.5,
             },
             bar(1_800_000_060, 10.123_456_789_012_345),
         ];
@@ -703,10 +737,19 @@ mod tests {
             CachedSeries::from_json("{", "SPY", BarSize::M1),
             Err(CacheError::Json(_))
         ));
-        let old = text.replace("\"version\":1", "\"version\":0");
         assert_eq!(
-            CachedSeries::from_json(&old, "SPY", BarSize::M1),
-            Err(CacheError::Version(0))
+            CachedSeries::from_json(&text, "SPY", BarSize::M1)
+                .unwrap()
+                .bars()[0]
+                .volume,
+            1_234_567.5
+        );
+        // Version 1 hatte kein Volumen: Die Datei gilt nicht, die Reihe wird
+        // einmal voll geladen.
+        let v1 = r#"{"version":1,"key":"SPY","bar_size":"1m","verified":0,"bars":[[1800000000,1.0,1.0,1.0,1.0]]}"#;
+        assert_eq!(
+            CachedSeries::from_json(v1, "SPY", BarSize::M1),
+            Err(CacheError::Version(1))
         );
         let broken = text.replace("1800000060", "1800000000");
         assert!(matches!(

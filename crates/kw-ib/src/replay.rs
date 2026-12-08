@@ -54,6 +54,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use jiff::civil::DateTime;
+use kw_core::bar::clean_volume;
 use kw_core::{Bar, BarSize, LiveSeries, Series, Span};
 use prost::Message as _;
 
@@ -234,6 +235,11 @@ fn bar_of(p: &ProtoBar) -> Result<Option<Bar>, String> {
         high: p.high.unwrap_or_default(),
         low: p.low.unwrap_or_default(),
         close: p.close.unwrap_or_default(),
+        volume: p
+            .volume
+            .as_deref()
+            .and_then(|t| t.parse::<f64>().ok())
+            .map_or(0.0, clean_volume),
     };
     Ok(bar.validate().is_ok().then_some(bar))
 }
@@ -801,16 +807,26 @@ pub fn compare(
 ) -> (Outcome, Replay) {
     let mut last_equal: Option<(usize, Sources)> = None;
     let mut changes = Vec::new();
+    // Mitschnitte vor dem Volumen (Paket „Volumen und Indikatoren“) haben in
+    // `chart.json` kein Volumen; dort zählen nur Zeit und Preise.
+    let prices_only = chart.iter().all(|b| b.volume == 0.0);
+    let equal = |bars: &[Bar]| {
+        if prices_only {
+            bars.len() == chart.len() && bars.iter().zip(chart).all(|(a, b)| a.same_prices(b))
+        } else {
+            bars == chart
+        }
+    };
     let mut replay = replay(bar_size, streams, messages, |i, s, source, changed| {
         if changed {
             changes.push(i);
         }
-        if s.bars() == chart {
+        if equal(s.bars()) {
             last_equal = Some((i, source.clone()));
         }
     });
     let last_session = messages.iter().map(|r| r.session).max().unwrap_or(0);
-    let verdict = if replay.series.bars() == chart {
+    let verdict = if equal(replay.series.bars()) {
         Outcome::Exact
     } else if let Some((after, source)) = last_equal {
         // Nur Nachrichten, die die Reihe danach noch änderten (Codex S5 R2:
@@ -1362,8 +1378,22 @@ mod tests {
             rec(4, 1, update(900, 10.25)),
         ];
         let full = [bar(300, 10.0), bar(600, 10.5), bar(900, 10.25)];
+        assert_eq!(full[0].volume, 100.0, "Volumen aus dem Mitschnitt");
         assert_eq!(
             compare(BarSize::M5, &full, &subs(&run), &run, f64::from(0)).0,
+            Outcome::Exact
+        );
+        // Ältere chart.json ohne Volumen: Es zählen nur die Preise.
+        let old = full.map(|b| Bar { volume: 0.0, ..b });
+        assert_eq!(
+            compare(BarSize::M5, &old, &subs(&run), &run, f64::from(0)).0,
+            Outcome::Exact
+        );
+        // Mit Volumen zählt es mit.
+        let mut other = full;
+        other[2].volume = 7.0;
+        assert_ne!(
+            compare(BarSize::M5, &other, &subs(&run), &run, f64::from(0)).0,
             Outcome::Exact
         );
         // Das letzte Update kam beim Schließen nicht mehr an. Ohne

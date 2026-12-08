@@ -799,6 +799,7 @@ mod tests {
             high: 20.0,
             low: 5.0,
             close,
+            volume: 0.0,
         }
     }
 

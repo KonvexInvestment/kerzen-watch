@@ -623,6 +623,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 
@@ -1190,6 +1191,7 @@ mod tests {
                         high: p + 1.0,
                         low: p - 1.0,
                         close: p + 0.5,
+                        volume: 0.0,
                     }
                 })
                 .collect();
@@ -1250,6 +1252,7 @@ mod tests {
                         high: open.max(close) + up * reach,
                         low: open.min(close) - down * reach,
                         close,
+                        volume: 0.0,
                     }
                 })
         }

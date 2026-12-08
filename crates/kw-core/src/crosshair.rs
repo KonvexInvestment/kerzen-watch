@@ -325,6 +325,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 

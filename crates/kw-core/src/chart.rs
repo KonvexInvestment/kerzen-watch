@@ -1043,6 +1043,7 @@ mod tests {
                     high: p + 1.0,
                     low: p - 1.0,
                     close: p + 0.5,
+                    volume: 0.0,
                 }
             })
             .collect()
@@ -1079,6 +1080,7 @@ mod tests {
             high: 0.01,
             low: 0.01,
             close: 0.01,
+            volume: 0.0,
         }];
         // Kann unter 0 reichen: Minus.
         assert_eq!(price_chars(&tiny, Tick::of(0.01)), 5);
@@ -1092,6 +1094,7 @@ mod tests {
             high: p,
             low: p,
             close: p,
+            volume: 0.0,
         });
         assert_eq!(price_chars(&wide, Tick::of(1e-16)), 24);
         // Codex S4 R3: 1 bis 2 000 000 reicht unter 0 („-99999.…“, 23
@@ -1107,6 +1110,7 @@ mod tests {
             high: p,
             low: p,
             close: p,
+            volume: 0.0,
         });
         assert_eq!(price_chars(&wider, Tick::of(1e-16)), 24);
         let huge = [Bar {
@@ -1115,6 +1119,7 @@ mod tests {
             high: 1e300,
             low: 1e300,
             close: 1e300,
+            volume: 0.0,
         }];
         assert!(price_chars(&huge, Tick::of(0.01)) > MAX_PRICE_CHARS);
     }
@@ -1149,7 +1154,7 @@ mod tests {
             let data: Vec<Bar> = (0..n)
                 .map(|i| {
                     let p = lo + span * ((i * 7919) % n) as f64 / n as f64;
-                    Bar { time: i as i64, open: p, high: p, low: p, close: p }
+                    Bar { time: i as i64, open: p, high: p, low: p, close: p, volume: 0.0 }
                 })
                 .collect();
             let tick = Tick::of(tick_f).unwrap();
@@ -1178,6 +1183,7 @@ mod tests {
                     high: p + 1.0,
                     low: p - 1.0,
                     close: p + 0.5,
+                    volume: 0.0,
                 }
             })
             .collect()

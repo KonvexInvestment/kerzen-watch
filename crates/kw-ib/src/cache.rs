@@ -298,6 +298,7 @@ pub(crate) mod tests {
             high: 2.0,
             low: 1.0,
             close: 1.25,
+            volume: 0.0,
         }];
         let series = CachedSeries::new(BarSize::M5, bars, 0).unwrap();
         cache.save_series(&key, &series);
@@ -342,6 +343,7 @@ pub(crate) mod tests {
             high: 2.0,
             low: 1.0,
             close: 1.25,
+            volume: 0.0,
         }];
         cache.save_series(&key, &CachedSeries::new(BarSize::M1, bars, 0).unwrap());
         std::fs::write(dir.path().join(SERIES_DIR).join("notiz.txt"), "x").unwrap();

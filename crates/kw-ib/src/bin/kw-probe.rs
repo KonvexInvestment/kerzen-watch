@@ -1912,6 +1912,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close: 10.5,
+            volume: 0.0,
         }
     }
 

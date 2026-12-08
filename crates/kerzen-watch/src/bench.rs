@@ -130,6 +130,7 @@ pub fn synthetic_bars(n: usize) -> Vec<Bar> {
                 high,
                 low,
                 close,
+                volume: 0.0,
             }
         })
         .collect()
