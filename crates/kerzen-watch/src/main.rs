@@ -423,28 +423,21 @@ fn main() -> ExitCode {
             let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
                 .with_request(spec.clone(), month.clone())
                 .with_extended_hours(extended_hours)
+                .with_continuous(w.continuous_panes.contains(&0))
                 .with_kept((!from_cli).then(|| w.chart.clone()));
             let request = LiveRequest {
                 spec,
                 month,
                 bar_size: w.chart.bar_size,
                 extended_hours,
+                continuous: live.continuous(),
             };
             if let Err(e) = app.add_live(live, request, w.frame, w.list) {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
             // Ein Mitschnitt gilt einem Chart: kein Raster.
-            if !recording
-                && let Err(e) = app.restore_raster(
-                    w.grid,
-                    w.active,
-                    &w.cells,
-                    w.same_size,
-                    w.sync_symbol,
-                    w.sync_crosshair,
-                )
-            {
+            if !recording && let Err(e) = app.restore_raster(&w) {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }

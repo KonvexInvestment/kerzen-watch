@@ -359,6 +359,7 @@ impl ChartWindow {
             indicators_open: self.indicators_open,
             chart_style: self.current().style,
             chart_style_open: self.chart_style_open,
+            continuous: self.current().continuous_toggle(),
         }
     }
 
@@ -1445,6 +1446,12 @@ impl ChartWindow {
             .enumerate()
             .filter_map(|(k, p)| p.log_scale().then_some(k))
             .collect();
+        let continuous_panes = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| p.saved_continuous().then_some(k))
+            .collect();
         Some(Saved {
             list: self.list,
             chart,
@@ -1458,6 +1465,7 @@ impl ChartWindow {
             log_panes,
             indicators,
             styles,
+            continuous_panes,
         })
     }
 
@@ -1705,6 +1713,22 @@ impl ChartWindow {
                 self.after_pane_switched(k);
             }
         }
+    }
+
+    /// Schaltet die fortlaufende Futures-Reihe der Zelle `i` um; `true`, wenn
+    /// sie neu lädt (dann `zuletzt.txt` neu schreiben).
+    pub(super) fn set_continuous(&mut self, i: usize, on: bool) -> bool {
+        if self.drag_drawing.is_some() {
+            return false;
+        }
+        let Some(pane) = self.panes.get_mut(i) else {
+            return false;
+        };
+        if !pane.set_continuous(on) {
+            return false;
+        }
+        self.after_pane_switched(i);
+        true
     }
 
     /// Schaltet Vor-/Nachbörse (`ETH`) in allen betroffenen Zellen um.

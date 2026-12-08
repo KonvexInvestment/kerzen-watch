@@ -243,6 +243,9 @@ enum ListAction {
     Indicators,
     /// Darstellung einer Zelle geändert: `zuletzt.txt` neu schreiben.
     ChartStyle,
+    /// Fortlaufende Futures-Reihe einer Zelle umgeschaltet: `zuletzt.txt`
+    /// neu schreiben.
+    Continuous,
 }
 
 /// Laufender In-App-Alarm-Toast.
@@ -1224,7 +1227,8 @@ impl App {
             | ListAction::AlertSound(_)
             | ListAction::FocusToast(_)
             | ListAction::Indicators
-            | ListAction::ChartStyle => return,
+            | ListAction::ChartStyle
+            | ListAction::Continuous => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1307,52 +1311,63 @@ impl App {
     }
 
     /// Chart für `spec` (aus `zuletzt.txt` oder der Watchlist), vorderer
-    /// Kontrakt.
-    fn spec_pane(&mut self, spec: &ChartSpec) -> Result<Pane, String> {
+    /// Kontrakt; mit `continuous` die fortlaufende Reihe, wo sie gilt.
+    fn spec_pane(&mut self, spec: &ChartSpec, continuous: bool) -> Result<Pane, String> {
         let instrument = InstrumentSpec::parse(&spec.symbol, spec.exchange.as_deref());
         let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec.symbol, spec.bar_size, None)
             .with_request(instrument.clone(), None)
             .with_extended_hours(extended_hours)
+            .with_continuous(continuous)
             .with_kept(Some(spec.clone()));
         let request = LiveRequest {
             spec: instrument,
             month: None,
             bar_size: spec.bar_size,
             extended_hours,
+            continuous: live.continuous(),
         };
         self.live_pane(live, request)
     }
 
-    /// Chart wie der in `pane`: dieselbe Anfrage, derselbe Monat.
-    fn copy_pane(&mut self, pane: PaneRequest) -> Result<Pane, String> {
+    /// Chart wie der in `pane`: dieselbe Anfrage, derselbe Monat; mit
+    /// `continuous` die fortlaufende Reihe, wo sie gilt (neues Fenster mit
+    /// demselben Chart). Neue Zellen im Raster zeigen den Kontrakt.
+    fn copy_pane(&mut self, pane: PaneRequest, continuous: bool) -> Result<Pane, String> {
         let (spec, month, bar_size, kept) = pane;
         let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec_symbol(&spec), bar_size, None)
             .with_request(spec.clone(), month.clone())
             .with_extended_hours(extended_hours)
+            .with_continuous(continuous)
             .with_kept(kept);
         let request = LiveRequest {
             spec,
             month,
             bar_size,
             extended_hours,
+            continuous: live.continuous(),
         };
         self.live_pane(live, request)
     }
 
     /// Raster des zuletzt angelegten Fensters aus `zuletzt.txt`, vor dem
     /// Öffnen. Fehlende Zellen wiederholen die erste; reicht die Grenze
-    /// ([`MAX_CHARTS`]) nicht, bleibt das Fenster bei einem Chart.
-    pub fn restore_raster(
-        &mut self,
-        grid: Grid,
-        active: usize,
-        cells: &[Option<ChartSpec>],
-        same_size: bool,
-        sync_symbol: bool,
-        sync_crosshair: bool,
-    ) -> Result<(), String> {
+    /// ([`MAX_CHARTS`]) nicht, bleibt das Fenster bei einem Chart. Zellen
+    /// aus `fort=` starten gleich mit der fortlaufenden Reihe.
+    pub fn restore_raster(&mut self, saved: &Saved) -> Result<(), String> {
+        let Saved {
+            grid,
+            active,
+            cells,
+            same_size,
+            sync_symbol,
+            sync_crosshair,
+            continuous_panes,
+            ..
+        } = saved;
+        let (grid, active, same_size, sync_symbol, sync_crosshair) =
+            (*grid, *active, *same_size, *sync_symbol, *sync_crosshair);
         let Some(i) = self.windows.len().checked_sub(1) else {
             return Ok(());
         };
@@ -1369,6 +1384,7 @@ impl App {
         let first = pane_request(&self.windows[i].panes[0]);
         for k in 1..grid.count() {
             let cell = cells.get(k - 1).and_then(Option::as_ref);
+            let continuous = continuous_panes.contains(&k);
             let pane = if sync_symbol {
                 // Mit `sym=alle` gilt das Symbol samt Monat der ersten Zelle:
                 // Wurde das Fenster vor allen Snapshots geschlossen, können die
@@ -1382,18 +1398,24 @@ impl App {
                     bar_size,
                     ..c.clone()
                 });
-                self.copy_pane((first.0.clone(), first.1.clone(), bar_size, kept))?
+                self.copy_pane(
+                    (first.0.clone(), first.1.clone(), bar_size, kept),
+                    continuous,
+                )?
             } else {
                 match cell {
                     // Mit „alle“ gilt die Kerzengröße der ersten Zelle: Eine
                     // Zelle kann beim Schließen noch die alte bestätigt haben
                     // (Codex Raster R2).
-                    Some(spec) if same_size => self.spec_pane(&ChartSpec {
-                        bar_size: first.2,
-                        ..spec.clone()
-                    })?,
-                    Some(spec) => self.spec_pane(spec)?,
-                    None => self.copy_pane(first.clone())?,
+                    Some(spec) if same_size => self.spec_pane(
+                        &ChartSpec {
+                            bar_size: first.2,
+                            ..spec.clone()
+                        },
+                        continuous,
+                    )?,
+                    Some(spec) => self.spec_pane(spec, continuous)?,
+                    None => self.copy_pane(first.clone(), continuous)?,
                 }
             };
             self.windows[i].panes.push(pane);
@@ -1492,12 +1514,15 @@ impl App {
             let copy = pane_request(active);
             for k in 0..n - have {
                 let pane = match items.get(k) {
-                    Some(item) => self.spec_pane(&ChartSpec {
-                        symbol: item.symbol.clone(),
-                        exchange: item.exchange.clone(),
-                        bar_size,
-                    }),
-                    None => self.copy_pane(copy.clone()),
+                    Some(item) => self.spec_pane(
+                        &ChartSpec {
+                            symbol: item.symbol.clone(),
+                            exchange: item.exchange.clone(),
+                            bar_size,
+                        },
+                        false,
+                    ),
+                    None => self.copy_pane(copy.clone(), false),
                 };
                 match pane {
                     Ok(p) => self.windows[i].panes.push(p),
@@ -1675,13 +1700,14 @@ impl App {
         // (Tippfehler von der Kommandozeile) gilt das neue Fenster erst mit
         // seinem ersten Snapshot (Codex Mehrere Charts R1).
         let copy = pane_request(source.current());
+        let continuous = source.current().continuous();
         let place = source.frame.map(|f| Frame {
             x: f.x + CASCADE,
             y: f.y + CASCADE,
             ..f
         });
         let list = source.list;
-        let added = self.copy_pane(copy).map(|pane| {
+        let added = self.copy_pane(copy, continuous).map(|pane| {
             let mut w = ChartWindow::new(self.next_id(), pane, place);
             w.list = list;
             self.windows.push(w);

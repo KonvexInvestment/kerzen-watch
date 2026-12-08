@@ -121,6 +121,7 @@ fn seed(dir: &std::path::Path, windows: usize, count: usize) -> Result<Vec<Strin
             con_id: i.con_id,
             bar_size: BarSize::H1,
             use_rth: use_rth(&i),
+            continuous: false,
         };
         let series = CachedSeries::new(BarSize::H1, bars(count), i64::MAX)
             .map_err(|e| format!("Reihe: {e}"))?;
@@ -201,6 +202,7 @@ pub fn run(windows: usize, count: usize) -> Result<Report, String> {
                     month: None,
                     bar_size: BarSize::H1,
                     extended_hours: false,
+                    continuous: false,
                 },
                 move |e| tx.send(e).is_ok(),
             )

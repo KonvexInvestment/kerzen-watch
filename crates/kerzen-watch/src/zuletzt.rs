@@ -52,6 +52,15 @@
 //! fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m typ=1:ha
 //! ```
 //!
+//! Durchgehende Futures: `fort=0,2` nennt die Zellen, die bei einer
+//! Futures-Wurzel ohne Monat die fortlaufende Reihe über die Rolls zeigen
+//! (Schalter „fortl.“). Ohne Angabe der Kontrakt; ältere Fassungen
+//! übergehen das Wort.
+//!
+//! ```text
+//! fenster=ES 5m raster=2x1 aktiv=0 zelle=NQ:5m fort=0,1
+//! ```
+//!
 //! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
 //! `barsize=`) gilt weiter als ein Fenster.
 
@@ -82,6 +91,8 @@ const LOG_PANES: &str = "log=";
 const INDICATORS: &str = "ind=";
 /// Darstellung einer Zelle.
 const STYLE: &str = "typ=";
+/// Zellen mit fortlaufender Futures-Reihe (`fort=0,2`).
+const CONTINUOUS_PANES: &str = "fort=";
 /// Platzhalter einer Zelle ohne speicherbaren Chart.
 const NO_CELL: &str = "-";
 
@@ -150,6 +161,8 @@ pub struct Saved {
     /// Darstellung je Zelle (Nummer ab 0), nur wo sie nicht Kerzen ist;
     /// aufsteigend nach Zelle.
     pub styles: Vec<(usize, ChartStyle)>,
+    /// Indizes der Zellen mit fortlaufender Futures-Reihe (`fort=0,2`).
+    pub continuous_panes: Vec<usize>,
 }
 
 impl Default for Saved {
@@ -167,6 +180,7 @@ impl Default for Saved {
             log_panes: Vec::new(),
             indicators: Vec::new(),
             styles: Vec::new(),
+            continuous_panes: Vec::new(),
         }
     }
 }
@@ -308,15 +322,8 @@ fn parse_window(value: &str) -> Option<Saved> {
     }
     styles.retain(|(_, s)| *s != ChartStyle::default());
     styles.sort_by_key(|(k, _)| *k);
-    let mut log_panes: Vec<usize> = keyed
-        .iter()
-        .filter_map(|w| w.strip_prefix(LOG_PANES))
-        .flat_map(|s| s.split(','))
-        .filter_map(|p| p.parse::<usize>().ok())
-        .filter(|&k| k < grid.count())
-        .collect();
-    log_panes.sort_unstable();
-    log_panes.dedup();
+    let log_panes = pane_list(&keyed, LOG_PANES, grid);
+    let continuous_panes = pane_list(&keyed, CONTINUOUS_PANES, grid);
     Some(Saved {
         indicators: chosen,
         styles,
@@ -334,7 +341,39 @@ fn parse_window(value: &str) -> Option<Saved> {
         sync_symbol: grid != Grid::ONE && keyed.contains(&SAME_SYMBOL),
         sync_crosshair: !(grid != Grid::ONE && keyed.contains(&NO_SYNC_CROSS)),
         log_panes,
+        continuous_panes,
     })
+}
+
+/// Zellen aus Wörtern wie `log=0,2`: lesbare Nummern im Raster, aufsteigend
+/// und ohne doppelte.
+fn pane_list(keyed: &[&str], key: &str, grid: Grid) -> Vec<usize> {
+    let mut panes: Vec<usize> = keyed
+        .iter()
+        .filter_map(|w| w.strip_prefix(key))
+        .flat_map(|s| s.split(','))
+        .filter_map(|p| p.parse::<usize>().ok())
+        .filter(|&k| k < grid.count())
+        .collect();
+    panes.sort_unstable();
+    panes.dedup();
+    panes
+}
+
+/// Wort wie ` log=0,2` für die Zellen `panes` im Raster; leer ohne.
+fn pane_word(key: &str, panes: &[usize], grid: Grid) -> String {
+    let mut list: Vec<usize> = panes
+        .iter()
+        .copied()
+        .filter(|&k| k < grid.count())
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    if list.is_empty() {
+        return String::new();
+    }
+    let numbers: Vec<String> = list.iter().map(usize::to_string).collect();
+    format!(" {key}{}", numbers.join(","))
 }
 
 /// Symbol und Kerzengröße wie `SPY@ARCA` und `5m`.
@@ -412,24 +451,8 @@ impl Zuletzt {
                     }
                 }
             }
-            let mut logs: Vec<usize> = w
-                .log_panes
-                .iter()
-                .copied()
-                .filter(|&k| k < w.grid.count())
-                .collect();
-            logs.sort_unstable();
-            logs.dedup();
-            if !logs.is_empty() {
-                text.push(' ');
-                text.push_str(LOG_PANES);
-                for (idx, k) in logs.iter().enumerate() {
-                    if idx > 0 {
-                        text.push(',');
-                    }
-                    text.push_str(&k.to_string());
-                }
-            }
+            text.push_str(&pane_word(LOG_PANES, &w.log_panes, w.grid));
+            text.push_str(&pane_word(CONTINUOUS_PANES, &w.continuous_panes, w.grid));
             for (k, list) in &w.indicators {
                 if *k < w.grid.count() && *list != indicators::default_list() {
                     text.push_str(&format!(" {INDICATORS}{k}:{}", indicators::list_word(list)));
@@ -842,5 +865,44 @@ mod tests {
         assert!(!single.sync_symbol);
         assert!(single.sync_crosshair);
         assert_eq!(single.log_panes, vec![0]);
+    }
+
+    #[test]
+    fn continuous_futures_are_kept_per_cell() {
+        let z = Zuletzt {
+            host: DEFAULT_HOST.into(),
+            port: DEFAULT_PORT,
+            windows: vec![Saved {
+                chart: chart("ES", None, BarSize::M5),
+                grid: Grid::new(2, 1).unwrap(),
+                cells: vec![Some(chart("NQ", None, BarSize::H1))],
+                log_panes: vec![1],
+                continuous_panes: vec![0, 1],
+                ..Saved::default()
+            }],
+        };
+        let text = z.to_text();
+        assert!(text.contains(" log=1 fort=0,1\n"), "{text}");
+        assert_eq!(Zuletzt::parse(&text), z);
+        // Ohne Zellen keine Angabe; Unlesbares und Zellen außerhalb des
+        // Rasters fallen weg, doppelte zählen einmal.
+        let plain = Saved {
+            continuous_panes: Vec::new(),
+            ..z.windows[0].clone()
+        };
+        let text = Zuletzt {
+            windows: vec![plain],
+            ..z.clone()
+        }
+        .to_text();
+        assert!(!text.contains("fort="), "{text}");
+        let single = &Zuletzt::parse("fenster=ES 5m fort=1,x,0,0\n").windows[0];
+        assert_eq!(single.continuous_panes, vec![0]);
+        // Ältere Fassungen ohne das Wort: der Kontrakt.
+        assert!(
+            Zuletzt::parse("fenster=ES 5m\n").windows[0]
+                .continuous_panes
+                .is_empty()
+        );
     }
 }

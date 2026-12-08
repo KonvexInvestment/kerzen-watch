@@ -30,6 +30,18 @@
 //!   Wechsel bestätigt ([`LiveEvent::Switched`]), gehören alle Ereignisse
 //!   noch zur alten Anfrage und werden verworfen. Mit `--record` gibt es
 //!   keinen Wechsel: Ein Mitschnitt gilt einem Chart.
+//! - Fortlaufende Futures ([`kw_ib::continuous`]): Je Zelle lässt sich bei
+//!   einer Futures-Wurzel ohne Monat die fortlaufende Reihe über die Rolls
+//!   wählen ([`Live::set_continuous`], Schalter „fortl.“). Titel und Name
+//!   heißen dann `ES fortl.`; [`LiveEvent::Instrument`] nennt weiter den
+//!   aktuellen Kontrakt. Die gemeldete Reihe ([`LiveEvent::Series`]) geht
+//!   jeder Anfrage nach älteren Kerzen mit; ohne sie lädt der fortlaufende
+//!   Chart nichts nach. Die Rolls ([`LiveEvent::Rolls`],
+//!   [`OlderBars::rolls`]) ersetzen jeweils die ganze Liste. Ältere Kerzen
+//!   gelten nur in der Epoche, für die sie geladen wurden
+//!   ([`OlderBars::epoch`]). Endet die Reihe vor der ersten Kerze des
+//!   aktuellen Kontrakts, ist ihr Ende nur Historie ([`Live::own_last`]):
+//!   keine Preislinie und keine Alarm-Basis daraus (Codex R3).
 //! - Gespeichert wird je Fenster der Chart, der zuletzt geladen hat
 //!   ([`Live::kept`]): Erst mit dem ersten Snapshot eines Starts oder
 //!   Wechsels gilt er, damit ein Tippfehler den letzten funktionierenden
@@ -41,10 +53,12 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use kw_core::RollMark;
 use kw_core::weekend::{MatchKind, compose_bars};
 use kw_core::{Bar, BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
 use kw_hl::worker::{ChartWatch, QuoteRef, WeekendEvent, WeekendInfo};
 use kw_ib::backfill::{OlderBars, OlderOutcome, OlderRequest};
+use kw_ib::cache::SeriesKey;
 use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
 use kw_ib::replay::{CLOSING_FILE, Closing};
@@ -117,6 +131,20 @@ pub struct Live {
     weekend_info: Option<WeekendInfo>,
     /// Zeit der ersten sichtbaren Wochenendkerze in `chart.bars`.
     weekend_from: Option<i64>,
+    /// Fortlaufende Reihe gewünscht (Schalter „fortl.“ der Zelle); gilt nur
+    /// für eine Futures-Wurzel ohne Monat und nie mit `--record`
+    /// ([`Self::continuous`]).
+    continuous: bool,
+    /// Reihe, die der Worker für den laufenden Start bzw. Wechsel gemeldet
+    /// hat ([`LiveEvent::Series`]); `None` bis dahin.
+    series_key: Option<SeriesKey>,
+    /// Rolls der fortlaufenden Reihe, älteste zuerst; leer sonst.
+    rolls: Vec<RollMark>,
+    /// Fortlaufend: Ab hier sind die Kerzen die des aktuellen Kontrakts
+    /// ([`LiveEvent::Series`]); davor zurückgerechnete Historie.
+    own_from: Option<i64>,
+    /// Ob der Chart zum Speichern ([`Self::kept`]) fortlaufend geladen hat.
+    kept_continuous: bool,
 }
 
 /// Nach einem Fehler beim Nachladen älterer Kerzen erst so viel später
@@ -147,6 +175,12 @@ pub fn spec_symbol(spec: &InstrumentSpec) -> String {
     spec.symbol()
 }
 
+/// Ob `spec` mit `month` eine fortlaufende Reihe haben kann: eine
+/// Futures-Wurzel ohne Monat (nicht `#conId`, keine Monatsangabe).
+pub fn fits_continuous(spec: &InstrumentSpec, month: Option<&str>) -> bool {
+    matches!(spec, InstrumentSpec::Future(_)) && month.is_none()
+}
+
 impl Live {
     pub fn new(symbol: &str, bar_size: BarSize, record: Option<PathBuf>) -> Live {
         let spec = InstrumentSpec::parse(symbol, None);
@@ -173,7 +207,78 @@ impl Live {
             weekend_bars: Vec::new(),
             weekend_info: None,
             weekend_from: None,
+            continuous: false,
+            series_key: None,
+            rolls: Vec::new(),
+            own_from: None,
+            kept_continuous: false,
         }
+    }
+
+    /// Fortlaufende Reihe gewünscht (Start aus `zuletzt.txt`); gilt nur,
+    /// wo [`Self::continuous`] sie erlaubt.
+    pub fn with_continuous(mut self, on: bool) -> Live {
+        self.continuous = on && fits_continuous(&self.spec, self.month.as_deref());
+        self.refresh_label();
+        self
+    }
+
+    /// `true`, wenn der Chart die fortlaufende Reihe anfragt: gewünscht,
+    /// Futures-Wurzel ohne Monat, kein Mitschnitt.
+    pub fn continuous(&self) -> bool {
+        self.continuous
+            && self.record.is_none()
+            && fits_continuous(&self.spec, self.month.as_deref())
+    }
+
+    /// Schalter „fortl.“ in der Kopfleiste: `Some(an)`, wenn der Chart
+    /// wechseln kann und eine Futures-Wurzel ohne Monat zeigt.
+    pub fn continuous_toggle(&self) -> Option<bool> {
+        (self.can_switch() && fits_continuous(&self.spec, self.month.as_deref()))
+            .then_some(self.continuous)
+    }
+
+    /// Schaltet die fortlaufende Reihe um und startet den Stream neu; der
+    /// leere neue Chart, oder `None`, wenn sich nichts ändert.
+    pub fn set_continuous(&mut self, on: bool) -> Option<Chart> {
+        if self.continuous_toggle().is_none_or(|now| now == on) {
+            return None;
+        }
+        self.continuous = on;
+        let (spec, month, bar_size) = (
+            self.spec.clone(),
+            self.month.clone(),
+            self.series.bar_size(),
+        );
+        self.reset_for_switch(spec, month, bar_size)
+    }
+
+    /// Die fortlaufende Reihe ist angefragt und nicht abgelehnt: Der Worker
+    /// hat noch keine Reihe gemeldet oder die fortlaufende.
+    fn continuous_shown(&self) -> bool {
+        self.continuous() && self.series_key.is_none_or(|k| k.continuous)
+    }
+
+    /// Rolls der gezeigten fortlaufenden Reihe, älteste zuerst.
+    pub fn rolls(&self) -> &[RollMark] {
+        if self.continuous_shown() {
+            &self.rolls
+        } else {
+            &[]
+        }
+    }
+
+    /// Text in Titel und Zelle: `ES fortl. 5m` bei der fortlaufenden Reihe,
+    /// sonst der aufgelöste Kontrakt (`ESZ6 5m`) oder bis dahin das Symbol.
+    fn refresh_label(&mut self) {
+        let size = self.series.bar_size().as_str();
+        self.label = if self.continuous_shown() {
+            format!("{} fortl. {size}", spec_symbol(&self.spec))
+        } else if let Some(i) = &self.instrument {
+            format!("{} {size}", i.local_symbol)
+        } else {
+            format!("{} {size}", spec_symbol(&self.spec))
+        };
     }
 
     /// Anfrage des Starts (Primärbörse, Kontraktmonat) für spätere Wechsel
@@ -181,6 +286,8 @@ impl Live {
     pub fn with_request(mut self, spec: InstrumentSpec, month: Option<String>) -> Live {
         self.spec = spec;
         self.month = month;
+        self.continuous &= fits_continuous(&self.spec, self.month.as_deref());
+        self.refresh_label();
         self
     }
 
@@ -251,7 +358,32 @@ impl Live {
     /// Vorlage, damit ein Fenster ohne TWS nicht verloren geht.
     pub fn with_kept(mut self, kept: Option<ChartSpec>) -> Live {
         self.kept = kept;
+        self.kept_continuous = self.continuous();
         self
+    }
+
+    /// Ob der Chart zum Speichern ([`Self::kept`]) fortlaufend ist: der
+    /// Modus, mit dem er geladen hat, nicht der einer neueren Anfrage, die
+    /// (noch) nicht lud (Codex R3).
+    pub fn saved_continuous(&self) -> bool {
+        if self.kept.is_some() {
+            self.kept_continuous
+        } else {
+            self.continuous()
+        }
+    }
+
+    /// `true`, wenn die letzte Kerze der Reihe vom aktuellen Kontrakt ist.
+    /// Bei einer fortlaufenden Reihe, deren Kontrakt noch keine Kerze hat,
+    /// ist sie zurückgerechnete Historie: Preislinie und Alarm-Basis warten
+    /// auf die erste eigene (Codex R3).
+    pub fn own_last(&self) -> bool {
+        match (self.series_key, self.own_from) {
+            (Some(key), Some(from)) if key.continuous => {
+                self.series.bars().last().is_some_and(|b| b.time >= from)
+            }
+            _ => true,
+        }
     }
 
     /// Der Chart, der zuletzt geladen hat (oder die Vorlage, bis dahin).
@@ -366,14 +498,21 @@ impl Live {
         bar_size: BarSize,
     ) -> Option<Chart> {
         self.generation += 1;
+        // Die fortlaufende Reihe bleibt, solange es eine Futures-Wurzel ohne
+        // Monat ist; ein anderes Ziel schaltet sie ab.
+        self.continuous &= fits_continuous(&spec, month.as_deref());
+        let continuous = self.continuous && self.record.is_none();
         self.worker.as_ref()?.switch(Switch {
             generation: self.generation,
             spec: spec.clone(),
             month: month.clone(),
             bar_size,
             extended_hours: self.extended_hours(),
+            continuous,
         });
-        self.label = format!("{} {}", spec_symbol(&spec), bar_size.as_str());
+        self.series_key = None;
+        self.own_from = None;
+        self.rolls.clear();
         self.series = LiveSeries::new(bar_size);
         self.status = Status::Loading;
         self.instrument = None;
@@ -387,6 +526,7 @@ impl Live {
         self.older = Older::default();
         self.ib_covered_at = None;
         self.clear_weekend_state();
+        self.refresh_label();
         Some(self.empty_chart())
     }
 
@@ -678,6 +818,11 @@ impl Live {
         }
         let instrument = self.instrument.clone()?;
         let epoch = self.epoch?;
+        // Fortlaufend nur in die gemeldete Reihe: Ohne sie lüde das
+        // Nachladen den rohen Kontrakt vor die zurückgerechneten Kerzen.
+        if self.continuous() && self.series_key.is_none() {
+            return None;
+        }
         let bar_size = self.series.bar_size();
         let use_rth = use_rth_for(&instrument, bar_size, self.extended_hours());
         self.older.pending = Some(before);
@@ -689,6 +834,7 @@ impl Live {
             use_rth,
             before,
             epoch,
+            series: self.series_key,
         })
     }
 
@@ -700,6 +846,14 @@ impl Live {
             || answer.generation != self.generation
             || self.older.pending != Some(answer.before)
         {
+            return Applied::default();
+        }
+        // Geladen für eine Reihe, die inzwischen verworfen ist (andere
+        // Kette): nicht vor die gezeigte (Codex R3). Später neu.
+        if self.epoch != Some(answer.epoch) {
+            log::info!("Ältere Kerzen einer verworfenen Reihe übergangen");
+            self.older.pending = None;
+            self.older.retry = Some(Instant::now() + OLDER_RETRY);
             return Applied::default();
         }
         // Beginnt die Reihe inzwischen später, bliebe eine Lücke (Gemini
@@ -718,6 +872,18 @@ impl Live {
             OlderOutcome::Bars(bars) => bars,
             OlderOutcome::End => {
                 self.older.end = Some(answer.before);
+                // Am Ende alle bekannten Rolls, auch der ohne Vergleich, an
+                // dem die Historie endet (Codex R3).
+                if self.series_key.is_some_and(|k| k.continuous)
+                    && !answer.rolls.is_empty()
+                    && self.rolls != answer.rolls
+                {
+                    self.rolls = answer.rolls;
+                    return Applied {
+                        frame: true,
+                        ..Applied::default()
+                    };
+                }
                 return Applied::default();
             }
             OlderOutcome::Failed(_) => {
@@ -729,6 +895,10 @@ impl Live {
         match self.series.prepend(bars) {
             Ok(0) => Applied::default(),
             Ok(_) => {
+                // Die Antwort nennt alle Rolls der Reihe (Codex R2).
+                if self.series_key.is_some_and(|k| k.continuous) {
+                    self.rolls = answer.rolls;
+                }
                 self.sync_display_bars(chart);
                 self.gaps = self.series.gaps();
                 nav.restore(&chart.bars, mark);
@@ -931,6 +1101,37 @@ impl Live {
         match event {
             // Ein älterer Wechsel; Ereignisse danach kamen schon.
             LiveEvent::Switched { .. } => Applied::default(),
+            // Die Reihe des Starts bzw. Wechsels: Sie geht dem Nachladen
+            // mit; lehnt der Worker die fortlaufende ab (Kette unbrauchbar),
+            // heißt der Chart wie der Kontrakt.
+            LiveEvent::Series { key, own_from } => {
+                if self.series_key == Some(key) && self.own_from == own_from {
+                    return Applied::default();
+                }
+                self.series_key = Some(key);
+                self.own_from = own_from;
+                if !key.continuous {
+                    self.rolls.clear();
+                }
+                self.refresh_label();
+                chart.title = self.title();
+                Applied {
+                    title: true,
+                    frame: true,
+                    ..Applied::default()
+                }
+            }
+            // Die ganze Liste der bekannten Rolls.
+            LiveEvent::Rolls(marks) => {
+                if self.rolls == marks {
+                    return Applied::default();
+                }
+                self.rolls = marks;
+                Applied {
+                    frame: true,
+                    ..Applied::default()
+                }
+            }
             LiveEvent::Instrument(instrument) => {
                 // Ein anderer Kontrakt (neu aufgelöst, weil die TWS den
                 // gemerkten nicht mehr kannte) hat eine andere Reihe: Die
@@ -949,6 +1150,10 @@ impl Live {
                     self.gaps.clear();
                     self.rejected = 0;
                     self.epoch = None;
+                    // Reihe und Rolls meldet der Worker für den neuen neu.
+                    self.series_key = None;
+                    self.own_from = None;
+                    self.rolls.clear();
                 }
                 chart.min_tick = instrument.min_tick;
                 chart.kind = instrument.kind;
@@ -960,12 +1165,8 @@ impl Live {
                     TimeZone::UTC
                 });
                 nav.set_min_tick(&chart.bars, instrument.min_tick);
-                self.label = format!(
-                    "{} {}",
-                    instrument.local_symbol,
-                    self.series.bar_size().as_str()
-                );
                 self.instrument = Some(*instrument);
+                self.refresh_label();
                 chart.title = self.title();
                 Applied {
                     title: true,
@@ -1063,8 +1264,10 @@ impl Live {
                 if result.is_ok() {
                     self.ib_covered_at = Some(Timestamp::now().as_second());
                     let now = self.chart_spec();
-                    if self.kept.as_ref() != Some(&now) {
+                    let continuous = self.continuous();
+                    if self.kept.as_ref() != Some(&now) || self.kept_continuous != continuous {
                         self.kept = Some(now);
+                        self.kept_continuous = continuous;
                         kept = true;
                     }
                     self.rejected += u64::from(rejected);
@@ -1340,6 +1543,7 @@ mod tests {
             month: None,
             bar_size: BarSize::M5,
             extended_hours: false,
+            continuous: false,
         };
         let mut live = Live::new("TEST", BarSize::M5, record);
         live.set_worker(Worker::start(hub, request, |_| true).unwrap());
@@ -1557,6 +1761,371 @@ mod tests {
         assert_eq!(live.gaps(), &[3000]);
     }
 
+    /// Live für die Futures-Wurzel ES mit Worker gegen einen Port ohne TWS.
+    fn es_with_worker(continuous: bool) -> Live {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let hub = std::sync::Arc::new(kw_ib::hub::Hub::new(kw_ib::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            client_id: 81,
+        }));
+        let spec = InstrumentSpec::parse("ES", None);
+        let mut live = Live::new("ES", BarSize::M5, None)
+            .with_request(spec.clone(), None)
+            .with_continuous(continuous);
+        let request = kw_ib::worker::LiveRequest {
+            spec,
+            month: None,
+            bar_size: BarSize::M5,
+            extended_hours: false,
+            continuous: live.continuous(),
+        };
+        live.set_worker(Worker::start(hub, request, |_| true).unwrap());
+        live
+    }
+
+    fn roll(time: i64, to: &str, matched: bool) -> RollMark {
+        RollMark {
+            time,
+            from: kw_core::ContractTag {
+                con_id: 7,
+                name: "ESZ5".into(),
+            },
+            to: kw_core::ContractTag {
+                con_id: 1,
+                name: to.into(),
+            },
+            offset: 4.0,
+            compared_at: matched.then_some(time - 300),
+            shift: 4.0,
+        }
+    }
+
+    /// Fortlaufender ES-Chart nach dem Wechsel auf ihn, mit Instrument und
+    /// gemeldeter Reihe; eigene Kerzen ab `own_from`. Gespeichert ist ES
+    /// ohne den Schalter.
+    fn continuous_es(own_from: i64) -> (Live, Chart, Navigator, SeriesKey) {
+        let mut live = es_with_worker(false).with_kept(Some(ChartSpec {
+            symbol: "ES".into(),
+            exchange: None,
+            bar_size: BarSize::M5,
+        }));
+        let mut chart = live.set_continuous(true).unwrap();
+        let mut nav = Navigator::new(chart.min_tick);
+        nav.layout(&chart.bars, PLOT, 1.0);
+        let generation = live.generation();
+        live.apply(LiveEvent::Switched { generation }, &mut chart, &mut nav);
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        let key = SeriesKey {
+            con_id: 1,
+            bar_size: BarSize::M5,
+            use_rth: false,
+            continuous: true,
+        };
+        live.apply(
+            LiveEvent::Series {
+                key,
+                own_from: Some(own_from),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        (live, chart, nav, key)
+    }
+
+    #[test]
+    fn an_end_made_only_of_history_is_no_price_of_the_current_contract() {
+        // Codex R3: Hat der aktuelle Kontrakt noch keine Kerze, endet die
+        // Reihe mit der letzten zurückgerechneten des Vormonats. Sie gilt
+        // nicht als Kurs, bis eine eigene kommt.
+        let own_from = 300 * 400;
+        let (mut live, mut chart, mut nav, _) = continuous_es(own_from);
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, own_from),
+                bars: (100..400).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.has_snapshot());
+        assert!(!live.own_last(), "nur Historie");
+        live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(own_from, 10.25),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.own_last(), "die erste eigene Kerze");
+        // Rohe Reihen und Charts ohne Grenze: immer eigene.
+        let (plain, ..) = setup();
+        assert!(plain.own_last());
+        live.stop();
+    }
+
+    #[test]
+    fn older_bars_count_only_in_the_epoch_they_were_loaded_for() {
+        // Codex R3: Ein anderer Chart fügte einen Vorgänger ein; der Hub
+        // verwarf die Reihe, die Kerzen sind gegen die neue Kette gerechnet.
+        let (mut live, mut chart, mut nav, _) = continuous_es(300 * 100);
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, 300 * 400),
+                bars: (100..=400).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                epoch: 3,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let r = live.older_request(1, true).unwrap();
+        assert_eq!(r.epoch, 3);
+        let older = |epoch, outcome| OlderBars {
+            chart: 1,
+            generation: r.generation,
+            before: r.before,
+            outcome,
+            rolls: vec![roll(300 * 100, "TESTZ6", true)],
+            epoch,
+            took: Duration::ZERO,
+        };
+        let bars = || OlderOutcome::Bars((40..100).map(|i| bar(300 * i, 10.5)).collect());
+        let a = live.older(older(4, bars()), &mut chart, &mut nav);
+        assert_eq!(a, Applied::default());
+        assert_eq!(live.series.bars().len(), 301, "nichts davor");
+        assert!(live.rolls().is_empty());
+        assert_eq!(live.older_request(1, true), None, "erst nach der Pause");
+        live.stop();
+    }
+
+    #[test]
+    fn the_end_of_the_history_brings_the_roll_without_comparison() {
+        // Codex R3: Ohne gemeinsame Kerze endet die Historie am Roll; die
+        // Antwort nennt ihn, ohne Versatz, damit er zu sehen ist.
+        let (mut live, mut chart, mut nav, _) = continuous_es(300 * 100);
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, 300 * 400),
+                bars: (100..=400).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let r = live.older_request(1, true).unwrap();
+        let marks = vec![roll(300 * 100, "TESTZ6", false)];
+        let a = live.older(
+            OlderBars {
+                chart: 1,
+                generation: r.generation,
+                before: r.before,
+                outcome: OlderOutcome::End,
+                rolls: marks.clone(),
+                epoch: r.epoch,
+                took: Duration::ZERO,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.frame);
+        assert_eq!(live.rolls(), &marks[..]);
+        assert_eq!(live.series.bars().len(), 301, "kein Versatz erfunden");
+        assert_eq!(live.older_request(1, true), None, "Anfang erreicht");
+        live.stop();
+    }
+
+    #[test]
+    fn the_saved_mode_is_the_one_that_loaded() {
+        // Codex R3: Ein geladener fortlaufender ES-Chart wechselt auf einen
+        // Ticker, der nicht lädt: gespeichert bleibt ES fortlaufend.
+        let (mut live, mut chart, mut nav, _) = continuous_es(300 * 100);
+        assert!(live.continuous());
+        assert!(!live.saved_continuous(), "noch nicht geladen");
+        let a = live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, 300 * 400),
+                bars: (100..=400).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.kept, "der Modus ist neu");
+        assert!(live.saved_continuous());
+        live.switch(Wish::Symbol("XYZQ".into())).unwrap();
+        assert!(!live.continuous());
+        assert_eq!(live.kept().unwrap().symbol, "ES");
+        assert!(live.saved_continuous());
+        live.stop();
+        // Vorlage aus `zuletzt.txt`: der Modus, mit dem sie kam.
+        let template = Live::new("ES", BarSize::M5, None)
+            .with_request(InstrumentSpec::parse("ES", None), None)
+            .with_continuous(true)
+            .with_kept(Some(ChartSpec {
+                symbol: "ES".into(),
+                exchange: None,
+                bar_size: BarSize::M5,
+            }));
+        assert!(template.saved_continuous());
+    }
+
+    #[test]
+    fn a_futures_root_switches_to_the_continuous_series_and_keeps_its_rolls() {
+        let mut live = es_with_worker(false);
+        // Nur bei einer Futures-Wurzel ohne Monat; nie mit `--record`.
+        assert_eq!(live.continuous_toggle(), Some(false));
+        let mut chart = live.set_continuous(true).unwrap();
+        let mut nav = Navigator::new(chart.min_tick);
+        assert!(live.continuous());
+        assert_eq!(live.continuous_toggle(), Some(true));
+        assert_eq!(chart.title, "kerzen-watch – ES fortl. 5m – lädt");
+        assert_eq!(live.set_continuous(true), None, "schon an");
+        let generation = live.generation();
+        live.apply(LiveEvent::Switched { generation }, &mut chart, &mut nav);
+        // Das Instrument bleibt der aktuelle Kontrakt, der Name „fortl.“.
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(live.name(), "ES fortl.");
+        assert_eq!(live.instrument().unwrap().local_symbol, "TESTZ6");
+        let key = SeriesKey {
+            con_id: 1,
+            bar_size: BarSize::M5,
+            use_rth: false,
+            continuous: true,
+        };
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300 * 100, 300 * 400),
+                bars: (100..=400).map(|i| bar(300 * i, 10.0)).collect(),
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        // Ohne gemeldete Reihe kein Nachladen.
+        assert_eq!(live.older_request(1, true), None);
+        let a = live.apply(
+            LiveEvent::Series {
+                key,
+                own_from: Some(300 * 100),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(a.title);
+        assert_eq!(chart.title, "kerzen-watch – ES fortl. 5m – lädt");
+        // Rolls: jede Meldung ersetzt die Liste.
+        let first = vec![roll(300 * 200, "TESTZ6", true)];
+        let a = live.apply(LiveEvent::Rolls(first.clone()), &mut chart, &mut nav);
+        assert!(a.frame);
+        assert_eq!(live.rolls(), &first[..]);
+        let r = live.older_request(1, true).unwrap();
+        assert_eq!(r.series, Some(key));
+        // Die Antwort des Nachladens nennt alle Rolls der Reihe.
+        let all = vec![
+            roll(300 * 60, "ESZ5", false),
+            roll(300 * 200, "TESTZ6", true),
+        ];
+        live.older(
+            OlderBars {
+                chart: 1,
+                generation: r.generation,
+                before: r.before,
+                outcome: OlderOutcome::Bars((40..100).map(|i| bar(300 * i, 10.5)).collect()),
+                rolls: all.clone(),
+                epoch: r.epoch,
+                took: Duration::ZERO,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(live.rolls(), &all[..]);
+        // Ein anderer Kontrakt: Reihe und Rolls kommen neu.
+        live.apply(
+            LiveEvent::Instrument(Box::new(Instrument {
+                con_id: 2,
+                local_symbol: "TESTH7".into(),
+                ..instrument()
+            })),
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.rolls().is_empty());
+        assert_eq!(live.series_key, None);
+        // Lehnt der Worker die fortlaufende ab, heißt der Chart wie der
+        // Kontrakt und zeigt keine Rolls.
+        live.apply(
+            LiveEvent::Series {
+                key: SeriesKey {
+                    continuous: false,
+                    con_id: 2,
+                    ..key
+                },
+                own_from: None,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(LiveEvent::Rolls(first.clone()), &mut chart, &mut nav);
+        assert!(live.rolls().is_empty());
+        assert_eq!(live.name(), "TESTH7");
+        // Kerzengröße und andere Wurzel behalten den Schalter; er gilt im
+        // Wechsel weiter, die Rolls beginnen leer.
+        live.apply(LiveEvent::Rolls(first), &mut chart, &mut nav);
+        let chart = live.switch(Wish::BarSize(BarSize::H1)).unwrap();
+        assert_eq!(chart.title, "kerzen-watch – ES fortl. 1h – lädt");
+        assert!(live.rolls.is_empty() && live.series_key.is_none());
+        let chart = live.switch(Wish::Symbol("NQ".into())).unwrap();
+        assert_eq!(chart.title, "kerzen-watch – NQ fortl. 1h – lädt");
+        // Eine Aktie hat keinen Schalter und schaltet ihn ab; zurück auf
+        // eine Wurzel ist der Kontrakt gemeint.
+        let chart = live.switch(Wish::Symbol("SPY".into())).unwrap();
+        assert_eq!(chart.title, "kerzen-watch – SPY 1h – lädt");
+        assert_eq!(live.continuous_toggle(), None);
+        assert!(!live.continuous());
+        live.switch(Wish::Symbol("ES".into())).unwrap();
+        assert_eq!(live.continuous_toggle(), Some(false));
+        // Ein fester Monat oder `#conId` hat keinen.
+        live.switch_to_spec(InstrumentSpec::parse("ES", None), Some("202612".into()))
+            .unwrap();
+        assert_eq!(live.continuous_toggle(), None);
+        live.switch(Wish::Symbol("#756733".into())).unwrap();
+        assert_eq!(live.continuous_toggle(), None);
+        live.stop();
+        // Gespeichert gestartet: gleich fortlaufend; mit `--record` nie.
+        let mut started = es_with_worker(true);
+        assert!(started.continuous());
+        assert_eq!(started.name(), "ES fortl.");
+        started.stop();
+        let recorded = Live::new("ES", BarSize::M5, Some(PathBuf::from("/nirgends")))
+            .with_request(InstrumentSpec::parse("ES", None), None)
+            .with_continuous(true);
+        assert!(!recorded.continuous());
+        assert_eq!(recorded.continuous_toggle(), None);
+    }
+
     #[test]
     fn older_bars_come_once_per_request_and_keep_the_view() {
         let (mut live, mut chart, mut nav) = setup();
@@ -1588,6 +2157,8 @@ mod tests {
             generation: r.generation,
             before,
             outcome,
+            rolls: Vec::new(),
+            epoch: r.epoch,
             took: Duration::ZERO,
         };
         // Eine Antwort für einen anderen Anfang gilt nicht.
@@ -1642,6 +2213,8 @@ mod tests {
                 generation: r.generation,
                 before: r.before,
                 outcome: OlderOutcome::Failed("weg".into()),
+                rolls: Vec::new(),
+                epoch: r.epoch,
                 took: Duration::ZERO,
             },
             &mut chart,

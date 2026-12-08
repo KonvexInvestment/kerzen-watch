@@ -720,6 +720,13 @@ impl ChartWindow {
                         TopBarHit::ExtendedHours if self.can_switch() => {
                             return Ok(Some(ListAction::ExtendedHours(!settings.extended_hours)));
                         }
+                        TopBarHit::Continuous if self.can_switch() => {
+                            let on = self.current().continuous_toggle() == Some(false);
+                            self.want_frame();
+                            return Ok(self
+                                .set_continuous(self.active, on)
+                                .then_some(ListAction::Continuous));
+                        }
                         TopBarHit::LayoutToggle if self.can_switch() => {
                             if self.layout_open {
                                 self.layout_open = false;

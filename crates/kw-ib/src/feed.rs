@@ -33,6 +33,14 @@
 //!   Änderungen und am Ende geht die Reihe an den Hub (Speicher und Platte,
 //!   [`Hub::store_series`]); mit `--record` hat der Hub keinen Cache, und
 //!   jede Abfrage ist voll wie bisher.
+//! - **Fortlaufend** ([`crate::continuous`], [`Hub::tap_continuous`]): Der
+//!   Stream führt nur Kerzen des aktuellen Kontrakts in seinem Abschnitt
+//!   ([`Start::section`]): ab seiner Grenze und vor der Grenze des nächsten
+//!   Rolls, im Snapshot wie in Updates ([`continuous::Section`]); Abfrage
+//!   ab Cache und Prüfung gelten nur diesem Teil.
+//!   Die zurückgerechneten Vormonate aus dem Cache ([`Start::older`]) kommen
+//!   mit dem ersten Snapshot wieder davor, wenn er an sie anschließt
+//!   ([`continuous::joins`]).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +56,7 @@ use kw_core::{Bar, Instrument, LiveSeries, Series, Span};
 
 use crate::cache::SeriesKey;
 use crate::classify::ErrorClass;
+use crate::continuous;
 use crate::hub::Hub;
 use crate::ib::{IbError, Session, default_duration, map_bars};
 
@@ -485,10 +494,17 @@ pub(crate) struct Start {
     pub session: Session,
     pub instrument: Instrument,
     /// Cache der Reihe: Grundlage der kurzen Abfrage und Prüfung der
-    /// vollen.
+    /// vollen. Bei einer fortlaufenden Reihe nur der Teil ab [`Self::trim`].
     pub base: Option<CachedSeries>,
     /// Epoche der Reihe im Hub beim Start.
     pub epoch: u64,
+    /// Fortlaufende Reihe: Abschnitt des aktuellen Kontrakts in dieser
+    /// Kerzengröße ([`crate::continuous::Chain::section`]). Kerzen außerhalb
+    /// fallen weg, im Snapshot und in Updates.
+    pub section: Option<continuous::Section>,
+    /// Fortlaufende Reihe: Kerzen des Caches vor dem Abschnitt, die
+    /// zurückgerechneten Vormonate.
+    pub older: Vec<Bar>,
 }
 
 pub(crate) fn spawn(start: Start) -> std::io::Result<()> {
@@ -668,6 +684,18 @@ fn read(
                         return Next::Stop;
                     }
                 };
+                let asked_from = span.from;
+                let (fresh, span) = match s.section {
+                    Some(section) => {
+                        let (kept, trimmed) = section.keep(fresh.bars(), span);
+                        match Series::new(key.bar_size, kept) {
+                            Ok(f) => (f, trimmed),
+                            // Teil einer geprüften Reihe; kommt nicht vor.
+                            Err(_) => (fresh, span),
+                        }
+                    }
+                    None => (fresh, span),
+                };
                 let merged = match (fetch, s.base.as_ref()) {
                     (Fetch::Delta { anchor, .. }, Some(base)) => {
                         match cache::merge(base, anchor, span, fresh.bars()) {
@@ -680,6 +708,7 @@ fn read(
                                     log::warn!("Reihe {key}: Cache verworfen ({e}), lade voll");
                                     *epoch = s.hub.invalidate(s.feed.id, &key, *epoch);
                                     s.base = None;
+                                    s.older.clear();
                                 } else {
                                     log::warn!("Reihe {key}: {e}, lade voll");
                                 }
@@ -696,12 +725,14 @@ fn read(
                             log::warn!("Reihe {key}: Cache verworfen ({e})");
                             *epoch = s.hub.invalidate(s.feed.id, &key, *epoch);
                             s.base = None;
+                            s.older.clear();
                         }
                         None
                     }
                     _ => None,
                 };
-                let (series, span, verified) = match merged {
+                let with_cache = merged.is_some();
+                let (mut series, mut span, verified) = match merged {
                     Some(m) => (m.series, m.span, m.verified),
                     None => {
                         let mut series = LiveSeries::new(key.bar_size);
@@ -712,6 +743,20 @@ fn read(
                         (series, span, verified)
                     }
                 };
+                // Fortlaufend: die Vormonate aus dem Cache wieder davor.
+                let older = std::mem::take(&mut s.older);
+                if let (Some(cut), false) = (s.section.and_then(|c| c.from), older.is_empty()) {
+                    if continuous::joins(with_cache, asked_from, cut) {
+                        if let Err(e) = continuous::put_older(&mut series, &mut span, older) {
+                            log::warn!("Reihe {key}: Vormonate verworfen: {e}");
+                        }
+                    } else {
+                        log::info!(
+                            "Reihe {key}: {} Kerzen der Vormonate ohne Anschluss verworfen",
+                            older.len()
+                        );
+                    }
+                }
                 log::info!(
                     "Reihe {key}: Snapshot mit {} Kerzen, davon {} abgefragt, {rejected} abgewiesen",
                     series.bars().len(),
@@ -731,6 +776,12 @@ fn read(
             Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
                 let mapped = map_bars(&[b], key.bar_size, zone.as_ref());
                 match mapped.bars.first() {
+                    // Fortlaufend: Eine Kerze vor der Grenze gehört dem
+                    // Vormonat, eine ab der Grenze des nächsten Rolls dem
+                    // nächsten Kontrakt; der Snapshot hat sie auch nicht.
+                    Some(bar) if s.section.is_some_and(|c| !c.admits(bar)) => {
+                        log::debug!("Reihe {key}: Update außerhalb des Abschnitts übergangen");
+                    }
                     Some(&bar) => s.feed.update(bar),
                     None => {
                         log::warn!("Reihe {key}: Update verletzt eine Prüfregel");
@@ -789,6 +840,7 @@ mod tests {
             con_id: 1,
             bar_size: BarSize::M1,
             use_rth: false,
+            continuous: false,
         }
     }
 

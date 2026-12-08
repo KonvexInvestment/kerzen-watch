@@ -519,10 +519,24 @@ impl Session {
         month: Option<&str>,
         reference: Option<Timestamp>,
     ) -> Result<Instrument, ResolveError> {
+        self.resolve_with_candidates(spec, month, reference)
+            .map(|(instrument, _)| instrument)
+    }
+
+    /// Wie [`Self::resolve`], dazu alle Kandidaten der Kontraktsuche: Bei
+    /// einer Futures-Wurzel samt abgelaufener ist das schon die Kette des
+    /// fortlaufenden Charts ([`crate::continuous::Chain::from_candidates`]),
+    /// ohne zweite Abfrage.
+    pub fn resolve_with_candidates(
+        &mut self,
+        spec: &InstrumentSpec,
+        month: Option<&str>,
+        reference: Option<Timestamp>,
+    ) -> Result<(Instrument, Vec<Candidate>), ResolveError> {
         let details = self.contract_details(spec).map_err(ResolveError::Ib)?;
         let candidates: Vec<Candidate> = details.iter().map(candidate_from_details).collect();
         let now = reference.unwrap_or_else(Timestamp::now);
-        resolve_candidates(spec, &candidates, month, now)
+        resolve_candidates(spec, &candidates, month, now).map(|i| (i, candidates))
     }
 
     /// Einmalige Historie (TRADES) für eine feste conId. Die Antwort wird
@@ -561,24 +575,38 @@ impl Session {
     /// `ibapi` kennt sie nur je Client, und das Lebenszeichen braucht die
     /// kurze, um einen stillen Abriss rechtzeitig zu merken. Läuft die volle
     /// Länge in die Frist, kommt einmal die kürzere ([`short_duration`])
-    /// (Gemini Schneller R1).
+    /// (Gemini Schneller R1), aber nur, wenn sie wirklich kürzer ist
+    /// ([`shortens`]): Eine kurze Abfrage (etwa der Vergleich am Roll) würde
+    /// sonst durch eine längere ersetzt.
     pub fn history_or_shorter(&mut self, request: &HistoryRequest) -> Result<History, IbError> {
-        match self.history(request) {
-            Err(IbError::Timeout(_)) if request.duration != short_duration(request.bar_size) => {
-                log::info!(
-                    "Historie {} {} über {} lief in die Frist, nun {}",
-                    request.instrument.local_symbol,
-                    request.bar_size.as_str(),
-                    request.duration,
-                    short_duration(request.bar_size)
-                );
-                self.history(&HistoryRequest {
-                    duration: short_duration(request.bar_size),
-                    ..request.clone()
-                })
-            }
-            other => other,
-        }
+        self.history_or_shorter_asked(request).1
+    }
+
+    /// Wie [`Self::history_or_shorter`], dazu die Dauer der Abfrage, deren
+    /// Antwort es ist: nach einem Zeitablauf die kürzere. So kennt der
+    /// Aufrufer den Beginn des abgefragten Zeitraums auch dann, wenn die
+    /// TWS keine Daten und keinen Zeitraum meldet (Codex R2).
+    pub fn history_or_shorter_asked(
+        &mut self,
+        request: &HistoryRequest,
+    ) -> (IbDuration, Result<History, IbError>) {
+        let answer = self.history(request);
+        let short = match (&answer, shorter_retry(request)) {
+            (Err(IbError::Timeout(_)), Some(short)) => short,
+            _ => return (request.duration, answer),
+        };
+        log::info!(
+            "Historie {} {} über {} lief in die Frist, nun {}",
+            request.instrument.local_symbol,
+            request.bar_size.as_str(),
+            request.duration,
+            short
+        );
+        let answer = self.history(&HistoryRequest {
+            duration: short,
+            ..request.clone()
+        });
+        (short, answer)
     }
 
     /// Handelszeitplan über `historical_schedules`.
@@ -973,6 +1001,38 @@ pub fn short_duration(bar_size: BarSize) -> IbDuration {
         BarSize::D1 => IbDuration::years(2),
         BarSize::W1 => IbDuration::years(4),
     }
+}
+
+/// Ungefähre Länge einer IB-Dauer in Sekunden (Monat 30, Jahr 365
+/// Tage); `None` bei unbekannter Einheit.
+pub fn nominal_seconds(duration: IbDuration) -> Option<i64> {
+    let text = duration.to_string();
+    let (value, unit) = text.split_once(' ')?;
+    let value: i64 = value.parse().ok()?;
+    let unit = match unit {
+        "S" => 1,
+        "D" => 86_400,
+        "W" => 7 * 86_400,
+        "M" => 30 * 86_400,
+        "Y" => 365 * 86_400,
+        _ => return None,
+    };
+    value.checked_mul(unit)
+}
+
+/// Dauer, mit der [`Session::history_or_shorter`] nach einem Zeitablauf
+/// wiederholt; `None`, wenn [`short_duration`] nicht kürzer wäre.
+pub fn shorter_retry(request: &HistoryRequest) -> Option<IbDuration> {
+    let short = short_duration(request.bar_size);
+    shortens(request.duration, short).then_some(short)
+}
+
+/// Ob `shorter` kürzer ist als `requested` (nach [`nominal_seconds`]).
+pub fn shortens(requested: IbDuration, shorter: IbDuration) -> bool {
+    matches!(
+        (nominal_seconds(requested), nominal_seconds(shorter)),
+        (Some(r), Some(s)) if s < r
+    )
 }
 
 /// Kerzengröße der Kommandozeile → IB-Kerzengröße.
@@ -2130,6 +2190,45 @@ mod tests {
                 .unwrap()
                 .local_symbol,
             "VXF7"
+        );
+    }
+
+    #[test]
+    fn the_shorter_fallback_only_ever_shortens() {
+        assert_eq!(nominal_seconds(IbDuration::days(2)), Some(2 * 86_400));
+        assert_eq!(nominal_seconds(IbDuration::weeks(4)), Some(28 * 86_400));
+        assert_eq!(nominal_seconds(IbDuration::seconds(90)), Some(90));
+        // Volle Längen werden kürzer.
+        for size in BarSize::ALL {
+            assert!(
+                shortens(default_duration(size), short_duration(size)),
+                "{size}"
+            );
+        }
+        // Kurze Abfragen am Roll nicht: 10 D in Tagen nicht auf 2 Y, 4 W in
+        // Wochen nicht auf 4 Y, 2 D in Stunden nicht auf 1 M. Nur 2 D in
+        // Minuten wird wirklich kürzer (1 D).
+        assert!(!shortens(IbDuration::days(10), short_duration(BarSize::D1)));
+        assert!(!shortens(IbDuration::weeks(4), short_duration(BarSize::W1)));
+        assert!(!shortens(IbDuration::days(2), short_duration(BarSize::H1)));
+        assert!(shortens(IbDuration::days(2), short_duration(BarSize::M1)));
+        // Die Wiederholung nennt ihre Dauer; ohne Wiederholung keine.
+        let future = vx("VXZ6", "VX", "202612", jiff::civil::date(2026, 12, 16), 1)
+            .to_instrument(InstrumentKind::Future);
+        let request = |bar_size, duration| HistoryRequest {
+            instrument: future.clone(),
+            bar_size,
+            use_rth: false,
+            duration,
+            end: None,
+        };
+        assert_eq!(
+            shorter_retry(&request(BarSize::M5, IbDuration::days(10))),
+            Some(IbDuration::days(4))
+        );
+        assert_eq!(
+            shorter_retry(&request(BarSize::H1, IbDuration::days(2))),
+            None
         );
     }
 

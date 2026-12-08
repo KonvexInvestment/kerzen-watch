@@ -29,6 +29,7 @@ use jiff::tz::TimeZone;
 
 use crate::bar::{Bar, BarSize};
 use crate::chart_style::{self, SeriesLook};
+use crate::continuous::RollMark;
 use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
 use crate::drawings::{self, DrawingLayer};
@@ -41,6 +42,7 @@ use crate::option_view::{self, OptionDecor};
 use crate::price_axis::price_axis;
 use crate::price_format::PriceFormat;
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
+use crate::roll_view;
 use crate::studies::{self, StudyLayer};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
@@ -909,6 +911,9 @@ pub struct Decor<'a> {
     /// Verfallsmarken in der Zeit und Auszahlungsprofil am rechten Rand der
     /// Kerzenfläche.
     pub options: Option<&'a OptionDecor>,
+    /// Rolls eines fortlaufenden Futures-Charts ([`crate::roll_view`]):
+    /// gestrichelte Linie an der Kerzengrenze mit Text oben, etwa `Roll H7`.
+    pub rolls: &'a [RollMark],
 }
 
 impl<'a> Decor<'a> {
@@ -935,6 +940,7 @@ impl<'a> Decor<'a> {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         }
     }
 }
@@ -1461,6 +1467,9 @@ pub fn chart_scene_styled(
         );
         line_labels.plot.extend(marks);
     }
+    // Rolls des fortlaufenden Charts: Linien hier mit den Verfallsmarken,
+    // Texte unten, wenn Name, Legende und Fadenkreuz stehen.
+    let rolls_shown = roll_view::draw_roll_lines(&mut scene, bars, view, layout, decor.rolls);
     // Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
     // `(top, height, ink, price_label, countdown_label)`
     let mut last_price_tag: Option<(i64, i64, Ink, Label, Option<Label>)> = None;
@@ -1972,6 +1981,24 @@ pub fn chart_scene_styled(
             }
         }
     }
+    // Texte der Rolls rücken unter Name, Legende und Werte des
+    // Fadenkreuzes, statt mit den Texten der Preislinien zu weichen.
+    if !rolls_shown.is_empty() {
+        let taken: Vec<(i64, i64, i64, i64)> = line_labels
+            .plot
+            .iter()
+            .map(|(r, _)| *r)
+            .chain(cross_boxes.iter().copied())
+            .collect();
+        let marks = roll_view::place_roll_labels(
+            rolls_shown,
+            layout,
+            metrics,
+            decor.top + status_h,
+            &taken,
+        );
+        line_labels.plot.extend(marks);
+    }
     // Kästen der Positions-, Zeichnungs- und aktuellen Preislinie an den
     // Achsen (unter dem Fadenkreuz, über der regulären Achsenbeschriftung).
     let mut axis_backs: Vec<Overlay> = Vec::new();
@@ -2355,6 +2382,7 @@ mod tests {
                 jump_latest: None,
                 sync_column: None,
                 options: None,
+                rolls: &[],
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
             // und mit eingeblendeter „Auto“-Schaltfläche.
@@ -2508,6 +2536,7 @@ mod tests {
                 jump_latest: None,
                 sync_column: None,
                 options: None,
+                rolls: &[],
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -2581,6 +2610,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2623,6 +2653,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2700,6 +2731,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -2748,6 +2780,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2804,6 +2837,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2920,6 +2954,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -3004,6 +3039,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -3091,6 +3127,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3178,6 +3215,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3290,6 +3328,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3341,6 +3380,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3425,6 +3465,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -3484,6 +3525,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let auto = scene
@@ -3601,6 +3643,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         // Volumen im unteren Fünftel der Kerzenfläche.
@@ -3691,6 +3734,7 @@ mod tests {
             jump_latest: None,
             sync_column: None,
             options: None,
+            rolls: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let right = layout.plot.x0 + layout.plot.width as i32;

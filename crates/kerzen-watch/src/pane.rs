@@ -755,6 +755,33 @@ impl Pane {
         true
     }
 
+    /// Schaltet die fortlaufende Futures-Reihe um; `true`, wenn der Chart
+    /// neu lädt ([`Live::set_continuous`]).
+    pub fn set_continuous(&mut self, on: bool) -> bool {
+        let Some(chart) = self.live.as_mut().and_then(|l| l.set_continuous(on)) else {
+            return false;
+        };
+        self.reset_after_switch(chart);
+        true
+    }
+
+    /// Schalter „fortl.“ der Kopfleiste für diese Zelle
+    /// ([`Live::continuous_toggle`]).
+    pub fn continuous_toggle(&self) -> Option<bool> {
+        self.live.as_ref()?.continuous_toggle()
+    }
+
+    /// Die Zelle fragt die fortlaufende Reihe an (für `zuletzt.txt`).
+    pub fn continuous(&self) -> bool {
+        self.live.as_ref().is_some_and(Live::continuous)
+    }
+
+    /// Ob der gespeicherte Chart der Zelle fortlaufend ist
+    /// ([`Live::saved_continuous`]).
+    pub fn saved_continuous(&self) -> bool {
+        self.live.as_ref().is_some_and(Live::saved_continuous)
+    }
+
     /// Schaltet Vor-/Nachbörse (`ETH`) um; `true`, wenn der Chart neu lädt.
     pub fn set_extended_hours(&mut self, on: bool) -> bool {
         let Some(chart) = self.live.as_mut().and_then(|l| l.set_extended_hours(on)) else {
@@ -904,10 +931,14 @@ impl Pane {
             active: self.nav.log_scale(),
             hovered: extra.log_hover,
         });
-        let last_price =
-            (extra.show_last_price && !self.chart.bars.is_empty()).then_some(LastPrice {
-                countdown: extra.countdown.as_deref(),
-            });
+        // Nur aus einer Kerze des aktuellen Kontrakts, nicht aus Historie
+        // (Codex R3).
+        let last_price = (extra.show_last_price
+            && !self.chart.bars.is_empty()
+            && self.live.as_ref().is_none_or(Live::own_last))
+        .then_some(LastPrice {
+            countdown: extra.countdown.as_deref(),
+        });
         let jump_latest = (extra.show_jump
             && !self.chart.bars.is_empty()
             && !self.nav.is_at_latest(&self.chart.bars))
@@ -950,6 +981,7 @@ impl Pane {
             jump_latest,
             sync_column: sync_col,
             options: extra.options.as_ref(),
+            rolls: self.live.as_ref().map_or(&[], Live::rolls),
             ..self.axes.decor()
         };
         let look = SeriesLook {
@@ -1694,6 +1726,95 @@ mod tests {
         pane.input(Input::CursorMoved { x: 300.5, y: line }, cell, 1.0);
         assert_eq!(pane.cross_key(cell, 1.0), None);
         assert!(matches!(t.tag, TargetTag::RemoveIndicator(_)));
+    }
+
+    #[test]
+    fn the_price_line_waits_for_a_bar_of_the_current_contract() {
+        // Codex R3: Endet eine fortlaufende Reihe mit zurückgerechneter
+        // Historie, ist ihr letzter Schluss kein Kurs des aktuellen
+        // Kontrakts: keine Preislinie, bis seine erste Kerze kommt.
+        use kw_core::{Instrument, InstrumentKind, Span};
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 900,
+            height: 500,
+        };
+        let live = Live::new("ES", kw_core::BarSize::M5, None)
+            .with_request(InstrumentSpec::parse("ES", None), None)
+            .with_continuous(true);
+        let chart = live.empty_chart();
+        let mut pane = Pane::new(1, chart, Some(live), metrics);
+        let own_from = 1_800_000_000;
+        let bar = |time, close| Bar {
+            time,
+            open: 6000.0,
+            high: 6010.0,
+            low: 5990.0,
+            close,
+            volume: 1.0,
+        };
+        pane.live_event(LiveEvent::Instrument(Box::new(Instrument {
+            con_id: 7,
+            kind: InstrumentKind::Future,
+            symbol: "ES".into(),
+            local_symbol: "ESH7".into(),
+            exchange: "CME".into(),
+            primary_exchange: None,
+            trading_class: "ES".into(),
+            currency: "USD".into(),
+            multiplier: Some(50.0),
+            min_tick: 0.25,
+            time_zone: "US/Central".into(),
+            contract_month: Some("202703".into()),
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        })));
+        pane.live_event(LiveEvent::Series {
+            key: kw_ib::cache::SeriesKey {
+                con_id: 7,
+                bar_size: kw_core::BarSize::M5,
+                use_rth: false,
+                continuous: true,
+            },
+            own_from: Some(own_from),
+        });
+        pane.live_event(LiveEvent::Snapshot {
+            session: 1,
+            span: Span {
+                from: own_from - 300 * 50,
+                to: own_from,
+            },
+            bars: (1..=50)
+                .map(|i| bar(own_from - 300 * i, 6000.0))
+                .rev()
+                .collect(),
+            rejected: 0,
+            epoch: 0,
+        });
+        let extra = Extras {
+            show_last_price: true,
+            ..Extras::default()
+        };
+        let has_line = |pane: &mut Pane| {
+            let (scene, _) = pane.scene_with(cell, 1.0, &extra, None);
+            scene
+                .overlays
+                .iter()
+                .any(|o| matches!(o.ink, kw_core::Ink::LastPrice(_)))
+        };
+        assert!(!pane.chart.bars.is_empty());
+        assert!(!has_line(&mut pane), "nur Historie");
+        pane.live_event(LiveEvent::Update {
+            session: 1,
+            bar: bar(own_from, 6004.0),
+        });
+        assert!(has_line(&mut pane), "die erste eigene Kerze");
     }
 
     #[test]

@@ -181,6 +181,7 @@ pub fn next_job_for(
                 con_id: instrument.con_id,
                 bar_size,
                 use_rth: use_rth_for(&instrument, bar_size, extended_hours),
+                continuous: false,
             };
             if !skip(&key) {
                 return Some((instrument, key));
@@ -724,6 +725,7 @@ mod tests {
             con_id,
             bar_size,
             use_rth: true,
+            continuous: false,
         };
         let job = next_job(&specs, &sizes, known, |_| false).unwrap();
         assert_eq!(job.1, key(2, BarSize::H1));

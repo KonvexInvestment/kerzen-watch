@@ -24,6 +24,11 @@
 //!   ist; nach 1101 ein neues Abo. Die Konvention der IV steht in einer
 //!   eigenen Zeile (gezeigt wird nur renditebasiert). Exit-Code 1, wenn bis
 //!   zum Ende kein Wert kam (auch bei „kein Abo“).
+//! - `kw-probe continuous ROOT BARSIZE [--segments N] [--host --port --client-id]`:
+//!   fortlaufender Chart wie in der App (`kw_ib::continuous`): Kette mit
+//!   abgelaufenen Kontrakten, Roll-Zeiten, Versätze und Verschiebungen,
+//!   Kerzen je Abschnitt; nur auf dem Bildschirm, ohne Mitschnitt, ohne
+//!   Cache.
 //!
 //! Nur lesend. Jede Ausgabe (stdout, stderr, Bericht, auch Fehler der
 //! Kommandozeile) läuft durch [`redact`], das Kontonummern und IPv4-Adressen
@@ -48,9 +53,10 @@ use jiff::civil::{Date, date};
 use kw_core::tz::normalize_time_zone;
 use kw_core::{
     Bar, BarSize, Fixture, Holding, HoldingKind, Instrument, MarketHours, MarketStatus,
-    SCHEMA_VERSION,
+    SCHEMA_VERSION, Series,
 };
 use kw_ib::classify::{ErrorClass, classify};
+use kw_ib::continuous::{self, Chain, Older, RollOffset};
 use kw_ib::greeks::{OptionQuote, OptionState, RETURN_BASED};
 use kw_ib::ib::{
     Endpoint, HistoryRequest, IbError, OptionDetails, PositionEvent, SNAPSHOT_DEADLINE,
@@ -188,6 +194,19 @@ enum Command {
         /// So viele Sekunden lang.
         #[arg(long, default_value_t = 10)]
         secs: u64,
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Fortlaufender Futures-Chart wie in der App: Kette, Rolls, Versätze,
+    /// Kerzen je Abschnitt; ohne Mitschnitt.
+    Continuous {
+        /// ES, MES, NQ, MNQ, YM, MYM, RTY, M2K oder VX.
+        root: String,
+        /// 1m, 5m, 15m, 30m, 1h, 4h, 1d oder 1w.
+        bar_size: BarSize,
+        /// Abschnitte (Kontrakte) einschließlich des aktuellen.
+        #[arg(long, default_value_t = 3)]
+        segments: usize,
         #[command(flatten)]
         conn: Conn,
     },
@@ -1196,7 +1215,8 @@ fn main() -> ExitCode {
         Command::Resolve { conn, .. }
         | Command::Positions { conn }
         | Command::Search { conn, .. }
-        | Command::OptionQuote { conn, .. } => {
+        | Command::OptionQuote { conn, .. }
+        | Command::Continuous { conn, .. } => {
             // Antworten der Positionen enthalten das Konto: nie mitschneiden.
             if conn.record {
                 warn("--record gilt nur für check und fetch");
@@ -1259,6 +1279,12 @@ fn main() -> ExitCode {
             secs,
             conn,
         } => run_option_quote(contract, *secs, conn),
+        Command::Continuous {
+            root,
+            bar_size,
+            segments,
+            conn,
+        } => run_continuous(root, *bar_size, *segments, conn),
     }
 }
 
@@ -1329,6 +1355,270 @@ fn run_resolve(symbols: &[String], conn: &Conn) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fortlaufende Futures
+
+/// Höchstens so viele Nachladeschritte; ein Abschnitt braucht je nach
+/// Kerzengröße mehrere.
+const CONTINUOUS_ROUNDS: usize = 60;
+
+fn run_continuous(root: &str, bar_size: BarSize, segments: usize, conn: &Conn) -> ExitCode {
+    let Some(root) = FutureRoot::from_symbol(root) else {
+        warn(format!(
+            "{root}: keine Futures-Wurzel ({})",
+            FutureRoot::ALL.map(FutureRoot::symbol).join(", ")
+        ));
+        return ExitCode::from(2);
+    };
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    let result = continuous_probe(&mut session, root, bar_size, segments.max(1));
+    session.disconnect();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            warn(e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Baut die fortlaufende Reihe wie die App, ohne Cache: Kette, aktueller
+/// Kontrakt nach der Roll-Regel ([`Chain::continuous_front`]; zwischen Roll
+/// und Verfall schon der nächste) in seinem Abschnitt, dann Nachladen, bis
+/// `segments` Kontrakte erreicht sind oder IB nichts mehr hat.
+fn continuous_probe(
+    session: &mut Session,
+    root: FutureRoot,
+    bar_size: BarSize,
+    segments: usize,
+) -> Result<(), String> {
+    // Eine Kontraktsuche: Sie liefert den aktuellen Kontrakt und, samt
+    // abgelaufener, die Kette.
+    let (raw, candidates) = session
+        .resolve_with_candidates(&InstrumentSpec::Future(root), None, None)
+        .map_err(|e| format!("Auflösen: {e}"))?;
+    let zone = raw.time_zone.clone();
+    let chain = Chain::from_candidates(root, &candidates).map_err(|e| format!("Kette: {e}"))?;
+    let raw_index = chain
+        .position(raw.con_id)
+        .ok_or("aufgelöster Kontrakt fehlt in der Kette")?;
+    let now = Timestamp::now().as_second();
+    let index = chain.continuous_front(raw_index, now, bar_size);
+    let front = chain.links()[index].instrument.clone();
+    say(format!(
+        "Kette {}: {} Kontrakte, mit abgelaufenen; aufgelöst {} (conId {}), fortlaufend aktuell {} (conId {}){}",
+        root.symbol(),
+        chain.len(),
+        raw.local_symbol,
+        raw.con_id,
+        front.local_symbol,
+        front.con_id,
+        if index == raw_index {
+            ""
+        } else {
+            ", schon gerollt"
+        }
+    ));
+    for link in chain.links() {
+        let i = &link.instrument;
+        let roll = match (link.roll_in, chain.bar_cut(i.con_id, bar_size)) {
+            (Some(r), Some(c)) => format!(
+                ", Roll auf ihn {}, Kerzen {} ab {}",
+                fmt_ts(r, &zone),
+                bar_size.as_str(),
+                fmt_ts(c, &zone)
+            ),
+            _ => ", beginnt einen Block (kein Vorgänger im Takt)".to_owned(),
+        };
+        say(format!(
+            "  {:<8} conId {:<10} Ende {}{roll}{}",
+            i.local_symbol,
+            i.con_id,
+            fmt_ts(link.end, &zone),
+            if i.con_id == front.con_id {
+                "  ← aktuell"
+            } else if i.con_id == raw.con_id {
+                "  ← aufgelöst"
+            } else {
+                ""
+            }
+        ));
+    }
+    let section = chain.section(index, bar_size);
+    let history = session
+        .history(&HistoryRequest {
+            instrument: front.clone(),
+            bar_size,
+            use_rth: false,
+            duration: default_duration(bar_size),
+            end: None,
+        })
+        .map_err(|e| format!("Historie {}: {e}", front.local_symbol))?;
+    let mut series = section.keep(history.series.bars(), history.span).0;
+    say(format!(
+        "{}: {} Kerzen {} im Abschnitt {} bis {} ({} abgefragt)",
+        front.local_symbol,
+        series.len(),
+        bar_size.as_str(),
+        section
+            .from
+            .map_or_else(|| "offen".to_owned(), |t| fmt_ts(t, &zone)),
+        section
+            .until
+            .map_or_else(|| "offen".to_owned(), |t| fmt_ts(t, &zone)),
+        history.series.bars().len()
+    ));
+    let mut offsets: Vec<RollOffset> = Vec::new();
+    let mut marks = Vec::new();
+    let mut rounds = 0;
+    let stop = loop {
+        if let Some(stop) = stop_before(series.is_empty(), marks.len() + 1, segments, rounds) {
+            break stop;
+        }
+        rounds += 1;
+        let Some(before) = series.first().map(|b| b.time) else {
+            break Stop::Empty;
+        };
+        let mut fetch = continuous::session_fetch(session, bar_size);
+        match continuous::load_older(&chain, index, bar_size, before, &mut offsets, &mut fetch) {
+            Older::Bars { bars, marks: all } => {
+                say(format!(
+                    "  Schritt {rounds}: {} Kerzen vor {}{}",
+                    bars.len(),
+                    fmt_ts(before, &zone),
+                    match all.len().saturating_sub(marks.len()) {
+                        0 => String::new(),
+                        n => format!(", {n} Roll überquert"),
+                    }
+                ));
+                series.splice(0..0, bars);
+                // Die Antwort nennt alle Rolls der Reihe.
+                marks = all;
+            }
+            Older::End { marks: all } => {
+                // Am Ende alle bekannten, auch ein Roll ohne Vergleich.
+                if !all.is_empty() {
+                    marks = all;
+                }
+                break Stop::End;
+            }
+            Older::Failed(e) => return Err(format!("Nachladen: {e}")),
+        }
+    };
+    let summary = stop_line(stop, marks.len() + 1, segments, rounds);
+    say("Rolls (älteste zuerst):");
+    for m in &marks {
+        say(format!(
+            "  {} → {} am {}: Versatz {:+}{}, Verschiebung {:+}",
+            m.from.name,
+            m.to.name,
+            fmt_ts(m.time, &zone),
+            m.offset,
+            m.compared_at.map_or_else(
+                || " (ohne Überlapp, nicht verglichen)".to_owned(),
+                |t| format!(" (verglichen {})", fmt_ts(t, &zone))
+            ),
+            m.shift
+        ));
+    }
+    say("Kerzen je Abschnitt:");
+    for (name, count, first) in sections(&series, &marks, &front.local_symbol) {
+        say(format!(
+            "  {name:<8} {count:>6}{}",
+            first.map_or(String::new(), |t| format!(" ab {}", fmt_ts(t, &zone)))
+        ));
+    }
+    match Series::new(bar_size, series.clone()) {
+        Ok(s) => say(format!(
+            "Reihe: {} Kerzen, streng steigend ohne doppelte Zeiten",
+            s.bars().len()
+        )),
+        Err(e) => return Err(format!("Reihe ungültig: {e}")),
+    }
+    match stop {
+        Stop::Exhausted => Err(summary),
+        _ => {
+            say(summary);
+            Ok(())
+        }
+    }
+}
+
+/// Wie das Nachladen der Probe endete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Die gewünschte Zahl Abschnitte ist geladen.
+    Reached,
+    /// Kein älterer Kontrakt, keine Daten oder kein messbarer Versatz.
+    End,
+    /// Keine Kerzen des aktuellen Kontrakts.
+    Empty,
+    /// [`CONTINUOUS_ROUNDS`] Schritte reichten nicht.
+    Exhausted,
+}
+
+/// Ob das Nachladen vor dem nächsten Schritt endet. Ohne Kerzen des
+/// aktuellen Kontrakts ist kein Abschnitt geladen, auch bei einem
+/// gewünschten (Codex R2).
+fn stop_before(empty: bool, loaded: usize, wanted: usize, rounds: usize) -> Option<Stop> {
+    if empty {
+        Some(Stop::Empty)
+    } else if loaded >= wanted {
+        Some(Stop::Reached)
+    } else if rounds >= CONTINUOUS_ROUNDS {
+        Some(Stop::Exhausted)
+    } else {
+        None
+    }
+}
+
+/// Schlusszeile der Probe; ein Abbruch nach [`CONTINUOUS_ROUNDS`] ist
+/// eigens kenntlich und kein vollständiger Lauf.
+fn stop_line(stop: Stop, loaded: usize, wanted: usize, rounds: usize) -> String {
+    match stop {
+        Stop::Reached => format!("Ergebnis: {loaded} von {wanted} Abschnitten geladen"),
+        Stop::End => format!(
+            "Ergebnis: {loaded} von {wanted} Abschnitten; Ende der Historie (kein älterer Kontrakt im Takt, keine Daten oder kein gemeinsamer Handel am Roll)"
+        ),
+        Stop::Empty => "Ergebnis: keine Kerzen des aktuellen Kontrakts, nichts nachzuladen".into(),
+        Stop::Exhausted => format!(
+            "Abbruch nach {rounds} Schritten: erst {loaded} von {wanted} Abschnitten geladen, die Historie ginge weiter (kleinere Kerzen brauchen viele Seiten)"
+        ),
+    }
+}
+
+/// Kerzen je Kontrakt zwischen den Rolls: Name, Zahl, erste Zeit.
+fn sections(
+    series: &[Bar],
+    marks: &[kw_core::RollMark],
+    front: &str,
+) -> Vec<(String, usize, Option<i64>)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (i, m) in marks.iter().enumerate() {
+        let to = series.partition_point(|b| b.time < m.time);
+        let name = if i == 0 {
+            &m.from.name
+        } else {
+            &marks[i - 1].to.name
+        };
+        out.push((
+            name.clone(),
+            to - from.min(to),
+            series.get(from).map(|b| b.time),
+        ));
+        from = to;
+    }
+    out.push((
+        front.to_owned(),
+        series.len() - from.min(series.len()),
+        series.get(from).map(|b| b.time),
+    ));
+    out
 }
 
 /// Tickersuche wie im Suchfeld der App: eine Abfrage, je Treffer eine Zeile.
@@ -2558,6 +2848,81 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "1d"]).is_ok());
         assert!(Cli::try_parse_from(["kw-probe", "fetch", "SPY", "2d"]).is_err());
+    }
+
+    #[test]
+    fn continuous_parses_and_counts_sections() {
+        let cli =
+            Cli::try_parse_from(["kw-probe", "continuous", "ES", "1h", "--segments", "4"]).unwrap();
+        match cli.command {
+            Command::Continuous {
+                root,
+                bar_size,
+                segments,
+                conn,
+            } => {
+                assert_eq!(root, "ES");
+                assert_eq!(bar_size, BarSize::H1);
+                assert_eq!(segments, 4);
+                assert!(!conn.record);
+            }
+            _ => panic!(),
+        }
+        let cli = Cli::try_parse_from(["kw-probe", "continuous", "VX", "1d"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Continuous { segments: 3, .. }
+        ));
+        let bar = |time| Bar {
+            time,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 0.0,
+        };
+        let tag = |name: &str| kw_core::ContractTag {
+            con_id: 1,
+            name: name.into(),
+        };
+        let mark = |time, from, to| kw_core::RollMark {
+            time,
+            from: tag(from),
+            to: tag(to),
+            offset: 0.0,
+            compared_at: None,
+            shift: 0.0,
+        };
+        let series: Vec<Bar> = (1..=10).map(bar).collect();
+        // Ein Abbruch nach der Zahl der Schritte ist kein Ende der Daten.
+        let line = stop_line(Stop::Exhausted, 2, 4, CONTINUOUS_ROUNDS);
+        assert!(
+            line.starts_with("Abbruch nach 60 Schritten: erst 2 von 4"),
+            "{line}"
+        );
+        assert!(stop_line(Stop::End, 2, 4, 3).contains("Ende der Historie"));
+        assert_eq!(
+            stop_line(Stop::Reached, 4, 4, 3),
+            "Ergebnis: 4 von 4 Abschnitten geladen"
+        );
+        // Ein leerer Frontkontrakt ist kein geladener Abschnitt, auch bei
+        // `--segments 1` (Codex R2).
+        assert_eq!(stop_before(true, 1, 1, 0), Some(Stop::Empty));
+        assert_eq!(stop_before(false, 1, 1, 0), Some(Stop::Reached));
+        assert_eq!(stop_before(false, 1, 3, 2), None);
+        assert_eq!(
+            stop_before(false, 1, 3, CONTINUOUS_ROUNDS),
+            Some(Stop::Exhausted)
+        );
+        let got = sections(&series, &[mark(4, "A", "B"), mark(8, "B", "C")], "C");
+        assert_eq!(
+            got,
+            vec![
+                ("A".to_owned(), 3, Some(1)),
+                ("B".to_owned(), 4, Some(4)),
+                ("C".to_owned(), 3, Some(8)),
+            ]
+        );
     }
 
     #[test]

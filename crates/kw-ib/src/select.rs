@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use kw_core::tz::exchange_zone;
-use kw_core::{Instrument, InstrumentKind, MarketHours};
+use kw_core::{Instrument, InstrumentKind, MarketHours, RollRule};
 
 /// Was auf der Kommandozeile steht.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +183,12 @@ pub struct FutureRules {
     pub trading_class: &'static str,
     pub multiplier: f64,
     pub close: CloseTime,
+    /// Roll im fortlaufenden Chart ([`crate::continuous`]).
+    pub roll: RollRule,
+    /// Monate zwischen zwei aufeinanderfolgenden Kontrakten der Kette
+    /// (3: Quartalsmonate, 1: jeder Monat). Ein größerer Abstand ist eine
+    /// Lücke; der fortlaufende Chart endet dort ([`crate::continuous`]).
+    pub cycle_months: i32,
 }
 
 /// Schlusszeit des auslaufenden Kontrakts am letzten Handelstag, in Börsenzeit.
@@ -205,6 +211,32 @@ const CME_EQUITY_CLOSE: CloseTime = CloseTime {
     source: "https://www.cmegroup.com/markets/equities/russell/e-mini-russell-2000.contractSpecs.html",
 };
 
+/// Beginn der Sitzung aller Wurzeln hier: 17:00 Chicago. CME Globex
+/// handelt die Aktienindex-Futures von 17:00 bis 16:00 Chicago am Folgetag,
+/// Cboe CFE die VX-Futures ebenso.
+const SESSION_ZONE: &str = "America/Chicago";
+const SESSION_OPEN: i32 = 17 * 3600;
+
+/// Roll der Aktienindex-Futures der CME im fortlaufenden Chart: 8
+/// Kalendertage vor dem Handelsende des auslaufenden Kontrakts, also am
+/// Beginn der Donnerstagssitzung (Mittwoch 17:00 Chicago) der Woche vor
+/// dem Verfall. Ab dann handelt der Folgemonat meist mehr als der
+/// auslaufende.
+const CME_EQUITY_ROLL: RollRule = RollRule {
+    lead_days: 8,
+    zone: SESSION_ZONE,
+    session_open: SESSION_OPEN,
+};
+
+/// Roll der VX-Futures im fortlaufenden Chart: 1 Kalendertag vor dem
+/// Handelsende (08:00 Chicago am Tag der Schlussabrechnung), also am Beginn
+/// der Sitzung des letzten vollen Handelstags davor.
+const VX_ROLL: RollRule = RollRule {
+    lead_days: 1,
+    zone: SESSION_ZONE,
+    session_open: SESSION_OPEN,
+};
+
 /// Aktienindex-Future der CME-Gruppe: Klasse wie das Symbol.
 const fn cme_equity(symbol: &'static str, exchange: &'static str, multiplier: f64) -> FutureRules {
     FutureRules {
@@ -213,6 +245,8 @@ const fn cme_equity(symbol: &'static str, exchange: &'static str, multiplier: f6
         trading_class: symbol,
         multiplier,
         close: CME_EQUITY_CLOSE,
+        roll: CME_EQUITY_ROLL,
+        cycle_months: 3,
     }
 }
 
@@ -235,6 +269,9 @@ impl FutureRoot {
                     minute: 0,
                     source: "https://www.cboe.com/tradable_products/vix/vix_futures/specifications",
                 },
+                roll: VX_ROLL,
+                // Monatskontrakte.
+                cycle_months: 1,
             },
             // CME: „Trading terminates at 9:30 a.m. ET on the 3rd Friday of
             // the contract month.“ (RTY, Vertragsseite und Clearing-Notiz)
@@ -249,6 +286,8 @@ impl FutureRoot {
                     minute: 30,
                     source: "https://www.cmegroup.com/markets/equities/russell/e-mini-russell-2000.contractSpecs.html",
                 },
+                roll: CME_EQUITY_ROLL,
+                cycle_months: 3,
             },
             // Multiplikatoren nach den Kontraktdaten der CME-Gruppe; die
             // Prüfung `kw-probe check` zeigt, ob IB dieselben meldet.

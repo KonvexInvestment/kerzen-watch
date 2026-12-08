@@ -6,7 +6,13 @@
 //! - `kontrakte.json`: je Anfrage (Symbol, Börse, Kontraktmonat) das
 //!   Instrument und bis wann es gilt ([`StoredInstrument`]).
 //! - `kerzen/<conId>-<Größe>-<rth|voll>.json`: Kerzen einer Reihe
-//!   ([`kw_core::cache`]).
+//!   ([`kw_core::cache`]); ein fortlaufender Futures-Chart hat die Endung
+//!   `-fort` ([`SeriesKey::continuous`]). Ihr Name in der Datei nennt dazu
+//!   Grundlage und Kennung der Kette ([`DiskCache::load_series_as`]); passt
+//!   er nicht zur Kette in `ketten.json`, gilt die Datei nicht.
+//! - `ketten.json`: je Futures-Wurzel die Kette ihrer Kontrakte, auch
+//!   abgelaufener, und die schon gerechneten Versätze an den Rolls
+//!   ([`StoredChain`], [`crate::continuous`]).
 //!
 //! Geschrieben wird atomar ([`crate::local::write_atomic`]) und nur von
 //! einem Thread zugleich. Eine kaputte oder fremde Datei zählt, als gäbe es
@@ -22,11 +28,14 @@ use std::time::{Duration, SystemTime};
 use kw_core::{BarSize, CachedSeries, Instrument};
 use serde::{Deserialize, Serialize};
 
+use crate::continuous::RollOffset;
 use crate::local::write_atomic;
 use crate::select::InstrumentSpec;
 
 /// Datei der Kontrakte.
 pub const INSTRUMENTS_FILE: &str = "kontrakte.json";
+/// Datei der Ketten fortlaufender Futures.
+pub const CHAINS_FILE: &str = "ketten.json";
 /// Ordner der Reihen.
 pub const SERIES_DIR: &str = "kerzen";
 /// So lange bleibt eine Reihe ohne neues Speichern liegen.
@@ -38,16 +47,22 @@ pub struct SeriesKey {
     pub con_id: i64,
     pub bar_size: BarSize,
     pub use_rth: bool,
+    /// Fortlaufender Futures-Chart ([`crate::continuous`]): `con_id` ist der
+    /// aktuelle Kontrakt, davor liegen die zurückgerechneten Vormonate. Eine
+    /// eigene Reihe neben der rohen desselben Kontrakts; rollt die App auf
+    /// einen neuen Kontrakt, gilt ein neuer Schlüssel.
+    pub continuous: bool,
 }
 
 impl SeriesKey {
     /// Name der Datei ohne Endung, zugleich Schlüssel im Dateiinhalt.
     pub fn name(&self) -> String {
         format!(
-            "{}-{}-{}",
+            "{}-{}-{}{}",
             self.con_id,
             self.bar_size.as_str(),
-            if self.use_rth { "rth" } else { "voll" }
+            if self.use_rth { "rth" } else { "voll" },
+            if self.continuous { "-fort" } else { "" }
         )
     }
 }
@@ -95,6 +110,32 @@ struct InstrumentsFile {
 }
 
 const INSTRUMENTS_VERSION: u32 = 1;
+
+/// Kette einer Futures-Wurzel auf der Platte. Abgelaufene Kontrakte ändern
+/// sich nicht und bleiben, auch wenn IB sie nicht mehr meldet; ebenso die
+/// Versätze an ihren Rolls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredChain {
+    /// Symbol der Wurzel ([`crate::select::FutureRoot::symbol`]).
+    pub root: String,
+    pub contracts: Vec<Instrument>,
+    #[serde(default)]
+    pub offsets: Vec<RollOffset>,
+    /// Kennung dieser Kette auf der Platte, neu, wenn sie ohne Datei
+    /// entsteht. Die Dateien fortlaufender Reihen tragen sie mit: Geht die
+    /// Kettendatei samt Versätzen verloren, gelten sie nicht mehr (Codex
+    /// R3). Fehlt bei älteren Dateien.
+    #[serde(default)]
+    pub id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChainsFile {
+    version: u32,
+    chains: Vec<StoredChain>,
+}
+
+const CHAINS_VERSION: u32 = 1;
 
 /// Der Ordner des Caches.
 #[derive(Debug)]
@@ -172,9 +213,17 @@ impl DiskCache {
 
     /// Kerzen der Reihe; `None` ohne Datei oder bei kaputter Datei.
     pub fn load_series(&self, key: &SeriesKey) -> Option<CachedSeries> {
+        self.load_series_as(key, &key.name())
+    }
+
+    /// Wie [`Self::load_series`], wenn die Datei den Namen `name` trägt;
+    /// eine fortlaufende Reihe hängt die Grundlage ihrer Kette an
+    /// ([`crate::continuous::Chain::basis_tag`]). Ein anderer Name zählt, als
+    /// gäbe es keine Datei.
+    pub fn load_series_as(&self, key: &SeriesKey, name: &str) -> Option<CachedSeries> {
         let path = self.series_path(key);
         let text = self.read(&path)?;
-        match CachedSeries::from_json(&text, &key.name(), key.bar_size) {
+        match CachedSeries::from_json(&text, name, key.bar_size) {
             Ok(c) => Some(c),
             Err(e) => {
                 log::warn!("Cache {key} verworfen: {e}");
@@ -185,10 +234,16 @@ impl DiskCache {
 
     /// `false`, wenn das Schreiben scheiterte.
     pub fn save_series(&self, key: &SeriesKey, series: &CachedSeries) -> bool {
+        self.save_series_as(key, &key.name(), series)
+    }
+
+    /// Wie [`Self::save_series`] unter dem Namen `name`
+    /// ([`Self::load_series_as`]).
+    pub fn save_series_as(&self, key: &SeriesKey, name: &str, series: &CachedSeries) -> bool {
         self.pruned.call_once(|| {
             self.prune(SystemTime::now(), SERIES_MAX_AGE);
         });
-        self.write(&self.series_path(key), &series.to_json(&key.name()))
+        self.write(&self.series_path(key), &series.to_json(name))
     }
 
     pub fn remove_series(&self, key: &SeriesKey) {
@@ -223,6 +278,37 @@ impl DiskCache {
     fn read(&self, path: &Path) -> Option<String> {
         let _guard = self.writing.read().unwrap_or_else(PoisonError::into_inner);
         read_file(path)
+    }
+
+    /// Alle gespeicherten Ketten; leer ohne Datei oder bei kaputter Datei.
+    pub fn load_chains(&self) -> Vec<StoredChain> {
+        let Some(text) = self.read(&self.dir.join(CHAINS_FILE)) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<ChainsFile>(&text) {
+            Ok(f) if f.version == CHAINS_VERSION => f.chains,
+            Ok(f) => {
+                log::warn!("Ketten im Cache verworfen: Version {}", f.version);
+                Vec::new()
+            }
+            Err(e) => {
+                log::warn!("Ketten im Cache verworfen: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn save_chains(&self, chains: &[StoredChain]) {
+        let file = ChainsFile {
+            version: CHAINS_VERSION,
+            chains: chains.to_vec(),
+        };
+        match serde_json::to_string_pretty(&file) {
+            Ok(text) => {
+                self.write(&self.dir.join(CHAINS_FILE), &text);
+            }
+            Err(e) => log::warn!("Ketten nicht gespeichert: {e}"),
+        }
     }
 
     pub fn save_instruments(&self, instruments: &[StoredInstrument]) {
@@ -291,8 +377,14 @@ pub(crate) mod tests {
             con_id: 756_733,
             bar_size: BarSize::M5,
             use_rth: true,
+            continuous: false,
         };
         assert_eq!(key.name(), "756733-5m-rth");
+        let fort = SeriesKey {
+            continuous: true,
+            ..key
+        };
+        assert_eq!(fort.name(), "756733-5m-rth-fort");
         assert_eq!(cache.load_series(&key), None);
         let bars = vec![Bar {
             time: 1_800_000_000,
@@ -338,6 +430,7 @@ pub(crate) mod tests {
             con_id: 1,
             bar_size: BarSize::M1,
             use_rth: false,
+            continuous: false,
         };
         let bars = vec![Bar {
             time: 1_800_000_000,

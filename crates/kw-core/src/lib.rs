@@ -15,6 +15,7 @@ pub mod bar;
 pub mod cache;
 pub mod chart;
 pub mod context_menu;
+pub mod continuous;
 pub mod crosshair;
 pub mod decimal;
 pub mod drawings;
@@ -34,6 +35,7 @@ pub mod price_axis;
 pub mod price_format;
 pub mod price_lines;
 pub mod raster;
+pub mod roll_view;
 pub mod schedule;
 pub mod settings;
 pub mod sidebar;
@@ -64,6 +66,7 @@ pub use chart::{
     countdown_min_chars, sync_column, sync_column_at,
 };
 pub use context_menu::{ContextAction, ContextEntry, ContextMenuLayout, context_menu_scene};
+pub use continuous::{ContractTag, RollMark, RollRule};
 pub use decimal::Tick;
 pub use drawings::{
     Anchor as DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingDrag,

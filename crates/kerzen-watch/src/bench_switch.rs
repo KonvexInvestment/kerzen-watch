@@ -399,6 +399,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
             month: None,
             bar_size: *bar_size,
             extended_hours: false,
+            continuous: false,
         },
         move |event| tx.send(event).is_ok(),
     )

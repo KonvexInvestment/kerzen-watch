@@ -53,6 +53,9 @@ pub type UiBox = (i64, i64, i64, i64);
 
 /// Aufschrift für den Vor-/Nachbörse-Schalter in der Kopfleiste.
 pub const ETH_LABEL: &str = "ETH";
+/// Aufschrift für den Schalter der fortlaufenden Futures-Reihe; an der
+/// Stelle von [`ETH_LABEL`].
+pub const CONTINUOUS_LABEL: &str = "fortl.";
 
 /// Synchronisations-Schalter im Layout-Popover für Raster mit mehreren Zellen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,6 +75,9 @@ pub enum TopBarHit {
     BarSize(BarSize),
     /// Vor- und Nachbörse (ETH) bei US-Aktien/ETFs (1m–4h) umschalten.
     ExtendedHours,
+    /// Fortlaufende Reihe der Futures-Wurzel der aktiven Zelle umschalten
+    /// ([`TopBarState::continuous`]); an der Stelle von ETH.
+    Continuous,
     LayoutToggle,
     SyncToggle,
     ToggleList,
@@ -101,6 +107,10 @@ pub struct TopBarState<'a> {
     pub indicators_open: bool,
     /// Vor- und Nachbörse (ETH) für Aktien/ETFs aktiv.
     pub extended_hours: bool,
+    /// Schalter „fortl.“ der aktiven Zelle: `Some(an)` bei einem Chart einer
+    /// Futures-Wurzel ohne Monat (nicht `#conId`, nicht mit `--record`);
+    /// er steht dann statt ETH in der Leiste. `None`: kein Schalter.
+    pub continuous: Option<bool>,
     /// Live-Fenster mit Wechselmöglichkeit (`false` bei Testdatei/künstlich).
     pub can_switch: bool,
     /// Darstellung der aktiven Zelle; ihr Name steht auf dem Feld.
@@ -205,7 +215,12 @@ impl TopBarLayout {
                 + 2 * pad_x
         };
         let (full_w, short_w) = (widest(ChartStyle::label), widest(ChartStyle::short_label));
-        let ew = text_w(ETH_LABEL) + (12.0 * scale).round() as i64;
+        // ETH oder „fortl.“ an derselben Stelle; beide schließen sich aus.
+        let (eth_hit, eth_text) = match state.continuous {
+            Some(_) => (TopBarHit::Continuous, CONTINUOUS_LABEL),
+            None => (TopBarHit::ExtendedHours, ETH_LABEL),
+        };
+        let ew = text_w(eth_text) + (12.0 * scale).round() as i64;
 
         // Stufen der rechten Gruppe von voll bis knapp: die Darstellung als
         // Kürzel, ohne ETH, ohne Darstellung, der Layout-Schalter ohne Text,
@@ -340,7 +355,7 @@ impl TopBarLayout {
         } else if plan.eth {
             let ex = right_edge - ew;
             if ex > pad_x {
-                fields.push((ex, btn_y, ew, btn_h, TopBarHit::ExtendedHours));
+                fields.push((ex, btn_y, ew, btn_h, eth_hit));
                 right_edge = ex - div_gap;
             }
         }
@@ -454,6 +469,13 @@ impl TopBarLayout {
                     "Vor-/Nachbörse Aktien (ETH ein – Klick für RTH)"
                 } else {
                     "Vor-/Nachbörse Aktien (RTH – Klick für ETH)"
+                }
+            }
+            TopBarHit::Continuous => {
+                if state.continuous == Some(true) {
+                    "Fortlaufende Reihe über die Rolls (ein – Klick für den Kontrakt)"
+                } else {
+                    "Nur der aktuelle Kontrakt (Klick für die fortlaufende Reihe)"
                 }
             }
             TopBarHit::LayoutToggle => "Chart-Raster wählen (z. B. 2×2)",
@@ -737,8 +759,12 @@ pub fn topbar_scene(
                     area(fx, fy, fw, fh),
                 ));
             }
-            TopBarHit::ExtendedHours => {
-                let active = state.extended_hours;
+            TopBarHit::ExtendedHours | TopBarHit::Continuous => {
+                let (active, text) = if hit == TopBarHit::Continuous {
+                    (state.continuous == Some(true), CONTINUOUS_LABEL)
+                } else {
+                    (state.extended_hours, ETH_LABEL)
+                };
                 if active {
                     scene
                         .overlays
@@ -755,7 +781,7 @@ pub fn topbar_scene(
                         .overlays
                         .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
                 }
-                let tw = i64::from(l.metrics.box_width(ETH_LABEL, l.scale));
+                let tw = i64::from(l.metrics.box_width(text, l.scale));
                 let style = if active {
                     TextStyle::Crosshair
                 } else if is_hover {
@@ -764,7 +790,7 @@ pub fn topbar_scene(
                     TextStyle::Normal
                 };
                 scene.labels.extend(label(
-                    ETH_LABEL,
+                    text,
                     fx + (fw - tw) / 2,
                     text_top,
                     style,
@@ -1547,6 +1573,7 @@ mod tests {
             extended_hours: false,
             chart_style: ChartStyle::Line,
             chart_style_open: false,
+            continuous: None,
         }
     }
 
@@ -1704,6 +1731,79 @@ mod tests {
             topbar_scene(&wide, &st, None, &mut scene);
             assert!(scene.labels.iter().any(|t| t.text == "1×2"));
         }
+    }
+
+    #[test]
+    fn the_continuous_switch_takes_the_place_of_eth_and_yields_like_it() {
+        // Futures-Wurzel: „fortl.“ statt ETH, an derselben Stelle vor der
+        // Darstellung; aktiv mit Akzent, im knappen Fenster weicht es wie
+        // ETH vor der aktiven Kerzengröße.
+        let eth = TopBarState {
+            bar_size: Some(BarSize::M5),
+            ..state(Grid::ONE)
+        };
+        for (on, scale) in [(false, 1.0), (true, 1.0), (true, 2.0)] {
+            let fut = TopBarState {
+                continuous: Some(on),
+                ..eth.clone()
+            };
+            let w = (1200.0 * scale) as u32;
+            let a = TopBarLayout::new(w, 1400, scale, METRICS, &eth).unwrap();
+            let b = TopBarLayout::new(w, 1400, scale, METRICS, &fut).unwrap();
+            let hits: Vec<TopBarHit> = b.fields.iter().map(|f| f.4).collect();
+            assert!(hits.contains(&TopBarHit::Continuous), "{hits:?}");
+            assert!(!hits.contains(&TopBarHit::ExtendedHours));
+            let place = |l: &TopBarLayout, hit| l.fields.iter().find(|f| f.4 == hit).map(|f| f.0);
+            let field = b
+                .fields
+                .iter()
+                .find(|f| f.4 == TopBarHit::Continuous)
+                .unwrap();
+            let style = b.chart_style_box.unwrap();
+            assert!(field.0 + field.2 <= style.0, "vor der Darstellung");
+            // Der Rest der Leiste bleibt, wo er mit ETH stand.
+            assert_eq!(
+                place(&a, TopBarHit::Indicators),
+                place(&b, TopBarHit::Indicators)
+            );
+            let (x, y) = (
+                (field.0 + field.2 / 2) as f64,
+                (field.1 + field.3 / 2) as f64,
+            );
+            assert_eq!(b.hit(x, y), Some(TopBarHit::Continuous));
+            let (_, tip) = b.tooltip_at(x, y, &fut).unwrap();
+            assert!(tip.starts_with(if on { "Fortlaufende" } else { "Nur der" }));
+            let mut scene = Scene::default();
+            topbar_scene(&b, &fut, None, &mut scene);
+            let text = scene
+                .labels
+                .iter()
+                .find(|t| t.text == CONTINUOUS_LABEL)
+                .unwrap();
+            assert_eq!(
+                text.style,
+                if on {
+                    TextStyle::Crosshair
+                } else {
+                    TextStyle::Normal
+                }
+            );
+            assert!(!scene.labels.iter().any(|t| t.text == ETH_LABEL));
+            // Knapp: wie ETH weg, die aktive Kerzengröße bleibt.
+            let narrow = (398.0 * scale) as u32;
+            let l = TopBarLayout::new(narrow, 1400, scale, METRICS, &fut).unwrap();
+            let hits: Vec<TopBarHit> = l.fields.iter().map(|f| f.4).collect();
+            assert!(!hits.contains(&TopBarHit::Continuous), "{hits:?}");
+            assert!(hits.contains(&TopBarHit::BarSize(BarSize::M5)));
+        }
+        // Ohne Wechsel (Testdatei) kein Schalter.
+        let fixed = TopBarState {
+            continuous: Some(true),
+            can_switch: false,
+            ..eth
+        };
+        let l = TopBarLayout::new(1200, 1400, 1.0, METRICS, &fixed).unwrap();
+        assert!(!l.fields.iter().any(|f| f.4 == TopBarHit::Continuous));
     }
 
     #[test]

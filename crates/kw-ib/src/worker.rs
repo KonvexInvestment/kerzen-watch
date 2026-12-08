@@ -37,6 +37,26 @@
 //!   ([`LiveEvent::Cached`]), noch vor der Verbindung. Meldet die TWS den
 //!   Kontrakt eines gemerkten Instruments als unbekannt, wird er vergessen
 //!   und einmal neu aufgelöst.
+//! - Fortlaufend ([`LiveRequest::continuous`], [`crate::continuous`]): Für
+//!   eine Futures-Wurzel ohne festen Monat hängt der Chart an der
+//!   fortlaufenden Reihe des aktuellen Kontrakts ([`Hub::tap_continuous`]).
+//!   Vor dem Stream sorgt der Thread für die Kette (aus dem Hub, aus der
+//!   eigenen Auflösung oder eine Kontraktsuche, je Wurzel nur eine zugleich)
+//!   und meldet die bekannten Rolls ([`LiveEvent::Rolls`]). Welche Reihe
+//!   der Chart tatsächlich zeigt, meldet [`LiveEvent::Series`]; das
+//!   Nachladen folgt ihr ([`crate::backfill::OlderRequest::series`]). Mit
+//!   `--record` ([`Hub::is_exclusive`]) gilt der rohe Kontrakt.
+//! - Aktueller Kontrakt der fortlaufenden Reihe: Die Auflösung liefert den
+//!   nächsten nicht abgelaufenen ([`Run::raw`]); der Chart zeigt den, der
+//!   nach der Roll-Regel gilt ([`Chain::continuous_front`]), wie das
+//!   Nachladen. Zwischen Roll und Verfall ist das schon der nächste. Kommt
+//!   der Roll, während der Stream läuft, wechselt der Chart auf den neuen
+//!   Kontrakt ([`Run::follow_roll`]); [`LiveEvent::Instrument`] meldet ihn
+//!   (Codex R3).
+//! - Die Rolls gehen vor jedem Snapshot neu ans Fenster, wenn sich die
+//!   bekannten geändert haben: Hat ein anderer Chart derselben Reihe über
+//!   einen Roll nachgeladen, enthält der Snapshot dessen Kerzen und der Hub
+//!   dessen Versatz (Codex R3).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -47,12 +67,15 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use jiff::Timestamp;
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Span};
 
+use crate::cache::SeriesKey;
 use crate::classify::classify;
+use crate::continuous::{Chain, ChainFailure, HubOffsets, adopt_candidates, chain_for, roll_marks};
 use crate::feed::{Tap, Tapped};
 use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
 use crate::live::{Fault, Input, Notice, READ_SLICE, Status, Step, Supervisor};
-use crate::select::InstrumentSpec;
+use crate::select::{FutureRoot, InstrumentSpec};
+use kw_core::continuous::RollMark;
 
 /// Was der Chart live zeigen soll.
 #[derive(Debug, Clone)]
@@ -63,6 +86,9 @@ pub struct LiveRequest {
     pub bar_size: BarSize,
     /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen (`1m`–`4h`).
     pub extended_hours: bool,
+    /// Fortlaufender Chart einer Futures-Wurzel ([`crate::continuous`]);
+    /// gilt nur ohne `month` und nicht mit `--record`.
+    pub continuous: bool,
 }
 
 /// Nur reguläre Handelszeit bei Aktien und Indizes, volle Zeit bei
@@ -127,6 +153,27 @@ pub enum LiveEvent {
     Rejected {
         session: u64,
     },
+    /// Reihe, an der der Chart hängt: roh oder fortlaufend
+    /// ([`SeriesKey::continuous`]). Kommt je Start und Wechsel, sobald sie
+    /// feststeht, vor den Kerzen; wechselt sie (etwa auf den rohen
+    /// Kontrakt, weil die Kette unbrauchbar ist), kommt sie neu. Das
+    /// Fenster gibt sie dem Nachladen mit
+    /// ([`crate::backfill::OlderRequest::series`]).
+    ///
+    /// `own_from`: fortlaufend der Beginn der Kerzen des aktuellen
+    /// Kontrakts ([`crate::continuous::Section::from`]); alles davor ist
+    /// zurückgerechnete Historie. Endet die Reihe vor dieser Zeit, hat der
+    /// aktuelle Kontrakt noch keine Kerze: Ein Kurs für Alarme und
+    /// Preislinie ist das nicht (Codex R3). `None`: alle Kerzen sind eigene.
+    Series {
+        key: SeriesKey,
+        own_from: Option<i64>,
+    },
+    /// Fortlaufender Chart: Rolls mit bekanntem Versatz, älteste zuerst
+    /// ([`crate::continuous::roll_marks`]); ersetzt die bisherigen. Kommt je
+    /// Start und Wechsel, sobald die Kette bekannt ist. Weitere bringt das
+    /// Nachladen ([`crate::backfill::OlderBars::rolls`]).
+    Rolls(Vec<RollMark>),
 }
 
 /// Anderes Symbol, andere Kerzengröße oder andere Handelszeit im selben Fenster.
@@ -140,6 +187,8 @@ pub struct Switch {
     pub bar_size: BarSize,
     /// Vor-/Nachbörse (`ETH`) für Aktien auf Intraday-Zeiträumen (`1m`–`4h`).
     pub extended_hours: bool,
+    /// Fortlaufender Chart ([`LiveRequest::continuous`]).
+    pub continuous: bool,
 }
 
 enum Command {
@@ -396,7 +445,12 @@ struct Run<E> {
     emit: E,
     sup: Supervisor,
     conn: Option<Conn>,
+    /// Kontrakt, den der Chart zeigt und streamt.
     instrument: Option<Instrument>,
+    /// Kontrakt aus der Auflösung (der nächste nicht abgelaufene); der
+    /// fortlaufende Chart zeigt ab dem Roll schon den nächsten
+    /// ([`Self::refront`]).
+    raw: Option<Instrument>,
     /// Der Cache ging für diesen Start bzw. Wechsel schon ans Fenster.
     primed: bool,
     /// Das Instrument kam aus dem Hub, nicht aus eigenem Auflösen.
@@ -409,9 +463,48 @@ struct Run<E> {
     last_hours_check: Instant,
     /// Das Fenster nimmt keine Ereignisse mehr an.
     gone: bool,
+    /// Fortlaufend: Kette mit dem Instrument; `None`, bis sie bekannt ist.
+    chain: Option<Chain>,
+    /// Fortlaufend: Die Kette war unbrauchbar; bis zum nächsten Wechsel
+    /// zeigt der Chart den rohen Kontrakt.
+    plain: bool,
+    /// Zuletzt ans Fenster gemeldete Rolls dieses Starts bzw. Wechsels.
+    rolls_sent: Option<Vec<RollMark>>,
+    /// Zuletzt gemeldete Reihe ([`LiveEvent::Series`]) mit dem Beginn der
+    /// eigenen Kerzen.
+    announced: Option<(SeriesKey, Option<i64>)>,
+    /// Zeitpunkt des letzten Blicks auf einen Roll ([`Self::follow_roll`]).
+    last_roll_check: Instant,
 }
 
+/// So oft sieht ein laufender fortlaufender Chart nach, ob sein Kontrakt
+/// gerollt ist ([`Run::follow_roll`]).
+const ROLL_CHECK_GAP: Duration = Duration::from_secs(2);
+
 impl<E: FnMut(LiveEvent) -> bool> Run<E> {
+    fn new(hub: Arc<Hub>, request: LiveRequest, emit: E) -> Run<E> {
+        Run {
+            hub,
+            request,
+            emit,
+            sup: Supervisor::new(),
+            conn: None,
+            instrument: None,
+            raw: None,
+            primed: false,
+            remembered: false,
+            reresolved: false,
+            pending: VecDeque::new(),
+            last_hours_check: Instant::now(),
+            gone: false,
+            chain: None,
+            plain: false,
+            rolls_sent: None,
+            announced: None,
+            last_roll_check: Instant::now(),
+        }
+    }
+
     fn send(&mut self, event: LiveEvent) {
         if !self.gone && !(self.emit)(event) {
             self.gone = true;
@@ -424,10 +517,77 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
 
     /// Sendet das Instrument, falls es neu ist.
     fn show_instrument(&mut self, instrument: Instrument) {
+        // Aufgefrischte Handelszeiten gelten auch für den aufgelösten.
+        if let Some(raw) = self.raw.as_mut()
+            && raw.con_id == instrument.con_id
+        {
+            *raw = instrument.clone();
+        }
         if self.instrument.as_ref() != Some(&instrument) {
             self.instrument = Some(instrument.clone());
             self.send(LiveEvent::Instrument(Box::new(instrument)));
         }
+    }
+
+    /// Der Kontrakt ist aufgelöst (oder aus dem Hub): Der Chart zeigt ihn
+    /// oder, fortlaufend, den, der nach der Roll-Regel gilt.
+    fn resolved(&mut self, instrument: Instrument) {
+        self.raw = Some(instrument);
+        self.refront();
+    }
+
+    /// Kontrakt des Charts aus dem aufgelösten ([`Self::raw`]): fortlaufend
+    /// mit Kette der, der jetzt nach der Roll-Regel gilt
+    /// ([`Chain::continuous_front`]), sonst der aufgelöste. Meldet ihn, wenn
+    /// er neu ist; `true`, wenn er einen anderen Kontrakt ablöst.
+    fn refront(&mut self) -> bool {
+        let Some(raw) = self.raw.clone() else {
+            return false;
+        };
+        let target = self
+            .front_of(&raw, Timestamp::now().as_second())
+            .unwrap_or(raw);
+        match &self.instrument {
+            Some(shown) if shown.con_id == target.con_id => false,
+            Some(_) => {
+                log::info!(
+                    "Fortlaufend: Kontrakt {} (conId {}) nach der Roll-Regel",
+                    target.local_symbol,
+                    target.con_id
+                );
+                self.show_instrument(target);
+                true
+            }
+            None => {
+                self.show_instrument(target);
+                false
+            }
+        }
+    }
+
+    /// Fortlaufend mit Kette: der Kontrakt, der zur Zeit `now` nach der
+    /// Roll-Regel gilt, wenn es nicht `raw` ist; mit den Handelszeiten, die
+    /// der Hub für ihn kennt (die Kette hat keine).
+    fn front_of(&self, raw: &Instrument, now: i64) -> Option<Instrument> {
+        self.continuous_root()?;
+        let chain = self.chain.as_ref()?;
+        let from = chain.position(raw.con_id)?;
+        let index = chain.continuous_front(from, now, self.request.bar_size);
+        if index == from {
+            return None;
+        }
+        let mut front = chain.links()[index].instrument.clone();
+        if let Some(shown) = self
+            .instrument
+            .as_ref()
+            .filter(|i| i.con_id == front.con_id)
+        {
+            front = shown.clone();
+        } else if let Some((liquid, trading)) = self.hub.cached_hours(front.con_id) {
+            front.liquid_hours = liquid;
+            front.trading_hours = trading;
+        }
+        Some(front)
     }
 
     /// Zeigt den Cache sofort: das Instrument, falls der Hub es kennt, und
@@ -436,23 +596,27 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         if self.primed || !self.hub.has_cache() {
             return;
         }
-        if self.instrument.is_none()
+        if self.raw.is_none()
             && let Some(instrument) = self
                 .hub
                 .instrument(&self.request.spec, self.request.month.as_deref())
         {
             self.remembered = true;
-            self.show_instrument(instrument);
+            self.raw = Some(instrument);
         }
-        let Some(instrument) = &self.instrument else {
+        if self.raw.is_none() {
+            return;
+        }
+        self.known_chain();
+        self.refront();
+        // Ohne Kette kein Cache: Erst mit ihr steht fest, dass die Reihe die
+        // fortlaufende bleibt ([`Self::plain`]). Bis dahin bleibt der Cache
+        // offen; nach der Kette zeigt ihn [`Self::settle_series`] (Codex R2).
+        let Some(key) = self.announce() else {
             return;
         };
         self.primed = true;
-        let key = Hub::series_key_for(
-            instrument,
-            self.request.bar_size,
-            self.request.extended_hours,
-        );
+        self.send_rolls();
         if let Some((cached, epoch)) = self.hub.cached_series(&key) {
             log::info!("Reihe {key}: {} Kerzen aus dem Cache", cached.bars().len());
             self.send(LiveEvent::Cached {
@@ -461,6 +625,254 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 saved_at: cached.saved_at(),
             });
         }
+    }
+
+    /// Fortlaufend ohne Kette: die des Hubs, wenn sie den aufgelösten
+    /// Kontrakt enthält.
+    fn known_chain(&mut self) {
+        let (Some(root), Some(raw), None) = (self.continuous_root(), &self.raw, &self.chain) else {
+            return;
+        };
+        self.chain = self
+            .hub
+            .chain(root)
+            .filter(|c| c.position(raw.con_id).is_some());
+    }
+
+    /// Wurzel des fortlaufenden Charts, wenn er gilt: Futures-Wurzel ohne
+    /// festen Monat, nicht mit `--record`, Kette nicht unbrauchbar.
+    fn continuous_root(&self) -> Option<FutureRoot> {
+        match (&self.request.spec, &self.request.month) {
+            (InstrumentSpec::Future(root), None)
+                if self.request.continuous && !self.plain && !self.hub.is_exclusive() =>
+            {
+                Some(*root)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reihe des Charts, sobald sie feststeht: die fortlaufende, wenn sie
+    /// gilt und die Kette den Kontrakt enthält; die rohe, wenn sie nicht
+    /// gilt; sonst noch keine.
+    fn series_key(&self) -> Option<SeriesKey> {
+        let instrument = self.instrument.as_ref()?;
+        match self.continuous_root() {
+            Some(_) => self
+                .chain
+                .as_ref()
+                .filter(|c| c.position(instrument.con_id).is_some())
+                .map(|_| Hub::continuous_key(instrument, self.request.bar_size)),
+            None => Some(Hub::series_key_for(
+                instrument,
+                self.request.bar_size,
+                self.request.extended_hours,
+            )),
+        }
+    }
+
+    /// Meldet die Reihe ([`LiveEvent::Series`]), wenn sie feststeht und neu
+    /// ist; gibt sie zurück.
+    fn announce(&mut self) -> Option<SeriesKey> {
+        let key = self.series_key()?;
+        let own_from = match (key.continuous, &self.chain) {
+            (true, Some(chain)) => chain
+                .position(key.con_id)
+                .and_then(|i| chain.section(i, self.request.bar_size).from),
+            _ => None,
+        };
+        if self.announced != Some((key, own_from)) {
+            log::info!("Reihe {key} für den Chart");
+            self.announced = Some((key, own_from));
+            self.send(LiveEvent::Series { key, own_from });
+        }
+        Some(key)
+    }
+
+    /// Meldet die Rolls der Kette mit bekanntem Versatz, wenn sie sich seit
+    /// der letzten Meldung dieses Starts bzw. Wechsels geändert haben.
+    fn send_rolls(&mut self) {
+        let (Some(chain), Some(instrument), Some(root)) =
+            (&self.chain, &self.instrument, self.continuous_root())
+        else {
+            return;
+        };
+        let Some(front) = chain.position(instrument.con_id) else {
+            return;
+        };
+        let marks = roll_marks(
+            chain,
+            front,
+            self.request.bar_size,
+            &HubOffsets {
+                hub: &self.hub,
+                root,
+            },
+        );
+        if self.rolls_sent.as_ref() == Some(&marks) {
+            return;
+        }
+        log::info!("Fortlaufend: {} Rolls bekannt", marks.len());
+        self.rolls_sent = Some(marks.clone());
+        self.send(LiveEvent::Rolls(marks));
+    }
+
+    /// Sorgt vor dem Stream für die Kette ([`chain_for`]); die Kontraktsuche
+    /// wartet die Bremse unterbrechbar ab. `Err(true)`: Wechsel oder
+    /// Schließen kam dazwischen; `Err(false)`: Fehler, schon an den
+    /// Supervisor gemeldet. Ist die Antwort unbrauchbar, zeigt der Chart
+    /// den rohen Kontrakt ([`Self::plain`]). Die Kette kommt bei jedem
+    /// Anlauf frisch aus dem Hub: Hat sie sich geändert (ein Vorgänger kam
+    /// dazu), beginnt der neue Stream an der neuen Grenze, und die Rolls
+    /// gehen neu ans Fenster (Codex R2).
+    fn ensure_chain(&mut self, session: u64, inbox: &mut Inbox) -> Result<(), bool> {
+        let Some(root) = self.continuous_root() else {
+            return Ok(());
+        };
+        let Some(con_id) = self.raw.as_ref().map(|i| i.con_id) else {
+            return Ok(());
+        };
+        let known = self
+            .hub
+            .chain(root)
+            .filter(|c| c.position(con_id).is_some());
+        if let (Some(fresh), Some(had)) = (&known, &self.chain)
+            && fresh != had
+        {
+            log::info!("Sitzung {session}: Kette {} geändert", root.symbol());
+        }
+        if known.is_none()
+            && self
+                .chain
+                .as_ref()
+                .is_some_and(|c| c.position(con_id).is_some())
+        {
+            return Ok(());
+        }
+        let found = match known {
+            Some(chain) => Ok(chain),
+            None => {
+                let Some(c) = self.conn.as_mut() else {
+                    self.on(session, Input::StreamFailed(Fault::Other));
+                    return Err(false);
+                };
+                // Bremse und andere Frager unterbrechbar abwarten.
+                let mut wait = |d: Duration| inbox.pause(d) == Woke::Timeout;
+                chain_for(&self.hub, &mut c.session, root, con_id, &mut wait)
+            }
+        };
+        match found {
+            Ok(chain) => {
+                log::info!(
+                    "Sitzung {session}: Kette {} mit {} Kontrakten",
+                    root.symbol(),
+                    chain.len()
+                );
+                self.chain = Some(chain);
+                Ok(())
+            }
+            Err(ChainFailure::Aborted) => Err(true),
+            Err(ChainFailure::Ib(e)) => {
+                log::warn!("Sitzung {session}: Kette {}: {e}", root.symbol());
+                self.probe(&e);
+                self.on(session, Input::StreamFailed(Fault::of(e.class())));
+                Err(false)
+            }
+            Err(ChainFailure::Chain(e)) => {
+                log::warn!(
+                    "Sitzung {session}: Kette {} unbrauchbar ({e}), zeige den Kontrakt",
+                    root.symbol()
+                );
+                self.plain = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Vor dem Stream: die Kette ([`Self::ensure_chain`]), dann die Reihe
+    /// melden. Steht sie erst jetzt fest (gemerktes Instrument, aber keine
+    /// Kette auf der Platte), zeigt der Chart nun ihren Cache
+    /// ([`Self::prime`], Codex R2). Reihenfolge der Ereignisse wie beim
+    /// Start: Reihe, Rolls, Kerzen.
+    /// Gilt nach der Kette ein anderer Kontrakt ([`Self::refront`]), zeigt
+    /// der Chart dessen Cache und frischt seine Handelszeiten auf.
+    fn settle_series(&mut self, session: u64, inbox: &mut Inbox) -> Result<(), bool> {
+        self.ensure_chain(session, inbox)?;
+        if self.refront() {
+            self.new_front();
+        }
+        self.prime();
+        self.announce();
+        self.send_rolls();
+        if self.raw.as_ref().map(|r| r.con_id) != self.instrument.as_ref().map(|i| i.con_id)
+            && !self.sync_hours(session, inbox, true)
+        {
+            return Err(true);
+        }
+        Ok(())
+    }
+
+    /// Ein anderer Kontrakt gilt: Reihe, Rolls und Cache melden sich neu.
+    fn new_front(&mut self) {
+        self.announced = None;
+        self.rolls_sent = None;
+        self.primed = false;
+        self.pending.clear();
+    }
+
+    /// Während der Stream läuft: Gilt nach der Roll-Regel inzwischen der
+    /// nächste Kontrakt, verlässt der Chart den Stream und beginnt eine neue
+    /// Sitzung mit ihm, ohne neue Auflösung (Codex R3). Die Kette kommt dazu
+    /// frisch aus dem Hub. `true`, wenn das geschah.
+    fn follow_roll(&mut self) -> bool {
+        let Some(root) = self.continuous_root() else {
+            return false;
+        };
+        if self.last_roll_check.elapsed() < ROLL_CHECK_GAP
+            || !self.conn.as_ref().is_some_and(|c| c.sub.is_some())
+        {
+            return false;
+        }
+        self.last_roll_check = Instant::now();
+        let Some(con_id) = self.raw.as_ref().map(|i| i.con_id) else {
+            return false;
+        };
+        if let Some(fresh) = self
+            .hub
+            .chain(root)
+            .filter(|c| c.position(con_id).is_some())
+        {
+            self.chain = Some(fresh);
+        }
+        if !self.refront() {
+            return false;
+        }
+        self.new_front();
+        drop(self.conn.as_mut().and_then(|c| c.sub.take()));
+        self.sup.switch(true);
+        self.prime();
+        true
+    }
+
+    /// Sendet einen Snapshot ([`LiveEvent::Snapshot`]). Er kann Kerzen
+    /// enthalten, die ein anderer Chart derselben Reihe über einen Roll
+    /// nachlud; dessen Marken gehen vorher mit (Codex R3).
+    fn snapshot(&mut self, snapshot: LiveEvent) {
+        if let LiveEvent::Snapshot {
+            session,
+            bars,
+            rejected,
+            epoch,
+            ..
+        } = &snapshot
+        {
+            log::info!(
+                "Sitzung {session}: Snapshot mit {} Kerzen, {rejected} abgewiesen, Epoche {epoch}",
+                bars.len(),
+            );
+        }
+        self.send_rolls();
+        self.send(snapshot);
     }
 
     /// Verarbeitet ein Element des Streams und gibt die Eingabe für den
@@ -477,11 +889,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 rejected,
                 epoch,
             } => {
-                log::info!(
-                    "Sitzung {session}: Snapshot mit {} Kerzen, {rejected} abgewiesen, Epoche {epoch}",
-                    bars.len(),
-                );
-                self.send(LiveEvent::Snapshot {
+                self.snapshot(LiveEvent::Snapshot {
                     session,
                     span,
                     bars,
@@ -532,7 +940,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             return false;
         }
         log::warn!("Kontrakt aus dem Cache unbekannt, löse neu auf");
-        if let Some(old) = &self.instrument {
+        if let Some(old) = &self.raw {
             self.hub.forget(
                 &self.request.spec,
                 self.request.month.as_deref(),
@@ -542,6 +950,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.reresolved = true;
         self.remembered = false;
         self.instrument = None;
+        self.raw = None;
+        self.chain = None;
+        self.rolls_sent = None;
+        self.announced = None;
         // Der neue Kontrakt hat eine eigene Reihe im Cache.
         self.primed = false;
         self.pending.clear();
@@ -575,11 +987,19 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.request.month = switch.month;
         self.request.bar_size = switch.bar_size;
         self.request.extended_hours = switch.extended_hours;
+        self.request.continuous = switch.continuous;
         if !keep {
-            self.instrument = None;
+            self.raw = None;
             self.remembered = false;
             self.reresolved = false;
+            self.chain = None;
         }
+        // Der Chart zeigt den Kontrakt neu, fortlaufend womöglich einen
+        // anderen als zuvor (Schalter „fortl.“).
+        self.instrument = None;
+        self.plain = false;
+        self.rolls_sent = None;
+        self.announced = None;
         // Den Stream verlassen; ohne andere Charts endet er.
         drop(self.conn.as_mut().and_then(|c| c.sub.take()));
         self.pending.clear();
@@ -588,9 +1008,8 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.send(LiveEvent::Switched {
             generation: switch.generation,
         });
-        if let Some(instrument) = self.instrument.clone() {
-            self.send(LiveEvent::Instrument(Box::new(instrument)));
-        }
+        self.known_chain();
+        self.refront();
         self.prime();
     }
 
@@ -655,6 +1074,13 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         match inbox.pause(c.session.wait_before_resolve(&by_id)) {
             Woke::Timeout => match c.session.resolve(&by_id, None, None) {
                 Ok(fresh) if fresh.con_id == instrument.con_id => {
+                    // Den aktuellen Kontrakt der fortlaufenden Reihe nennt
+                    // die Kette, nicht der Kontrakt-Cache: gemerkt, damit
+                    // seine Zeiten beim nächsten Start da sind
+                    // ([`Self::front_of`]).
+                    if self.hub.cached_hours(fresh.con_id).is_none() {
+                        self.hub.remember(&by_id, None, &fresh);
+                    }
                     instrument.liquid_hours = fresh.liquid_hours.clone();
                     instrument.trading_hours = fresh.trading_hours.clone();
                     self.hub.update_hours(
@@ -683,6 +1109,9 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Liest Meldungen und Abo bis höchstens `until`; ein Befehl in
     /// `inbox` beendet das Lesen sofort.
     fn read(&mut self, inbox: &mut Inbox, session: u64, until: Instant) {
+        if self.follow_roll() {
+            return;
+        }
         if !self.sync_hours(session, inbox, false) {
             return;
         }
@@ -743,20 +1172,7 @@ fn run(
     emit: impl FnMut(LiveEvent) -> bool,
 ) {
     let mut inbox = Inbox::new(rx);
-    let mut r = Run {
-        hub,
-        request,
-        emit,
-        sup: Supervisor::new(),
-        conn: None,
-        instrument: None,
-        primed: false,
-        remembered: false,
-        reresolved: false,
-        pending: VecDeque::new(),
-        last_hours_check: Instant::now(),
-        gone: false,
-    };
+    let mut r = Run::new(hub, request, emit);
     r.prime();
     let mut shown: Option<Status> = None;
     'run: while !inbox.closing() {
@@ -859,7 +1275,7 @@ fn run(
                         instrument.con_id
                     );
                     r.remembered = true;
-                    r.show_instrument(instrument);
+                    r.resolved(instrument);
                     r.prime();
                     // Lang gecachte Kontrakte (z. B. Futures bis Verfall) behalten
                     // ihre Identität, frischen aber abgelaufene IB-Handelszeiten
@@ -889,17 +1305,25 @@ fn run(
                         break;
                     }
                 }
-                let resolved = c.session.resolve(spec, month, None);
+                let resolved = c.session.resolve_with_candidates(spec, month, None);
                 match resolved {
-                    Ok(instrument) => {
+                    Ok((instrument, candidates)) => {
                         log::info!(
                             "Sitzung {session}: {} aufgelöst (conId {})",
                             instrument.local_symbol,
                             instrument.con_id
                         );
                         r.hub.remember(spec, month, &instrument);
+                        // Die Kontraktsuche einer Futures-Wurzel enthält
+                        // schon die abgelaufenen: die Kette ohne zweite
+                        // Abfrage.
+                        if let InstrumentSpec::Future(root) = spec
+                            && !r.hub.is_exclusive()
+                        {
+                            adopt_candidates(&r.hub, *root, &candidates);
+                        }
                         r.remembered = false;
-                        r.show_instrument(instrument);
+                        r.resolved(instrument);
                         r.prime();
                         r.on(session, Input::Resolved);
                     }
@@ -916,9 +1340,18 @@ fn run(
             Step::Stream => {
                 let bar_size = r.request.bar_size;
                 let extended_hours = r.request.extended_hours;
+                match r.settle_series(session, &mut inbox) {
+                    Ok(()) => {}
+                    Err(true) if inbox.closing() => break 'run,
+                    Err(_) => continue 'run,
+                }
+                let continuous = r.continuous_root().is_some();
                 // Am laufenden Stream der Reihe oder an einem neuen; die
                 // Bremse wartet dessen Thread ab.
                 let started = match (r.conn.as_ref(), r.instrument.as_ref()) {
+                    (Some(c), Some(instrument)) if continuous => r
+                        .hub
+                        .tap_continuous(c.link, &c.session, instrument, bar_size),
                     (Some(c), Some(instrument)) => {
                         r.hub
                             .tap_for(c.link, &c.session, instrument, bar_size, extended_hours)
@@ -1092,6 +1525,7 @@ mod tests {
             month: None,
             bar_size: BarSize::M5,
             extended_hours: false,
+            continuous: false,
         }
     }
 
@@ -1125,6 +1559,7 @@ mod tests {
             month: None,
             bar_size: BarSize::M1,
             extended_hours: false,
+            continuous: false,
         }
     }
 
@@ -1164,6 +1599,7 @@ mod tests {
                 con_id: 1,
                 bar_size: BarSize::M1,
                 use_rth: false,
+                continuous: false,
             },
             1,
         ));
@@ -1418,13 +1854,20 @@ mod tests {
         assert_eq!(seen[0], LiveEvent::Instrument(Box::new(instrument)));
         assert_eq!(
             seen[1],
+            LiveEvent::Series {
+                key,
+                own_from: None
+            }
+        );
+        assert_eq!(
+            seen[2],
             LiveEvent::Cached {
                 bars,
                 epoch: 0,
                 saved_at: None,
             }
         );
-        assert_eq!(seen[2], LiveEvent::Status(Status::Loading));
+        assert_eq!(seen[3], LiveEvent::Status(Status::Loading));
         // Ein Wechsel gilt ab dem Ergebnis des Verbindungsversuchs; unter
         // Windows dauert die Ablehnung auf 127.0.0.1 etwa 2 s
         // (Windows-Prüfung Leistung). Also erst „getrennt“ abwarten.
@@ -1443,6 +1886,7 @@ mod tests {
             month: None,
             bar_size: BarSize::M1,
             extended_hours: false,
+            continuous: false,
         });
         assert!(wait_until(Duration::from_secs(1), || events
             .lock()
@@ -1456,11 +1900,402 @@ mod tests {
             .unwrap();
         assert!(matches!(seen[at + 1], LiveEvent::Instrument(_)));
         assert!(
+            matches!(seen[at + 2], LiveEvent::Series { key: k, .. } if k.bar_size == BarSize::M1)
+        );
+        assert!(
             !seen[at..]
                 .iter()
                 .any(|e| matches!(e, LiveEvent::Cached { .. }))
         );
         worker.close();
+    }
+
+    /// ES-Kette aus vier aufeinanderfolgenden Quartalsmonaten A bis D
+    /// (conId 1 bis 4), der aktuelle (C) nach heute, damit sein Eintrag im
+    /// Kontrakt-Cache gilt. Feste Abstände von drei Monaten an jedem Datum
+    /// (Codex R2).
+    fn quarterly_chain() -> crate::continuous::Chain {
+        use crate::continuous::Chain;
+        use crate::select::FutureRoot;
+        let today = jiff::tz::TimeZone::UTC.to_datetime(Timestamp::now()).date();
+        let candidates = [
+            contract("A", -1, 1),
+            contract("B", 0, 2),
+            contract("C", 1, 3),
+            contract("D", 2, 4),
+        ];
+        assert!(candidates[2].last_trade_date.unwrap() > today);
+        let chain = Chain::from_candidates(FutureRoot::Es, &candidates).unwrap();
+        assert!(
+            (2..=4).all(|id| chain.roll_start(id).is_some()),
+            "eine Kette ohne Lücke"
+        );
+        chain
+    }
+
+    /// ES-Kontrakt `k` Quartale nach dem laufenden Quartal (Verfall am 15.).
+    fn contract(local: &str, k: i64, con_id: i64) -> crate::select::Candidate {
+        let today = jiff::tz::TimeZone::UTC.to_datetime(Timestamp::now()).date();
+        let quarter =
+            jiff::civil::Date::new(today.year(), (today.month() - 1) / 3 * 3 + 1, 15).unwrap();
+        let last = quarter
+            .checked_add(jiff::Span::new().try_months(3 * k).unwrap())
+            .unwrap();
+        let month = format!("{:04}{:02}", last.year(), last.month());
+        crate::continuous::tests::es(local, &month, last, con_id)
+    }
+
+    #[test]
+    fn without_a_stored_chain_the_cache_follows_the_chain() {
+        use crate::continuous::RollOffset;
+        use crate::select::FutureRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(
+            Hub::new(crate::ib::Endpoint {
+                host: "127.0.0.1".into(),
+                port: 9,
+                client_id: 81,
+            })
+            .with_cache(dir.path().to_path_buf()),
+        );
+        let chain = quarterly_chain();
+        let front = chain.links()[2].instrument.clone();
+        let spec = InstrumentSpec::Future(FutureRoot::Es);
+        // Instrument und fortlaufende Reihe im Cache, die Kette nicht.
+        hub.remember(&spec, None, &front);
+        let key = Hub::continuous_key(&front, BarSize::M5);
+        let bars = vec![Bar {
+            time: chain.roll_start(3).unwrap() + 300,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 0.0,
+        }];
+        hub.store_series(
+            &key,
+            kw_core::CachedSeries::new(BarSize::M5, bars.clone(), 0).unwrap(),
+        );
+        let (events, emit) = collect();
+        let request = LiveRequest {
+            spec,
+            month: None,
+            bar_size: BarSize::M5,
+            extended_hours: false,
+            continuous: true,
+        };
+        let mut r = Run::new(hub.clone(), request, emit);
+        r.prime();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [LiveEvent::Instrument(Box::new(front.clone()))],
+            "ohne Kette steht die Reihe nicht fest"
+        );
+        assert!(!r.primed);
+        // Die Kette kommt (hier aus einem anderen Chart); vor dem Stream
+        // folgen Reihe, Rolls und Cache.
+        hub.store_chain(chain.clone());
+        hub.store_roll_offset(
+            FutureRoot::Es,
+            RollOffset {
+                from: 2,
+                to: 3,
+                bar_size: BarSize::M5,
+                offset: 4.0,
+                compared_at: Some(1),
+                cut: chain.bar_cut(3, BarSize::M5),
+            },
+        );
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let mut inbox = Inbox::new(rx);
+        assert_eq!(r.settle_series(1, &mut inbox), Ok(()));
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            LiveEvent::Series {
+                key,
+                own_from: chain.bar_cut(3, BarSize::M5)
+            }
+        );
+        assert!(matches!(&seen[2], LiveEvent::Rolls(m) if m.len() == 1));
+        assert!(matches!(&seen[3], LiveEvent::Cached { bars: b, .. } if *b == bars));
+        // Einmal je Start: ein neuer Anlauf des Streams meldet nichts mehr.
+        assert_eq!(r.settle_series(2, &mut inbox), Ok(()));
+        assert_eq!(events.lock().unwrap().len(), 4);
+        // Kommt ein Vorgänger dazu, verwirft der Hub die Reihe; der nächste
+        // Anlauf nimmt die neue Kette (Codex R2). Die Rolls sind dieselben:
+        // nichts Neues.
+        let epoch = hub.epoch(&key);
+        let revision = hub.chain_revision(FutureRoot::Es);
+        hub.store_chain(
+            crate::continuous::Chain::from_candidates(FutureRoot::Es, &[contract("Z", -2, 5)])
+                .unwrap(),
+        );
+        assert_eq!(hub.epoch(&key), epoch + 1);
+        assert_eq!(hub.chain_revision(FutureRoot::Es), revision + 1);
+        assert_eq!(r.settle_series(3, &mut inbox), Ok(()));
+        let longer = r.chain.clone().unwrap();
+        assert_eq!(longer.len(), 5);
+        assert_eq!(events.lock().unwrap().len(), 4);
+        // Ein anderer Chart lädt über den Roll A→B nach: Sein Versatz liegt
+        // im Hub, der Snapshot derselben Reihe enthält dessen Kerzen. Die
+        // Marken kommen vor ihm neu, einmal (Codex R3).
+        hub.store_roll_offset(
+            FutureRoot::Es,
+            RollOffset {
+                from: 1,
+                to: 2,
+                bar_size: BarSize::M5,
+                offset: -2.0,
+                compared_at: Some(1),
+                cut: longer.bar_cut(2, BarSize::M5),
+            },
+        );
+        let snapshot = || LiveEvent::Snapshot {
+            session: 3,
+            span: Span { from: 0, to: 1 },
+            bars: Vec::new(),
+            rejected: 0,
+            epoch: epoch + 1,
+        };
+        r.snapshot(snapshot());
+        r.snapshot(snapshot());
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        let LiveEvent::Rolls(marks) = &seen[4] else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(
+            marks.iter().map(|m| m.shift).collect::<Vec<_>>(),
+            [2.0, 4.0]
+        );
+        assert_eq!(seen[5], snapshot());
+        assert_eq!(seen[6], snapshot());
+    }
+
+    /// ES-Kette B, C, D, in der C in drei Tagen verfällt: Der Roll auf D
+    /// (acht Tage vor dem Verfall) ist vorbei, die App wählt noch C.
+    fn rolled_chain() -> (crate::continuous::Chain, [Instrument; 3]) {
+        use crate::continuous::Chain;
+        use crate::select::FutureRoot;
+        let today = jiff::tz::TimeZone::UTC.to_datetime(Timestamp::now()).date();
+        let last = today.checked_add(jiff::Span::new().days(3)).unwrap();
+        let month = |k: i64| {
+            let d = last
+                .checked_add(jiff::Span::new().try_months(3 * k).unwrap())
+                .unwrap();
+            (format!("{:04}{:02}", d.year(), d.month()), d)
+        };
+        let candidates: Vec<_> = [("B", -1, 2), ("C", 0, 3), ("D", 1, 4)]
+            .into_iter()
+            .map(|(name, k, id)| {
+                let (m, d) = month(k);
+                crate::continuous::tests::es(name, &m, d, id)
+            })
+            .collect();
+        let chain = Chain::from_candidates(FutureRoot::Es, &candidates).unwrap();
+        let links = chain.links();
+        let instruments = [0, 1, 2].map(|i| links[i].instrument.clone());
+        (chain, instruments)
+    }
+
+    #[test]
+    fn after_the_roll_the_continuous_chart_streams_the_next_contract() {
+        // Codex R3: Zwischen Roll und Verfall liefert die Auflösung noch C;
+        // der fortlaufende Chart zeigt und streamt D, wie das Nachladen.
+        use crate::select::FutureRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(
+            Hub::new(crate::ib::Endpoint {
+                host: "127.0.0.1".into(),
+                port: 9,
+                client_id: 81,
+            })
+            .with_cache(dir.path().to_path_buf()),
+        );
+        let (chain, [_, c, d]) = rolled_chain();
+        assert!(chain.roll_start(d.con_id).unwrap() < Timestamp::now().as_second());
+        let spec = InstrumentSpec::Future(FutureRoot::Es);
+        hub.remember(&spec, None, &c);
+        hub.store_chain(chain.clone());
+        let request = |continuous| LiveRequest {
+            spec: spec.clone(),
+            month: None,
+            bar_size: BarSize::H1,
+            extended_hours: false,
+            continuous,
+        };
+        let (events, emit) = collect();
+        let mut r = Run::new(hub.clone(), request(true), emit);
+        r.prime();
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(
+            seen[0],
+            LiveEvent::Instrument(Box::new(d.clone())),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen[1],
+            LiveEvent::Series {
+                key: Hub::continuous_key(&d, BarSize::H1),
+                own_from: chain.bar_cut(d.con_id, BarSize::H1),
+            }
+        );
+        assert_eq!(r.raw.as_ref().map(|i| i.con_id), Some(c.con_id));
+        // Roh bleibt es bei C.
+        let (events, emit) = collect();
+        let mut raw = Run::new(hub.clone(), request(false), emit);
+        raw.prime();
+        assert_eq!(
+            events.lock().unwrap()[0],
+            LiveEvent::Instrument(Box::new(c.clone()))
+        );
+        // Der Schalter „fortl.“ im selben Chart: nach dem Wechsel D, aus
+        // ohne neue Auflösung wieder C.
+        let toggle = |r: &mut Run<_>, generation, continuous| {
+            r.switch(Switch {
+                generation,
+                spec: spec.clone(),
+                month: None,
+                bar_size: BarSize::H1,
+                extended_hours: false,
+                continuous,
+            });
+        };
+        toggle(&mut raw, 1, true);
+        let seen = events.lock().unwrap().clone();
+        let at = seen
+            .iter()
+            .position(|e| *e == LiveEvent::Switched { generation: 1 })
+            .unwrap();
+        assert_eq!(seen[at + 1], LiveEvent::Instrument(Box::new(d.clone())));
+        toggle(&mut raw, 2, false);
+        let seen = events.lock().unwrap().clone();
+        let at = seen
+            .iter()
+            .position(|e| *e == LiveEvent::Switched { generation: 2 })
+            .unwrap();
+        assert_eq!(seen[at + 1], LiveEvent::Instrument(Box::new(c.clone())));
+        // Kennt der Hub die Handelszeiten von D (etwa aus einem anderen
+        // Chart), gelten sie gleich.
+        let hours = kw_core::hours::MarketHours::parse(
+            &["20261207:1700-20261208:1600"],
+            &jiff::tz::TimeZone::get("America/Chicago").unwrap(),
+        )
+        .unwrap();
+        let mut d_known = d.clone();
+        d_known.liquid_hours = Some(hours.clone());
+        hub.remember(&InstrumentSpec::Contract(d.con_id), None, &d_known);
+        let (events, emit) = collect();
+        let mut r = Run::new(hub, request(true), emit);
+        r.prime();
+        assert_eq!(
+            events.lock().unwrap()[0],
+            LiveEvent::Instrument(Box::new(d_known))
+        );
+    }
+
+    #[test]
+    fn a_continuous_chart_shows_its_rolls_and_own_series_before_the_connection() {
+        use crate::continuous::RollOffset;
+        use crate::select::FutureRoot;
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(
+            Hub::new(crate::ib::Endpoint {
+                host: "127.0.0.1".into(),
+                port,
+                client_id: 81,
+            })
+            .with_cache(dir.path().to_path_buf()),
+        );
+        let chain = quarterly_chain();
+        let front = chain.links()[2].instrument.clone();
+        let spec = InstrumentSpec::Future(FutureRoot::Es);
+        hub.remember(&spec, None, &front);
+        hub.store_chain(chain.clone());
+        hub.store_roll_offset(
+            FutureRoot::Es,
+            RollOffset {
+                from: 2,
+                to: 3,
+                bar_size: BarSize::M5,
+                offset: 4.0,
+                compared_at: Some(1),
+                cut: chain.bar_cut(3, BarSize::M5),
+            },
+        );
+        let bars = vec![Bar {
+            time: chain.roll_start(3).unwrap() - 300,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 0.0,
+        }];
+        hub.store_series(
+            &Hub::continuous_key(&front, BarSize::M5),
+            kw_core::CachedSeries::new(BarSize::M5, bars.clone(), 0).unwrap(),
+        );
+        let start = |continuous| {
+            let (events, emit) = collect();
+            let request = LiveRequest {
+                spec: spec.clone(),
+                month: None,
+                bar_size: BarSize::M5,
+                extended_hours: false,
+                continuous,
+            };
+            let worker = Worker::start(hub.clone(), request, emit).unwrap();
+            assert!(wait_until(Duration::from_secs(2), || events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Status(_)))));
+            drop(worker);
+            events.lock().unwrap().clone()
+        };
+        let seen = start(true);
+        assert_eq!(seen[0], LiveEvent::Instrument(Box::new(front.clone())));
+        // Die Reihe steht vor den Kerzen fest; das Nachladen folgt ihr.
+        assert_eq!(
+            seen[1],
+            LiveEvent::Series {
+                key: Hub::continuous_key(&front, BarSize::M5),
+                own_from: chain.bar_cut(3, BarSize::M5),
+            }
+        );
+        let LiveEvent::Rolls(marks) = &seen[2] else {
+            panic!("{seen:?}")
+        };
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            (marks[0].from.name.as_str(), marks[0].to.name.as_str()),
+            ("B", "C")
+        );
+        assert_eq!((marks[0].offset, marks[0].shift), (4.0, 4.0));
+        assert_eq!(marks[0].time, chain.bar_cut(3, BarSize::M5).unwrap());
+        assert!(matches!(&seen[3], LiveEvent::Cached { bars: b, .. } if *b == bars));
+        // Ohne den Schalter die rohe Reihe: nichts im Cache, keine Rolls.
+        let seen = start(false);
+        assert_eq!(seen[0], LiveEvent::Instrument(Box::new(front.clone())));
+        assert_eq!(
+            seen[1],
+            LiveEvent::Series {
+                key: Hub::series_key_for(&front, BarSize::M5, false),
+                own_from: None,
+            }
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Rolls(_) | LiveEvent::Cached { .. })),
+            "{seen:?}"
+        );
     }
 
     #[test]

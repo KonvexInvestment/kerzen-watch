@@ -1049,6 +1049,7 @@ fn snapshot_layout_drawings() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1159,6 +1160,7 @@ fn snapshot_layout_drawings() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1255,6 +1257,7 @@ fn snapshot_layout_drawings() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1334,6 +1337,7 @@ fn snapshot_layout_drawings() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1438,6 +1442,7 @@ fn snapshot_indikatoren() {
             indicators_open: menu,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1593,6 +1598,7 @@ fn snapshot_analyse() {
             indicators_open: menu,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1778,6 +1784,7 @@ fn snapshot_p1() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1843,6 +1850,7 @@ fn snapshot_p1() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1917,6 +1925,7 @@ fn snapshot_p1() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2082,6 +2091,7 @@ fn snapshot_p2a() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2193,6 +2203,7 @@ fn snapshot_p2a() {
             indicators_open: false,
             chart_style: kw_core::ChartStyle::Candles,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2515,6 +2526,7 @@ fn snapshot_darstellung() {
             indicators_open: false,
             chart_style: style,
             chart_style_open: menu,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2600,6 +2612,7 @@ fn snapshot_darstellung() {
             indicators_open: false,
             chart_style: ChartStyle::Line,
             chart_style_open: false,
+            continuous: None,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2674,6 +2687,313 @@ fn snapshot_darstellung() {
             Palette::of_theme(theme),
             &scene,
             &out.join(format!("{tag}.ppm")),
+        );
+    }
+}
+
+/// Durchgehende Futures: erfundene fortlaufende Reihe `ES fortl.` in 1h mit
+/// drei Rolls (der mittlere ohne verglichene Kerze, mit Sprung), über den
+/// Weg der App: Ereignisse des Workers in [`crate::live::Live`], Marken aus
+/// [`crate::live::Live::rolls`]. 1×1 mit Kopfleiste (Schalter „fortl.“ an)
+/// und Fadenkreuz, dazu ein Raster 2×1 mit einer Zelle im Kontrakt, hell
+/// und schwarz, und ein schmales Fenster, in dem der Schalter weicht.
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_futures`
+/// legt die Bilder unter `captures/futures/` ab. Keine echten Kurse.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/futures/ ab"]
+fn snapshot_futures() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        Bar, BarSize, ChartStyle, ContractTag, Instrument, InstrumentKind, PlotRect, RollMark,
+        Span, Theme, TopBarHit, TopBarLayout, TopBarState, topbar_scene,
+    };
+    use kw_ib::cache::SeriesKey;
+    use kw_ib::live::Status;
+    use kw_ib::select::InstrumentSpec;
+    use kw_ib::worker::LiveEvent;
+
+    use crate::live::Live;
+    use crate::pane::{self, Extras, Pane};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/futures");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+
+    // Erfundene Stundenkerzen ab Dienstag 1.9.2026 00:00 UTC, ein Pfad mit
+    // festem Zufall. Die Historie endet am Roll ohne Vergleich (Codex R3):
+    // Er steht an der ersten Kerze; davor gibt es keine verschobene.
+    let start = 1_788_220_800;
+    let n = 600;
+    let unmatched_at = 0;
+    let own_from = 400;
+    let mut seed: u64 = 0x5eed_1234;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((seed >> 33) as f64 / f64::from(u32::MAX >> 1)) - 0.5
+    };
+    let quarter = |p: f64| (p * 4.0).round() / 4.0;
+    let mut price = 6480.0;
+    let bars: Vec<Bar> = (0..n)
+        .map(|i| {
+            let open = quarter(price);
+            price += rnd() * 9.0;
+            let close = quarter(price);
+            let high = quarter(open.max(close) + rnd().abs() * 4.0 + 0.25);
+            let low = quarter(open.min(close) - rnd().abs() * 4.0 - 0.25);
+            Bar {
+                time: start + 3600 * i as i64,
+                open,
+                high,
+                low,
+                close,
+                volume: 20_000.0 + rnd().abs() * 30_000.0,
+            }
+        })
+        .collect();
+    let tag = |con_id, name: &str| ContractTag {
+        con_id,
+        name: name.into(),
+    };
+    let marks = vec![
+        RollMark {
+            time: bars[unmatched_at].time,
+            from: tag(11, "ESH6"),
+            to: tag(12, "ESM6"),
+            offset: 0.0,
+            compared_at: None,
+            shift: 75.25,
+        },
+        RollMark {
+            time: bars[200].time,
+            from: tag(12, "ESM6"),
+            to: tag(13, "ESU6"),
+            offset: 31.5,
+            compared_at: Some(bars[199].time),
+            shift: 75.25,
+        },
+        RollMark {
+            time: bars[own_from].time,
+            from: tag(13, "ESU6"),
+            to: tag(14, "ESZ6"),
+            offset: 43.75,
+            compared_at: Some(bars[own_from - 1].time),
+            shift: 43.75,
+        },
+    ];
+    let front = Instrument {
+        con_id: 14,
+        kind: InstrumentKind::Future,
+        symbol: "ES".into(),
+        local_symbol: "ESZ6".into(),
+        exchange: "CME".into(),
+        primary_exchange: None,
+        trading_class: "ES".into(),
+        currency: "USD".into(),
+        multiplier: Some(50.0),
+        min_tick: 0.25,
+        time_zone: "US/Central".into(),
+        contract_month: Some("202612".into()),
+        last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
+    };
+    // Eine Zelle wie in der App: Ereignisse des Workers in ihr `Live`.
+    let cell = |id: u64, continuous: bool| {
+        let live = Live::new("ES", BarSize::H1, None)
+            .with_request(InstrumentSpec::parse("ES", None), None)
+            .with_continuous(continuous);
+        let chart = live.empty_chart();
+        let mut p = Pane::new(id, chart, Some(live), metrics);
+        let key = SeriesKey {
+            con_id: front.con_id,
+            bar_size: BarSize::H1,
+            use_rth: false,
+            continuous,
+        };
+        // Roh nur der aktuelle Kontrakt ab seinem Roll, ohne Verschiebung.
+        let shown: Vec<Bar> = if continuous {
+            bars.clone()
+        } else {
+            bars[own_from..].to_vec()
+        };
+        let span = Span {
+            from: shown[0].time,
+            to: shown[shown.len() - 1].time,
+        };
+        let mut events = vec![
+            LiveEvent::Instrument(Box::new(front.clone())),
+            LiveEvent::Series {
+                key,
+                own_from: continuous.then_some(bars[own_from].time),
+            },
+        ];
+        if continuous {
+            events.push(LiveEvent::Rolls(marks.clone()));
+        }
+        events.extend([
+            LiveEvent::Snapshot {
+                session: 1,
+                span,
+                bars: shown,
+                rejected: 0,
+                epoch: 0,
+            },
+            LiveEvent::Status(Status::Live),
+        ]);
+        for e in events {
+            p.live_event(e);
+        }
+        p
+    };
+    let extra = |p: &Pane| Extras {
+        name: Some(format!("{} · 1h", p.display_name())),
+        show_last_price: true,
+        show_log: true,
+        ..Extras::default()
+    };
+    let top = |symbol: &'static str, grid: Grid, continuous: Option<bool>| TopBarState {
+        symbol,
+        search_text: None,
+        search_invalid: false,
+        bar_size: Some(BarSize::H1),
+        extended_hours: false,
+        grid,
+        layout_open: false,
+        same_size: false,
+        list_open: true,
+        settings_open: false,
+        can_switch: true,
+        indicators_open: false,
+        chart_style: ChartStyle::Candles,
+        chart_style_open: false,
+        continuous,
+    };
+
+    // Herauszoomen, bis alle 600 Kerzen passen.
+    const ZOOM_OUT: usize = 5;
+    // x der Mitte von Kerze `i` in Koordinaten der Zelle.
+    let cross_x = |p: &Pane, i: usize| p.nav.view().unwrap().index_to_x(i as f64 + 0.5);
+
+    // 1) 1×1 mit Kopfleiste, Schalter an und Fadenkreuz kurz hinter dem Roll
+    //    ohne Vergleich; dazu das kleinste Fenster (398 logische px).
+    for (lw, name) in [(1200.0, "1x1"), (398.0, "1x1-kleinst")] {
+        let (lh, scale) = (720.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let state = top("ES fortl.", Grid::ONE, Some(true));
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let shown = topbar.hit(0.0, 0.0).is_none()
+            && (0..w)
+                .step_by(4)
+                .any(|x| topbar.hit(f64::from(x), 20.0) == Some(TopBarHit::Continuous));
+        println!("{name}: Schalter „fortl.“ in der Leiste: {shown}");
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = cell(1, true);
+        let layout = p.layout(cells[0], scale);
+        // Herausgezoomt um die letzte Kerze, bis alle Rolls im Bild sind;
+        // das Fadenkreuz kurz hinter dem Roll ohne Vergleich, an dem die
+        // Historie beginnt.
+        p.input(
+            Input::CursorMoved {
+                x: f64::from(layout.plot.width) * 0.98,
+                y: f64::from(layout.plot.height) * 0.5,
+            },
+            cells[0],
+            scale,
+        );
+        for _ in 0..ZOOM_OUT {
+            p.input(Input::Pinch(-1.0), cells[0], scale);
+        }
+        let x = cross_x(&p, unmatched_at + 6);
+        p.input(
+            Input::CursorMoved {
+                x,
+                y: f64::from(layout.plot.height) * 0.4,
+            },
+            cells[0],
+            scale,
+        );
+        println!(
+            "{name}: {} · Rolls {:?}",
+            p.chart.title,
+            p.live
+                .as_ref()
+                .unwrap()
+                .rolls()
+                .iter()
+                .map(kw_core::roll_view::roll_label)
+                .collect::<Vec<_>>()
+        );
+        let extras = [extra(&p)];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &state, Some(TopBarHit::Continuous), &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Standard),
+            &scene,
+            &out.join(format!("{name}.ppm")),
+        );
+    }
+
+    // 2) Raster 2×1: links fortlaufend (aktiv), rechts der Kontrakt; hell
+    //    und schwarz.
+    for (name, theme) in [("2x1", Theme::Standard), ("2x1-schwarz", Theme::Black)] {
+        let (lw, lh, scale) = (1400.0, 760.0, 1.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(2, 1).unwrap();
+        let state = top("ES fortl.", grid, Some(true));
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let mut panes = vec![cell(1, true), cell(2, false)];
+        // Die rohe Zelle hat nur die 200 Kerzen ab dem letzten Roll: Weit
+        // herausgezoomt füllten sie die Breite mit knapp 4 px je Kerze, also
+        // Körpern von 1 px ([`kw_core::view::body_width`]); sie bleibt beim
+        // Abstand des Starts.
+        for ((p, c), zoom) in panes.iter_mut().zip(&cells).zip([ZOOM_OUT, 0]) {
+            p.raster = true;
+            let layout = p.layout(*c, scale);
+            p.input(
+                Input::CursorMoved {
+                    x: f64::from(layout.plot.width) * 0.98,
+                    y: f64::from(layout.plot.height) * 0.5,
+                },
+                *c,
+                scale,
+            );
+            for _ in 0..zoom {
+                p.input(Input::Pinch(-1.0), *c, scale);
+            }
+            let spacing = p
+                .nav
+                .view()
+                .map_or(0.0, |v| v.index_to_x(1.0) - v.index_to_x(0.0));
+            println!("{name} Zelle {}: {spacing:.1} px je Kerze", p.id);
+            p.input(Input::CursorLeft, *c, scale);
+        }
+        let extras: Vec<Extras> = panes.iter().map(extra).collect();
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &state, None, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{name}.ppm")),
         );
     }
 }

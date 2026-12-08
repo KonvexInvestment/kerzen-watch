@@ -174,6 +174,7 @@ impl ChartWindow {
             indicators_open: self.indicators_open,
             chart_style: self.current().style,
             chart_style_open: self.chart_style_open,
+            continuous: self.current().continuous_toggle(),
         };
         let rail_state = self.rail_state(drawings);
         let metrics = self.panes[0].axes.metrics;

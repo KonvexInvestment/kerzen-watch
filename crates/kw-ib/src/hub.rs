@@ -45,6 +45,18 @@
 //!   ([`crate::cache::DiskCache`]). Die Charts zeigen ihn sofort
 //!   ([`Hub::cached_series`]), der Stream fragt nur die Lücke ab.
 //!   `--record` ([`Hub::exclusive`]) hat keinen Cache.
+//! - Fortlaufende Futures ([`crate::continuous`]): Die Kette jeder Wurzel
+//!   samt gerechneter Versätze an den Rolls hält der Hub im Speicher und mit
+//!   Cache in `ketten.json` ([`Hub::chain`], [`Hub::roll_offset`]). Die
+//!   Reihe hat einen eigenen Schlüssel ([`Hub::continuous_key`]) und einen
+//!   eigenen Stream, der nur Kerzen ab der Grenze des aktuellen Kontrakts
+//!   führt ([`Hub::tap_continuous`]). Je Wurzel fragt nur ein Thread die
+//!   Kette ([`Hub::claim_chain`]). Eine geänderte Kette verwirft die
+//!   betroffenen Reihen im selben Schritt, in dem sie gilt; ein Stream
+//!   beginnt nur mit dem Abschnitt der Kette, die bei seiner Anmeldung gilt
+//!   ([`Hub::chain_revision`]). Die Dateien fortlaufender Reihen tragen die
+//!   Grundlage ihrer Kette ([`Chain::basis_tag`]); passt sie nicht, gelten
+//!   sie nicht (Codex R3).
 //!
 //! Sperren: erst der Hub, dann ein Stream; der Thread eines Streams ruft
 //! den Hub nie, während er seine eigene Sperre hält.
@@ -59,11 +71,12 @@ use jiff::{SignedDuration, Timestamp};
 use kw_core::hours::MarketHours;
 use kw_core::{Bar, BarSize, CachedSeries, Instrument, InstrumentKind};
 
-use crate::cache::{DiskCache, SeriesKey, StoredInstrument, spec_key};
+use crate::cache::{DiskCache, SeriesKey, StoredChain, StoredInstrument, spec_key};
+use crate::continuous::{self, Chain, Offsets, RollOffset, Section};
 use crate::feed::{self, Feed, Tap};
 use crate::ib::{Connecting, Endpoint, IbError, Session};
 use crate::live::{Fault, ID_GRACE, Notice};
-use crate::select::InstrumentSpec;
+use crate::select::{FutureRoot, InstrumentSpec};
 use crate::throttle::Throttle;
 
 /// So lange gilt ein aufgelöstes Instrument ohne Cache für weitere Charts.
@@ -76,6 +89,22 @@ pub const RAM_SERIES: usize = 32;
 /// So lange hält ein Chart das Auflösen eines Instruments für sich, falls
 /// er dabei verschwindet.
 pub const CLAIM_TTL: Duration = Duration::from_secs(30);
+
+/// So oft rechnet [`Hub::tap_continuous`] den Abschnitt neu, wenn sich die
+/// Kette bei der Anmeldung geändert hat.
+const TAP_TRIES: usize = 3;
+
+/// Antwort von [`Hub::claim_chain`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChainTurn {
+    /// Die gemerkte Kette enthält den Kontrakt; keine Abfrage nötig.
+    Known(Chain),
+    /// Dieser Aufrufer fragt die Kette und gibt sie danach frei
+    /// ([`Hub::release_chain`]).
+    Mine,
+    /// Ein anderer fragt gerade.
+    Busy,
+}
 
 /// Abstand, in dem ein Wartender den laufenden Versuch abfragt.
 const POLL_STEP: Duration = Duration::from_millis(50);
@@ -153,6 +182,19 @@ impl Known {
     }
 }
 
+/// Kette einer Futures-Wurzel mit den schon gerechneten Versätzen.
+struct ChainEntry {
+    chain: Chain,
+    offsets: Vec<RollOffset>,
+    /// Kennung auf der Platte ([`StoredChain::id`]).
+    id: u64,
+}
+
+/// Neue Kennung einer Kette ([`StoredChain::id`]).
+fn new_chain_id() -> u64 {
+    Timestamp::now().as_nanosecond().unsigned_abs() as u64
+}
+
 struct Inner {
     /// Nummer des laufenden oder letzten Versuchs.
     link: u64,
@@ -199,6 +241,14 @@ struct Inner {
     /// Zuletzt versuchte Handelszeiten-Auffrischung je `con_id`, damit
     /// fehlende oder abgelaufene Kalender nicht in Schleifen abgefragt werden.
     hours_refreshed: Vec<(i64, Instant)>,
+    /// Ketten fortlaufender Futures, je Wurzel eine.
+    chains: Vec<ChainEntry>,
+    /// Wurzeln, deren Kette gerade jemand fragt, seit wann.
+    chain_claims: Vec<(FutureRoot, Instant)>,
+    /// Die Ketten der Platte sind gelesen.
+    chains_loaded: bool,
+    /// Revision je Wurzel, hochgezählt bei jeder geänderten Kette.
+    chain_revisions: Vec<(FutureRoot, u64)>,
 }
 
 /// Stand einer Verbindung aus den Meldungen der Session des Aufbaus.
@@ -340,6 +390,38 @@ impl Inner {
         self.revisions.push((*key, next));
         next
     }
+
+    fn chain_revision(&self, root: FutureRoot) -> u64 {
+        self.chain_revisions
+            .iter()
+            .find(|r| r.0 == root)
+            .map_or(0, |r| r.1)
+    }
+
+    /// Ob die Kette `(Wurzel, Revision)`, aus der ein Stream gerechnet
+    /// ist, noch gilt; ohne Kette immer.
+    fn chain_unchanged(&self, chain: Option<(FutureRoot, u64)>) -> bool {
+        chain.is_none_or(|(root, revision)| self.chain_revision(root) == revision)
+    }
+
+    /// Name einer Reihe in ihrer Datei: bei einer fortlaufenden samt
+    /// Grundlage ([`Chain::basis_tag`]) und Kennung ([`StoredChain::id`])
+    /// der Kette; ohne Kette mit dem Kontrakt keiner, die Reihe wird dann
+    /// weder gelesen noch geschrieben (Codex R3).
+    fn disk_name(&self, key: &SeriesKey) -> Option<String> {
+        if !key.continuous {
+            return Some(key.name());
+        }
+        self.chains.iter().find_map(|e| {
+            let index = e.chain.position(key.con_id)?;
+            Some(format!(
+                "{}@{}#{}",
+                key.name(),
+                e.chain.basis_tag(index),
+                e.id
+            ))
+        })
+    }
 }
 
 /// Nimmt gespeicherte Kontrakte auf, die gültig sind und noch fehlen; ein
@@ -409,6 +491,10 @@ impl Hub {
                 unread: Vec::new(),
                 forgotten: Vec::new(),
                 hours_refreshed: Vec::new(),
+                chains: Vec::new(),
+                chain_claims: Vec::new(),
+                chains_loaded: false,
+                chain_revisions: Vec::new(),
             }),
         }
     }
@@ -843,6 +929,232 @@ impl Hub {
             .map(|k| k.instrument.clone())
     }
 
+    /// Liest beim ersten Mal die Ketten von der Platte; wer zugleich fragt,
+    /// wartet darauf.
+    fn load_chains(&self) {
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.inner().chains_loaded {
+            return;
+        }
+        let stored = self
+            .cache
+            .as_ref()
+            .map(DiskCache::load_chains)
+            .unwrap_or_default();
+        let mut fresh_ids = false;
+        {
+            let mut inner = self.inner();
+            for s in &stored {
+                let Some((chain, offsets)) = Chain::from_stored(s) else {
+                    continue;
+                };
+                if !inner.chains.iter().any(|e| e.chain.root() == chain.root()) {
+                    let id = s.id.unwrap_or_else(|| {
+                        fresh_ids = true;
+                        new_chain_id()
+                    });
+                    inner.chains.push(ChainEntry { chain, offsets, id });
+                }
+            }
+            inner.chains_loaded = true;
+        }
+        // Ältere Datei ohne Kennung: die neue gleich festhalten, sonst
+        // verlöre jeder Start die eben gespeicherten Reihen.
+        if fresh_ids {
+            self.persist_chains(&disk);
+        }
+    }
+
+    /// Schreibt die Ketten auf die Platte; der Aufrufer hält `disk` seit
+    /// seiner Änderung.
+    fn persist_chains(&self, _disk: &MutexGuard<'_, ()>) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let stored: Vec<StoredChain> = self
+            .inner()
+            .chains
+            .iter()
+            .map(|e| e.chain.stored(&e.offsets, e.id))
+            .collect();
+        cache.save_chains(&stored);
+    }
+
+    /// Kette der Wurzel `root` aus Speicher oder Platte, ohne Abfrage; ob
+    /// sie den aktuellen Kontrakt enthält, prüft der Aufrufer
+    /// ([`Chain::position`]) und fragt sonst neu ([`Self::store_chain`]).
+    pub fn chain(&self, root: FutureRoot) -> Option<Chain> {
+        self.load_chains();
+        self.inner()
+            .chains
+            .iter()
+            .find(|e| e.chain.root() == root)
+            .map(|e| e.chain.clone())
+    }
+
+    /// Übernimmt eine frisch gefragte Kette: zusammen mit der gemerkten
+    /// ([`Chain::merged`]), damit abgelaufene Kontrakte, die IB nicht mehr
+    /// meldet, bleiben; Versätze bleiben auch. Ergebnis ist die gemerkte.
+    ///
+    /// Ändert sich dabei die Grundlage der fortlaufenden Reihe eines
+    /// Kontrakts ([`Chain::rebased`]), werden seine fortlaufenden Reihen in
+    /// allen Kerzengrößen verworfen wie ein falscher Cache
+    /// ([`Self::invalidate`]): neue Epoche, kein Schreibrecht für laufende
+    /// Streams, Datei weg (Codex R2). Erst nach dem Ablegen der Kette: Ein
+    /// Stream, der dazwischen mit der alten beginnt, gehört zur alten
+    /// Epoche und schreibt nie.
+    pub fn store_chain(&self, fresh: Chain) -> Chain {
+        self.load_chains();
+        // Kette, Revision und verworfene Reihen in einem Schritt unter
+        // `series_io`: Wer eine Reihe liest oder einen Stream anmeldet, sieht
+        // entweder alte Kette und alte Epoche oder beide neu (Codex R3).
+        let io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = fresh.root();
+        let (merged, rebased) = {
+            let mut inner = self.inner();
+            let (merged, rebased, changed) =
+                match inner.chains.iter_mut().find(|e| e.chain.root() == root) {
+                    Some(e) => {
+                        let old = e.chain.clone();
+                        e.chain = old.merged(&fresh).unwrap_or_else(|err| {
+                            log::warn!("Kette {} neu statt zusammengeführt: {err}", root.symbol());
+                            fresh.clone()
+                        });
+                        // Ein verschobener Roll macht seine Messung ungültig
+                        // (Codex R3).
+                        let chain = e.chain.clone();
+                        e.offsets.retain(|o| chain.fits(o));
+                        let changed = e.chain != old;
+                        (e.chain.clone(), e.chain.rebased(&old), changed)
+                    }
+                    None => {
+                        inner.chains.push(ChainEntry {
+                            chain: fresh.clone(),
+                            offsets: Vec::new(),
+                            id: new_chain_id(),
+                        });
+                        (fresh, Vec::new(), true)
+                    }
+                };
+            if changed {
+                let next = inner.chain_revision(root) + 1;
+                inner.chain_revisions.retain(|r| r.0 != root);
+                inner.chain_revisions.push((root, next));
+            }
+            (merged, rebased)
+        };
+        self.persist_chains(&disk);
+        drop(disk);
+        if !rebased.is_empty() {
+            log::info!(
+                "Kette {}: Grundlage von {} Kontrakten geändert, fortlaufende Reihen verworfen",
+                root.symbol(),
+                rebased.len()
+            );
+        }
+        for instrument in &rebased {
+            for bar_size in BarSize::ALL {
+                let key = Self::continuous_key(instrument, bar_size);
+                // Kein Stream hat die Kennung 0: Alle derselben Reihe
+                // nehmen keine Charts mehr an.
+                self.invalidate_locked(&io, 0, &key, self.epoch(&key));
+            }
+        }
+        merged
+    }
+
+    /// Revision der Kette von `root`: steigt mit jeder Änderung
+    /// ([`Self::store_chain`]).
+    pub fn chain_revision(&self, root: FutureRoot) -> u64 {
+        self.inner().chain_revision(root)
+    }
+
+    /// Kette von `root` mit dem Kontrakt `con_id`, oder sonst die Abfrage
+    /// für sich. Nachsehen und Anspruch geschehen unter einer Sperre: Wer
+    /// nach einem anderen kommt, der die Kette eben abgelegt und
+    /// freigegeben hat, findet sie und fragt nicht noch einmal (Codex R2).
+    /// Ein Anspruch verfällt nach [`CLAIM_TTL`].
+    pub fn claim_chain(&self, root: FutureRoot, con_id: i64) -> ChainTurn {
+        self.claim_chain_at(root, con_id, Instant::now())
+    }
+
+    fn claim_chain_at(&self, root: FutureRoot, con_id: i64, now: Instant) -> ChainTurn {
+        self.load_chains();
+        let mut inner = self.inner();
+        if let Some(e) = inner
+            .chains
+            .iter()
+            .find(|e| e.chain.root() == root && e.chain.position(con_id).is_some())
+        {
+            return ChainTurn::Known(e.chain.clone());
+        }
+        inner
+            .chain_claims
+            .retain(|(_, at)| now.saturating_duration_since(*at) < CLAIM_TTL);
+        if inner.chain_claims.iter().any(|(r, _)| *r == root) {
+            return ChainTurn::Busy;
+        }
+        inner.chain_claims.push((root, now));
+        ChainTurn::Mine
+    }
+
+    /// Gibt die Abfrage der Kette von `root` frei, auch ohne Ergebnis.
+    pub fn release_chain(&self, root: FutureRoot) {
+        self.inner().chain_claims.retain(|(r, _)| *r != root);
+    }
+
+    /// Gemerkter Versatz am Roll von `from` auf `to` (conIds) in `bar_size`,
+    /// gemessen an der Grenze `cut`.
+    pub fn roll_offset(
+        &self,
+        root: FutureRoot,
+        from: i64,
+        to: i64,
+        bar_size: BarSize,
+        cut: i64,
+    ) -> Option<RollOffset> {
+        self.load_chains();
+        self.inner()
+            .chains
+            .iter()
+            .find(|e| e.chain.root() == root)?
+            .offsets
+            .offset(from, to, bar_size, cut)
+    }
+
+    /// Merkt einen gerechneten Versatz, auch auf der Platte; ohne Kette der
+    /// Wurzel nichts.
+    pub fn store_roll_offset(&self, root: FutureRoot, offset: RollOffset) {
+        self.load_chains();
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut inner = self.inner();
+            let Some(e) = inner.chains.iter_mut().find(|e| e.chain.root() == root) else {
+                return;
+            };
+            // Gemessen an einer Kette, die inzwischen anders rollt: nicht
+            // merken (Codex R3).
+            if !e.chain.fits(&offset) {
+                return;
+            }
+            e.offsets.remember(offset);
+        }
+        self.persist_chains(&disk);
+    }
+
+    /// Schlüssel der fortlaufenden Reihe ([`crate::continuous`]), deren
+    /// aktueller Kontrakt `instrument` ist.
+    pub fn continuous_key(instrument: &Instrument, bar_size: BarSize) -> SeriesKey {
+        SeriesKey {
+            continuous: true,
+            ..Self::series_key_for(instrument, bar_size, false)
+        }
+    }
+
     /// Schlüssel der Reihe eines Instruments (Standard-Handelszeit).
     pub fn series_key(instrument: &Instrument, bar_size: BarSize) -> SeriesKey {
         Self::series_key_for(instrument, bar_size, false)
@@ -859,6 +1171,7 @@ impl Hub {
             con_id: instrument.con_id,
             bar_size,
             use_rth: crate::worker::use_rth_for(instrument, bar_size, extended_hours),
+            continuous: false,
         }
     }
 
@@ -933,7 +1246,7 @@ impl Hub {
         if unread {
             return None;
         }
-        let loaded = cache.load_series(key)?;
+        let loaded = self.load_disk(cache, key)?;
         let tail = loaded.bars().last().copied();
         let saved_at = loaded.saved_at();
         self.keep_series(key, loaded);
@@ -972,11 +1285,26 @@ impl Hub {
         if unread {
             return (None, epoch);
         }
-        let loaded = cache.load_series(key);
+        let loaded = self.load_disk(cache, key);
         if let Some(series) = &loaded {
             self.keep_series(key, series.clone());
         }
         (loaded, epoch)
+    }
+
+    /// Reihe von der Platte; eine fortlaufende nur, wenn ihre Datei die
+    /// Grundlage der heutigen Kette trägt ([`Inner::disk_name`]).
+    fn load_disk(&self, cache: &DiskCache, key: &SeriesKey) -> Option<CachedSeries> {
+        let name = self.disk_name(key)?;
+        cache.load_series_as(key, &name)
+    }
+
+    /// [`Inner::disk_name`], die Ketten der Platte vorher gelesen.
+    fn disk_name(&self, key: &SeriesKey) -> Option<String> {
+        if key.continuous {
+            self.load_chains();
+        }
+        self.inner().disk_name(key)
     }
 
     /// Stand aus dem schreibenden Stream oder dem Speicher, mit der Epoche
@@ -1022,7 +1350,10 @@ impl Hub {
         let Some(cache) = self.cache.as_ref() else {
             return true;
         };
-        let saved = cache.save_series(key, &series);
+        let saved = match self.disk_name(key) {
+            Some(name) => cache.save_series_as(key, &name, &series),
+            None => false,
+        };
         self.keep_series(key, series);
         let mut inner = self.inner();
         inner.bump_revision(key);
@@ -1069,7 +1400,7 @@ impl Hub {
             inner.unread.contains(key)
         };
         // Ein verworfener Stand auf der Platte zählt nicht.
-        if !unread && cache.load_series(key).is_some() {
+        if !unread && self.load_disk(cache, key).is_some() {
             return false;
         }
         self.store_series(key, series)
@@ -1205,7 +1536,7 @@ impl Hub {
         if writer.is_some_and(|w| feeds.iter().any(|f| f.id() == w)) {
             return added;
         }
-        let stored = stored.or_else(|| (!unread).then(|| cache.load_series(key)).flatten());
+        let stored = stored.or_else(|| (!unread).then(|| self.load_disk(cache, key)).flatten());
         let Some(mut series) =
             stored.filter(|s| s.bars().first().is_some_and(|b| b.time <= before))
         else {
@@ -1299,10 +1630,21 @@ impl Hub {
     /// `seen` schon verworfen worden, galt der Vergleich einem alten Stand:
     /// nichts tun, die laufende Epoche zurückgeben (Codex Leistung R3).
     pub(crate) fn invalidate(&self, by: u64, key: &SeriesKey, seen: u64) -> u64 {
-        let _io = self
+        let io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.invalidate_locked(&io, by, key, seen)
+    }
+
+    /// [`Self::invalidate`] unter der schon gehaltenen Sperre `series_io`.
+    fn invalidate_locked(
+        &self,
+        _io: &MutexGuard<'_, ()>,
+        by: u64,
+        key: &SeriesKey,
+        seen: u64,
+    ) -> u64 {
         let epoch = {
             let mut inner = self.inner();
             let current = inner.epoch(key);
@@ -1376,6 +1718,77 @@ impl Hub {
         extended_hours: bool,
     ) -> Result<Tap, IbError> {
         let key = Hub::series_key_for(instrument, bar_size, extended_hours);
+        self.tap_key(link, session, instrument, key, None)?
+            .ok_or_else(|| IbError::Data("Stream ohne Kette abgelehnt".into()))
+    }
+
+    /// Wie [`Self::tap`] für die fortlaufende Reihe
+    /// ([`Self::continuous_key`]) des aktuellen Kontrakts `instrument`:
+    /// Sein Stream führt nur Kerzen seines Abschnitts in der Kette des Hubs
+    /// ([`Chain::section`], [`Section::keep`], [`Section::admits`]); was der
+    /// Cache davor hat, die zurückgerechneten Vormonate, bleibt davor
+    /// stehen. Der Abschnitt gilt nur, wenn die Kette bei der Anmeldung noch
+    /// dieselbe ist; sonst wird mit der neuen gerechnet (Codex R3).
+    pub fn tap_continuous(
+        self: &Arc<Self>,
+        link: u64,
+        session: &Session,
+        instrument: &Instrument,
+        bar_size: BarSize,
+    ) -> Result<Tap, IbError> {
+        let key = Hub::continuous_key(instrument, bar_size);
+        let root = continuous::root_of(instrument)
+            .ok_or_else(|| IbError::Data("keine Futures-Wurzel".into()))?;
+        for _ in 0..TAP_TRIES {
+            let (section, revision) = self.section_of(root, instrument.con_id, bar_size)?;
+            if let Some(tap) = self.tap_key(
+                link,
+                session,
+                instrument,
+                key,
+                Some((section, root, revision)),
+            )? {
+                return Ok(tap);
+            }
+            log::info!("Reihe {key}: Kette geändert, Abschnitt neu");
+        }
+        Err(IbError::Data("Kette ändert sich laufend".into()))
+    }
+
+    /// Abschnitt des Kontrakts `con_id` in der Kette von `root` mit ihrer
+    /// Revision, in einem Zug gelesen.
+    fn section_of(
+        &self,
+        root: FutureRoot,
+        con_id: i64,
+        bar_size: BarSize,
+    ) -> Result<(Section, u64), IbError> {
+        self.load_chains();
+        let inner = self.inner();
+        let chain = inner
+            .chains
+            .iter()
+            .find(|e| e.chain.root() == root)
+            .map(|e| &e.chain)
+            .ok_or_else(|| IbError::Data("keine Kette".into()))?;
+        let index = chain
+            .position(con_id)
+            .ok_or_else(|| IbError::Data(format!("conId {con_id} fehlt in der Kette")))?;
+        Ok((chain.section(index, bar_size), inner.chain_revision(root)))
+    }
+
+    /// Meldet einen Stream an. Fortlaufend (`chain`: Abschnitt, Wurzel und
+    /// Revision der Kette, aus der er gerechnet ist): `Ok(None)`, wenn die
+    /// Kette inzwischen eine andere ist.
+    fn tap_key(
+        self: &Arc<Self>,
+        link: u64,
+        session: &Session,
+        instrument: &Instrument,
+        key: SeriesKey,
+        chain: Option<(Section, FutureRoot, u64)>,
+    ) -> Result<Option<Tap>, IbError> {
+        let section = chain.map(|c| c.0);
         // Beendete Streams bleiben in der Liste, bis sie sich nach ihrem
         // letzten Speichern abmelden ([`Self::flush`]).
         let join = |inner: &mut Inner| {
@@ -1387,7 +1800,7 @@ impl Hub {
         };
         if let Some(tap) = join(&mut self.inner()) {
             log::info!("Reihe {key}: am laufenden Stream");
-            return Ok(tap);
+            return Ok(Some(tap));
         }
         let (mut base, mut epoch) = self.cached(&key);
         let own = session.attach()?;
@@ -1399,7 +1812,13 @@ impl Hub {
             let mut inner = self.inner();
             // Ein anderer Chart war schneller.
             if let Some(other) = join(&mut inner) {
-                return Ok(other);
+                return Ok(Some(other));
+            }
+            // Die Kette änderte sich, seit der Abschnitt gerechnet wurde:
+            // Mit ihm schriebe der Stream in die neue Epoche Kerzen, die
+            // nicht zu ihr passen (Codex R3).
+            if !inner.chain_unchanged(chain.map(|c| (c.1, c.2))) {
+                return Ok(None);
             }
             // Inzwischen verworfen: ohne den alten Stand und in der neuen
             // Epoche starten (Codex Leistung R3).
@@ -1410,6 +1829,10 @@ impl Hub {
             }
             inner.feeds.push(new.clone());
         }
+        let (older, base) = match (section, base) {
+            (Some(section), Some(cached)) => section.split(&cached),
+            (_, base) => (Vec::new(), base),
+        };
         let started = feed::spawn(feed::Start {
             hub: self.clone(),
             feed: new.clone(),
@@ -1417,6 +1840,8 @@ impl Hub {
             instrument: instrument.clone(),
             base,
             epoch,
+            section,
+            older,
         });
         if let Err(e) = started {
             // Wer inzwischen beitrat, erfährt das Ende (Gemini Leistung R1).
@@ -1424,7 +1849,7 @@ impl Hub {
             self.feed_ended(&new);
             return Err(IbError::Api(format!("Stream ohne eigenen Thread: {e}")));
         }
-        Ok(tap)
+        Ok(Some(tap))
     }
 }
 
@@ -1657,6 +2082,7 @@ mod tests {
             con_id,
             bar_size: BarSize::M1,
             use_rth: false,
+            continuous: false,
         };
         let series = CachedSeries::new(
             BarSize::M1,
@@ -1706,12 +2132,334 @@ mod tests {
     }
 
     #[test]
+    fn chains_and_roll_offsets_survive_a_restart_and_keep_expired_contracts() {
+        use crate::continuous::tests::{es, es_chain};
+        use jiff::civil::date;
+        let dir = tempfile::tempdir().unwrap();
+        let first = hub_with(dir.path());
+        assert_eq!(first.chain(FutureRoot::Es), None);
+        let chain = es_chain();
+        assert_eq!(first.store_chain(chain.clone()), chain);
+        let cut = chain.bar_cut(15, BarSize::H1).unwrap();
+        let offset = RollOffset {
+            from: 14,
+            to: 15,
+            bar_size: BarSize::H1,
+            offset: 12.5,
+            compared_at: Some(1_800_000_000),
+            cut: Some(cut),
+        };
+        first.store_roll_offset(FutureRoot::Es, offset.clone());
+        let es_offset = |hub: &Hub, bar_size| {
+            let cut = chain.bar_cut(15, bar_size).unwrap();
+            hub.roll_offset(FutureRoot::Es, 14, 15, bar_size, cut)
+        };
+        assert_eq!(es_offset(&first, BarSize::H1), Some(offset.clone()));
+        assert_eq!(es_offset(&first, BarSize::D1), None, "je Kerzengröße");
+        // Ohne Kette der Wurzel wird nichts gemerkt.
+        first.store_roll_offset(FutureRoot::Nq, offset.clone());
+        assert_eq!(
+            first.roll_offset(FutureRoot::Nq, 14, 15, BarSize::H1, cut),
+            None
+        );
+        // Neuer Start: von der Platte.
+        let again = hub_with(dir.path());
+        assert_eq!(again.chain(FutureRoot::Es), Some(chain.clone()));
+        assert_eq!(es_offset(&again, BarSize::H1), Some(offset.clone()));
+        // Eine frische Kette ohne die ältesten Kontrakte behält diese und
+        // die Versätze.
+        let fresh = Chain::from_candidates(
+            FutureRoot::Es,
+            &[
+                es("ESZ6", "202612", date(2026, 12, 18), 15),
+                es("ESH7", "202703", date(2027, 3, 19), 16),
+                es("ESM7", "202706", date(2027, 6, 18), 17),
+            ],
+        )
+        .unwrap();
+        assert_eq!(again.store_chain(fresh).len(), 7);
+        let third = hub_with(dir.path());
+        let kept = third.chain(FutureRoot::Es).unwrap();
+        assert_eq!(
+            (kept.len(), kept.position(11), kept.position(17)),
+            (7, Some(0), Some(6))
+        );
+        assert_eq!(es_offset(&third, BarSize::H1), Some(offset));
+        // Ohne Cache nur im Speicher.
+        let none = hub(1);
+        assert_eq!(none.store_chain(chain.clone()), chain);
+        assert_eq!(none.chain(FutureRoot::Es), Some(chain));
+    }
+
+    #[test]
+    fn one_claim_per_chain_root_until_released_or_stale() {
+        let hub = hub(1);
+        let (es, nq) = (FutureRoot::Es, FutureRoot::Nq);
+        assert_eq!(hub.claim_chain(es, 15), ChainTurn::Mine);
+        assert_eq!(
+            hub.claim_chain(es, 15),
+            ChainTurn::Busy,
+            "schon beansprucht"
+        );
+        assert_eq!(hub.claim_chain(nq, 15), ChainTurn::Mine, "andere Wurzel");
+        hub.release_chain(es);
+        assert_eq!(hub.claim_chain(es, 15), ChainTurn::Mine);
+        // Ein liegengebliebener Anspruch verfällt.
+        let later = Instant::now() + CLAIM_TTL;
+        assert_eq!(hub.claim_chain_at(es, 15, later), ChainTurn::Mine);
+        // Legt der Fragende die Kette ab, findet sie jeder danach, auch
+        // bevor er freigibt, und fragt nicht selbst (Codex R2).
+        let chain = crate::continuous::tests::es_chain();
+        hub.store_chain(chain.clone());
+        assert_eq!(hub.claim_chain(es, 15), ChainTurn::Known(chain.clone()));
+        hub.release_chain(es);
+        assert_eq!(hub.claim_chain(es, 15), ChainTurn::Known(chain));
+        // Ein Kontrakt, der der Kette fehlt, braucht eine neue Abfrage.
+        assert_eq!(hub.claim_chain(es, 999), ChainTurn::Mine);
+    }
+
+    #[test]
+    fn a_new_predecessor_discards_the_continuous_series_it_changes() {
+        use crate::continuous::Chain;
+        use crate::continuous::tests::es;
+        use jiff::civil::date;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(1).with_cache(dir.path().to_path_buf());
+        let m6 = es("ESM6", "202606", date(2026, 6, 19), 13);
+        let u6 = es("ESU6", "202609", date(2026, 9, 18), 14);
+        let z6 = es("ESZ6", "202612", date(2026, 12, 18), 15);
+        let h6 = es("ESH6", "202603", date(2026, 3, 20), 12);
+        let h7 = es("ESH7", "202703", date(2027, 3, 19), 16);
+        let chain = |list: &[crate::select::Candidate]| {
+            Chain::from_candidates(FutureRoot::Es, list).unwrap()
+        };
+        // ESM6 beginnt den Block; die Reihe von ESZ6 reicht in ihn hinein.
+        let first = hub.store_chain(chain(&[m6.clone(), u6.clone(), z6.clone()]));
+        let front = first.links()[2].instrument.clone();
+        let fort = Hub::continuous_key(&front, BarSize::H1);
+        let raw = Hub::series_key_for(&front, BarSize::H1, false);
+        let bars = CachedSeries::new(
+            BarSize::H1,
+            vec![kw_core::Bar {
+                time: 1_780_000_000,
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+                volume: 0.0,
+            }],
+            0,
+        )
+        .unwrap();
+        hub.store_series(&fort, bars.clone());
+        hub.store_series(&raw, bars.clone());
+        let epoch = hub.epoch(&fort);
+        // Ein späterer Kontrakt ändert nichts an ihr.
+        hub.store_chain(chain(&[u6.clone(), z6.clone(), h7]));
+        assert_eq!(hub.epoch(&fort), epoch);
+        assert!(hub.cached_series(&fort).is_some());
+        // Ein Vorgänger vor ESM6: Die Reihe könnte rohe Kerzen von vor
+        // seinem Roll halten; sie geht, mit neuer Epoche, auch von der
+        // Platte. Die rohe bleibt.
+        let merged = hub.store_chain(chain(&[h6, m6]));
+        assert_eq!(merged.len(), 5);
+        assert!(merged.roll_start(13).is_some());
+        assert_eq!(hub.epoch(&fort), epoch + 1);
+        assert!(hub.cached_series(&fort).is_none());
+        assert!(hub.cached_series(&raw).is_some());
+        let restarted = Hub::new(Endpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+            client_id: 81,
+        })
+        .with_cache(dir.path().to_path_buf());
+        assert!(restarted.cached_series(&fort).is_none());
+    }
+
+    #[test]
+    fn a_continuous_stream_starts_only_with_the_chain_it_was_cut_from() {
+        // Codex R3: Ein Stream rechnet seinen Abschnitt aus der Kette des
+        // Hubs. Ändert ein anderer Chart sie, bevor er sich anmeldet, gilt
+        // der Abschnitt nicht; der neue kommt aus der neuen Kette.
+        use crate::continuous::Chain;
+        use crate::continuous::tests::es;
+        use jiff::civil::date;
+        let hub = hub(1);
+        let chain = |list: &[crate::select::Candidate]| {
+            Chain::from_candidates(FutureRoot::Es, list).unwrap()
+        };
+        let m6 = es("ESM6", "202606", date(2026, 6, 19), 13);
+        let u6 = es("ESU6", "202609", date(2026, 9, 18), 14);
+        let z6 = es("ESZ6", "202612", date(2026, 12, 18), 15);
+        assert!(
+            hub.section_of(FutureRoot::Es, 15, BarSize::D1).is_err(),
+            "ohne Kette"
+        );
+        let first = hub.store_chain(chain(&[m6.clone(), u6.clone(), z6.clone()]));
+        let (section, revision) = hub.section_of(FutureRoot::Es, 15, BarSize::D1).unwrap();
+        assert_eq!(section, first.section(2, BarSize::D1));
+        assert!(
+            hub.inner()
+                .chain_unchanged(Some((FutureRoot::Es, revision)))
+        );
+        assert!(hub.inner().chain_unchanged(None), "rohe Reihe");
+        // Dieselbe Kette noch einmal: nichts geändert.
+        hub.store_chain(chain(&[u6.clone(), z6.clone()]));
+        assert_eq!(hub.chain_revision(FutureRoot::Es), revision);
+        // Ein Vorgänger kommt dazu: neue Revision, der alte Abschnitt gilt
+        // nicht mehr.
+        hub.store_chain(chain(&[es("ESH6", "202603", date(2026, 3, 20), 12), m6]));
+        assert_eq!(hub.chain_revision(FutureRoot::Es), revision + 1);
+        assert!(
+            !hub.inner()
+                .chain_unchanged(Some((FutureRoot::Es, revision)))
+        );
+        let (again, now) = hub.section_of(FutureRoot::Es, 15, BarSize::D1).unwrap();
+        assert_eq!(now, revision + 1);
+        assert_eq!(
+            again,
+            hub.chain(FutureRoot::Es).unwrap().section(3, BarSize::D1)
+        );
+        assert!(hub.section_of(FutureRoot::Es, 99, BarSize::D1).is_err());
+    }
+
+    #[test]
+    fn continuous_files_count_only_with_the_chain_they_were_built_on() {
+        // Codex R3: Fehlt `ketten.json`, entsteht die Kette neu; eine
+        // fortlaufende Reihe von früher kann Kerzen von vor einem Roll
+        // halten oder mit verlorenen Versätzen verschoben sein. Sie gilt
+        // nicht, die rohe schon.
+        use crate::cache::CHAINS_FILE;
+        let dir = tempfile::tempdir().unwrap();
+        let first = hub_with(dir.path());
+        let chain = crate::continuous::tests::es_chain();
+        first.store_chain(chain.clone());
+        let front = chain.links()[4].instrument.clone();
+        let fort = Hub::continuous_key(&front, BarSize::H1);
+        let raw = Hub::series_key_for(&front, BarSize::H1, false);
+        let series = CachedSeries::new(
+            BarSize::H1,
+            vec![kw_core::Bar {
+                time: chain.bar_cut(15, BarSize::H1).unwrap(),
+                open: 1.0,
+                high: 2.0,
+                low: 0.5,
+                close: 1.5,
+                volume: 0.0,
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(first.store_series(&fort, series.clone()));
+        assert!(first.store_series(&raw, series.clone()));
+        // Neuer Start mit der Kettendatei: beide gelten.
+        let again = hub_with(dir.path());
+        assert_eq!(
+            again.cached_series(&fort).map(|c| c.0),
+            Some(series.clone())
+        );
+        // Ohne Kettendatei: ohne Kette keine fortlaufende Reihe, und auch
+        // die frisch gefragte Kette macht die alte Datei nicht gültig.
+        std::fs::remove_file(dir.path().join(CHAINS_FILE)).unwrap();
+        let fresh = hub_with(dir.path());
+        assert_eq!(fresh.cached_series(&fort), None);
+        fresh.store_chain(chain.clone());
+        assert_eq!(fresh.cached_series(&fort), None);
+        assert_eq!(fresh.cached_series(&raw).map(|c| c.0), Some(series.clone()));
+        // Was danach gespeichert wird, gilt wieder.
+        assert!(fresh.store_series(&fort, series.clone()));
+        let later = hub_with(dir.path());
+        assert_eq!(later.cached_series(&fort).map(|c| c.0), Some(series));
+    }
+
+    #[test]
+    fn a_moved_roll_drops_the_offset_measured_at_the_old_cut() {
+        // Codex R3: Ein aufgefrischter Verfall verschiebt den Roll zwischen
+        // denselben conIds; die Messung an der alten Grenze gilt nicht.
+        use crate::continuous::Chain;
+        use crate::continuous::tests::es;
+        use jiff::civil::date;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let chain = |u6_last| {
+            Chain::from_candidates(
+                FutureRoot::Es,
+                &[
+                    es("ESU6", "202609", u6_last, 14),
+                    es("ESZ6", "202612", date(2026, 12, 18), 15),
+                ],
+            )
+            .unwrap()
+        };
+        let before = hub.store_chain(chain(date(2026, 9, 18)));
+        let cut = before.bar_cut(15, BarSize::H1).unwrap();
+        let offset = RollOffset {
+            from: 14,
+            to: 15,
+            bar_size: BarSize::H1,
+            offset: 5.0,
+            compared_at: Some(cut - 3600),
+            cut: Some(cut),
+        };
+        hub.store_roll_offset(FutureRoot::Es, offset.clone());
+        assert_eq!(
+            hub.roll_offset(FutureRoot::Es, 14, 15, BarSize::H1, cut),
+            Some(offset.clone())
+        );
+        // Eine Messung an einer Grenze, die die Kette nicht hat, wird nicht
+        // gemerkt.
+        hub.store_roll_offset(
+            FutureRoot::Es,
+            RollOffset {
+                cut: Some(cut - 3600),
+                ..offset.clone()
+            },
+        );
+        assert_eq!(
+            hub.roll_offset(FutureRoot::Es, 14, 15, BarSize::H1, cut - 3600),
+            None
+        );
+        // ESU6 endet nun eine Woche später: anderer Roll.
+        let after = hub.store_chain(chain(date(2026, 9, 25)));
+        let moved = after.bar_cut(15, BarSize::H1).unwrap();
+        assert_ne!(moved, cut);
+        assert_eq!(
+            hub.roll_offset(FutureRoot::Es, 14, 15, BarSize::H1, cut),
+            None
+        );
+        assert_eq!(
+            hub.roll_offset(FutureRoot::Es, 14, 15, BarSize::H1, moved),
+            None
+        );
+        let restarted = hub_with(dir.path());
+        assert_eq!(
+            restarted.roll_offset(FutureRoot::Es, 14, 15, BarSize::H1, cut),
+            None,
+            "auch nicht auf der Platte"
+        );
+    }
+
+    #[test]
+    fn the_continuous_series_has_its_own_key() {
+        let future = crate::continuous::tests::es_chain().links()[4]
+            .instrument
+            .clone();
+        let raw = Hub::series_key_for(&future, BarSize::H1, false);
+        let fort = Hub::continuous_key(&future, BarSize::H1);
+        assert_ne!(raw, fort);
+        assert!(fort.continuous && !fort.use_rth);
+        assert_eq!(raw.name(), "15-1h-voll");
+        assert_eq!(fort.name(), "15-1h-voll-fort");
+    }
+
+    #[test]
     fn prefetched_series_fill_only_an_empty_slot_of_the_current_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let key = |con_id| SeriesKey {
             con_id,
             bar_size: BarSize::H1,
             use_rth: true,
+            continuous: false,
         };
         let series = CachedSeries::new(
             BarSize::H1,
@@ -1763,6 +2511,7 @@ mod tests {
             con_id: 1,
             bar_size: BarSize::H1,
             use_rth: true,
+            continuous: false,
         };
         let bar = |time: i64| kw_core::Bar {
             time,
@@ -1835,6 +2584,7 @@ mod tests {
             con_id: 7,
             bar_size: BarSize::M5,
             use_rth: true,
+            continuous: false,
         };
         let series = |close: f64| {
             CachedSeries::new(
@@ -1893,6 +2643,7 @@ mod tests {
             con_id: 9,
             bar_size: BarSize::M1,
             use_rth: false,
+            continuous: false,
         };
         let feed = Arc::new(Feed::new(key, 1));
         hub.inner().feeds.push(feed.clone());
@@ -2167,6 +2918,7 @@ mod tests {
             con_id: 2,
             bar_size: BarSize::H1,
             use_rth: true,
+            continuous: false,
         };
         let bar = |time, close| Bar {
             time,

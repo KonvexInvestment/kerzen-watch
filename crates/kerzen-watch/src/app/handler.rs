@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// Was ein Ereignis eines Live-Charts für seine Alarme bedeutet
+/// ([`chart_alert`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChartAlert {
+    Keep,
+    /// Basis verwerfen: Wechsel, oder ein Snapshot, der nur in Historie
+    /// endet.
+    Clear,
+    /// Basis neu aus dem letzten Schluss (Snapshot).
+    Reset,
+    /// Basis setzen, wenn keine da ist („live“).
+    Seed,
+    /// Kurs auswerten (Update).
+    Evaluate,
+}
+
+/// Alarm-Schritt für ein Ereignis des Charts `live`: Wechsel, Snapshot der
+/// Sitzung `snapshot`, Zustand „live“ oder Update der Sitzung `update`.
+/// Kurse gelten nur ohne Wochenendüberlagerung und nur aus einer Kerze des
+/// aktuellen Kontrakts ([`Live::own_last`]); endet ein Snapshot einer
+/// fortlaufenden Reihe in Historie, gilt keine Basis, bis eine eigene Kerze
+/// kommt (Codex R3).
+pub(super) fn chart_alert(
+    live: &Live,
+    switched: bool,
+    snapshot: Option<u64>,
+    status_live: bool,
+    update: Option<u64>,
+) -> ChartAlert {
+    if switched {
+        return ChartAlert::Clear;
+    }
+    let own = live.own_last();
+    if snapshot.is_some() && !own {
+        return ChartAlert::Clear;
+    }
+    let usable = own && live.weekend_from().is_none();
+    if snapshot.is_some_and(|s| usable && live.has_snapshot() && live.matches_session(s)) {
+        ChartAlert::Reset
+    } else if status_live && usable && live.has_snapshot() {
+        ChartAlert::Seed
+    } else if update.is_some_and(|s| usable && live.is_live_or_weekend() && live.matches_session(s))
+    {
+        ChartAlert::Evaluate
+    } else {
+        ChartAlert::Keep
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started || self.failure.is_some() {
@@ -63,56 +112,49 @@ impl ApplicationHandler<UserEvent> for App {
                     self.save();
                 }
                 if self.persist_alerts {
-                    if is_switched {
-                        self.alerts.clear_source(PriceSource::Chart(chart));
-                    } else if snap_session.is_some() || is_status_live || upd_session.is_some() {
-                        let info = {
-                            let p = &self.windows[i].panes[k];
-                            let no_weekend =
-                                p.live.as_ref().is_some_and(|l| l.weekend_from().is_none());
-                            let snap_ok = snap_session.is_some_and(|s| {
-                                no_weekend
-                                    && p.live
-                                        .as_ref()
-                                        .is_some_and(|l| l.has_snapshot() && l.matches_session(s))
-                            });
-                            let status_ok = is_status_live
-                                && no_weekend
-                                && p.live.as_ref().is_some_and(Live::has_snapshot);
-                            let upd_ok = upd_session.is_some_and(|s| {
-                                no_weekend
-                                    && p.live.as_ref().is_some_and(|l| {
-                                        l.is_live_or_weekend() && l.matches_session(s)
-                                    })
-                            });
-                            let last_close = p.chart.bars.last().map(|b| b.close);
-                            p.alert_key()
-                                .map(|key| (key, snap_ok, status_ok, upd_ok, last_close))
+                    let source = PriceSource::Chart(chart);
+                    let found = {
+                        let p = &self.windows[i].panes[k];
+                        let action = match p.live.as_ref() {
+                            Some(l) => chart_alert(
+                                l,
+                                is_switched,
+                                snap_session,
+                                is_status_live,
+                                upd_session,
+                            ),
+                            None if is_switched => ChartAlert::Clear,
+                            None => ChartAlert::Keep,
                         };
-                        if let Some((key, snap_ok, status_ok, upd_ok, Some(lc))) = info {
-                            let source = PriceSource::Chart(chart);
-                            if snap_ok {
-                                // Ersatz-Snapshot (Reconnect / neuer Stream): Baseline
-                                // hart zurücksetzen, Lücke nicht als Kreuzung werten.
-                                self.alerts.reset_source(
-                                    source,
-                                    &key,
-                                    Timestamp::now().as_second(),
-                                    lc,
-                                );
-                            } else if status_ok {
-                                self.alerts.seed_source_if_unset(
-                                    source,
-                                    &key,
-                                    Timestamp::now().as_second(),
-                                    lc,
-                                );
-                            } else if upd_ok {
-                                // Jedes akzeptierte Live-Update auswerten, auch bei
-                                // unverändertem Schlusskurs (für geneigte Trendlinien).
-                                self.evaluate_pane_price(i, k, source, &key);
-                            }
+                        let last_close = p.chart.bars.last().map(|b| b.close);
+                        (action, p.alert_key(), last_close)
+                    };
+                    match found {
+                        (ChartAlert::Clear, ..) => self.alerts.clear_source(source),
+                        // Ersatz-Snapshot (Reconnect / neuer Stream): Baseline
+                        // hart zurücksetzen, Lücke nicht als Kreuzung werten.
+                        (ChartAlert::Reset, Some(key), Some(lc)) => {
+                            self.alerts.reset_source(
+                                source,
+                                &key,
+                                Timestamp::now().as_second(),
+                                lc,
+                            );
                         }
+                        (ChartAlert::Seed, Some(key), Some(lc)) => {
+                            self.alerts.seed_source_if_unset(
+                                source,
+                                &key,
+                                Timestamp::now().as_second(),
+                                lc,
+                            );
+                        }
+                        // Jedes akzeptierte Live-Update auswerten, auch bei
+                        // unverändertem Schlusskurs (für geneigte Trendlinien).
+                        (ChartAlert::Evaluate, Some(key), Some(_)) => {
+                            self.evaluate_pane_price(i, k, source, &key);
+                        }
+                        _ => {}
                     }
                 }
                 if refresh_options {
@@ -469,7 +511,8 @@ impl ApplicationHandler<UserEvent> for App {
                 | ListAction::LogScale
                 | ListAction::ToggleList
                 | ListAction::Indicators
-                | ListAction::ChartStyle,
+                | ListAction::ChartStyle
+                | ListAction::Continuous,
             )) => self.save(),
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),

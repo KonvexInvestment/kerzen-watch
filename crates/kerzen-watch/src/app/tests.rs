@@ -561,6 +561,7 @@ fn symbol_sync_preserves_futures_month_and_skips_matching_active_pane() {
             month: month.map(str::to_owned),
             bar_size: size,
             extended_hours: false,
+            continuous: false,
         };
         live.set_worker(Worker::start(hub.clone(), req, |_| true).unwrap());
         let chart = live.empty_chart();
@@ -621,6 +622,7 @@ fn saved_persists_confirmed_source_symbol_when_enabling_symbol_sync() {
             month: None,
             bar_size: size,
             extended_hours: false,
+            continuous: false,
         };
         live.set_worker(Worker::start(hub.clone(), req, |_| true).unwrap());
         let chart = live.empty_chart();
@@ -1311,4 +1313,174 @@ fn option_quotes_only_for_options_of_shown_charts() {
     assert_eq!(ids(option_list(&holdings, &[&b, &a, &a])), [1, 2, 3]);
     assert!(option_list(&holdings, &[]).is_empty());
     assert!(option_list(&holdings, &[&chart(30)]).is_empty());
+}
+
+#[test]
+fn the_continuous_switch_belongs_to_a_futures_cell_restarts_it_and_is_saved() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let hub = Arc::new(Hub::new(kw_ib::ib::Endpoint {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 81,
+    }));
+    let mk_pane = |id: u64, sym: &str| {
+        let spec = InstrumentSpec::parse(sym, None);
+        let kept = ChartSpec {
+            symbol: sym.into(),
+            exchange: None,
+            bar_size: BarSize::M5,
+        };
+        let mut live = Live::new(sym, BarSize::M5, None)
+            .with_request(spec.clone(), None)
+            .with_kept(Some(kept));
+        let req = LiveRequest {
+            spec,
+            month: None,
+            bar_size: BarSize::M5,
+            extended_hours: false,
+            continuous: false,
+        };
+        live.set_worker(Worker::start(hub.clone(), req, |_| true).unwrap());
+        let chart = live.empty_chart();
+        Pane::new(id, chart, Some(live), METRICS)
+    };
+    let mut w = ChartWindow::new(302, mk_pane(1, "SPY"), None);
+    w.panes.push(mk_pane(2, "ES"));
+    w.grid = Grid::new(2, 1).unwrap();
+    // Die Aktie hat ETH, keinen Schalter „fortl.“.
+    assert_eq!(w.topbar_state("SPY", false).continuous, None);
+    assert!(!w.set_continuous(0, true));
+    w.active = 1;
+    assert_eq!(w.topbar_state("ES", false).continuous, Some(false));
+    let seq = w.switch_seq;
+    assert!(w.set_continuous(1, true));
+    assert!(w.switch_seq > seq, "die Zelle lädt neu");
+    assert!(!w.set_continuous(1, true), "schon an");
+    assert_eq!(w.topbar_state("ES", false).continuous, Some(true));
+    assert_eq!(w.current().display_name(), "ES fortl.");
+    // Gespeichert wird der Modus, mit dem die Zelle geladen hat, wie ihr
+    // Chart ([`Live::kept`], Codex R3): erst mit dem Snapshot.
+    assert!(w.saved().unwrap().continuous_panes.is_empty());
+    let load = |w: &mut ChartWindow| {
+        use kw_core::{Bar, Span};
+        use kw_ib::worker::LiveEvent;
+        let generation = w.panes[1].live.as_ref().unwrap().generation();
+        w.live_event(1, LiveEvent::Switched { generation });
+        let bar = Bar {
+            time: 1_800_000_000,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 0.0,
+        };
+        w.live_event(
+            1,
+            LiveEvent::Snapshot {
+                session: 1,
+                span: Span {
+                    from: bar.time,
+                    to: bar.time + 300,
+                },
+                bars: vec![bar],
+                rejected: 0,
+                epoch: 0,
+            },
+        )
+    };
+    assert!(load(&mut w), "neu zu speichern");
+    assert_eq!(w.saved().unwrap().continuous_panes, vec![1]);
+    // Kerzengröße behält ihn.
+    w.switch_size(1, BarSize::H1);
+    assert_eq!(w.saved().unwrap().continuous_panes, vec![1]);
+    // Ein Ticker, der (noch) nicht lädt: gespeichert bleibt ES
+    // fortlaufend, nicht der Modus der neuen Anfrage.
+    w.switch_pane(1, Wish::Symbol("QQQ".into()));
+    assert_eq!(w.topbar_state("QQQ", false).continuous, None);
+    let saved = w.saved().unwrap();
+    assert_eq!(saved.cells[0].as_ref().unwrap().symbol, "ES");
+    assert_eq!(saved.continuous_panes, vec![1]);
+    // Lädt die Aktie, gilt sie, ohne den Schalter.
+    load(&mut w);
+    let saved = w.saved().unwrap();
+    assert_eq!(saved.cells[0].as_ref().unwrap().symbol, "QQQ");
+    assert!(saved.continuous_panes.is_empty());
+}
+
+#[test]
+fn alerts_take_a_base_only_from_a_bar_of_the_current_contract() {
+    // Codex R3: Endet der Snapshot einer fortlaufenden Reihe in Historie
+    // (der aktuelle Kontrakt hat noch keine Kerze), gilt keine Basis; die
+    // erste eigene Kerze setzt sie.
+    use super::handler::{ChartAlert, chart_alert};
+    use kw_core::{Bar, Navigator, Span};
+    use kw_ib::cache::SeriesKey;
+    use kw_ib::live::Status;
+    use kw_ib::worker::LiveEvent;
+    let bar = |time, close| Bar {
+        time,
+        open: close,
+        high: close + 1.0,
+        low: close - 1.0,
+        close,
+        volume: 1.0,
+    };
+    let own_from = 1_800_000_000;
+    let snapshot = |bars: Vec<Bar>| LiveEvent::Snapshot {
+        session: 1,
+        span: Span {
+            from: bars[0].time,
+            to: own_from,
+        },
+        bars,
+        rejected: 0,
+        epoch: 0,
+    };
+    let run = |continuous: bool| {
+        let mut live = Live::new("ES", BarSize::M5, None)
+            .with_request(InstrumentSpec::parse("ES", None), None)
+            .with_continuous(continuous);
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        live.apply(
+            LiveEvent::Series {
+                key: SeriesKey {
+                    con_id: 7,
+                    bar_size: BarSize::M5,
+                    use_rth: false,
+                    continuous,
+                },
+                own_from: continuous.then_some(own_from),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        let mut steps = Vec::new();
+        let history: Vec<Bar> = (1..=20)
+            .rev()
+            .map(|i| bar(own_from - 300 * i, 10.0))
+            .collect();
+        live.apply(snapshot(history), &mut chart, &mut nav);
+        steps.push(chart_alert(&live, false, Some(1), false, None));
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        steps.push(chart_alert(&live, false, None, true, None));
+        live.apply(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(own_from, 10.5),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        steps.push(chart_alert(&live, false, None, false, Some(1)));
+        steps.push(chart_alert(&live, false, None, false, Some(2)));
+        steps.push(chart_alert(&live, true, None, false, None));
+        steps
+    };
+    use ChartAlert::*;
+    assert_eq!(run(false), [Reset, Seed, Evaluate, Keep, Clear]);
+    assert_eq!(run(true), [Clear, Keep, Evaluate, Keep, Clear]);
 }
