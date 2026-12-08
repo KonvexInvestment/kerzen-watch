@@ -153,6 +153,28 @@ pub fn column_at(bars: &[Bar], view: &Viewport, x: f64) -> Option<Column> {
     Some(column(bars, view, first, last))
 }
 
+/// Spalte zur sichtbaren Kerze `idx` (auch wenn ihre Mitte am linken oder
+/// rechten Rand der Fläche angeschnitten ist; bei `< 1 px/Kerze` alle
+/// Kerzen derselben sichtbaren Pixelspalte).
+pub fn column_for_index(bars: &[Bar], view: &Viewport, idx: usize) -> Option<Column> {
+    let len = bars.len();
+    if idx >= len || !view.plot.is_drawable() || !view.drawn_range(len).contains(&idx) {
+        return None;
+    }
+    if view.spacing >= SUBPIXEL {
+        return Some(column(bars, view, idx, idx));
+    }
+    let width = i128::from(view.plot.width);
+    let px = view.local_column(idx).clamp(0, width - 1);
+    let first = first_true(len, |i| view.local_column(i) >= px);
+    let end = first_true(len, |i| view.local_column(i) > px);
+    if first < end {
+        Some(column(bars, view, first, end - 1))
+    } else {
+        Some(column(bars, view, idx, idx))
+    }
+}
+
 /// Fadenkreuz für die Mausposition (physische Pixel im Fenster), wenn die
 /// Maus über der Fläche steht und eine Spalte trifft.
 pub fn crosshair(bars: &[Bar], view: &Viewport, cursor: Option<(f64, f64)>) -> Option<Crosshair> {
@@ -187,6 +209,23 @@ pub fn ohlc_format(column: &Column, tick: Option<Tick>) -> PriceFormat {
     let format = PriceFormat::with_decimals(tick, d);
     let values = [column.open, column.high, column.low, column.close];
     if values.iter().all(|v| format.is_exact(*v)) {
+        format
+    } else {
+        PriceFormat::Decimal(d)
+    }
+}
+
+/// Schreibweise für einen einzelnen gemeldeten Preis (z. B. Schlusskurs in
+/// der Live-Preis-Badge): gleiche Genauigkeitsregel wie [`ohlc_format`], ohne
+/// einen Off-Tick-Wert auf den Achsen-Tick zu runden.
+pub fn price_format_exact(price: f64, tick: Option<Tick>) -> PriceFormat {
+    let actual = shortest_decimals(price);
+    let d = tick
+        .map_or(MAX_DECIMALS, |t| t.decimals())
+        .max(actual)
+        .min(MAX_DECIMALS);
+    let format = PriceFormat::with_decimals(tick, d);
+    if format.is_exact(price) {
         format
     } else {
         PriceFormat::Decimal(d)

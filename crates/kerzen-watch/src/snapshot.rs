@@ -698,6 +698,7 @@ fn snapshot_raster() {
                     name: several.then(|| format!("TEST{i}")),
                     drawings: None,
                     auto_hover: false,
+                    ..Extras::default()
                 }
             })
             .collect();
@@ -851,7 +852,7 @@ fn snapshot_layout_drawings() {
     use kw_core::raster::{self, Grid};
     use kw_core::{
         BarSize, Direction, DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout,
-        DrawingColor, DrawingShape, LayoutPopoverHit, LayoutPopoverLayout, LineStyle,
+        DrawingColor, DrawingShape, GridSync, LayoutPopoverHit, LayoutPopoverLayout, LineStyle,
         MeasureOverlay, PlotRect, RailHit, RailState, SearchDropdownLayout, SidebarEntry,
         SidebarHeader, SidebarLayout, SidebarRow, StrokeWidth, Theme, ToolRailLayout, TooltipSide,
         TopBarHit, TopBarLayout, TopBarState, add_mark_scene, drawing_bar_scene,
@@ -1038,6 +1039,7 @@ fn snapshot_layout_drawings() {
             search_text: None,
             search_invalid: false,
             bar_size: Some(BarSize::M5),
+            extended_hours: false,
             grid: Grid::ONE,
             layout_open: false,
             same_size: false,
@@ -1072,6 +1074,7 @@ fn snapshot_layout_drawings() {
                 hidden: false,
             }),
             auto_hover: false,
+            ..Extras::default()
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(
@@ -1144,6 +1147,7 @@ fn snapshot_layout_drawings() {
             search_text: None,
             search_invalid: false,
             bar_size: Some(BarSize::M5),
+            extended_hours: false,
             grid,
             layout_open: true,
             same_size: true,
@@ -1181,6 +1185,7 @@ fn snapshot_layout_drawings() {
                     ..PaneDrawings::default()
                 }),
                 auto_hover: false,
+                ..Extras::default()
             })
             .collect();
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
@@ -1210,7 +1215,11 @@ fn snapshot_layout_drawings() {
         layout_popover_scene(
             &pop,
             grid,
-            true,
+            GridSync {
+                size: true,
+                symbol: false,
+                crosshair: true,
+            },
             Some(LayoutPopoverHit::Grid(Grid::new(3, 2).unwrap())),
             &mut scene,
         );
@@ -1232,6 +1241,7 @@ fn snapshot_layout_drawings() {
             search_text: Some("ALF"),
             search_invalid: false,
             bar_size: Some(BarSize::M5),
+            extended_hours: false,
             grid: Grid::ONE,
             layout_open: false,
             same_size: false,
@@ -1257,6 +1267,7 @@ fn snapshot_layout_drawings() {
             name: Some("DEMO · 5m".into()),
             drawings: None,
             auto_hover: false,
+            ..Extras::default()
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(&topbar, &top_state, None, &mut scene);
@@ -1307,6 +1318,7 @@ fn snapshot_layout_drawings() {
             search_text: None,
             search_invalid: false,
             bar_size: Some(BarSize::M5),
+            extended_hours: false,
             grid: Grid::ONE,
             layout_open: false,
             same_size: false,
@@ -1335,6 +1347,7 @@ fn snapshot_layout_drawings() {
                 ..PaneDrawings::default()
             }),
             auto_hover: false,
+            ..Extras::default()
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(&topbar, &top_state, None, &mut scene);
@@ -1382,6 +1395,7 @@ fn snapshot_indikatoren() {
         name: Some(name.into()),
         drawings: None,
         auto_hover: false,
+        ..Extras::default()
     };
     let full = [
         Indicator::Volume,
@@ -1406,6 +1420,7 @@ fn snapshot_indikatoren() {
             search_text: None,
             search_invalid: false,
             bar_size: Some(BarSize::M1),
+            extended_hours: false,
             grid: Grid::ONE,
             layout_open: false,
             same_size: false,
@@ -1498,4 +1513,535 @@ fn snapshot_indikatoren() {
             &out.join(format!("{tag}.ppm")),
         );
     }
+}
+
+/// P1-Bildprüfung: Live-Preislinie + Preis-Badge + Countdown, Log-Skala,
+/// Gitterlinien, ETH-Tönung, „Zum Ende“-Button sowie 2×2-Raster mit
+/// synchronisiertem Fadenkreuz und erweitertem Layout-Popover.
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_p1`
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/p1/ ab"]
+fn snapshot_p1() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        Bar, BarSize, GridSync, InstrumentKind, LayoutPopoverHit, LayoutPopoverLayout, PlotRect,
+        Settings, SettingsLayout, Theme, TopBarLayout, TopBarState, layout_popover_scene,
+        settings_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/p1");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+
+    // Künstliche US-Aktie (5m, US/Eastern) über Vorbörse (08:00), RTH (09:30–16:00)
+    // und Nachbörse (bis 17:30), mit kräftiger Bewegung für sichtbare Log-Skala.
+    let tz = kw_core::tz::exchange_zone("US/Eastern").unwrap();
+    let start: i64 = "2026-12-08T13:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let mut bars = Vec::new();
+    let mut price = 80.0_f64;
+    for k in 0..120 {
+        let open = price;
+        let drift = if k < 40 {
+            1.008
+        } else if k < 80 {
+            0.996
+        } else {
+            1.012
+        };
+        let close = (open * drift).max(10.0);
+        let high = open.max(close) * 1.005;
+        let low = open.min(close) * 0.995;
+        bars.push(Bar {
+            time: start + k * 300,
+            open,
+            high,
+            low,
+            close,
+            volume: 10_000.0 + (k as f64 * 137.0) % 8000.0,
+        });
+        price = close;
+    }
+    let eth_chart = Chart {
+        title: "kerzen-watch – DEMO 5m".into(),
+        bars,
+        min_tick: 0.01,
+        time_zone: tz,
+        bar_size: BarSize::M5,
+        kind: InstrumentKind::Stock,
+    };
+
+    // 1) 1×1 Standard & OLED-Schwarz: Log ein, Grid ein, ETH-Tönung, Live-Preislinie + Countdown.
+    for (tag, theme, open_settings) in [
+        ("1x1-standard-log-eth-countdown", Theme::Standard, false),
+        ("1x1-black-settings", Theme::Black, true),
+    ] {
+        let (lw, lh, scale) = (1280.0, 760.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: true,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: open_settings,
+            can_switch: true,
+            indicators_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, eth_chart.clone(), None, metrics);
+        p.set_log_scale(cells[0], scale, true);
+        let extras = vec![Extras {
+            name: Some("DEMO · 5m · ETH".into()),
+            show_log: true,
+            show_grid: true,
+            extended_hours: true,
+            show_last_price: true,
+            countdown: Some("03:42".into()),
+            show_jump: true,
+            ..Extras::default()
+        }];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        if open_settings {
+            let s = Settings {
+                theme,
+                weekend: true,
+                extended_hours: true,
+                grid: true,
+                session_breaks: true,
+                key_levels: true,
+                alert_sound: true,
+            };
+            let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
+            settings_scene(&menu, &mut scene);
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // 2) Nach links gescrollt + manuelle Preisskala → „»“-Button + geteilte „Log | Auto“-Ecke.
+    {
+        let (lw, lh, scale) = (1280.0, 760.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: false,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, eth_chart.clone(), None, metrics);
+        let _ = p.view(cells[0], scale);
+        p.nav.pan_px(&p.chart.bars, 900.0);
+        let lay = p.layout(cells[0], scale);
+        let axis_x = f64::from(lay.plot.width) + 20.0;
+        p.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 200.0,
+            },
+            cells[0],
+            scale,
+        );
+        p.input(Input::Press, cells[0], scale);
+        p.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 420.0,
+            },
+            cells[0],
+            scale,
+        );
+        p.input(Input::Release, cells[0], scale);
+        p.input(Input::CursorLeft, cells[0], scale);
+        let extras = vec![Extras {
+            name: Some("DEMO · 5m".into()),
+            show_log: true,
+            show_grid: true,
+            show_last_price: true,
+            show_jump: true,
+            jump_hover: true,
+            ..Extras::default()
+        }];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("1x1-scrolled-jump-and-log-auto.ppm"),
+        );
+    }
+
+    // 3) 2×2 Raster mit synchronisiertem Fadenkreuz + erweitertem Layout-Popover.
+    {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(2, 2).unwrap();
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: true,
+            grid,
+            layout_open: true,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let mut panes: Vec<Pane> = (0..4)
+            .map(|i| {
+                let mut p = Pane::new(i as u64 + 1, eth_chart.clone(), None, metrics);
+                p.raster = true;
+                if i == 2 {
+                    p.set_log_scale(cells[i], scale, true);
+                }
+                let _ = p.view(cells[i], scale);
+                p
+            })
+            .collect();
+        // Maus in Zelle 0 auf der 90. Kerze → synchronisiertes Fadenkreuz in Zellen 1–3.
+        let layout0 = panes[0].layout(cells[0], scale);
+        panes[0].input(
+            Input::CursorMoved {
+                x: f64::from(layout0.plot.width) * 0.65,
+                y: f64::from(layout0.plot.height) * 0.45,
+            },
+            cells[0],
+            scale,
+        );
+        let sync_t = panes[0].sync_time_at(cells[0], scale);
+        let names = [
+            "DEMO · 5m · ETH",
+            "DEMO · 15m",
+            "DEMO · 1h (Log)",
+            "DEMO · 1D",
+        ];
+        let extras: Vec<Extras> = (0..4)
+            .map(|i| Extras {
+                name: Some(names[i].into()),
+                show_log: true,
+                show_grid: true,
+                extended_hours: i == 0,
+                show_last_price: true,
+                countdown: (i == 0).then(|| "01:15".into()),
+                show_jump: true,
+                sync_time: (i != 0).then_some(sync_t).flatten(),
+                ..Extras::default()
+            })
+            .collect();
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        let pop = LayoutPopoverLayout::new(topbar.layout_box.unwrap(), w, h, scale, metrics, true)
+            .unwrap();
+        layout_popover_scene(
+            &pop,
+            grid,
+            GridSync {
+                size: false,
+                symbol: true,
+                crosshair: true,
+            },
+            Some(LayoutPopoverHit::SyncCrosshair),
+            &mut scene,
+        );
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("2x2-sync-crosshair-popover.ppm"),
+        );
+    }
+    println!("P1-Snapshots unter {}", out.display());
+}
+
+/// P2 Paket A („Profi-Alltag & Alarme“): Sitzungsgrenzen, Vortages-/Pre-Market-Levels
+/// (`PDH`/`PDL`/`PDC`, `PMH`/`PML`), Preis-Alarm-Linie, Rechtsklick-Kontextmenü,
+/// In-App-Alarm-Toast und erweitertes Einstellungsmenü (Dunkel & OLED-Schwarz).
+#[test]
+#[ignore]
+fn snapshot_p2a() {
+    use kw_core::raster::Grid;
+    use kw_core::{
+        Alert, AlertCondition, AlertTarget, AlertToastLayout, Bar, BarSize, ContextAction,
+        ContextEntry, ContextMenuLayout, InstrumentKind, PlotRect, Settings, SettingsLayout, Theme,
+        TopBarLayout, TopBarState, alert_lines, alert_toast_scene, context_menu_scene, raster,
+        settings_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane};
+
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/p2a");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let tz = kw_core::tz::exchange_zone("America/New_York").unwrap();
+
+    // Zwei Handelstage US-Aktie 5m mit ETH: Vortag (RTH 09:30–16:00) + Heute (Pre-Market 04:00–09:30 + RTH 09:30–12:00).
+    let mut bars = Vec::new();
+    let day1_open = "2026-12-07T14:30:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    for i in 0..78 {
+        let t = day1_open + i * 300;
+        let phase = i as f64 / 77.0;
+        let base = 502.0 + (phase * std::f64::consts::PI).sin() * 5.2 - phase * 1.4;
+        bars.push(Bar {
+            time: t,
+            open: r2(base - 0.25),
+            high: r2(base + 0.95),
+            low: r2(base - 0.85),
+            close: r2(base + 0.15),
+            volume: 2200.0 + (i % 7) as f64 * 450.0,
+        });
+    }
+    let day2_pre = "2026-12-08T09:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    for i in 0..96 {
+        let t = day2_pre + i * 300;
+        let phase = i as f64 / 95.0;
+        let base = 501.0 + (phase * 5.2).sin() * 4.5 + phase * 3.8;
+        bars.push(Bar {
+            time: t,
+            open: r2(base - 0.2),
+            high: r2(base + 0.85),
+            low: r2(base - 0.75),
+            close: r2(base + 0.25),
+            volume: if i < 66 { 600.0 } else { 2600.0 } + (i % 5) as f64 * 350.0,
+        });
+    }
+    let chart = Chart {
+        title: "SPY 5m".into(),
+        bars,
+        min_tick: 0.01,
+        time_zone: tz,
+        bar_size: BarSize::M5,
+        kind: InstrumentKind::Stock,
+    };
+
+    // 1) Dunkel: Session-Breaks + PDH/PDL/PDC/PMH/PML + Preis-Alarm + Kontextmenü + Alarm-Toast.
+    {
+        let (lw, lh, scale) = (1320.0, 780.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "SPY",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: true,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let p = Pane::new(1, chart.clone(), None, metrics);
+        let mut lines = kw_core::key_levels(
+            &p.chart.bars,
+            BarSize::M5,
+            InstrumentKind::Stock,
+            &p.chart.time_zone,
+            true,
+        );
+        let alerts = vec![Alert {
+            id: 1,
+            symbol: "SPY".into(),
+            target: AlertTarget::Price(506.25),
+            condition: AlertCondition::CrossingUp,
+            repeat: false,
+            enabled: true,
+            note: "Ausbruch".into(),
+            last_triggered: None,
+        }];
+        lines.extend(alert_lines(&alerts, "SPY", &[], 0, &[]));
+        let extras = vec![Extras {
+            name: Some("SPY · 5m · ETH".into()),
+            lines,
+            show_log: true,
+            show_grid: true,
+            show_session_breaks: true,
+            extended_hours: true,
+            show_last_price: true,
+            countdown: Some("02:18".into()),
+            show_jump: true,
+            ..Extras::default()
+        }];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        let entries = vec![
+            ContextEntry::command(
+                "Alarm bei 505.50 (Alt+A)",
+                ContextAction::AddPriceAlert(505.5),
+            ),
+            ContextEntry::command(
+                "Horizontale Linie bei 505.50",
+                ContextAction::AddHorizontalLine(505.5),
+            ),
+            ContextEntry::Separator,
+            ContextEntry::toggle("Logarithmische Skala", false, ContextAction::ToggleLogScale),
+            ContextEntry::toggle(
+                "Vor-/Nachbörse (ETH)",
+                true,
+                ContextAction::ToggleExtendedHours,
+            ),
+            ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
+            ContextEntry::toggle("Sitzungsgrenzen", true, ContextAction::ToggleSessionBreaks),
+            ContextEntry::toggle(
+                "Vortages-Levels (PDH/PDL)",
+                true,
+                ContextAction::ToggleKeyLevels,
+            ),
+            ContextEntry::Separator,
+            ContextEntry::command("Alle Alarme löschen (1)", ContextAction::ClearSymbolAlerts),
+        ];
+        let ctx = ContextMenuLayout::new((820.0, 420.0), w, h, scale, metrics, &entries).unwrap();
+        context_menu_scene(&ctx, Some(0), &mut scene);
+        let toast = AlertToastLayout::new(
+            topbar.height,
+            i64::from(w),
+            w,
+            h,
+            scale,
+            metrics,
+            "Alarm SPY ▲ 506.30 (Ziel 506.25)",
+            1,
+        )
+        .unwrap();
+        alert_toast_scene(&toast, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("p2a-dark-levels-menu-toast.ppm"),
+        );
+    }
+
+    // 2) OLED-Schwarz: Erweitertes Einstellungsmenü mit allen 6 Optionen.
+    {
+        let (lw, lh, scale) = (1200.0, 720.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "SPY",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: true,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: true,
+            can_switch: true,
+            indicators_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let p = Pane::new(1, chart, None, metrics);
+        let extras = vec![Extras {
+            name: Some("SPY · 5m · ETH".into()),
+            show_log: true,
+            show_grid: true,
+            show_session_breaks: true,
+            extended_hours: true,
+            show_last_price: true,
+            ..Extras::default()
+        }];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        let s = Settings {
+            theme: Theme::Black,
+            weekend: true,
+            extended_hours: true,
+            grid: true,
+            session_breaks: true,
+            key_levels: true,
+            alert_sound: true,
+        };
+        let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
+        settings_scene(&menu, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Black),
+            &scene,
+            &out.join("p2a-black-settings.ppm"),
+        );
+    }
+    println!("P2A-Snapshots unter {}", out.display());
 }

@@ -278,6 +278,8 @@ pub(crate) mod tests {
             time_zone: "US/Eastern".into(),
             contract_month: None,
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 

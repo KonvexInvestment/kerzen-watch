@@ -398,6 +398,7 @@ pub fn run(config: Config, steps: &[Step]) -> Result<Report, String> {
             spec: spec.clone(),
             month: None,
             bar_size: *bar_size,
+            extended_hours: false,
         },
         move |event| tx.send(event).is_ok(),
     )

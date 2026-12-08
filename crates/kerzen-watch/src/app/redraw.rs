@@ -8,6 +8,8 @@ impl ChartWindow {
         &mut self,
         list: &Watchlist,
         drawings: &DrawingStore,
+        alerts: &AlertStore,
+        toast: Option<&ActiveToast>,
         holdings: &[Holding],
         settings: Settings,
     ) -> Result<(), String> {
@@ -24,6 +26,8 @@ impl ChartWindow {
         let ind_menu = self.indicator_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
+        let ctx_menu = self.context_menu_layout();
+        let toast_box = self.alert_toast_layout(topbar.as_ref(), sidebar, toast);
         let menu = if self.settings_open {
             self.settings_layout(&settings)
         } else {
@@ -43,6 +47,8 @@ impl ChartWindow {
         };
         let several = cells.len() > 1;
         let has_chrome = self.has_chrome();
+        let now_secs = Timestamp::now().as_second();
+        let synced = self.synced_cross_time(&cells, scale);
         let extras: Vec<Extras> = cells
             .iter()
             .enumerate()
@@ -58,21 +64,42 @@ impl ChartWindow {
                             .flatten()
                             .map(str::to_owned)
                     });
+                // Im Raster nur Positions- und Breakeven-Linien vereinfachen;
+                // Key-Levels (`PDH`/`PDC`) und Alarme behalten ihre Beschriftung.
                 let mut lines = p.position_lines(holdings);
                 if several {
                     kw_core::plain_lines(&mut lines);
                 }
+                if settings.key_levels {
+                    lines.extend(p.key_levels());
+                }
+                if let Some(ak) = p.alert_key() {
+                    let eval_time = p
+                        .live
+                        .as_ref()
+                        .is_some_and(Live::is_live_or_weekend)
+                        .then_some(now_secs)
+                        .or_else(|| p.chart.bars.last().map(|b| b.time))
+                        .unwrap_or(now_secs);
+                    let geom = [p.alert_geom()];
+                    lines.extend(alerts.lines_for(&ak, drawings, eval_time, &geom));
+                }
+                let eth_active = p.is_stock_eth_active();
                 let name = if has_chrome {
+                    let suffix = if eth_active { " · ETH" } else { "" };
                     Some(format!(
-                        "{} · {}",
+                        "{} · {}{suffix}",
                         p.display_name(),
                         p.bar_size_effective().label()
                     ))
                 } else {
-                    p.live
-                        .as_ref()
-                        .filter(|_| several)
-                        .map(|l| l.name().to_owned())
+                    p.live.as_ref().filter(|_| several).map(|l| {
+                        if eth_active {
+                            format!("{} · ETH", l.name())
+                        } else {
+                            l.name().to_owned()
+                        }
+                    })
                 };
                 let pane_drawings = p.drawing_key().map(|key| PaneDrawings {
                     bar_seconds: p.bar_size_effective().seconds(),
@@ -95,12 +122,24 @@ impl ChartWindow {
                     magnet_snap: magnet_snap.filter(|(pi, _)| *pi == i).map(|(_, a)| a),
                     hidden: self.drawings_hidden,
                 });
+                let countdown = p.countdown_at(now_secs);
+                let sync_time = synced.filter(|&(src, _)| src != i).map(|(_, t)| t);
                 Extras {
                     status,
                     lines,
                     name,
                     drawings: pane_drawings,
                     auto_hover: self.hover_auto == Some(i),
+                    show_log: has_chrome,
+                    log_hover: self.hover_log == Some(i),
+                    show_grid: settings.grid,
+                    show_session_breaks: settings.session_breaks,
+                    extended_hours: eth_active,
+                    show_last_price: true,
+                    countdown,
+                    show_jump: has_chrome,
+                    jump_hover: self.hover_jump == Some(i),
+                    sync_time,
                 }
             })
             .collect();
@@ -121,6 +160,7 @@ impl ChartWindow {
             search_text: search_text_owned.as_deref(),
             search_invalid: self.entry.is_invalid(),
             bar_size: Some(self.current().bar_size_effective()),
+            extended_hours: settings.extended_hours,
             grid: self.grid,
             layout_open: self.layout_open,
             same_size: self.same_size,
@@ -135,6 +175,7 @@ impl ChartWindow {
         let hover_rail = self.hover_rail;
         let hover_layout = self.hover_layout;
         let hover_indicator = self.hover_indicator;
+        let hover_context = self.hover_context;
         let hover_search = self.hover_search;
         let hover_draw_bar = self.hover_draw_bar;
         let hover_list_row = self.hover_list_row;
@@ -146,18 +187,65 @@ impl ChartWindow {
                 if !pane.nav.manual_price() {
                     return None;
                 }
-                let (bx, by, bw, bh) = pane.layout(cell, scale).auto_button()?;
+                let (bx, by, bw, bh) = pane
+                    .layout(cell, scale)
+                    .scale_buttons(true, has_chrome)
+                    .auto?;
                 Some((
                     (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
                     "Preisskala automatisch (Doppelklick auf Achse)".to_owned(),
                     TooltipSide::Above,
                 ))
             });
+        let log_tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> =
+            self.hover_log.and_then(|i| {
+                let cell = *cells.get(i)?;
+                let pane = self.panes.get(i)?;
+                let (bx, by, bw, bh) = pane
+                    .layout(cell, scale)
+                    .scale_buttons(pane.nav.manual_price(), has_chrome)
+                    .log?;
+                let text = if pane.log_scale() {
+                    "Logarithmische Preisskala (ein)"
+                } else {
+                    "Logarithmische Preisskala (aus)"
+                };
+                Some((
+                    (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+                    text.to_owned(),
+                    TooltipSide::Above,
+                ))
+            });
+        let jump_tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> =
+            self.hover_jump.and_then(|i| {
+                let cell = *cells.get(i)?;
+                let pane = self.panes.get(i)?;
+                let t = pane
+                    .targets
+                    .iter()
+                    .find(|t| t.tag == TargetTag::JumpToLatest)?;
+                Some((
+                    (
+                        i64::from(t.rect.x0) + i64::from(cell.x0),
+                        i64::from(t.rect.y0) + i64::from(cell.y0),
+                        i64::from(t.rect.width),
+                        i64::from(t.rect.height),
+                    ),
+                    "Zur neuesten Kerze springen (Ende)".to_owned(),
+                    TooltipSide::Above,
+                ))
+            });
         let mouse = self.mouse;
+        let on_toast = toast_box
+            .as_ref()
+            .zip(mouse)
+            .is_some_and(|(t, (x, y))| t.contains(x, y));
         let show_tooltip = menu.is_none()
+            && ctx_menu.is_none()
             && layout_pop.is_none()
             && ind_menu.is_none()
             && search_dd.is_none()
+            && !on_toast
             && self.drag_drawing.is_none()
             && self.draft.is_none()
             && !self.is_price_dragging();
@@ -169,9 +257,14 @@ impl ChartWindow {
             .collect();
         let search_selected = self.entry.selected();
         let grid = self.grid;
-        let same_size = self.same_size;
+        let grid_sync = GridSync {
+            size: self.same_size,
+            symbol: self.sync_symbol,
+            crosshair: self.sync_crosshair,
+        };
         let active = self.active;
 
+        let visible_window = self.is_visible_window();
         let Some(g) = self.gfx.as_mut() else {
             return Ok(());
         };
@@ -247,7 +340,7 @@ impl ChartWindow {
             }
             // Aufklappbare Menüs über den Charts.
             if let Some(pop) = layout_pop.as_ref() {
-                layout_popover_scene(pop, grid, same_size, hover_layout, &mut scene);
+                layout_popover_scene(pop, grid, grid_sync, hover_layout, &mut scene);
             }
             if let Some(m) = ind_menu.as_ref() {
                 indicator_menu_scene(m, hover_indicator, &mut scene);
@@ -264,9 +357,17 @@ impl ChartWindow {
                     &mut scene,
                 );
             }
+            // Rechtsklick-Kontextmenü im Chart.
+            if let Some(cm) = ctx_menu.as_ref() {
+                context_menu_scene(cm, hover_context, &mut scene);
+            }
             // Das Menü der Einstellungen liegt über allem.
             if let Some(m) = menu.as_ref() {
                 settings_scene(m, &mut scene);
+            }
+            // In-App-Alarm-Toast oben rechts im Chart-Bereich.
+            if let Some(t) = toast_box.as_ref() {
+                alert_toast_scene(t, &mut scene);
             }
             // Schwebender Tooltip als oberste Ebene (nur ohne offenes Popover/Menü).
             if show_tooltip && let Some((mx, my)) = mouse {
@@ -298,7 +399,9 @@ impl ChartWindow {
                             })
                         })
                     })
-                    .or(auto_tip);
+                    .or(auto_tip)
+                    .or(log_tip)
+                    .or(jump_tip);
                 if let Some((anchor, text, side)) = tip {
                     tooltip_scene(
                         anchor,
@@ -312,6 +415,16 @@ impl ChartWindow {
                     );
                 }
             }
+            // Sichtbarkeit der Countdowns erst am fertigen Gesamtbild prüfen,
+            // nachdem Popovers, Einstellungen und Tooltips verdeckte Texte per
+            // `occlude_overlay` entfernt haben.
+            self.countdown_drawn = refresh_countdown_visibility(
+                &mut self.panes,
+                &scene,
+                &cells,
+                &extras,
+                visible_window,
+            );
             let mut retry = false;
             match g.renderer.prepare(
                 &g.gpu.device,
@@ -410,6 +523,14 @@ impl ChartWindow {
                     pane.auto_pan = None;
                 }
             }
+        } else if !reaction.request_redraw {
+            // FramePolicy fordert keinen weiteren Versuch an (z. B. verdeckte
+            // oder erschöpfte Oberfläche): Countdown-Takt bis zum nächsten
+            // echten Ereignis pausieren.
+            self.countdown_drawn = false;
+            for p in &mut self.panes {
+                p.last_countdown_drawn = false;
+            }
         }
         // Die Textur ist gezeigt oder verworfen; erst jetzt neu erzeugen und konfigurieren.
         if reaction.recreate {
@@ -434,4 +555,38 @@ impl ChartWindow {
         }
         Ok(())
     }
+}
+
+/// Aktualisiert `last_countdown_drawn` je Zelle anhand der tatsächlich im
+/// fertigen Gesamtbild verbliebenen Labels (nach `occlude_overlay` durch
+/// Einstellungen, Popovers und Tooltips) und liefert das neue
+/// `countdown_drawn`-Flag des Fensters.
+pub(super) fn refresh_countdown_visibility(
+    panes: &mut [Pane],
+    scene: &kw_core::Scene,
+    cells: &[PlotRect],
+    extras: &[Extras],
+    visible_window: bool,
+) -> bool {
+    for p in panes.iter_mut().skip(cells.len()) {
+        p.last_countdown_drawn = false;
+    }
+    for ((p, cell), extra) in panes.iter_mut().zip(cells).zip(extras) {
+        let x0 = cell.x0;
+        let y0 = cell.y0;
+        let x1 = x0.saturating_add(i32::try_from(cell.width).unwrap_or(i32::MAX));
+        let y1 = y0.saturating_add(i32::try_from(cell.height).unwrap_or(i32::MAX));
+        p.last_countdown_drawn = p.last_countdown_drawn
+            && extra.countdown.as_deref().is_some_and(|cd| {
+                scene.labels.iter().any(|l| {
+                    l.style == TextStyle::OnLine
+                        && l.text == cd
+                        && l.left >= x0
+                        && l.left < x1
+                        && l.top >= y0
+                        && l.top < y1
+                })
+            });
+    }
+    visible_window && panes.iter().any(|p| p.last_countdown_drawn)
 }

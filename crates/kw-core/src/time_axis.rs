@@ -414,6 +414,26 @@ impl TimeIndex {
         (day, time, abbr)
     }
 
+    /// `true`, wenn Kerze `index` außerhalb der regulären US-Aktienhandelszeit
+    /// (`09:30` bis `16:00` Börsenzeit bzw. `09:30` bis `13:00` an verkürzten
+    /// Handelstagen wie Black Friday, 3. Juli oder 24. Dez.) liegt. Bei Tages-
+    /// und Wochenkerzen immer `false`.
+    pub fn is_extended_hours(&self, index: usize) -> bool {
+        if self.dated {
+            return false;
+        }
+        let Some(t) = self.civil.get(index) else {
+            return false;
+        };
+        let mins = i32::from(t.hour()) * 60 + i32::from(t.minute());
+        let close_mins = if crate::weekend::is_us_early_close_day(t.date()) {
+            13 * 60
+        } else {
+            16 * 60
+        };
+        !(9 * 60 + 30..close_mins).contains(&mins)
+    }
+
     /// Kurze Beschriftung eines beliebigen Zeitstempels in Börsenzeit für
     /// vertikale Linien auf der Zeitachse, etwa `30.11. 14:35` bzw. `30.11.26`.
     pub fn short_time(&self, seconds: i64) -> String {
@@ -1238,5 +1258,69 @@ mod tests {
             let most = (f64::from(width) / (METRICS.advance * scale * (1.0 + GAP_CHARS))).floor() as usize + 2;
             prop_assert!(labels.len() <= most, "{} Beschriftungen", labels.len());
         }
+    }
+
+    #[test]
+    fn extended_hours_respects_early_close_days() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        // Black Friday 2026-11-27: 12:55 EST ist RTH, 13:00 EST ist bereits Nachbörse.
+        let bars = vec![
+            Bar {
+                time: "2026-11-27T17:55:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .as_second(),
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 0.0,
+            },
+            Bar {
+                time: "2026-11-27T18:00:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .as_second(),
+                open: 100.5,
+                high: 101.0,
+                low: 100.0,
+                close: 100.8,
+                volume: 0.0,
+            },
+            // Normaler Dienstag 2026-12-08: 15:55 EST ist RTH, 16:00 EST ist Nachbörse.
+            Bar {
+                time: "2026-12-08T20:55:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .as_second(),
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 0.0,
+            },
+            Bar {
+                time: "2026-12-08T21:00:00Z"
+                    .parse::<Timestamp>()
+                    .unwrap()
+                    .as_second(),
+                open: 100.5,
+                high: 101.0,
+                low: 100.0,
+                close: 100.8,
+                volume: 0.0,
+            },
+        ];
+        let idx = TimeIndex::new(&bars, ny, 300);
+        assert!(!idx.is_extended_hours(0), "Black Friday 12:55 EST ist RTH");
+        assert!(
+            idx.is_extended_hours(1),
+            "Black Friday 13:00 EST ist Nachbörse"
+        );
+        assert!(!idx.is_extended_hours(2), "normaler Tag 15:55 EST ist RTH");
+        assert!(
+            idx.is_extended_hours(3),
+            "normaler Tag 16:00 EST ist Nachbörse"
+        );
     }
 }

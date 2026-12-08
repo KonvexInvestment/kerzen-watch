@@ -245,7 +245,7 @@ mod tests {
     /// Zonenkürzel (Großbuchstaben, `+`), Gedankenstrich, Hinweistext und
     /// das Malzeichen der Raster (`2×2`, [`kw_core::Grid::label`]).
     const ALPHABET: &str = "0123456789.-:+– ABCDEFGHIJKLMNOPQRSTUVWXYZ\
-        abcdefghijklmnopqrstuvwxyzäöüÄÖÜß()/%_,·●○× \
+        abcdefghijklmnopqrstuvwxyzäöüÄÖÜß()/%_,·●○×»◆▲▼ \
         MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen";
 
     #[test]

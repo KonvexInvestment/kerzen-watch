@@ -24,7 +24,7 @@
 
 use crate::decimal::{MAX_DECIMALS, Tick, format_fixed, scaled};
 use crate::price_format::{PriceFormat, thirty_second_parts};
-use crate::view::Viewport;
+use crate::view::{Viewport, ln_ratio};
 
 /// Mindestabstand zweier Beschriftungen in Zeilenhöhen.
 pub const PITCH_LINES: u32 = 2;
@@ -122,10 +122,18 @@ pub fn candidates(tick: Tick) -> Box<dyn Iterator<Item = Step>> {
     }))
 }
 
-/// Abstand eines Schritts in physischen Pixeln.
+/// Abstand eines Schritts in physischen Pixeln (bei Log-Skala am dichtesten
+/// Ende `hi`, damit zwei Marken nirgends enger stehen als `pitch`).
 pub fn step_px(step: f64, view: &Viewport) -> f64 {
     let (lo, hi) = (view.price_lo, view.price_hi);
     let h = f64::from(view.plot.height);
+    if view.is_log() {
+        let span = ln_ratio(hi, lo);
+        if !(span.is_finite() && span > 0.0) {
+            return 0.0;
+        }
+        return (step / hi).ln_1p() / span * h;
+    }
     let span = hi - lo;
     if span.is_finite() {
         step / span * h
@@ -220,6 +228,163 @@ fn labels_for(view: &Viewport, step: Step, format: PriceFormat, h: i64) -> Optio
     Some(labels)
 }
 
+/// Stufen für weite logarithmische Bereiche (`hi / lo > LOG_DECADE_RATIO`):
+/// `(Multiplikatoren in 10^−1-Schritten je Dekade, kleinster Log-Abstand)`.
+const LOG_TIERS: &[(&[u128], f64)] = &[
+    // 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 9.0 (Verhältnis ≥ 1,07)
+    (
+        &[
+            10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90,
+        ],
+        0.0645,
+    ),
+    // 1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0 (Verhältnis ≥ 1,20)
+    (&[10, 12, 15, 20, 25, 30, 40, 50, 60, 80], 0.1823),
+    // 1.0, 1.5, 2.0, 3.0, 5.0, 7.0 (Verhältnis ≥ 1,33)
+    (&[10, 15, 20, 30, 50, 70], 0.2876),
+    // 1.0, 2.0, 5.0 (Verhältnis ≥ 2,00)
+    (&[10, 20, 50], std::f64::consts::LN_2),
+    // 1.0, 3.0 (Verhältnis ≥ 3,00)
+    (&[10, 30], 1.0986),
+    // nur Dekaden 10^e (Verhältnis 10)
+    (&[10], std::f64::consts::LN_10),
+];
+
+/// Ab diesem Verhältnis `hi / lo` nutzt die logarithmische Achse
+/// dekadenangepasste Stufen statt eines einzelnen linearen Schritts.
+const LOG_DECADE_RATIO: f64 = 3.0;
+
+/// Logarithmische Preisachse für weite Verhältnisse (`hi / lo > 3,0`):
+/// wählt je Dekade saubere Vielfache (`1, 2, 5` …) ohne Überlappung.
+fn log_price_axis(view: &Viewport, tick: Tick, h: i64, pitch: f64) -> PriceAxis {
+    let height = i64::from(view.plot.height);
+    let (lo, hi) = (view.price_lo, view.price_hi);
+    let span = ln_ratio(hi, lo);
+    let decimals = tick.decimals();
+    let format = PriceFormat::with_decimals(Some(tick), decimals);
+    if !(span.is_finite() && span > 0.0 && height > 0) {
+        return PriceAxis {
+            step: None,
+            decimals,
+            format,
+            labels: Vec::new(),
+        };
+    }
+    let min_ln_gap = pitch * span / height as f64;
+    let (muls, dec_step): (&[u128], i32) =
+        if let Some((m, _)) = LOG_TIERS.iter().find(|(_, gap)| *gap >= min_ln_gap) {
+            (*m, 1)
+        } else {
+            let ds = (min_ln_gap / std::f64::consts::LN_10).ceil();
+            let ds = if ds.is_finite() && (1.0..=100.0).contains(&ds) {
+                ds as i32
+            } else {
+                100
+            };
+            (&[10], ds)
+        };
+    let dec_lo = lo.log10().floor().clamp(-305.0, 305.0) as i32;
+    let dec_hi = hi.log10().ceil().clamp(-305.0, 305.0) as i32;
+    let start_dec = if dec_step > 1 {
+        dec_lo.div_euclid(dec_step) * dec_step
+    } else {
+        dec_lo
+    };
+    let tick_d = tick.decimals() as i32;
+    let mut labels: Vec<PriceLabel> = Vec::new();
+    let mut e = start_dec;
+    while e <= dec_hi {
+        for &m in muls {
+            // Wert = m · 10^(e − 1)
+            let exp = e - 1;
+            let (n, exp_norm) = if m % 10 == 0 {
+                (m / 10, exp + 1)
+            } else {
+                (m, exp)
+            };
+            // Nur ganzzahlige Vielfache des Ticks.
+            let shift = exp_norm + tick_d;
+            if shift < 0 || !tick.divides(n, shift as u32) {
+                continue;
+            }
+            let (text, value) = match format {
+                PriceFormat::Decimal(d) => {
+                    let text = scaled(n as i128, exp_norm, d);
+                    let Ok(value) = text.parse::<f64>() else {
+                        continue;
+                    };
+                    (text, value)
+                }
+                PriceFormat::ThirtySeconds { parts } => {
+                    let d = 5 + parts.trailing_zeros();
+                    let exact = scaled(n as i128, exp_norm, d);
+                    let Ok(value) = exact.parse::<f64>() else {
+                        continue;
+                    };
+                    if format_fixed(value, d) != exact {
+                        continue;
+                    }
+                    (format.text(value), value)
+                }
+            };
+            if format.text(value) != text || !(lo <= value && value <= hi) {
+                continue;
+            }
+            let row = view.local_row(value);
+            let top = row - (h - 1) / 2;
+            if top < 0 || top + h > height {
+                continue;
+            }
+            if let Some(prev) = labels.last()
+                && !(prev.value < value && prev.top - top >= h)
+            {
+                continue;
+            }
+            labels.push(PriceLabel { text, value, top });
+        }
+        match e.checked_add(dec_step) {
+            Some(next) => e = next,
+            None => break,
+        }
+    }
+    if labels.is_empty() {
+        // Fallback für unrunde Ticks (z. B. 0,03), bei denen keine 1/2/5-Stufe
+        // ganzzahlig durch den Tick teilbar ist: geometrische Tick-Vielfache.
+        let tick_val = tick.value();
+        let min_dln = (pitch / height as f64) * span;
+        let ratio = min_dln.exp().max(1.01);
+        let mut target = lo;
+        while target <= hi && target.is_finite() {
+            let k = (target / tick_val).round();
+            if k >= 1.0 && k.is_finite() {
+                let value = k * tick_val;
+                if value >= lo && value <= hi {
+                    let row = view.local_row(value);
+                    let top = row - (h - 1) / 2;
+                    let ok_gap = labels
+                        .last()
+                        .is_none_or(|prev| prev.value < value && prev.top - top >= h);
+                    if top >= 0 && top + h <= height && ok_gap {
+                        let text = format.text(value);
+                        labels.push(PriceLabel { text, value, top });
+                    }
+                }
+            }
+            let next = (target * ratio).max(target + tick_val);
+            if !(next > target && next.is_finite()) {
+                break;
+            }
+            target = next;
+        }
+    }
+    PriceAxis {
+        step: None,
+        decimals,
+        format,
+        labels,
+    }
+}
+
 /// Preisachse für die Ansicht; `box_h` ist die Höhe eines Textkastens in
 /// physischen Pixeln.
 pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis {
@@ -234,6 +399,9 @@ pub fn price_axis(view: &Viewport, tick: Option<Tick>, box_h: u32) -> PriceAxis 
     };
     let h = i64::from(box_h.max(1));
     let pitch = (PITCH_LINES as f64) * h as f64;
+    if view.is_log() && view.price_hi / view.price_lo > LOG_DECADE_RATIO {
+        return log_price_axis(view, tick, h, pitch);
+    }
     let Some(first) = choose_step(tick, view, pitch) else {
         return empty(None);
     };
@@ -671,6 +839,67 @@ mod tests {
             let h = (16.0 * scale) as u32;
             let axis = price_axis(&v, Some(tick), h);
             check_axis(&axis, &v, tick, i64::from(h));
+        }
+
+        /// Logarithmische Preisachse: über enge und mehrdekadige Bereiche
+        /// streng steigend, exakt, ohne Überlappung und im Bereich.
+        #[test]
+        fn log_axis_never_overlaps_across_decades(
+            tick_i in 0usize..TICKS.len(),
+            lo_log in -1.0f64..4.0,
+            span_dec in 0.01f64..4.0,
+            height in 60u32..2400,
+            scale in prop::sample::select(vec![1.0f64, 1.5, 2.0]),
+        ) {
+            let tick = Tick::of(TICKS[tick_i]).unwrap();
+            let lo = 10f64.powf(lo_log).max(tick.value() * 2.0);
+            let hi = lo * 10f64.powf(span_dec);
+            prop_assume!(hi > lo && hi - lo >= 4.0 * tick.value());
+            let mut v = view(lo, hi, height);
+            v.log_scale = true;
+            let h = (16.0 * scale) as u32;
+            let axis = price_axis(&v, Some(tick), h);
+            let mut prev: Option<&PriceLabel> = None;
+            for l in &axis.labels {
+                prop_assert!(v.price_lo <= l.value && l.value <= v.price_hi, "{}", l.text);
+                prop_assert!(l.top >= 0 && l.top + i64::from(h) <= i64::from(height));
+                prop_assert_eq!(axis.format.text(l.value), l.text.as_str());
+                if let Some(p) = prev {
+                    prop_assert!(p.value < l.value && p.top - l.top >= i64::from(h));
+                }
+                prev = Some(l);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_log_axis_covers_multiple_decades_evenly() {
+        let mut v = view(10.0, 1000.0, 600);
+        v.log_scale = true;
+        let axis = price_axis(&v, Tick::of(0.01), 16);
+        assert!(axis.labels.len() >= 6, "{:?}", texts(&axis));
+        assert!(axis.labels.iter().any(|l| l.value < 50.0));
+        assert!(
+            axis.labels
+                .iter()
+                .any(|l| l.value >= 100.0 && l.value < 500.0)
+        );
+        assert!(axis.labels.iter().any(|l| l.value >= 500.0));
+    }
+
+    #[test]
+    fn log_axis_falls_back_to_tick_multiples_for_non_decimal_ticks() {
+        let mut v = view(1.0, 100.0, 300);
+        v.log_scale = true;
+        let tick = Tick::of(0.03).unwrap();
+        let axis = price_axis(&v, Some(tick), 16);
+        assert!(
+            axis.labels.len() >= 4,
+            "Tick 0,03 darf keine leere Log-Achse erzeugen: {:?}",
+            axis.labels
+        );
+        for w in axis.labels.windows(2) {
+            assert!(w[0].value < w[1].value && w[0].top - w[1].top >= 16);
         }
     }
 }

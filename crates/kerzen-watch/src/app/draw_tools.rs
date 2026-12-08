@@ -301,8 +301,8 @@ impl ChartWindow {
     ) -> Option<Option<ListAction>> {
         let scale = self.scale()?;
         match event {
-            // Rechtsklick bricht Entwurf ab, verlässt aktives Werkzeug oder hebt
-            // Auswahl/Messung auf.
+            // Rechtsklick bricht laufenden Entwurf, Messung oder aktives
+            // Werkzeug ab; im Fadenkreuz-Modus öffnet er das Kontextmenü.
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
@@ -310,7 +310,6 @@ impl ChartWindow {
             } => {
                 if self.draft.take().is_some()
                     || self.measure.take().is_some()
-                    || self.selected_drawing.take().is_some()
                     || self.tool != DrawTool::Crosshair
                 {
                     self.tool = DrawTool::Crosshair;

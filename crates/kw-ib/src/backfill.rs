@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use kw_core::{Bar, BarSize, Instrument};
 
+use crate::cache::SeriesKey;
 use crate::classify::ErrorClass;
 use crate::hub::Hub;
 use crate::ib::{HistoryRequest, Session, default_duration};
@@ -41,6 +42,8 @@ pub struct OlderRequest {
     pub generation: u64,
     pub instrument: Instrument,
     pub bar_size: BarSize,
+    /// `true`: nur reguläre Handelszeit, `false`: volle Handelszeit (Futures / ETH).
+    pub use_rth: bool,
     /// Zeit der ersten Kerze im Fenster; geladen wird davor.
     pub before: i64,
     /// Epoche der Reihe im Fenster ([`Hub::epoch`]).
@@ -144,7 +147,11 @@ fn session<'a>(hub: &Hub, conn: &'a mut Option<Session>) -> Result<&'a mut Sessi
 }
 
 fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest) -> OlderOutcome {
-    let key = Hub::series_key(&r.instrument, r.bar_size);
+    let key = SeriesKey {
+        con_id: r.instrument.con_id,
+        bar_size: r.bar_size,
+        use_rth: r.use_rth,
+    };
     let Ok(end) = time::OffsetDateTime::from_unix_timestamp(r.before) else {
         return OlderOutcome::Failed(format!("Zeit {} außerhalb des Bereichs", r.before));
     };
@@ -248,8 +255,11 @@ mod tests {
                 time_zone: "US/Eastern".into(),
                 contract_month: None,
                 last_trade_date: None,
+                liquid_hours: None,
+                trading_hours: None,
             },
             bar_size: BarSize::H1,
+            use_rth: true,
             before,
             epoch: 0,
         }

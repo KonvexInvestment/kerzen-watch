@@ -102,6 +102,8 @@ fn instrument(con_id: i64, symbol: &str) -> Instrument {
         time_zone: "US/Eastern".into(),
         contract_month: None,
         last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
     }
 }
 
@@ -198,6 +200,7 @@ pub fn run(windows: usize, count: usize) -> Result<Report, String> {
                     spec: spec.clone(),
                     month: None,
                     bar_size: BarSize::H1,
+                    extended_hours: false,
                 },
                 move |e| tx.send(e).is_ok(),
             )

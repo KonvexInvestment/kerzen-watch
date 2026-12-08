@@ -97,6 +97,8 @@ pub struct Axes {
     legend_part_chars: usize,
     /// Preis-Kennzahlen aller Kerzen außer der letzten.
     closed: PriceStats,
+    /// Zeitstempel (Unix-Sekunden) der ersten Kerze jeder neuen Intraday-Sitzung.
+    pub session_breaks: Vec<i64>,
 }
 
 impl Axes {
@@ -107,6 +109,7 @@ impl Axes {
             chart.time_zone.clone(),
             chart.bar_size.seconds(),
         );
+        let session_breaks = kw_core::session_break_times(&chart.bars, &chart.session_rule());
         let n = chart.bars.len().saturating_sub(1);
         let mut axes = Axes {
             index,
@@ -117,6 +120,7 @@ impl Axes {
             min_cell: (0.0, 0.0),
             legend_part_chars: 0,
             closed: PriceStats::of(&chart.bars[..n], tick),
+            session_breaks,
         };
         axes.measure(&chart.bars);
         axes
@@ -132,6 +136,14 @@ impl Axes {
             Change::Appended if bars.len() == self.index.len() + 1 && bars.len() >= 2 => {
                 self.closed = self.closed.with(&bars[bars.len() - 2], self.tick);
                 self.index.push(bars);
+                let rule = chart.session_rule();
+                if rule.intraday {
+                    let prev_k = rule.session_key(bars[bars.len() - 2].time);
+                    let cur_k = rule.session_key(bars[bars.len() - 1].time);
+                    if cur_k.is_some() && cur_k != prev_k {
+                        self.session_breaks.push(bars[bars.len() - 1].time);
+                    }
+                }
             }
             _ => {
                 *self = Axes::new(chart, self.metrics);
@@ -178,20 +190,7 @@ impl Axes {
     }
 
     pub fn decor(&self) -> Decor<'_> {
-        Decor {
-            index: &self.index,
-            tick: self.tick,
-            metrics: self.metrics,
-            status: None,
-            gaps: &[],
-            top: 0,
-            lines: &[],
-            name: None,
-            weekend_from: None,
-            drawings: None,
-            auto_button: None,
-            studies: None,
-        }
+        Decor::minimal(&self.index, self.tick, self.metrics)
     }
 }
 
@@ -217,6 +216,8 @@ mod tests {
                 time_zone: "US/Central".into(),
                 contract_month: Some("202612".into()),
                 last_trade_date: None,
+                liquid_hours: None,
+                trading_hours: None,
             },
             bar_size: BarSize::M5,
             what_to_show: "TRADES".into(),

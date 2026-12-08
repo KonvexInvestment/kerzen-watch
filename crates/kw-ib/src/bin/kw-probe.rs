@@ -1945,6 +1945,8 @@ mod tests {
                 time_zone: "US/Eastern".into(),
                 contract_month: None,
                 last_trade_date: None,
+                liquid_hours: None,
+                trading_hours: None,
             },
             bar_size: BarSize::H1,
             what_to_show: "TRADES".into(),

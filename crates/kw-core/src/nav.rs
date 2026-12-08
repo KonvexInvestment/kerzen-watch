@@ -77,8 +77,8 @@
 use crate::bar::Bar;
 use crate::crosshair;
 use crate::view::{
-    PlotRect, START_SPACING_LOGICAL, SUBPIXEL, Viewport, ensure_span, right_margin,
-    spacing_from_px, start_last_center,
+    PlotRect, START_SPACING_LOGICAL, SUBPIXEL, Viewport, ensure_log_span, ensure_span, ln_ratio,
+    right_margin, spacing_from_px, start_last_center,
 };
 pub use crate::view::{SCALE_RANGE, normalize_scale};
 
@@ -231,6 +231,8 @@ pub struct Navigator {
     /// Manuelle Preisskala aktiv; `None` = automatische Anpassung an die
     /// sichtbaren Kerzen.
     manual_price: Option<ManualPrice>,
+    /// Logarithmische Preisskala (`false` = linear).
+    log_scale: bool,
     min_tick: f64,
 }
 
@@ -374,6 +376,66 @@ fn scale_price_range(
     (new_lo, new_hi, clamped)
 }
 
+/// Größte logarithmische Spanne `ln(hi / lo)` bei manueller Log-Skalierung
+/// (`e^40 ≈ 2,3 · 10¹⁷`, vermeidet Überläufe und hält die Achse lesbar).
+const MAX_LOG_SPAN: f64 = 40.0;
+
+/// Skaliert `(lo, hi)` logarithmisch um die geometrische Mitte
+/// (`ln_zoom > 0` = hineinzoomen / kleinere Spanne). Hält `0 < new_lo < new_hi`.
+fn scale_price_range_log(lo: f64, hi: f64, ln_zoom: f64, min_tick: f64) -> (f64, f64, bool) {
+    let tick = if min_tick.is_finite() && min_tick > 0.0 {
+        min_tick
+    } else {
+        0.0
+    };
+    if ln_zoom == 0.0
+        || ln_zoom.is_nan()
+        || !(lo > 0.0 && hi > lo && lo.is_finite() && hi.is_finite())
+    {
+        return (lo, hi, false);
+    }
+    let ln = ln_zoom.clamp(-MAX_LN_ZOOM, MAX_LN_ZOOM);
+    let cur_ln = ln_ratio(hi, lo);
+    if !(cur_ln.is_finite() && cur_ln > 0.0) {
+        return (lo, hi, true);
+    }
+    let ln_mid = 0.5 * (lo.ln() + hi.ln());
+    let mid_p = ln_mid.exp().clamp(f64::from_bits(1), f64::MAX);
+    let min_ln_tick = if tick > 0.0 {
+        (4.0 * tick / mid_p).ln_1p().max(1e-12)
+    } else {
+        1e-12
+    };
+    let min_ln = min_ln_tick.min(cur_ln);
+    let max_ln = MAX_LOG_SPAN.max(cur_ln);
+    let target_ln = cur_ln * (-ln).exp();
+    let (clamped_ln, mut clamped) = if ln > 0.0 {
+        if target_ln <= min_ln {
+            (min_ln, true)
+        } else {
+            (target_ln, false)
+        }
+    } else if !target_ln.is_finite() || target_ln >= max_ln {
+        (max_ln, true)
+    } else {
+        (target_ln, false)
+    };
+    let half_ln = clamped_ln * 0.5;
+    let raw_lo = (ln_mid - half_ln).clamp(-700.0, 700.0).exp();
+    let raw_hi = (ln_mid + half_ln).clamp(-700.0, 700.0).exp();
+    let (new_lo, new_hi) = ensure_log_span(raw_lo, raw_hi, tick);
+    let new_ln = ln_ratio(new_hi, new_lo);
+    if ln > 0.0 && new_ln >= cur_ln {
+        clamped = true;
+        return (lo, hi, clamped);
+    }
+    if ln < 0.0 && new_ln <= cur_ln {
+        clamped = true;
+        return (lo, hi, clamped);
+    }
+    (new_lo, new_hi, clamped)
+}
+
 /// Abstand aus einem ungerundeten Wert in Teilpixeln, mindestens 1.
 fn to_spacing(target: f64) -> i64 {
     if target >= i64::MAX as f64 {
@@ -492,6 +554,7 @@ impl Navigator {
             wheel_target: None,
             exact: None,
             manual_price: None,
+            log_scale: false,
             min_tick,
         }
     }
@@ -509,6 +572,89 @@ impl Navigator {
     /// `true`, wenn die Preisskala manuell skaliert wurde (Automatik aus).
     pub fn manual_price(&self) -> bool {
         self.manual_price.is_some()
+    }
+
+    /// `true`, wenn die logarithmische Preisskala aktiv ist.
+    pub fn log_scale(&self) -> bool {
+        self.log_scale
+    }
+
+    /// Schaltet zwischen linearer und logarithmischer Preisskala um.
+    /// `true`, wenn sich der Modus geändert hat.
+    pub fn set_log_scale(&mut self, bars: &[Bar], on: bool) -> bool {
+        if self.log_scale == on {
+            return false;
+        }
+        self.log_scale = on;
+        self.wheel_target = None;
+        if matches!(self.drag, Some(Drag::PriceAxis { .. })) {
+            self.drag = None;
+        }
+        if let Some(mut v) = self.view {
+            v.log_scale = on;
+            if self.manual_price.is_none() {
+                v.fit_prices(bars, self.min_tick);
+            } else if on {
+                let tick = if self.min_tick.is_finite() && self.min_tick > 0.0 {
+                    self.min_tick
+                } else {
+                    0.0
+                };
+                if !(v.price_hi.is_finite() && v.price_hi > 0.0) {
+                    self.manual_price = None;
+                    v.fit_prices(bars, self.min_tick);
+                } else if !(v.price_lo.is_finite() && v.price_lo > 0.0) {
+                    let visible = &bars[v.drawn_range(bars.len())];
+                    let min_bar = visible
+                        .iter()
+                        .map(|b| b.low)
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                        .fold(f64::INFINITY, f64::min);
+                    let floor = if min_bar.is_finite() {
+                        (min_bar * 0.5).min(v.price_hi * 0.5)
+                    } else {
+                        v.price_hi * 1e-3
+                    }
+                    .max(f64::from_bits(1));
+                    (v.price_lo, v.price_hi) = ensure_log_span(floor, v.price_hi, tick);
+                    self.manual_price = Some(ManualPrice {
+                        ref_half: half_span(v.price_lo, v.price_hi),
+                        ref_mid: v.price_lo / 2.0 + v.price_hi / 2.0,
+                    });
+                }
+            }
+            self.view = Some(v);
+        }
+        true
+    }
+
+    /// `true`, wenn die letzte Kerze im Bild liegt (oder die Reihe leer ist).
+    pub fn is_at_latest(&self, bars: &[Bar]) -> bool {
+        let Some(v) = self.view.filter(|_| !bars.is_empty()) else {
+            return true;
+        };
+        v.drawn_range(bars.len()).contains(&(bars.len() - 1))
+    }
+
+    /// Springt mit aktuellem Zoom zur neuesten Kerze (fester rechter Abstand).
+    /// `true`, wenn sich die Ansicht geändert hat.
+    pub fn jump_to_latest(&mut self, bars: &[Bar]) -> bool {
+        let Some(mut v) = self.active(bars) else {
+            return false;
+        };
+        let before = (v.anchor, v.anchor_center, v.price_lo, v.price_hi);
+        let width = sub_width(v.plot);
+        let target = start_last_center(width, i128::from(v.spacing), v.scale, bars.len());
+        place(&mut v, bars.len() as i128 - 1, target);
+        keep_inside(&mut v, bars.len());
+        if self.manual_price.is_none() {
+            v.fit_prices(bars, self.min_tick);
+        }
+        let changed = (v.anchor, v.anchor_center, v.price_lo, v.price_hi) != before;
+        if changed {
+            self.view = Some(v);
+        }
+        changed
     }
 
     /// `true`, solange die linke Maustaste beim Ziehen an der Preisachse
@@ -684,13 +830,14 @@ impl Navigator {
     /// Startansicht für diese Fläche, kanonisch gespeichert und in den Grenzen.
     fn start_view(&self, bars: &[Bar], plot: PlotRect, scale: f64) -> Viewport {
         let mut v = Viewport::start(bars, plot, scale, self.min_tick);
+        v.log_scale = self.log_scale;
         let (anchor, center) = (i128::from(v.anchor), i128::from(v.anchor_center));
         place(&mut v, anchor, center);
         if !bars.is_empty() {
             // Für s ≤ Breite liegt die Startansicht schon innerhalb.
             keep_inside(&mut v, bars.len());
-            v.fit_prices(bars, self.min_tick);
         }
+        v.fit_prices(bars, self.min_tick);
         v
     }
 
@@ -701,6 +848,7 @@ impl Navigator {
     /// verfällt er.
     fn refit(&mut self, bars: &[Bar], v: &Viewport, plot: PlotRect, scale: f64) -> Viewport {
         let mut n = relayout(v, plot, scale, bars.len());
+        n.log_scale = self.log_scale;
         let (lo, hi) = spacing_limits(n.plot, n.scale, bars.len());
         self.exact = self
             .exact
@@ -723,7 +871,11 @@ impl Navigator {
                 0.0
             };
             let before = (n.price_lo, n.price_hi);
-            (n.price_lo, n.price_hi) = ensure_span(n.price_lo, n.price_hi, tick);
+            (n.price_lo, n.price_hi) = if n.log_scale {
+                ensure_log_span(n.price_lo, n.price_hi, tick)
+            } else {
+                ensure_span(n.price_lo, n.price_hi, tick)
+            };
             let range_changed = (n.price_lo, n.price_hi) != before;
             if range_changed && let Some(m) = self.manual_price.as_mut() {
                 m.ref_half = m.ref_half.max(half_span(n.price_lo, n.price_hi));
@@ -738,7 +890,11 @@ impl Navigator {
                 moved: true,
             }) = self.drag
             {
-                let start_widened = ensure_span(start_lo, start_hi, tick) != (start_lo, start_hi);
+                let start_widened = if n.log_scale {
+                    ensure_log_span(start_lo, start_hi, tick) != (start_lo, start_hi)
+                } else {
+                    ensure_span(start_lo, start_hi, tick) != (start_lo, start_hi)
+                };
                 if range_changed || start_widened {
                     self.drag = Some(Drag::PriceAxis {
                         start_y: self.pos.map_or(start_y, |(_, y)| y),
@@ -1014,8 +1170,11 @@ impl Navigator {
             .manual_price
             .map_or_else(|| half_span(start_lo, start_hi), |m| m.ref_half);
         let ln_zoom = -dy / (PRICE_ZOOM_DOUBLING_PX_LOGICAL * scale) * std::f64::consts::LN_2;
-        let (new_lo, new_hi, clamped) =
-            scale_price_range(start_lo, start_hi, ln_zoom, ref_half, self.min_tick);
+        let (new_lo, new_hi, clamped) = if v.is_log() {
+            scale_price_range_log(start_lo, start_hi, ln_zoom, self.min_tick)
+        } else {
+            scale_price_range(start_lo, start_hi, ln_zoom, ref_half, self.min_tick)
+        };
         let changed = new_lo != v.price_lo || new_hi != v.price_hi;
         let did_move = moved || new_lo != start_lo || new_hi != start_hi;
         if clamped {
@@ -1054,8 +1213,11 @@ impl Navigator {
         let ref_half = self
             .manual_price
             .map_or_else(|| half_span(v.price_lo, v.price_hi), |m| m.ref_half);
-        let (new_lo, new_hi, _) =
-            scale_price_range(v.price_lo, v.price_hi, ln_zoom, ref_half, self.min_tick);
+        let (new_lo, new_hi, _) = if v.is_log() {
+            scale_price_range_log(v.price_lo, v.price_hi, ln_zoom, self.min_tick)
+        } else {
+            scale_price_range(v.price_lo, v.price_hi, ln_zoom, ref_half, self.min_tick)
+        };
         if new_lo == v.price_lo && new_hi == v.price_hi {
             return false;
         }
@@ -1088,6 +1250,47 @@ impl Navigator {
             return false;
         }
         let h = f64::from(v.plot.height);
+        if v.is_log() {
+            let span_ln = ln_ratio(v.price_hi, v.price_lo);
+            let delta_ln = (dy / h) * span_ln;
+            if !delta_ln.is_finite() || delta_ln == 0.0 {
+                return false;
+            }
+            let ref_ln = manual.ref_mid.max(f64::MIN_POSITIVE).ln();
+            let old_mid_ln = 0.5 * (v.price_lo.ln() + v.price_hi.ln());
+            let min_mid_ln = (ref_ln - MAX_LOG_SPAN).max(-300.0);
+            let max_mid_ln = (ref_ln + MAX_LOG_SPAN).min(300.0);
+            let target_mid_ln = old_mid_ln + delta_ln;
+            let new_mid_ln = if delta_ln > 0.0 {
+                target_mid_ln.min(max_mid_ln.max(old_mid_ln))
+            } else {
+                target_mid_ln.max(min_mid_ln.min(old_mid_ln))
+            };
+            let shift_ln = new_mid_ln - old_mid_ln;
+            if !shift_ln.is_finite() || shift_ln == 0.0 {
+                return false;
+            }
+            let new_lo = (v.price_lo.ln() + shift_ln).exp();
+            let new_hi = (v.price_hi.ln() + shift_ln).exp();
+            let tick = if self.min_tick.is_finite() && self.min_tick > 0.0 {
+                self.min_tick
+            } else {
+                0.0
+            };
+            if !(new_lo.is_finite() && new_hi.is_finite() && new_lo > 0.0 && new_lo < new_hi) {
+                return false;
+            }
+            if tick > 0.0 && new_hi - new_lo < 4.0 * tick * (1.0 - 1e-12) {
+                return false;
+            }
+            if new_lo == v.price_lo && new_hi == v.price_hi {
+                return false;
+            }
+            v.price_lo = new_lo;
+            v.price_hi = new_hi;
+            self.view = Some(v);
+            return true;
+        }
         let half = half_span(v.price_lo, v.price_hi);
         let delta = (dy / h) * half * 2.0;
         if delta.is_nan() || delta == 0.0 {
@@ -2765,5 +2968,42 @@ mod tests {
                 prop_assert_eq!(slot_at(&v1, i128::from(w2) * SUB - 1).0, k);
             }
         }
+    }
+
+    #[test]
+    fn log_scale_zoom_pan_and_jump_to_latest() {
+        let b = bars(300);
+        let (mut n, _) = nav(&b, 800, 1.0);
+        assert!(n.is_at_latest(&b));
+        assert!(n.set_log_scale(&b, true));
+        assert!(n.log_scale());
+        assert!(n.view().unwrap().is_log());
+        // Preisachse ziehen im Log-Modus hält price_lo > 0.
+        n.input(&b, Input::CursorMoved { x: 810.0, y: 200.0 });
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 810.0,
+                y: 1200.0
+            }
+        ));
+        n.input(&b, Input::Release);
+        assert!(n.manual_price());
+        let v = n.view().unwrap();
+        assert!(v.is_log() && v.price_lo > 0.0 && v.price_hi > v.price_lo);
+        // Senkrecht verschieben im manuellen Log-Modus.
+        let before = (v.price_lo, v.price_hi);
+        n.input(&b, Input::CursorMoved { x: 400.0, y: 300.0 });
+        n.input(&b, Input::Press);
+        assert!(n.input(&b, Input::CursorMoved { x: 400.0, y: 400.0 }));
+        n.input(&b, Input::Release);
+        let after = n.view().unwrap();
+        assert!(after.price_lo > before.0 && after.price_hi > before.1);
+        // Weit nach links in die Historie ziehen, dann zurück zur letzten Kerze springen.
+        assert!(n.pan_px(&b, 2000.0));
+        assert!(!n.is_at_latest(&b));
+        assert!(n.jump_to_latest(&b));
+        assert!(n.is_at_latest(&b));
     }
 }

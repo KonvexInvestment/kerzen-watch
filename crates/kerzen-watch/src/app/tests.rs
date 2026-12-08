@@ -269,3 +269,595 @@ fn axis_input_uses_current_pane_origin_after_layout_shift_without_cursor_moved()
     assert!(w.panes[1].nav.is_price_dragging());
     w.route(Input::Release, Some(1), &after_cells, 1.0);
 }
+
+#[test]
+fn multi_pane_crosshair_sync_and_saved_grid_flags() {
+    let mut w = ChartWindow::new(200, Pane::new(1, Chart::synthetic(), None, METRICS), None);
+    let mut p2 = Pane::new(2, Chart::synthetic(), None, METRICS);
+    p2.set_log_scale_initial(true);
+    w.panes.push(p2);
+    w.grid = Grid::new(2, 1).unwrap();
+    for p in &mut w.panes {
+        p.raster = true;
+    }
+    let cells = [
+        PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 500,
+            height: 500,
+        },
+        PlotRect {
+            x0: 502,
+            y0: 0,
+            width: 500,
+            height: 500,
+        },
+    ];
+    let _ = w.panes[0].view(cells[0], 1.0);
+    let _ = w.panes[1].view(cells[1], 1.0);
+    // Maus in Zelle 0 bewegt → synchronisierte Zeit für Zelle 1.
+    w.mouse = Some((250.0, 200.0));
+    w.route(
+        Input::CursorMoved { x: 250.0, y: 200.0 },
+        Some(0),
+        &cells,
+        1.0,
+    );
+    let (src, sync_t) = w.synced_cross_time(&cells, 1.0).expect("Sync-Zeit");
+    assert_eq!(src, 0);
+    // Ohne `drawn_cross` erkennt `crosses_drawn` den Änderungsbedarf.
+    assert!(!w.crosses_drawn(&cells, 1.0));
+    // Nach dem Zeichnen stimmen lokale und synchronisierte Fadenkreuze.
+    let extras = vec![
+        Extras {
+            show_last_price: true,
+            ..Extras::default()
+        },
+        Extras {
+            show_last_price: true,
+            sync_time: Some(sync_t),
+            ..Extras::default()
+        },
+    ];
+    let (_, crosses) = pane::compose(
+        &mut w.panes,
+        &cells,
+        PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 1002,
+            height: 500,
+        },
+        0,
+        1.0,
+        &extras,
+    );
+    assert_eq!(crosses[1].map(|(_, _, r)| r), Some(i64::MIN));
+    for (p, c) in w.panes.iter_mut().zip(&crosses) {
+        p.drawn_cross = Some(*c);
+    }
+    assert!(w.crosses_drawn(&cells, 1.0));
+    // Ausschalten von Crosshair-Sync löscht das synchronisierte Kreuz.
+    w.sync_crosshair = false;
+    assert_eq!(w.synced_cross_time(&cells, 1.0), None);
+    assert!(!w.crosses_drawn(&cells, 1.0));
+}
+
+#[test]
+fn symbol_sync_preserves_futures_month_and_skips_matching_active_pane() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let hub = Arc::new(Hub::new(kw_ib::ib::Endpoint {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 81,
+    }));
+    let mk_pane = |id: u64, sym: &str, month: Option<&str>, size: BarSize| {
+        let spec = InstrumentSpec::parse(sym, None);
+        let mut live =
+            Live::new(sym, size, None).with_request(spec.clone(), month.map(str::to_owned));
+        let req = LiveRequest {
+            spec,
+            month: month.map(str::to_owned),
+            bar_size: size,
+            extended_hours: false,
+        };
+        live.set_worker(Worker::start(hub.clone(), req, |_| true).unwrap());
+        let chart = live.empty_chart();
+        Pane::new(id, chart, Some(live), METRICS)
+    };
+    let mut w = ChartWindow::new(300, mk_pane(1, "ES", Some("2026-12"), BarSize::M5), None);
+    w.panes.push(mk_pane(2, "SPY", None, BarSize::H1));
+    w.grid = Grid::new(2, 1).unwrap();
+    w.sync_symbol = true;
+
+    // 1) Aktivieren von Symbol-Sync auf ES 2026-12 übernimmt den Kontraktmonat
+    //    in Zelle 1 und behält deren Kerzengröße (1h).
+    let (spec, month, _) = w.current().live.as_ref().unwrap().request();
+    w.sync_other_panes_spec(0, spec, month);
+    let (s1, m1, b1) = w.panes[1].live.as_ref().unwrap().request();
+    assert_eq!(s1, InstrumentSpec::parse("ES", None));
+    assert_eq!(m1.as_deref(), Some("2026-12"));
+    assert_eq!(b1, BarSize::H1);
+
+    // 2) Wechsel auf vorderen Kontrakt SPY schaltet beide Zellen um;
+    //    erneutes Wählen von SPY darf die aktive Zelle nicht noch einmal laden.
+    w.switch_symbol(0, Wish::Symbol("SPY".into()));
+    let seq_after_spy = w.switch_seq;
+    assert_eq!(w.panes[0].live.as_ref().unwrap().chart_spec().symbol, "SPY");
+    assert_eq!(w.panes[1].live.as_ref().unwrap().chart_spec().symbol, "SPY");
+    assert_eq!(w.panes[1].bar_size(), Some(BarSize::H1));
+
+    w.switch_symbol(0, Wish::Symbol("SPY".into()));
+    assert_eq!(
+        w.switch_seq, seq_after_spy,
+        "erneutes Wählen desselben Symbols darf keine Zelle neu laden"
+    );
+}
+
+#[test]
+fn saved_persists_confirmed_source_symbol_when_enabling_symbol_sync() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let hub = Arc::new(Hub::new(kw_ib::ib::Endpoint {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 81,
+    }));
+    let mk_confirmed = |id: u64, sym: &str, size: BarSize| {
+        let spec = InstrumentSpec::parse(sym, None);
+        let kept = ChartSpec {
+            symbol: sym.into(),
+            exchange: None,
+            bar_size: size,
+        };
+        let mut live = Live::new(sym, size, None)
+            .with_request(spec.clone(), None)
+            .with_kept(Some(kept));
+        let req = LiveRequest {
+            spec,
+            month: None,
+            bar_size: size,
+            extended_hours: false,
+        };
+        live.set_worker(Worker::start(hub.clone(), req, |_| true).unwrap());
+        let chart = live.empty_chart();
+        Pane::new(id, chart, Some(live), METRICS)
+    };
+    let mut w = ChartWindow::new(301, mk_confirmed(1, "SPY", BarSize::M5), None);
+    w.panes.push(mk_confirmed(2, "QQQ", BarSize::M15));
+    w.grid = Grid::new(2, 1).unwrap();
+    w.active = 1; // QQQ 15m ist die aktive, bereits bestätigte Quellzelle.
+
+    // Symbol-Sync aktivieren: Zelle 0 fragt jetzt QQQ an, hat aber noch keinen
+    // neuen Snapshot (ihr `kept` steht noch auf SPY).
+    w.toggle_sync_symbol();
+    assert_eq!(
+        w.panes[0].live.as_ref().unwrap().kept().unwrap().symbol,
+        "SPY"
+    );
+
+    let saved = w.saved().expect("Fenster muss speicherbar sein");
+    assert_eq!(
+        saved.chart,
+        ChartSpec {
+            symbol: "QQQ".into(),
+            exchange: None,
+            bar_size: BarSize::M5,
+        },
+        "Zelle 0 muss das bestätigte Quellsymbol QQQ mit eigener Kerzengröße sichern"
+    );
+    assert_eq!(
+        saved.cells[0],
+        Some(ChartSpec {
+            symbol: "QQQ".into(),
+            exchange: None,
+            bar_size: BarSize::M15,
+        })
+    );
+
+    // Unbestätigter weiterer Wechsel (z. B. Tippfehler oder langsamer Snapshot)
+    // bevor Zelle 0 QQQ bestätigt hat: `saved()` darf nicht auf das alte SPY
+    // von Zelle 0 zurückfallen, sondern muss QQQ für beide Zellen bewahren.
+    w.switch_symbol(1, Wish::Symbol("ZZZZZZ".into()));
+    let saved_pending = w.saved().expect("Fenster bleibt speicherbar");
+    assert_eq!(saved_pending.chart.symbol, "QQQ");
+    assert_eq!(saved_pending.chart.bar_size, BarSize::M5);
+    assert_eq!(saved_pending.cells[0].as_ref().unwrap().symbol, "QQQ");
+    assert_eq!(
+        saved_pending.cells[0].as_ref().unwrap().bar_size,
+        BarSize::M15
+    );
+
+    // Vollständiger Save-/Restore-Roundtrip über `zuletzt.txt` + `restore_raster`.
+    let text = crate::zuletzt::Zuletzt {
+        host: "127.0.0.1".into(),
+        port,
+        windows: vec![saved_pending],
+    }
+    .to_text();
+    let parsed = crate::zuletzt::Zuletzt::parse(&text);
+    assert_eq!(parsed.windows.len(), 1);
+    let win_saved = &parsed.windows[0];
+    assert!(win_saved.sync_symbol);
+    assert_eq!(win_saved.chart.symbol, "QQQ");
+    assert_eq!(win_saved.chart.bar_size, BarSize::M5);
+    assert_eq!(
+        win_saved.cells[0],
+        Some(ChartSpec {
+            symbol: "QQQ".into(),
+            exchange: None,
+            bar_size: BarSize::M15,
+        })
+    );
+}
+
+#[test]
+fn overlay_occlusion_clears_countdown_visibility_after_window_menus() {
+    let t0 = "2026-12-08T15:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let bars = vec![kw_core::Bar {
+        time: t0,
+        open: 100.0,
+        high: 102.0,
+        low: 99.0,
+        close: 100.5,
+        volume: 100.0,
+    }];
+    let mk_pane = |id: u64| {
+        let chart = Chart {
+            title: "SPY 5m".into(),
+            bars: bars.clone(),
+            min_tick: 0.01,
+            time_zone: kw_core::tz::exchange_zone("America/New_York").unwrap(),
+            bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
+        };
+        Pane::new(id, chart, None, METRICS)
+    };
+    let mut w = ChartWindow::new(302, mk_pane(1), None);
+    w.panes.push(mk_pane(2));
+    w.grid = Grid::new(2, 1).unwrap();
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: 800,
+        height: 400,
+    };
+    let cells = raster::cells(area, w.grid, 1);
+    let extras = vec![
+        Extras {
+            show_last_price: true,
+            countdown: Some("04:12".into()),
+            ..Extras::default()
+        },
+        Extras {
+            show_last_price: true,
+            countdown: None,
+            ..Extras::default()
+        },
+    ];
+    let (mut scene, _) = pane::compose(&mut w.panes, &cells, area, 0, 1.0, &extras);
+    assert!(w.panes[0].last_countdown_drawn);
+    assert!(!w.panes[1].last_countdown_drawn);
+    // Ohne verdeckendes Menü bleibt der Countdown sichtbar.
+    w.countdown_drawn =
+        redraw::refresh_countdown_visibility(&mut w.panes, &scene, &cells, &extras, true);
+    assert!(w.panes[0].last_countdown_drawn);
+    assert!(w.countdown_drawn);
+
+    // Einstellungsmenü mitten über die Preisachse von Zelle 0 (x ≈ 350..400) legen:
+    // `settings_scene` ruft `occlude_overlay` auf und entfernt das Countdown-Label.
+    let menu = SettingsLayout::new(800, 400, 1.0, METRICS, &Settings::default()).unwrap();
+    settings_scene(&menu, &mut scene);
+    w.countdown_drawn =
+        redraw::refresh_countdown_visibility(&mut w.panes, &scene, &cells, &extras, true);
+    assert!(
+        !w.panes[0].last_countdown_drawn,
+        "durch Einstellungsmenü verdeckter Countdown muss last_countdown_drawn löschen"
+    );
+    assert!(!w.countdown_drawn);
+}
+
+#[test]
+fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
+    let t0 = "2026-12-08T15:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let bars: Vec<kw_core::Bar> = (0..20)
+        .map(|i| {
+            // Erst steigend bis ~115, dann zurück auf ~105, sodass y = 40 klar
+            // oberhalb des letzten Schlusses liegt.
+            let p = if i < 12 {
+                100.0 + f64::from(i) * 1.2
+            } else {
+                114.0 - f64::from(i - 12) * 1.2
+            };
+            kw_core::Bar {
+                time: t0 + i64::from(i) * 300,
+                open: p,
+                high: p + 0.6,
+                low: p - 0.4,
+                close: p + 0.2,
+                volume: 100.0,
+            }
+        })
+        .collect();
+    let last_close = bars.last().unwrap().close;
+    let chart = Chart {
+        title: "SPY 5m".into(),
+        bars,
+        min_tick: 0.01,
+        time_zone: kw_core::tz::exchange_zone("America/New_York").unwrap(),
+        bar_size: BarSize::M5,
+        kind: kw_core::InstrumentKind::Stock,
+    };
+    let mut w = ChartWindow::new(401, Pane::new(1, chart, None, METRICS), None);
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: 800,
+        height: 400,
+    };
+    let cells = vec![area];
+    let _ = w.panes[0].view(cells[0], 1.0);
+    let mut drawings = DrawingStore::default();
+    let mut alerts = AlertStore::default();
+    let settings = Settings::default();
+
+    // Kontextmenü oben in der Fläche öffnen → Kurs oberhalb des letzten Schlusses.
+    let anchor_hi = (200.0, 40.0);
+    w.mouse = Some(anchor_hi);
+    w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, settings);
+    let menu = w.context_menu.as_ref().expect("Kontextmenü offen");
+    let add_alert = menu
+        .entries
+        .iter()
+        .find_map(|e| match e {
+            ContextEntry::Item {
+                action: ContextAction::AddPriceAlert(p),
+                ..
+            } => Some(*p),
+            _ => None,
+        })
+        .expect("AddPriceAlert-Eintrag vorhanden");
+    assert!(add_alert > last_close);
+    assert_eq!(
+        w.execute_context_action(
+            0,
+            ContextAction::AddPriceAlert(add_alert),
+            &cells,
+            1.0,
+            &mut drawings,
+            &mut alerts,
+            settings,
+        ),
+        Some(ListAction::AlertsChanged)
+    );
+    assert!(w.context_menu.is_none());
+    assert_eq!(alerts.active_count("_OFFLINE"), 1);
+
+    // Horizontale Linie anlegen, Linien-Alarm anhängen und Zeichnung löschen → Alarm wird gepruned.
+    assert_eq!(
+        w.execute_context_action(
+            0,
+            ContextAction::AddHorizontalLine(105.0),
+            &cells,
+            1.0,
+            &mut drawings,
+            &mut alerts,
+            settings,
+        ),
+        Some(ListAction::Drawings)
+    );
+    let did = drawings.get("_OFFLINE")[0].id;
+    assert_eq!(
+        w.execute_context_action(
+            0,
+            ContextAction::AddDrawingAlert(did),
+            &cells,
+            1.0,
+            &mut drawings,
+            &mut alerts,
+            settings,
+        ),
+        Some(ListAction::AlertsChanged)
+    );
+    assert_eq!(alerts.find_drawing_alert("_OFFLINE", did), Some(2));
+    assert_eq!(
+        w.execute_context_action(
+            0,
+            ContextAction::RemoveDrawing(did),
+            &cells,
+            1.0,
+            &mut drawings,
+            &mut alerts,
+            settings,
+        ),
+        Some(ListAction::Drawings)
+    );
+    // Löschen parkt den Alarm; Undo stellt Zeichnung + Alarm wieder her!
+    assert!(alerts.sync_drawings(&drawings));
+    assert_eq!(alerts.find_drawing_alert("_OFFLINE", did), None);
+    assert_eq!(alerts.active_count("_OFFLINE"), 1);
+    assert!(drawings.undo());
+    assert!(alerts.sync_drawings(&drawings));
+    assert_eq!(alerts.find_drawing_alert("_OFFLINE", did), Some(2));
+    assert_eq!(alerts.active_count("_OFFLINE"), 2);
+
+    // ClearSymbolAlerts räumt verbleibende Alarme auf.
+    assert_eq!(
+        w.execute_context_action(
+            0,
+            ContextAction::ClearSymbolAlerts,
+            &cells,
+            1.0,
+            &mut drawings,
+            &mut alerts,
+            settings,
+        ),
+        Some(ListAction::AlertsChanged)
+    );
+    assert_eq!(alerts.active_count("_OFFLINE"), 0);
+}
+
+#[test]
+fn ib_and_weekend_quotes_are_isolated_per_source() {
+    let drawings = DrawingStore::default();
+    let mut alerts = AlertStore::default();
+    alerts.add_price_alert("AAPL", 202.0, AlertCondition::Crossing, true, String::new());
+    // Erster IB-Watchlist-Kurs setzt nur Baseline (200.0) für IbQuote.
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "AAPL",
+                1000,
+                200.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+    // Live-Chart-Pane 1 steigt 200 -> 205 → Alarm löst genau einmal aus.
+    alerts.reset_source(PriceSource::Chart(1), "AAPL", 1005, 200.0);
+    let fired = alerts.on_observation(
+        PriceSource::Chart(1),
+        "AAPL",
+        1010,
+        205.0,
+        true,
+        &drawings,
+        &[],
+    );
+    assert_eq!(fired.len(), 1);
+    assert!(fired[0].crossed_up);
+    // Unveränderter oder leicht bewegender RTH-Watchlist-Kurs (200 -> 201) darf
+    // nicht gegen Chart-Pane 1 (205) verglichen werden!
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "AAPL",
+                1200,
+                200.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "AAPL",
+                1210,
+                201.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+
+    // Ungebündelte Watchlist-Spitze 99 -> 101 -> 99 löst Alarm bei 100 zuverlässig aus.
+    alerts.add_price_alert(
+        "SPY",
+        100.0,
+        AlertCondition::CrossingUp,
+        false,
+        String::new(),
+    );
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "SPY",
+                1500,
+                99.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+    let spike = alerts.on_observation(
+        PriceSource::IbQuote,
+        "SPY",
+        1500,
+        101.0,
+        false,
+        &drawings,
+        &[],
+    );
+    assert_eq!(spike.len(), 1);
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "SPY",
+                1500,
+                99.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+
+    // Wochenendkurs setzt zunächst keinen Fehlalarm und löst erst bei echter Bewegung aus.
+    alerts.add_price_alert(
+        "ES",
+        6010.0,
+        AlertCondition::CrossingUp,
+        false,
+        String::new(),
+    );
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::WeekendQuote,
+                "ES",
+                2000,
+                6005.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::WeekendQuote,
+                "ES",
+                2010,
+                6005.0,
+                false,
+                &drawings,
+                &[],
+            )
+            .is_empty()
+    );
+    let wk = alerts.on_observation(
+        PriceSource::WeekendQuote,
+        "ES",
+        2020,
+        6012.0,
+        false,
+        &drawings,
+        &[],
+    );
+    assert_eq!(wk.len(), 1);
+    alerts.clear_source(PriceSource::WeekendQuote);
+}

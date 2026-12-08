@@ -101,22 +101,25 @@ use kw_core::raster::{self, Grid};
 use kw_core::sidebar::sidebar_width_logical;
 use kw_core::weekend::{anchor_time_of, weekend_window};
 use kw_core::{
-    BarSize, DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingColor,
-    DrawingDrag, DrawingHit, DrawingShape, HandleKind, Holding, Input, LayoutPopoverHit,
-    LayoutPopoverLayout, LineStyle, MeasureOverlay, PlotRect, Pointer, RailHit, RailState,
-    SearchDropdownLayout, Settings, SettingsHit, SettingsLayout, SidebarLayout, StrokeWidth,
-    TargetTag, TextMetrics, Theme, ToolRailLayout, TooltipSide, TopBarHit, TopBarLayout,
-    TopBarState, add_mark_scene, drawing_bar_scene, layout_popover_scene, search_dropdown_scene,
-    settings_scene, sidebar_scene_hover, toolrail_scene, toolrail_width_logical, tooltip_scene,
-    topbar_height_logical, topbar_scene,
+    AlertCondition, AlertGeom, AlertToastHit, AlertToastLayout, BarSize, ContextAction,
+    ContextEntry, ContextMenuLayout, DrawAnchor, DrawTool, Drawing, DrawingBarHit,
+    DrawingBarLayout, DrawingColor, DrawingDrag, DrawingHit, DrawingShape, GridSync, HandleKind,
+    Holding, Input, LayoutPopoverHit, LayoutPopoverLayout, LineStyle, MeasureOverlay, PlotRect,
+    Pointer, RailHit, RailState, SearchDropdownLayout, Settings, SettingsHit, SettingsLayout,
+    SidebarLayout, StrokeWidth, TargetTag, TextMetrics, TextStyle, Theme, Tick, ToolRailLayout,
+    TooltipSide, TopBarHit, TopBarLayout, TopBarState, TriggeredAlert, add_mark_scene,
+    alert_toast_scene, context_menu_scene, drawing_bar_scene, layout_popover_scene,
+    search_dropdown_scene, settings_scene, sidebar_scene_hover, supports_drawing_alert,
+    toolrail_scene, toolrail_width_logical, tooltip_scene, topbar_height_logical, topbar_scene,
 };
 use kw_core::{IndicatorMenuLayout, indicator_menu_scene};
 use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
 use kw_ib::backfill::{Backfill, OlderBars};
 use kw_ib::hub::Hub;
+use kw_ib::live::Status as LiveStatus;
 use kw_ib::positions::PositionWorker;
 use kw_ib::prefetch::Prefetcher;
-use kw_ib::quotes::{QuoteRow, QuoteWorker};
+use kw_ib::quotes::{QuoteRow, QuoteStatus, QuoteWorker};
 use kw_ib::search::{SearchResult, SearchWorker};
 use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
@@ -125,17 +128,19 @@ use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
+use crate::alerts_store::{AlertStore, PriceSource};
 use crate::chart::Chart;
 use crate::drawings_store::DrawingStore;
 use crate::entry::{Entry, INDICATOR_MARK, Wish, choice_of};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::{Live, spec_symbol};
+use crate::notify;
 use crate::pace::{self, AutoPan};
 use crate::pane::{self, Extras, Pane, PaneDrawings};
 use crate::timing;
@@ -201,16 +206,48 @@ enum ListAction {
     Raster(Grid),
     /// Feld „alle“ umgeschaltet: `zuletzt.txt` neu schreiben.
     SameSize,
+    /// Raster-Sync (Symbol oder Fadenkreuz) umgeschaltet: `zuletzt.txt` neu schreiben.
+    GridSync,
+    /// Logarithmische Preisskala einer Zelle umgeschaltet: `zuletzt.txt` neu schreiben.
+    LogScale,
     /// Watchlist über die Kopfleiste ein-/ausgeblendet: `zuletzt.txt` neu schreiben.
     ToggleList,
     /// Farben im Menü der Einstellungen gewählt: gilt für alle Fenster.
     Theme(Theme),
     /// Wochenendhandel im Menü der Einstellungen umgeschaltet.
     Weekend(bool),
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien umgeschaltet.
+    ExtendedHours(bool),
+    /// Gitterlinien im Hintergrund umgeschaltet.
+    Grid(bool),
+    /// Sitzungsgrenzen (vertikale gestrichelte Linien) umgeschaltet.
+    SessionBreaks(bool),
+    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`) umgeschaltet.
+    KeyLevels(bool),
+    /// Desktop-Ton und Benachrichtigung für Alarme umgeschaltet.
+    AlertSound(bool),
+    /// Alarme geändert: speichern (bei Live) und alle Fenster neu zeichnen.
+    AlertsChanged,
+    /// In-App-Alarm-Toast schließen.
+    DismissToast,
+    /// Klick auf den Alarm-Toast: Symbol im Fenster öffnen und Toast schließen.
+    FocusToast(String),
     /// Auswahl der Indikatoren einer Zelle geändert: `zuletzt.txt` neu
     /// schreiben.
     Indicators,
 }
+
+/// Laufender In-App-Alarm-Toast.
+#[derive(Debug, Clone)]
+pub(super) struct ActiveToast {
+    pub(super) symbol: String,
+    pub(super) text: String,
+    pub(super) extra_count: usize,
+    pub(super) shown_at: Instant,
+}
+
+/// Anzeigedauer eines Alarm-Toasts, bevor er sich selbst ausblendet.
+const TOAST_TTL: Duration = Duration::from_secs(12);
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
 pub const CASCADE: f64 = 30.0;
@@ -276,6 +313,13 @@ pub struct App {
     metrics: TextMetrics,
     /// Zeichnungen aller Fenster samt Rückgängig-/Wiederholen-Verlauf.
     drawings: DrawingStore,
+    /// Preis- und Linien-Alarme über alle Symbole (`alarme.json`).
+    alerts: AlertStore,
+    /// `true`, wenn Alarme geladen wurden und gespeichert/benachrichtigt werden
+    /// dürfen (aktiv im Live-Betrieb ohne `--record`).
+    persist_alerts: bool,
+    /// Aktiver In-App-Alarm-Toast (blendet sich nach [`TOAST_TTL`] aus).
+    toast: Option<ActiveToast>,
     /// Einstellungen aller Fenster ([`crate::einstellungen`]).
     settings: Settings,
     /// Offene Positionen, zuletzt gemeldet.
@@ -293,6 +337,9 @@ pub struct App {
     /// Aktive Hyperliquid-Perps aus `allPerpMetas` für die gezielte
     /// Wochenend-Auffrischung von Watchlist und Depot im IB-Vorlader.
     weekend_active_coins: Vec<String>,
+    /// Zuletzt gezeichnete Wanduhr-Sekunde für den Kerzen-Countdown (`None`
+    /// im Leerlauf, sodass kein unnötiger Timer läuft).
+    countdown_sec: Option<i64>,
 }
 
 impl App {
@@ -312,6 +359,9 @@ impl App {
             gpu: None,
             metrics: kw_render::metrics(),
             drawings: DrawingStore::default(),
+            alerts: AlertStore::default(),
+            persist_alerts: false,
+            toast: None,
             settings: Settings::default(),
             holdings: Vec::new(),
             positions: None,
@@ -320,12 +370,25 @@ impl App {
             weekend_charts: Vec::new(),
             weekend_quotes: Vec::new(),
             weekend_active_coins: Vec::new(),
+            countdown_sec: None,
         }
     }
 
     /// Zeichnungen aller Fenster (aus `zeichnungen.json` bzw. `linien.txt`).
     pub fn with_drawings(mut self, drawings: DrawingStore) -> App {
         self.drawings = drawings;
+        self
+    }
+
+    /// Preis- und Linien-Alarme aller Fenster (aus `alarme.json`).
+    /// Gleicht verwaiste Zeichnungs-Alarme sofort beim Laden gegen `self.drawings`
+    /// ab (unter Wahrung von `keep_file`), bevor neue Zeichen-IDs vergeben werden.
+    pub fn with_alerts(mut self, mut alerts: AlertStore) -> App {
+        if alerts.prune_missing_drawings(&self.drawings) && self.setup.is_some() {
+            alerts.save();
+        }
+        self.alerts = alerts;
+        self.persist_alerts = true;
         self
     }
 
@@ -365,7 +428,13 @@ impl App {
         }
         if !enabled {
             self.watchlist.set_weekend_quotes(Vec::new());
+            self.alerts.clear_source(PriceSource::WeekendQuote);
             for w in &mut self.windows {
+                for p in &w.panes {
+                    if p.live.as_ref().is_some_and(|l| l.weekend_from().is_some()) {
+                        self.alerts.clear_source(PriceSource::Chart(p.id));
+                    }
+                }
                 w.clear_weekend();
                 w.want_frame();
             }
@@ -377,6 +446,169 @@ impl App {
             }
         }
         self.sync_weekend_prefetch();
+    }
+
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen umschalten,
+    /// gespeichert in `einstellungen.txt`.
+    fn set_extended_hours(&mut self, enabled: bool) {
+        if self.settings.extended_hours == enabled {
+            return;
+        }
+        self.settings.extended_hours = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!(
+            "Vor-/Nachbörse (ETH): {}",
+            if enabled { "ein" } else { "aus" }
+        );
+        if let Some(p) = self.prefetch.as_ref() {
+            p.set_extended_hours(enabled);
+        }
+        for w in &mut self.windows {
+            w.set_extended_hours(enabled);
+        }
+        self.sync_weekend_charts();
+        self.sync_weekend_quotes();
+    }
+
+    /// Gitterlinien im Hintergrund umschalten, gespeichert in `einstellungen.txt`.
+    fn set_grid_lines(&mut self, enabled: bool) {
+        if self.settings.grid == enabled {
+            return;
+        }
+        self.settings.grid = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Gitterlinien: {}", if enabled { "ein" } else { "aus" });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    /// Sitzungsgrenzen (vertikale Trennlinien) umschalten, gespeichert in `einstellungen.txt`.
+    fn set_session_breaks(&mut self, enabled: bool) {
+        if self.settings.session_breaks == enabled {
+            return;
+        }
+        self.settings.session_breaks = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Sitzungsgrenzen: {}", if enabled { "ein" } else { "aus" });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`)
+    /// umschalten, gespeichert in `einstellungen.txt`.
+    fn set_key_levels(&mut self, enabled: bool) {
+        if self.settings.key_levels == enabled {
+            return;
+        }
+        self.settings.key_levels = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Vortages-Levels: {}", if enabled { "ein" } else { "aus" });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    /// Desktop-Benachrichtigung und Ton bei ausgelösten Alarmen umschalten.
+    fn set_alert_sound(&mut self, enabled: bool) {
+        if self.settings.alert_sound == enabled {
+            return;
+        }
+        self.settings.alert_sound = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Alarm-Ton: {}", if enabled { "ein" } else { "aus" });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    fn save_alerts(&self) {
+        if self.setup.is_some() && self.persist_alerts {
+            self.alerts.save();
+        }
+    }
+
+    /// Verarbeitet gerade ausgelöste Alarme: speichern, Toast anzeigen,
+    /// optional Desktop-Ton/Mitteilung senden und alle Fenster neu zeichnen.
+    fn handle_triggered_alerts(&mut self, fired: Vec<TriggeredAlert>, tick: Option<Tick>) {
+        if fired.is_empty() {
+            return;
+        }
+        self.save_alerts();
+        let first = &fired[0];
+        let text = first.message(tick);
+        for a in &fired {
+            log::info!("{}", a.message(tick));
+        }
+        let now = Instant::now();
+        let extra_prev = self
+            .toast
+            .as_ref()
+            .filter(|t| now.duration_since(t.shown_at) < TOAST_TTL)
+            .map_or(0, |t| t.extra_count + 1);
+        let extra_count = extra_prev + fired.len().saturating_sub(1);
+        notify::send_alert(
+            "kerzen-watch",
+            &text,
+            self.persist_alerts && self.settings.alert_sound,
+        );
+        self.toast = Some(ActiveToast {
+            symbol: first.symbol.clone(),
+            text,
+            extra_count,
+            shown_at: now,
+        });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    fn evaluate_pane_price(&mut self, wi: usize, pi: usize, source: PriceSource, symbol: &str) {
+        let now_secs = Timestamp::now().as_second();
+        let pane = &self.windows[wi].panes[pi];
+        let Some(last) = pane.chart.bars.last() else {
+            return;
+        };
+        let price = last.close;
+        let tick = pane.tick();
+        let geoms = geoms_for_symbol(&self.windows, symbol);
+        let fired = self.alerts.on_observation(
+            source,
+            symbol,
+            now_secs,
+            price,
+            true,
+            &self.drawings,
+            &geoms,
+        );
+        self.handle_triggered_alerts(fired, tick);
+    }
+
+    fn evaluate_quote_price(
+        &mut self,
+        source: PriceSource,
+        symbol: &str,
+        price: f64,
+        min_tick: Option<f64>,
+    ) {
+        let now_secs = Timestamp::now().as_second();
+        let geoms = geoms_for_symbol(&self.windows, symbol);
+        let fired = self.alerts.on_observation(
+            source,
+            symbol,
+            now_secs,
+            price,
+            false,
+            &self.drawings,
+            &geoms,
+        );
+        if !fired.is_empty() {
+            let tick = min_tick
+                .and_then(Tick::of)
+                .or_else(|| tick_for_symbol(&self.windows, symbol));
+            self.handle_triggered_alerts(fired, tick);
+        }
     }
 
     /// Watchlist aller Fenster.
@@ -404,7 +636,10 @@ impl App {
             match Prefetcher::start_with_notify(hub, move |con_id| {
                 let _ = proxy.send_event(UserEvent::Prefetched(con_id));
             }) {
-                Ok(p) => self.prefetch = Some(p),
+                Ok(p) => {
+                    p.set_extended_hours(self.settings.extended_hours);
+                    self.prefetch = Some(p);
+                }
                 Err(e) => log::warn!("Vorladen nicht gestartet: {e}"),
             }
         }
@@ -690,6 +925,23 @@ impl App {
                 if self.setup.is_some() {
                     self.drawings.save();
                 }
+                if self.alerts.sync_drawings(&self.drawings) {
+                    self.save_alerts();
+                }
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+                return;
+            }
+            ListAction::AlertsChanged => {
+                self.save_alerts();
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+                return;
+            }
+            ListAction::DismissToast => {
+                self.toast = None;
                 for w in &mut self.windows {
                     w.want_frame();
                 }
@@ -699,9 +951,17 @@ impl App {
             // [`App::save`], [`App::set_theme`], [`App::set_weekend`]).
             ListAction::Raster(_)
             | ListAction::SameSize
+            | ListAction::GridSync
+            | ListAction::LogScale
             | ListAction::ToggleList
             | ListAction::Theme(_)
             | ListAction::Weekend(_)
+            | ListAction::ExtendedHours(_)
+            | ListAction::Grid(_)
+            | ListAction::SessionBreaks(_)
+            | ListAction::KeyLevels(_)
+            | ListAction::AlertSound(_)
+            | ListAction::FocusToast(_)
             | ListAction::Indicators => return,
         };
         log::info!(
@@ -790,13 +1050,16 @@ impl App {
     /// Kontrakt.
     fn spec_pane(&mut self, spec: &ChartSpec) -> Result<Pane, String> {
         let instrument = InstrumentSpec::parse(&spec.symbol, spec.exchange.as_deref());
+        let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec.symbol, spec.bar_size, None)
             .with_request(instrument.clone(), None)
+            .with_extended_hours(extended_hours)
             .with_kept(Some(spec.clone()));
         let request = LiveRequest {
             spec: instrument,
             month: None,
             bar_size: spec.bar_size,
+            extended_hours,
         };
         self.live_pane(live, request)
     }
@@ -804,13 +1067,16 @@ impl App {
     /// Chart wie der in `pane`: dieselbe Anfrage, derselbe Monat.
     fn copy_pane(&mut self, pane: PaneRequest) -> Result<Pane, String> {
         let (spec, month, bar_size, kept) = pane;
+        let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec_symbol(&spec), bar_size, None)
             .with_request(spec.clone(), month.clone())
+            .with_extended_hours(extended_hours)
             .with_kept(kept);
         let request = LiveRequest {
             spec,
             month,
             bar_size,
+            extended_hours,
         };
         self.live_pane(live, request)
     }
@@ -824,6 +1090,8 @@ impl App {
         active: usize,
         cells: &[Option<ChartSpec>],
         same_size: bool,
+        sync_symbol: bool,
+        sync_crosshair: bool,
     ) -> Result<(), String> {
         let Some(i) = self.windows.len().checked_sub(1) else {
             return Ok(());
@@ -840,16 +1108,33 @@ impl App {
         }
         let first = pane_request(&self.windows[i].panes[0]);
         for k in 1..grid.count() {
-            let pane = match cells.get(k - 1).and_then(Option::as_ref) {
-                // Mit „alle“ gilt die Kerzengröße der ersten Zelle: Eine
-                // Zelle kann beim Schließen noch die alte bestätigt haben
-                // (Codex Raster R2).
-                Some(spec) if same_size => self.spec_pane(&ChartSpec {
-                    bar_size: first.2,
-                    ..spec.clone()
-                })?,
-                Some(spec) => self.spec_pane(spec)?,
-                None => self.copy_pane(first.clone())?,
+            let cell = cells.get(k - 1).and_then(Option::as_ref);
+            let pane = if sync_symbol {
+                // Mit `sym=alle` gilt das Symbol samt Monat der ersten Zelle:
+                // Wurde das Fenster vor allen Snapshots geschlossen, können die
+                // gespeicherten `kept`-Einträge noch voneinander abweichen.
+                let bar_size = if same_size {
+                    first.2
+                } else {
+                    cell.map_or(first.2, |c| c.bar_size)
+                };
+                let kept = first.3.as_ref().map(|c| ChartSpec {
+                    bar_size,
+                    ..c.clone()
+                });
+                self.copy_pane((first.0.clone(), first.1.clone(), bar_size, kept))?
+            } else {
+                match cell {
+                    // Mit „alle“ gilt die Kerzengröße der ersten Zelle: Eine
+                    // Zelle kann beim Schließen noch die alte bestätigt haben
+                    // (Codex Raster R2).
+                    Some(spec) if same_size => self.spec_pane(&ChartSpec {
+                        bar_size: first.2,
+                        ..spec.clone()
+                    })?,
+                    Some(spec) => self.spec_pane(spec)?,
+                    None => self.copy_pane(first.clone())?,
+                }
             };
             self.windows[i].panes.push(pane);
         }
@@ -857,6 +1142,17 @@ impl App {
         w.grid = grid;
         w.active = active.min(grid.count() - 1);
         w.same_size = same_size;
+        w.sync_symbol = sync_symbol;
+        w.synced_symbol_kept = sync_symbol
+            .then(|| {
+                w.panes[0]
+                    .live
+                    .as_ref()
+                    .and_then(Live::kept)
+                    .map(|k| (k.symbol.clone(), k.exchange.clone()))
+            })
+            .flatten();
+        w.sync_crosshair = sync_crosshair;
         for p in &mut w.panes {
             p.raster = true;
         }
@@ -873,6 +1169,19 @@ impl App {
         for (k, list) in chosen {
             if let Some(p) = w.panes.get_mut(*k) {
                 p.set_indicators(list);
+            }
+        }
+    }
+
+    /// Logarithmische Preisskala je Zelle aus `zuletzt.txt`, nach
+    /// [`App::restore_raster`].
+    pub fn restore_log_panes(&mut self, log_panes: &[usize]) {
+        let Some(w) = self.windows.last_mut() else {
+            return;
+        };
+        for &k in log_panes {
+            if let Some(p) = w.panes.get_mut(k) {
+                p.set_log_scale_initial(true);
             }
         }
     }
@@ -898,10 +1207,14 @@ impl App {
             }
             let active = w.current();
             let bar_size = active.bar_size().unwrap_or(BarSize::M5);
+            let sync_symbol = w.sync_symbol;
             let shown: Vec<Item> = w.panes.iter().filter_map(Pane::current_item).collect();
-            let items = self
-                .watchlist
-                .fill(active.current_item().as_ref(), &shown, n - have);
+            let items = if sync_symbol {
+                Vec::new()
+            } else {
+                self.watchlist
+                    .fill(active.current_item().as_ref(), &shown, n - have)
+            };
             let copy = pane_request(active);
             for k in 0..n - have {
                 let pane = match items.get(k) {
@@ -926,6 +1239,7 @@ impl App {
             }
         } else {
             for mut p in self.windows[i].panes.drain(n..) {
+                self.alerts.clear_source(PriceSource::Chart(p.id));
                 close_pane(&mut p);
             }
         }
@@ -933,12 +1247,20 @@ impl App {
         log::info!("Fenster {}: Raster {}", w.id, grid.label());
         w.abort_drag(&mut self.drawings);
         w.grid = grid;
+        if grid == Grid::ONE {
+            w.sync_symbol = false;
+            w.synced_symbol_kept = None;
+            w.sync_crosshair = true;
+        }
         w.active = w.active.min(n - 1);
         w.pressed = None;
         w.hover = None;
         w.left_from = None;
         w.layout_open = false;
         w.hover_layout = None;
+        w.close_context_menu();
+        w.hover_log = None;
+        w.hover_jump = None;
         w.draft = None;
         w.hovered_drawing = None;
         w.measure = None;
@@ -1122,6 +1444,7 @@ impl App {
         let mut w = self.windows.remove(i);
         w.gfx = None;
         for p in &mut w.panes {
+            self.alerts.clear_source(PriceSource::Chart(p.id));
             close_pane(p);
         }
         log::info!("Fenster {} geschlossen", w.id);
@@ -1201,4 +1524,38 @@ fn close_pane(p: &mut Pane) {
     {
         log::error!("{e}");
     }
+}
+
+/// Sammelt die Kerzenindex-Geometrien aller offenen Zellen zu `symbol`
+/// (je Kerzengröße einmal, aktive Zellen zuerst), damit liniengekoppelte
+/// Alarme exakt in ihrer Ursprungs-Kerzengröße ausgewertet werden.
+fn geoms_for_symbol<'a>(windows: &'a [ChartWindow], symbol: &str) -> Vec<AlertGeom<'a>> {
+    let mut out: Vec<AlertGeom<'a>> = Vec::new();
+    for w in windows {
+        let order = std::iter::once(w.active).chain((0..w.panes.len()).filter(|&k| k != w.active));
+        for k in order {
+            if let Some(p) = w.panes.get(k)
+                && p.alert_key()
+                    .is_some_and(|ak| ak.eq_ignore_ascii_case(symbol))
+                && !p.chart.bars.is_empty()
+            {
+                let bar_seconds = p.bar_size_effective().seconds();
+                if !out.iter().any(|g| g.bar_seconds == bar_seconds) {
+                    out.push(p.alert_geom());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn tick_for_symbol(windows: &[ChartWindow], symbol: &str) -> Option<Tick> {
+    windows
+        .iter()
+        .flat_map(|w| &w.panes)
+        .find(|p| {
+            p.alert_key()
+                .is_some_and(|ak| ak.eq_ignore_ascii_case(symbol))
+        })
+        .and_then(Pane::tick)
 }

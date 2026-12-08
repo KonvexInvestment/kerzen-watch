@@ -4,6 +4,8 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
+use crate::hours::MarketHours;
+
 /// Art des Instruments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstrumentKind {
@@ -36,6 +38,12 @@ pub struct Instrument {
     pub contract_month: Option<String>,
     /// Letzter Handelstag in Börsenzeit, nur bei Futures.
     pub last_trade_date: Option<Date>,
+    /// Reguläre Handelszeiten (`liquidHours`) aus IB-Kontraktdetails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquid_hours: Option<MarketHours>,
+    /// Volle Handelszeiten (`tradingHours`) aus IB-Kontraktdetails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_hours: Option<MarketHours>,
 }
 
 impl Instrument {
@@ -44,6 +52,43 @@ impl Instrument {
     /// unbekannten Namen.
     pub fn exchange_time_zone(&self) -> Option<TimeZone> {
         crate::tz::exchange_zone(&self.time_zone)
+    }
+
+    /// `true`, wenn das Instrument eine US-Aktie bzw. ein US-ETF ist, für die
+    /// der Schalter „Vor-/Nachbörse Aktien (ETH)“ gilt (USD, Börsenzeitzone
+    /// `America/New_York`). Ausländische Aktien (z. B. über conId in EUR)
+    /// bleiben davon unberührt.
+    pub fn supports_us_eth(&self) -> bool {
+        self.kind == InstrumentKind::Stock
+            && self.currency.eq_ignore_ascii_case("USD")
+            && self
+                .exchange_time_zone()
+                .is_some_and(|tz| tz.iana_name() == Some("America/New_York"))
+    }
+
+    /// Passende IB-Handelszeiten für die gewählte Handelszeit (`extended_hours`):
+    /// - Futures und US-Aktien mit ETH: ausschließlich volle `trading_hours`
+    ///   (kein Ausweichen auf `liquid_hours`, sonst würden Overnight-/Vorbörsen-Kerzen
+    ///   fälschlich als außerhalb der Sitzung gewertet);
+    /// - Aktien mit RTH: ausschließlich `liquid_hours`;
+    /// - Indizes: `liquid_hours`, sonst `trading_hours`.
+    pub fn hours_for(&self, extended_hours: bool) -> Option<&MarketHours> {
+        match self.kind {
+            InstrumentKind::Future => self.trading_hours.as_ref(),
+            InstrumentKind::Stock if extended_hours && self.supports_us_eth() => {
+                self.trading_hours.as_ref()
+            }
+            InstrumentKind::Stock => self.liquid_hours.as_ref(),
+            InstrumentKind::Index => self.liquid_hours.as_ref().or(self.trading_hours.as_ref()),
+        }
+    }
+
+    /// `true`, wenn die passenden Handelszeiten fehlen oder `now_sec` nicht mehr
+    /// abdecken (z. B. bei lang gecachten Futures-Kontrakten nach Ablauf des
+    /// mehrtägigen IB-Kalenderfensters).
+    pub fn hours_need_refresh(&self, now_sec: i64, extended_hours: bool) -> bool {
+        self.hours_for(extended_hours)
+            .is_none_or(|h| !h.is_covered(now_sec))
     }
 
     /// Prüft die Angaben, die eine Abfrage und die Anzeige festlegen: conId
@@ -119,6 +164,8 @@ mod tests {
             time_zone: time_zone.into(),
             contract_month: None,
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -149,5 +196,28 @@ mod tests {
             i.min_tick = tick;
             assert!(i.validate().is_err(), "{tick}");
         }
+    }
+
+    #[test]
+    fn full_session_hours_never_fall_back_to_liquid_hours() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let liquid = MarketHours::parse(&["20261208:0930-20261208:1600"], &ny).unwrap();
+        let mut stock = spy("America/New_York", 756_733);
+        stock.liquid_hours = Some(liquid.clone());
+        stock.trading_hours = None;
+        assert!(stock.hours_for(false).is_some());
+        assert!(
+            stock.hours_for(true).is_none(),
+            "ETH-Aktie darf nicht auf liquidHours ausweichen"
+        );
+
+        let mut fut = spy("America/Chicago", 123_456);
+        fut.kind = InstrumentKind::Future;
+        fut.liquid_hours = Some(liquid);
+        fut.trading_hours = None;
+        assert!(
+            fut.hours_for(false).is_none(),
+            "Future darf nicht auf liquidHours ausweichen"
+        );
     }
 }

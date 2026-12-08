@@ -44,6 +44,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use jiff::Timestamp;
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Span};
 
 use crate::classify::classify;
@@ -60,6 +61,8 @@ pub struct LiveRequest {
     /// Futures: Kontraktmonat `JJJJ-MM`; sonst der nächste nicht abgelaufene.
     pub month: Option<String>,
     pub bar_size: BarSize,
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen (`1m`–`4h`).
+    pub extended_hours: bool,
 }
 
 /// Nur reguläre Handelszeit bei Aktien und Indizes, volle Zeit bei
@@ -67,6 +70,20 @@ pub struct LiveRequest {
 /// [`default_duration`](crate::ib::default_duration).
 pub fn use_rth(instrument: &Instrument) -> bool {
     instrument.kind != InstrumentKind::Future
+}
+
+/// Handelszeit einer Reihe: Futures immer voll (`false`), Indizes immer
+/// regulär (`true`), US-Aktien/ETFs ([`Instrument::supports_us_eth`]) regulär
+/// außer mit Vor-/Nachbörse (`extended_hours`) auf Intraday-Zeiträumen
+/// (`1m`–`4h`). Nicht-US-Aktien bleiben stets bei regulärer Handelszeit.
+pub fn use_rth_for(instrument: &Instrument, bar_size: BarSize, extended_hours: bool) -> bool {
+    match instrument.kind {
+        InstrumentKind::Future => false,
+        InstrumentKind::Index => true,
+        InstrumentKind::Stock => {
+            !(extended_hours && !bar_size.is_dated() && instrument.supports_us_eth())
+        }
+    }
 }
 
 /// Ereignis für das Fenster.
@@ -112,7 +129,7 @@ pub enum LiveEvent {
     },
 }
 
-/// Anderes Symbol oder andere Kerzengröße im selben Fenster.
+/// Anderes Symbol, andere Kerzengröße oder andere Handelszeit im selben Fenster.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Switch {
     /// Nummer des Wechsels, vom Fenster vergeben und steigend.
@@ -121,6 +138,8 @@ pub struct Switch {
     /// Futures: Kontraktmonat `JJJJ-MM`; sonst der nächste nicht abgelaufene.
     pub month: Option<String>,
     pub bar_size: BarSize,
+    /// Vor-/Nachbörse (`ETH`) für Aktien auf Intraday-Zeiträumen (`1m`–`4h`).
+    pub extended_hours: bool,
 }
 
 enum Command {
@@ -386,6 +405,8 @@ struct Run<E> {
     reresolved: bool,
     /// Elemente des Streams, die schon vor „gesendet“ kamen.
     pending: VecDeque<Tapped>,
+    /// Zeitpunkt der letzten Kalender-Ablaufprüfung auf einem laufenden Stream.
+    last_hours_check: Instant,
     /// Das Fenster nimmt keine Ereignisse mehr an.
     gone: bool,
 }
@@ -427,7 +448,11 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             return;
         };
         self.primed = true;
-        let key = Hub::series_key(instrument, self.request.bar_size);
+        let key = Hub::series_key_for(
+            instrument,
+            self.request.bar_size,
+            self.request.extended_hours,
+        );
         if let Some((cached, epoch)) = self.hub.cached_series(&key) {
             log::info!("Reihe {key}: {} Kerzen aus dem Cache", cached.bars().len());
             self.send(LiveEvent::Cached {
@@ -530,10 +555,11 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     fn switch(&mut self, switch: Switch) {
         let keep = switch.spec == self.request.spec && switch.month == self.request.month;
         log::info!(
-            "Wechsel {}: {} {}",
+            "Wechsel {}: {} {}{}",
             switch.generation,
             describe(&switch.spec),
-            switch.bar_size.as_str()
+            switch.bar_size.as_str(),
+            if switch.extended_hours { " ETH" } else { "" },
         );
         // Meldungen, die vor dem Wechsel kamen, gehören zur alten Sitzung;
         // was die Verbindung betrifft (Farmen, 1100), bleibt über den
@@ -548,6 +574,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.request.spec = switch.spec;
         self.request.month = switch.month;
         self.request.bar_size = switch.bar_size;
+        self.request.extended_hours = switch.extended_hours;
         if !keep {
             self.instrument = None;
             self.remembered = false;
@@ -591,9 +618,74 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         }
     }
 
+    /// Übernimmt im Hub bereits aufgefrischte Handelszeiten für `con_id`
+    /// (Propagierung an alle parallelen Charts) und stößt bei abgelaufener
+    /// Abdeckung eine gedrosselte Aktualisierung über die feste `con_id` an.
+    /// Gibt `false` zurück, wenn während des Wartens ein Wechsel oder Schließen
+    /// eintraf.
+    fn sync_hours(&mut self, session: u64, inbox: &mut Inbox, force_check: bool) -> bool {
+        const STREAM_CHECK_GAP: Duration = Duration::from_secs(60);
+        let Some(mut instrument) = self.instrument.clone() else {
+            return true;
+        };
+        if let Some((lh, th)) = self.hub.cached_hours(instrument.con_id)
+            && (instrument.liquid_hours != lh || instrument.trading_hours != th)
+        {
+            instrument.liquid_hours = lh;
+            instrument.trading_hours = th;
+            self.show_instrument(instrument.clone());
+        }
+        let now_inst = Instant::now();
+        if !force_check && now_inst.duration_since(self.last_hours_check) < STREAM_CHECK_GAP {
+            return true;
+        }
+        self.last_hours_check = now_inst;
+        if !instrument.hours_need_refresh(Timestamp::now().as_second(), self.request.extended_hours)
+        {
+            return true;
+        }
+        if !self.hub.claim_hours_refresh(instrument.con_id) {
+            return true;
+        }
+        let Some(c) = self.conn.as_mut() else {
+            self.hub.release_hours_refresh(instrument.con_id);
+            return true;
+        };
+        let by_id = InstrumentSpec::Contract(instrument.con_id);
+        match inbox.pause(c.session.wait_before_resolve(&by_id)) {
+            Woke::Timeout => match c.session.resolve(&by_id, None, None) {
+                Ok(fresh) if fresh.con_id == instrument.con_id => {
+                    instrument.liquid_hours = fresh.liquid_hours.clone();
+                    instrument.trading_hours = fresh.trading_hours.clone();
+                    self.hub.update_hours(
+                        instrument.con_id,
+                        fresh.liquid_hours,
+                        fresh.trading_hours,
+                    );
+                    self.show_instrument(instrument);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::debug!(
+                        "Sitzung {session}: Handelszeiten-Refresh für conId {} übersprungen: {e}",
+                        instrument.con_id
+                    );
+                }
+            },
+            Woke::Switch | Woke::Close => {
+                self.hub.release_hours_refresh(instrument.con_id);
+                return false;
+            }
+        }
+        true
+    }
+
     /// Liest Meldungen und Abo bis höchstens `until`; ein Befehl in
     /// `inbox` beendet das Lesen sofort.
     fn read(&mut self, inbox: &mut Inbox, session: u64, until: Instant) {
+        if !self.sync_hours(session, inbox, false) {
+            return;
+        }
         let Some(mut conn) = self.conn.take() else {
             self.on(session, Input::StreamEnded);
             return;
@@ -662,6 +754,7 @@ fn run(
         remembered: false,
         reresolved: false,
         pending: VecDeque::new(),
+        last_hours_check: Instant::now(),
         gone: false,
     };
     r.prime();
@@ -768,6 +861,15 @@ fn run(
                     r.remembered = true;
                     r.show_instrument(instrument);
                     r.prime();
+                    // Lang gecachte Kontrakte (z. B. Futures bis Verfall) behalten
+                    // ihre Identität, frischen aber abgelaufene IB-Handelszeiten
+                    // gezielt über ihre feste `con_id` auf (inkl. Propagierung).
+                    if !r.sync_hours(session, &mut inbox, true) {
+                        if inbox.closing() {
+                            break 'run;
+                        }
+                        continue 'run;
+                    }
                     r.on(session, Input::Resolved);
                     continue;
                 }
@@ -813,11 +915,13 @@ fn run(
             }
             Step::Stream => {
                 let bar_size = r.request.bar_size;
+                let extended_hours = r.request.extended_hours;
                 // Am laufenden Stream der Reihe oder an einem neuen; die
                 // Bremse wartet dessen Thread ab.
                 let started = match (r.conn.as_ref(), r.instrument.as_ref()) {
                     (Some(c), Some(instrument)) => {
-                        r.hub.tap(c.link, &c.session, instrument, bar_size)
+                        r.hub
+                            .tap_for(c.link, &c.session, instrument, bar_size, extended_hours)
                     }
                     _ => Err(IbError::Data("keine Sitzung oder kein Instrument".into())),
                 };
@@ -987,6 +1091,7 @@ mod tests {
             spec: InstrumentSpec::parse("SPY", None),
             month: None,
             bar_size: BarSize::M5,
+            extended_hours: false,
         }
     }
 
@@ -1019,6 +1124,7 @@ mod tests {
             spec: InstrumentSpec::parse(symbol, None),
             month: None,
             bar_size: BarSize::M1,
+            extended_hours: false,
         }
     }
 
@@ -1336,6 +1442,7 @@ mod tests {
             spec,
             month: None,
             bar_size: BarSize::M1,
+            extended_hours: false,
         });
         assert!(wait_until(Duration::from_secs(1), || events
             .lock()
@@ -1387,5 +1494,44 @@ mod tests {
             && waiting(&b_events)));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         drop((a, b));
+    }
+
+    #[test]
+    fn use_rth_for_applies_eth_only_to_intraday_stocks() {
+        let mut inst = Instrument {
+            con_id: 1,
+            kind: InstrumentKind::Stock,
+            symbol: "SPY".into(),
+            local_symbol: "SPY".into(),
+            exchange: "SMART".into(),
+            primary_exchange: Some("ARCA".into()),
+            trading_class: "SPY".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        };
+        assert!(use_rth_for(&inst, BarSize::M5, false));
+        assert!(!use_rth_for(&inst, BarSize::M5, true));
+        assert!(!use_rth_for(&inst, BarSize::H4, true));
+        assert!(use_rth_for(&inst, BarSize::D1, true));
+        assert!(use_rth_for(&inst, BarSize::W1, true));
+        let rth_key = Hub::series_key_for(&inst, BarSize::M5, false);
+        let eth_key = Hub::series_key_for(&inst, BarSize::M5, true);
+        assert_ne!(rth_key, eth_key);
+        // Nicht-US-Aktie (EUR / Europe/Berlin) bleibt trotz ETH-Schalter regulär.
+        let mut eur_stock = inst.clone();
+        eur_stock.currency = "EUR".into();
+        eur_stock.time_zone = "Europe/Berlin".into();
+        assert!(use_rth_for(&eur_stock, BarSize::M5, true));
+        inst.kind = InstrumentKind::Index;
+        assert!(use_rth_for(&inst, BarSize::M5, true));
+        inst.kind = InstrumentKind::Future;
+        assert!(!use_rth_for(&inst, BarSize::M5, false));
+        assert!(!use_rth_for(&inst, BarSize::D1, false));
     }
 }

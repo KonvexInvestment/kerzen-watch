@@ -325,7 +325,7 @@ fn schedule_zone(kind: InstrumentKind) -> Option<TimeZone> {
     }
 }
 
-fn date_shift(date: Date, days: i32) -> Option<Date> {
+pub(crate) fn date_shift(date: Date, days: i32) -> Option<Date> {
     let mut d = date;
     if days >= 0 {
         for _ in 0..days {
@@ -339,7 +339,7 @@ fn date_shift(date: Date, days: i32) -> Option<Date> {
     Some(d)
 }
 
-fn civil_to_sec(tz: &TimeZone, date: Date, hour: i8, minute: i8) -> Option<i64> {
+pub(crate) fn civil_to_sec(tz: &TimeZone, date: Date, hour: i8, minute: i8) -> Option<i64> {
     let t = Time::new(hour, minute, 0, 0).ok()?;
     let zoned = date.to_datetime(t).to_zoned_datetime(tz.clone()).ok()?;
     Some(zoned.timestamp().as_second())
@@ -383,7 +383,7 @@ fn is_us_closed_friday(d: Date) -> bool {
 /// sowie 3. Juli und 24. Dezember, wenn sie auf Mo–Do fallen (am Freitag sind
 /// sie beobachtete Ganztagesfeiertage und werden bereits über
 /// [`is_us_closed_friday`] abgefangen).
-fn is_us_early_close_day(d: Date) -> bool {
+pub(crate) fn is_us_early_close_day(d: Date) -> bool {
     let black_friday =
         d.weekday() == Weekday::Friday && d.month() == 11 && (23..=29).contains(&d.day());
     let holiday_eve =
@@ -396,6 +396,7 @@ fn session_close_for_friday(
     kind: InstrumentKind,
     tz: &TimeZone,
     friday: Date,
+    extended_hours: bool,
 ) -> Option<(Date, i64)> {
     let close_date = if is_us_closed_friday(friday) {
         date_shift(friday, -1)?
@@ -403,6 +404,13 @@ fn session_close_for_friday(
         friday
     };
     let close_hour = match kind {
+        InstrumentKind::Stock if extended_hours => {
+            if is_us_early_close_day(close_date) {
+                17
+            } else {
+                20
+            }
+        }
         InstrumentKind::Stock | InstrumentKind::Index if is_us_early_close_day(close_date) => 13,
         _ => 16,
     };
@@ -410,17 +418,24 @@ fn session_close_for_friday(
     Some((close_date, sec))
 }
 
-/// Wochenendfenster für `kind` und `currency` zum Zeitpunkt `now`.
-/// `None` während der regulären Handelswoche oder bei Nicht-USD-Instrumenten.
-///
-/// - **USD-Futures:** Freitag 16:00 Chicago bis Sonntag 17:00 Chicago (bei
-///   ganztägigem US-Feiertag am Freitag wie Karfreitag ab Donnerstag 16:00).
-/// - **USD-Aktien und -Indizes:** Freitag 16:00 New York bis Montag 09:30 New
-///   York (an verkürzten Handelstagen wie Black Friday ab 13:00 New York; bei
-///   geschlossenem Freitag ab Donnerstagsschluss).
+/// Wochenendfenster für `kind` und `currency` zum Zeitpunkt `now` (reguläre
+/// Handelszeit bei Aktien/Indizes, volle Handelszeit bei Futures).
 pub fn weekend_window(
     kind: InstrumentKind,
     currency: &str,
+    now: Timestamp,
+) -> Option<WeekendWindow> {
+    weekend_window_for(kind, currency, false, now)
+}
+
+/// Wie [`weekend_window`], berücksichtigt aber optional Vor-/Nachbörse (`ETH`)
+/// bei US-Aktien/ETFs: Dann läuft IB freitags bis 20:00 New York (an
+/// verkürzten Handelstagen bis 17:00) und montags ab 04:00 New York, sodass
+/// Hyperliquid erst dazwischen übernimmt.
+pub fn weekend_window_for(
+    kind: InstrumentKind,
+    currency: &str,
+    extended_hours: bool,
     now: Timestamp,
 ) -> Option<WeekendWindow> {
     if !currency.eq_ignore_ascii_case("USD") {
@@ -445,9 +460,10 @@ pub fn weekend_window(
         }
         _ => return None,
     };
-    let (_, start) = session_close_for_friday(kind, &tz, friday)?;
+    let (_, start) = session_close_for_friday(kind, &tz, friday, extended_hours)?;
     let end = match kind {
         InstrumentKind::Future => civil_to_sec(&tz, date_shift(friday, 2)?, 17, 0)?,
+        InstrumentKind::Stock if extended_hours => civil_to_sec(&tz, date_shift(friday, 3)?, 4, 0)?,
         InstrumentKind::Stock | InstrumentKind::Index => {
             civil_to_sec(&tz, date_shift(friday, 3)?, 9, 30)?
         }
@@ -964,6 +980,8 @@ mod tests {
             time_zone: "US/Central".into(),
             contract_month: None,
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -1835,5 +1853,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extended_hours_stock_weekend_window_waits_for_20_et_and_ends_at_04_et() {
+        // Freitag 18:00 New York (= 23:00 UTC im Dezember): RTH schon zu, ETH läuft noch.
+        let fri_eth: Timestamp = "2026-12-04T23:00:00Z".parse().unwrap();
+        assert!(weekend_window(InstrumentKind::Stock, "USD", fri_eth).is_some());
+        assert!(weekend_window_for(InstrumentKind::Stock, "USD", true, fri_eth).is_none());
+        // Samstag 12:00 UTC: beide im Wochenende.
+        let sat: Timestamp = "2026-12-05T12:00:00Z".parse().unwrap();
+        let w = weekend_window_for(InstrumentKind::Stock, "USD", true, sat).unwrap();
+        assert!(w.start < sat.as_second() && sat.as_second() < w.end);
+        // Montag 06:00 New York (= 11:00 UTC im Dezember): RTH noch zu, ETH schon offen.
+        let mon_eth: Timestamp = "2026-12-07T11:00:00Z".parse().unwrap();
+        assert!(weekend_window(InstrumentKind::Stock, "USD", mon_eth).is_some());
+        assert!(weekend_window_for(InstrumentKind::Stock, "USD", true, mon_eth).is_none());
     }
 }

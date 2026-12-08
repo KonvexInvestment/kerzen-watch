@@ -47,11 +47,27 @@ pub const LAYOUT_PRESETS: [Grid; 8] = [
 /// Rechteck `(x, y, w, h)` in physischen Pixeln für Verankerungen und Tooltips.
 pub type UiBox = (i64, i64, i64, i64);
 
+/// Aufschrift für den Vor-/Nachbörse-Schalter in der Kopfleiste.
+pub const ETH_LABEL: &str = "ETH";
+
+/// Synchronisations-Schalter im Layout-Popover für Raster mit mehreren Zellen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridSync {
+    /// Gleiche Kerzengröße für alle Zellen (`alle`).
+    pub size: bool,
+    /// Gleiches Symbol für alle Zellen (Multi-Timeframe).
+    pub symbol: bool,
+    /// Zeitbasiertes Fadenkreuz über alle Zellen.
+    pub crosshair: bool,
+}
+
 /// Treffer in der Kopfleiste.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TopBarHit {
     SymbolSearch,
     BarSize(BarSize),
+    /// Vor- und Nachbörse (ETH) bei US-Aktien/ETFs (1m–4h) umschalten.
+    ExtendedHours,
     LayoutToggle,
     SyncToggle,
     ToggleList,
@@ -77,6 +93,8 @@ pub struct TopBarState<'a> {
     pub settings_open: bool,
     /// Menü „Indikatoren“ offen.
     pub indicators_open: bool,
+    /// Vor- und Nachbörse (ETH) für Aktien/ETFs aktiv.
+    pub extended_hours: bool,
     /// Live-Fenster mit Wechselmöglichkeit (`false` bei Testdatei/künstlich).
     pub can_switch: bool,
 }
@@ -184,7 +202,18 @@ impl TopBarLayout {
         if ix > pad_x {
             indicators_box = Some((ix, btn_y, iw, btn_h));
             fields.push((ix, btn_y, iw, btn_h, TopBarHit::Indicators));
-            right_edge = ix - div_gap;
+            right_edge = ix - gap;
+        }
+        // ETH-Schalter (Vor-/Nachbörse für Aktien/ETFs, nur Live mit Wechsel).
+        if state.can_switch {
+            let ew = text_w(ETH_LABEL) + (12.0 * scale).round() as i64;
+            let ex = right_edge - ew;
+            if ex > pad_x {
+                fields.push((ex, btn_y, ew, btn_h, TopBarHit::ExtendedHours));
+                right_edge = ex - div_gap;
+            }
+        } else {
+            right_edge -= div_gap.saturating_sub(gap);
         }
 
         // --- Linke Gruppe (Symbolfeld, dann Kerzengrößen) ---
@@ -269,6 +298,13 @@ impl TopBarLayout {
         let text = match hit {
             TopBarHit::SymbolSearch => "Symbol suchen oder einfach tippen",
             TopBarHit::BarSize(_) => return None,
+            TopBarHit::ExtendedHours => {
+                if state.extended_hours {
+                    "Vor-/Nachbörse Aktien (ETH ein – Klick für RTH)"
+                } else {
+                    "Vor-/Nachbörse Aktien (RTH – Klick für ETH)"
+                }
+            }
             TopBarHit::LayoutToggle => "Chart-Raster wählen (z. B. 2×2)",
             TopBarHit::SyncToggle => {
                 if state.same_size {
@@ -520,6 +556,40 @@ pub fn topbar_scene(
                 };
                 scene.labels.extend(label(
                     text,
+                    fx + (fw - tw) / 2,
+                    text_top,
+                    style,
+                    area(fx, fy, fw, fh),
+                ));
+            }
+            TopBarHit::ExtendedHours => {
+                let active = state.extended_hours;
+                if active {
+                    scene
+                        .overlays
+                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
+                    scene.overlays.extend(overlay(
+                        fx + (4.0 * l.scale).round() as i64,
+                        l.height - sep - accent_h,
+                        (fw - (8.0 * l.scale).round() as i64).max(2),
+                        accent_h,
+                        Ink::Accent,
+                    ));
+                } else if is_hover {
+                    scene
+                        .overlays
+                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
+                }
+                let tw = i64::from(l.metrics.box_width(ETH_LABEL, l.scale));
+                let style = if active {
+                    TextStyle::Crosshair
+                } else if is_hover {
+                    TextStyle::Strong
+                } else {
+                    TextStyle::Normal
+                };
+                scene.labels.extend(label(
+                    ETH_LABEL,
                     fx + (fw - tw) / 2,
                     text_top,
                     style,
@@ -783,6 +853,8 @@ fn draw_mini_grid(
 pub enum LayoutPopoverHit {
     Grid(Grid),
     SyncToggle,
+    SyncSymbol,
+    SyncCrosshair,
 }
 
 /// Aufklappbares Layout-Menü unter dem Layout-Schalter der Kopfleiste.
@@ -792,6 +864,9 @@ pub struct LayoutPopoverLayout {
     pub y0: i64,
     pub width: i64,
     pub height: i64,
+    pad: i64,
+    pad_y: i64,
+    header_h: i64,
     scale: f64,
     metrics: TextMetrics,
     /// `(x, y, w, h, hit)` in Fensterkoordinaten.
@@ -808,28 +883,71 @@ impl LayoutPopoverLayout {
         show_sync: bool,
     ) -> Option<LayoutPopoverLayout> {
         let scale = normalize_scale(scale);
-        let pad = (10.0 * scale).round() as i64;
-        let gap = (6.0 * scale).round() as i64;
-        let card_w = (54.0 * scale).round() as i64;
-        let card_h = (44.0 * scale).round() as i64;
         let box_h = i64::from(metrics.box_height(scale));
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        let header_h = box_h + 2 * pad_y;
-        let cols = 4i64;
-        let rows = (LAYOUT_PRESETS.len() as i64 + cols - 1) / cols;
-        let grid_w = cols * card_w + (cols - 1) * gap;
-        let grid_h = rows * card_h + (rows - 1) * gap;
-        let sync_h = if show_sync {
-            box_h + 2 * pad_y + gap
-        } else {
-            0
-        };
-        let w = grid_w + 2 * pad;
-        let h = header_h + pad + grid_h + sync_h + pad;
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
-        if w > ww || h > wh {
-            return None;
+        let normal_pad = (10.0 * scale).round() as i64;
+        let normal_gap = (6.0 * scale).round() as i64;
+        let normal_pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let compact_pad = (6.0 * scale).round().max(1.0) as i64;
+        let compact_gap = (4.0 * scale).round().max(1.0) as i64;
+        let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
+        let card_w_norm = (54.0 * scale).round() as i64;
+        let card_h_norm = (44.0 * scale).round() as i64;
+        let card_h_compact = box_h + (20.0 * scale).round() as i64;
+        let card_w_flat = (48.0 * scale).round() as i64;
+        let card_h_flat = box_h + (18.0 * scale).round() as i64;
+
+        // Reguläres 4×2-Popover; in sehr niedrigen einzeiligen Rastern (z. B.
+        // 2×1 bei 193 px Höhe) schaltet das Popover auf kompakte Abstände bzw.
+        // einzeilige Kartenreihe um, damit alle Presets und Sync-Schalter
+        // erreichbar bleiben.
+        let presets = LAYOUT_PRESETS.len() as i64;
+        let candidates = [
+            (
+                normal_pad,
+                normal_gap,
+                normal_pad_y,
+                4i64,
+                card_w_norm,
+                card_h_norm,
+            ),
+            (
+                compact_pad,
+                compact_gap,
+                compact_pad_y,
+                4i64,
+                card_w_norm,
+                card_h_compact,
+            ),
+            (
+                compact_pad,
+                compact_gap,
+                compact_pad_y,
+                presets,
+                card_w_flat,
+                card_h_flat,
+            ),
+        ];
+        let mut chosen = None;
+        for (pad, gap, pad_y, cols, card_w, card_h) in candidates {
+            let header_h = box_h + 2 * pad_y;
+            let rows = (presets + cols - 1) / cols;
+            let grid_w = cols * card_w + (cols - 1) * gap;
+            let grid_h = rows * card_h + (rows - 1) * gap;
+            let sync_row_h = box_h + 2 * pad_y;
+            let sync_h = if show_sync { 3 * sync_row_h + gap } else { 0 };
+            let w = grid_w + 2 * pad;
+            let h = header_h + pad + grid_h + sync_h + pad;
+            if w <= ww && h <= wh {
+                chosen = Some((
+                    pad, gap, pad_y, header_h, cols, card_w, card_h, grid_w, grid_h, sync_row_h, w,
+                    h,
+                ));
+                break;
+            }
         }
+        let (pad, gap, pad_y, header_h, cols, card_w, card_h, grid_w, grid_h, sync_row_h, w, h) =
+            chosen?;
         let (ax, ay, aw, ah) = anchor;
         let margin = (4.0 * scale).round() as i64;
         let mx = margin.min((ww - w).max(0) / 2);
@@ -837,7 +955,7 @@ impl LayoutPopoverLayout {
         let x0 = (ax + aw - w).clamp(mx, ww - w - mx);
         let y0 = (ay + ah + (4.0 * scale).round() as i64).clamp(my, wh - h - my);
 
-        let mut items = Vec::with_capacity(LAYOUT_PRESETS.len() + usize::from(show_sync));
+        let mut items = Vec::with_capacity(LAYOUT_PRESETS.len() + if show_sync { 3 } else { 0 });
         let grid_top = y0 + header_h + pad;
         for (i, &g) in LAYOUT_PRESETS.iter().enumerate() {
             let col = i as i64 % cols;
@@ -848,13 +966,22 @@ impl LayoutPopoverLayout {
         }
         if show_sync {
             let sy = grid_top + grid_h + gap;
-            items.push((
-                x0 + pad,
-                sy,
-                grid_w,
-                box_h + 2 * pad_y,
+            for (k, hit) in [
                 LayoutPopoverHit::SyncToggle,
-            ));
+                LayoutPopoverHit::SyncSymbol,
+                LayoutPopoverHit::SyncCrosshair,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                items.push((
+                    x0 + pad,
+                    sy + k as i64 * sync_row_h,
+                    grid_w,
+                    sync_row_h,
+                    hit,
+                ));
+            }
         }
 
         Some(LayoutPopoverLayout {
@@ -862,6 +989,9 @@ impl LayoutPopoverLayout {
             y0,
             width: w,
             height: h,
+            pad,
+            pad_y,
+            header_h,
             scale,
             metrics,
             items,
@@ -888,16 +1018,16 @@ impl LayoutPopoverLayout {
 pub fn layout_popover_scene(
     l: &LayoutPopoverLayout,
     current: Grid,
-    same_size: bool,
+    sync: GridSync,
     hover: Option<LayoutPopoverHit>,
     scene: &mut Scene,
 ) {
     scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
     let sep = l.scale.round().max(1.0) as i64;
-    let pad = (10.0 * l.scale).round() as i64;
-    let pad_y = (PAD_Y_LOGICAL * l.scale).round() as i64;
+    let pad = l.pad;
+    let pad_y = l.pad_y;
     let box_h = i64::from(l.metrics.box_height(l.scale));
-    let header_h = box_h + 2 * pad_y;
+    let header_h = l.header_h;
     let clip = area(l.x0, l.y0, l.width, l.height);
 
     scene
@@ -937,10 +1067,17 @@ pub fn layout_popover_scene(
                     sep,
                     if chosen { Ink::Accent } else { Ink::Axis },
                 );
-                let icon_w = 24.0 * l.scale;
-                let icon_h = 16.0 * l.scale;
+                let pad_b = if ih >= (42.0 * l.scale).round() as i64 {
+                    (3.0 * l.scale).round() as i64
+                } else {
+                    (2.0 * l.scale).round().max(1.0) as i64
+                };
+                let label_y = iy + ih - box_h - pad_b;
+                let avail_icon = (label_y - iy - (4.0 * l.scale).round() as i64).max(0) as f64;
+                let icon_h = avail_icon.min(16.0 * l.scale);
+                let icon_w = (icon_h * 1.5).min(24.0 * l.scale);
                 let gx = ix as f64 + (iw as f64 - icon_w) * 0.5;
-                let gy = iy as f64 + 6.0 * l.scale;
+                let gy = iy as f64 + ((label_y - iy) as f64 - icon_h) * 0.5;
                 let icon_ink = if chosen {
                     Ink::Accent
                 } else if is_hover {
@@ -954,7 +1091,7 @@ pub fn layout_popover_scene(
                 scene.labels.extend(label(
                     &text,
                     ix + (iw - tw) / 2,
-                    iy + ih - box_h - (3.0 * l.scale).round() as i64,
+                    label_y,
                     if chosen {
                         TextStyle::Crosshair
                     } else {
@@ -963,19 +1100,27 @@ pub fn layout_popover_scene(
                     area(ix, iy, iw, ih),
                 ));
             }
-            LayoutPopoverHit::SyncToggle => {
+            LayoutPopoverHit::SyncToggle
+            | LayoutPopoverHit::SyncSymbol
+            | LayoutPopoverHit::SyncCrosshair => {
                 if is_hover {
                     scene
                         .overlays
                         .extend(overlay(ix, iy, iw, ih, Ink::HoverBack));
                 }
-                let mark = if same_size { "●" } else { "○" };
-                let text = format!("{mark} Zeitraum synchron (alle)");
+                let (on, caption) = match hit {
+                    LayoutPopoverHit::SyncToggle => (sync.size, "Zeitraum synchron (alle)"),
+                    LayoutPopoverHit::SyncSymbol => (sync.symbol, "Symbol synchron"),
+                    LayoutPopoverHit::SyncCrosshair => (sync.crosshair, "Fadenkreuz synchron"),
+                    LayoutPopoverHit::Grid(_) => unreachable!(),
+                };
+                let mark = if on { "●" } else { "○" };
+                let text = format!("{mark} {caption}");
                 scene.labels.extend(label(
                     &text,
                     ix + (6.0 * l.scale).round() as i64,
                     iy + pad_y,
-                    if same_size {
+                    if on {
                         TextStyle::Crosshair
                     } else {
                         TextStyle::Normal
@@ -1190,6 +1335,7 @@ mod tests {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            extended_hours: false,
         }
     }
 
@@ -1249,7 +1395,7 @@ mod tests {
         let top = TopBarLayout::new(1200, 700, 1.0, METRICS, &st).unwrap();
         let pop = LayoutPopoverLayout::new(top.layout_box.unwrap(), 1200, 700, 1.0, METRICS, true)
             .unwrap();
-        assert_eq!(pop.items.len(), LAYOUT_PRESETS.len() + 1);
+        assert_eq!(pop.items.len(), LAYOUT_PRESETS.len() + 3);
         for &(ix, iy, _, _, want) in &pop.items {
             assert_eq!(pop.hit(ix as f64 + 4.0, iy as f64 + 4.0), Some(want));
         }
@@ -1257,11 +1403,54 @@ mod tests {
         layout_popover_scene(
             &pop,
             st.grid,
-            true,
+            GridSync {
+                size: true,
+                symbol: false,
+                crosshair: true,
+            },
             Some(LayoutPopoverHit::SyncToggle),
             &mut scene,
         );
-        assert!(scene.labels.iter().any(|t| t.text.contains("synchron")));
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|t| t.text.contains("Zeitraum synchron"))
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|t| t.text.contains("Symbol synchron"))
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|t| t.text.contains("Fadenkreuz synchron"))
+        );
+
+        // Auch in einem niedrigen einzeiligen 2×1-Fenster (193 px Höhe) bleiben
+        // alle Presets und alle drei Sync-Schalter erreichbar.
+        let short_metrics = TextMetrics {
+            advance: 7.0,
+            line_height: 16.0,
+        };
+        let top_short = TopBarLayout::new(520, 193, 1.0, short_metrics, &st).unwrap();
+        let pop_short = LayoutPopoverLayout::new(
+            top_short.layout_box.unwrap(),
+            520,
+            193,
+            1.0,
+            short_metrics,
+            true,
+        )
+        .expect("Layout-Popover muss bei 193 px Höhe kompakt passen");
+        assert!(pop_short.height <= 193);
+        assert_eq!(pop_short.items.len(), LAYOUT_PRESETS.len() + 3);
+        for &(ix, iy, _, _, want) in &pop_short.items {
+            assert_eq!(pop_short.hit(ix as f64 + 4.0, iy as f64 + 4.0), Some(want));
+        }
     }
 
     #[test]

@@ -1053,6 +1053,13 @@ fn last_trade_date(contract: &Contract) -> Option<jiff::civil::Date> {
 /// `ContractDetails` → [`Candidate`].
 pub fn candidate_from_details(d: &ContractDetails) -> Candidate {
     let c = &d.contract;
+    let zone = exchange_zone(&d.time_zone_id);
+    let liquid_hours = zone
+        .as_ref()
+        .and_then(|z| MarketHours::parse(&d.liquid_hours, z).ok());
+    let trading_hours = zone
+        .as_ref()
+        .and_then(|z| MarketHours::parse(&d.trading_hours, z).ok());
     Candidate {
         con_id: i64::from(c.contract_id),
         sec_type: c.security_type.as_str().to_owned(),
@@ -1067,6 +1074,8 @@ pub fn candidate_from_details(d: &ContractDetails) -> Candidate {
         last_trade_date: last_trade_date(c),
         min_tick: d.min_tick,
         time_zone: d.time_zone_id.clone(),
+        liquid_hours,
+        trading_hours,
     }
 }
 
@@ -1799,6 +1808,8 @@ mod tests {
             last_trade_date: None,
             min_tick: 0.01,
             time_zone: "US/Eastern".into(),
+            liquid_hours: None,
+            trading_hours: None,
         }
         .to_instrument(InstrumentKind::Stock);
         let mut other = ContractDetails::default();
@@ -1842,6 +1853,8 @@ mod tests {
             last_trade_date: None,
             min_tick: 0.01,
             time_zone: "US/Eastern".into(),
+            liquid_hours: None,
+            trading_hours: None,
         };
         let a = HistoryRequest {
             instrument: candidate.to_instrument(InstrumentKind::Stock),
@@ -1873,6 +1886,8 @@ mod tests {
             last_trade_date: Some(last),
             min_tick: 0.05,
             time_zone: "US/Central".into(),
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 

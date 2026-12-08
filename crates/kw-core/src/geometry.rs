@@ -232,6 +232,12 @@ pub enum Ink {
     LabelBack,
     /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
     WeekendBack,
+    /// Dezenter Hintergrund für vor- und nachbörsliche Kerzen (ETH bei Aktien/ETFs).
+    ExtendedBack,
+    /// Sehr dezente Rasterlinien an Preis- und Zeitachse.
+    Grid,
+    /// Aktuelle Preislinie und ihr Preiskasten an der Achse (in Kerzenrichtung).
+    LastPrice(Direction),
     /// Ruhiger Chrom-Hintergrund für Kopfleiste, Werkzeugleiste und Watchlist.
     PanelBack,
     /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
@@ -338,6 +344,8 @@ pub struct Target {
 pub enum TargetTag {
     /// Indikator mit dieser Nummer in der Auswahl des Charts entfernen.
     RemoveIndicator(usize),
+    /// Zur neuesten Kerze springen (wenn sie links außerhalb des Bildes liegt).
+    JumpToLatest,
 }
 
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in
@@ -1254,6 +1262,7 @@ mod tests {
                     price_hi: 200.0,
                     plot,
                     scale: 1.0,
+                    log_scale: false,
                 };
                 let xs: Vec<i64> = columns(&bars, &v).iter().map(|c| c.x).collect();
                 assert_eq!(

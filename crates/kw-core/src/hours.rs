@@ -14,6 +14,7 @@
 use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 
 /// Börsenstatus zu einem Zeitpunkt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +27,7 @@ pub enum MarketStatus {
 
 /// Sitzungen als halboffene Intervalle `[start, end)` in Unix-Sekunden, dazu
 /// der Zeitraum, den die Einträge abdecken.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketHours {
     sessions: Vec<(i64, i64)>,
     covered: (i64, i64),
@@ -144,6 +145,44 @@ impl MarketHours {
     pub fn sessions(&self) -> &[(i64, i64)] {
         &self.sessions
     }
+
+    /// Abgedeckter Zeitraum `[start, end)` in Unix-Sekunden.
+    pub fn covered(&self) -> (i64, i64) {
+        self.covered
+    }
+
+    /// `true`, wenn `ts_sec` innerhalb der von IB gelieferten Tage liegt.
+    pub fn is_covered(&self, ts_sec: i64) -> bool {
+        self.covered.0 <= ts_sec && ts_sec < self.covered.1
+    }
+
+    /// Anfang und Ende `(start, end)` der laufenden Handelssitzung zum
+    /// Zeitpunkt `ts_sec`; unmittelbar aneinanderstoßende Teilabschnitte
+    /// (etwa `0400-0930,0930-1600`) werden als durchgehende Sitzung
+    /// zusammengefasst. `None`, wenn zu `ts_sec` keine Sitzung offen ist.
+    pub fn session_bounds_at(&self, ts_sec: i64) -> Option<(i64, i64)> {
+        let mut merged: Option<(i64, i64)> = None;
+        for &(s, e) in &self.sessions {
+            match merged {
+                Some((ms, me)) if s <= me => {
+                    merged = Some((ms, me.max(e)));
+                }
+                Some((ms, me)) => {
+                    if ms <= ts_sec && ts_sec < me {
+                        return Some((ms, me));
+                    }
+                    merged = Some((s, e));
+                }
+                None => merged = Some((s, e)),
+            }
+        }
+        merged.filter(|&(ms, me)| ms <= ts_sec && ts_sec < me)
+    }
+
+    /// Schlusszeit (Unix-Sekunden) der laufenden Handelssitzung bei `ts_sec`.
+    pub fn session_end_at(&self, ts_sec: i64) -> Option<i64> {
+        self.session_bounds_at(ts_sec).map(|(_, end)| end)
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +248,16 @@ mod tests {
         assert_eq!(h.status(ts("2026-11-26T15:00:00Z")), MarketStatus::Closed);
         let two = MarketHours::parse(&["20261130:0400-0930,0930-1600"], &ny()).unwrap();
         assert_eq!(two.sessions().len(), 2);
+        // Nahtlos aneinanderstoßende Teilsitzungen (Pre-Market + RTH) liefern
+        // das durchgehende Sitzungsende 16:00 statt einer künstlichen Grenze 09:30.
+        assert_eq!(
+            two.session_end_at(ts("2026-11-30T13:00:00Z").as_second()),
+            Some(ts("2026-11-30T21:00:00Z").as_second())
+        );
+        assert_eq!(
+            two.session_end_at(ts("2026-11-30T21:00:00Z").as_second()),
+            None
+        );
     }
 
     #[test]

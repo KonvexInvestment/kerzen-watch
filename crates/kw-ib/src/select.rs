@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
 use kw_core::tz::exchange_zone;
-use kw_core::{Instrument, InstrumentKind};
+use kw_core::{Instrument, InstrumentKind, MarketHours};
 
 /// Was auf der Kommandozeile steht.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +403,8 @@ pub struct Candidate {
     pub last_trade_date: Option<Date>,
     pub min_tick: f64,
     pub time_zone: String,
+    pub liquid_hours: Option<MarketHours>,
+    pub trading_hours: Option<MarketHours>,
 }
 
 impl Candidate {
@@ -456,6 +458,8 @@ impl Candidate {
             time_zone: self.time_zone.clone(),
             contract_month: (!self.contract_month.is_empty()).then(|| self.contract_month.clone()),
             last_trade_date: self.last_trade_date,
+            liquid_hours: self.liquid_hours.clone(),
+            trading_hours: self.trading_hours.clone(),
         }
     }
 }
@@ -802,6 +806,8 @@ mod tests {
             last_trade_date: Some(last),
             min_tick: 0.05,
             time_zone: "US/Central".into(),
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -1010,6 +1016,8 @@ mod tests {
             last_trade_date: None,
             min_tick: 0.01,
             time_zone: "US/Eastern".into(),
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 

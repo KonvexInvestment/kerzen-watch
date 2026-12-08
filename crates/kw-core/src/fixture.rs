@@ -196,6 +196,8 @@ mod tests {
                 time_zone: "US/Central".into(),
                 contract_month: Some("202612".into()),
                 last_trade_date: Some(jiff::civil::date(2026, 12, 18)),
+                liquid_hours: None,
+                trading_hours: None,
             },
             bar_size: BarSize::M5,
             what_to_show: "TRADES".into(),

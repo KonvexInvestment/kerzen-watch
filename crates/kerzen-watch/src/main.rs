@@ -20,6 +20,7 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod alerts_store;
 mod app;
 mod bench;
 mod bench_start;
@@ -35,6 +36,7 @@ mod input;
 mod lines;
 mod live;
 mod logger;
+mod notify;
 mod pace;
 mod pane;
 #[cfg(test)]
@@ -358,7 +360,8 @@ fn main() -> ExitCode {
         }
     };
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App::new(event_loop.create_proxy()).with_settings(einstellungen::load());
+    let loaded_settings = einstellungen::load();
+    let mut app = App::new(event_loop.create_proxy()).with_settings(loaded_settings);
     if let Some(mut t) = target {
         let endpoint = Endpoint {
             host: t.host.clone(),
@@ -416,13 +419,16 @@ fn main() -> ExitCode {
             }
             let spec = InstrumentSpec::parse(&w.chart.symbol, w.chart.exchange.as_deref());
             let month = cli.month.clone().filter(|_| from_cli);
+            let extended_hours = !recording && loaded_settings.extended_hours;
             let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
                 .with_request(spec.clone(), month.clone())
+                .with_extended_hours(extended_hours)
                 .with_kept((!from_cli).then(|| w.chart.clone()));
             let request = LiveRequest {
                 spec,
                 month,
                 bar_size: w.chart.bar_size,
+                extended_hours,
             };
             if let Err(e) = app.add_live(live, request, w.frame, w.list) {
                 eprintln!("{}", error_line(&e));
@@ -430,11 +436,19 @@ fn main() -> ExitCode {
             }
             // Ein Mitschnitt gilt einem Chart: kein Raster.
             if !recording
-                && let Err(e) = app.restore_raster(w.grid, w.active, &w.cells, w.same_size)
+                && let Err(e) = app.restore_raster(
+                    w.grid,
+                    w.active,
+                    &w.cells,
+                    w.same_size,
+                    w.sync_symbol,
+                    w.sync_crosshair,
+                )
             {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
+            app.restore_log_panes(&w.log_panes);
             app.restore_indicators(&w.indicators);
         }
         // Watchlist mit Kursen; nicht beim Mitschnitt, der einem Chart gilt
@@ -444,7 +458,8 @@ fn main() -> ExitCode {
             log::info!("Watchlist: {} Symbole", list.items().len());
             app = app
                 .with_watchlist(list)
-                .with_drawings(drawings_store::DrawingStore::load());
+                .with_drawings(drawings_store::DrawingStore::load())
+                .with_alerts(alerts_store::AlertStore::load());
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }

@@ -62,6 +62,10 @@ pub struct Palette {
     pub label_back: Srgb8,
     /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
     pub weekend_back: Srgb8,
+    /// Dezenter Hintergrund der Vor- und Nachbörse (ETH) bei Aktien.
+    pub extended_back: Srgb8,
+    /// Dezente Gitterlinien an den Achsenteilungen.
+    pub grid: Srgb8,
     /// Ruhiger Chrom-Hintergrund für Kopfleiste, Werkzeugleiste und Watchlist.
     pub panel_back: Srgb8,
     /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
@@ -77,6 +81,8 @@ pub struct Palette {
     pub long_option: Srgb8,
     pub entry: Srgb8,
     pub manual: Srgb8,
+    pub key_level: Srgb8,
+    pub alert: Srgb8,
     /// Indikatoren in der Reihenfolge ihrer Auswahl ([`Ink::Study`]).
     pub study: [Srgb8; kw_core::studies::STUDY_COLORS as usize],
 }
@@ -94,6 +100,8 @@ impl Default for Palette {
             crosshair: Srgb8::new(0x75, 0x86, 0x96),
             label_back: Srgb8::new(0x36, 0x3a, 0x45),
             weekend_back: Srgb8::new(0x18, 0x1e, 0x2c),
+            extended_back: Srgb8::new(0x16, 0x1b, 0x28),
+            grid: Srgb8::new(0x1d, 0x22, 0x2e),
             panel_back: Srgb8::new(0x18, 0x1c, 0x27),
             hover_back: Srgb8::new(0x23, 0x28, 0x36),
             active_cell: Srgb8::new(0x2c, 0x33, 0x45),
@@ -103,6 +111,8 @@ impl Default for Palette {
             long_option: Srgb8::new(0x81, 0xd4, 0xfa),
             entry: Srgb8::new(0xe0, 0xe0, 0xe0),
             manual: Srgb8::new(0x5c, 0x8d, 0xff),
+            key_level: Srgb8::new(0x7e, 0x9b, 0xb8),
+            alert: Srgb8::new(0xff, 0xd5, 0x4f),
             study: [
                 Srgb8::new(0xff, 0x98, 0x00),
                 Srgb8::new(0x29, 0x96, 0xf3),
@@ -135,6 +145,8 @@ impl Palette {
             axis: Srgb8::new(0x26, 0x29, 0x30),
             label_back: Srgb8::new(0x1c, 0x1e, 0x24),
             weekend_back: Srgb8::new(0x0c, 0x10, 0x18),
+            extended_back: Srgb8::new(0x09, 0x0d, 0x14),
+            grid: Srgb8::new(0x13, 0x16, 0x1d),
             panel_back: Srgb8::new(0x0a, 0x0b, 0x0f),
             hover_back: Srgb8::new(0x15, 0x17, 0x1e),
             active_cell: Srgb8::new(0x20, 0x24, 0x2f),
@@ -159,6 +171,9 @@ impl Palette {
             Ink::Crosshair => self.crosshair,
             Ink::LabelBack => self.label_back,
             Ink::WeekendBack => self.weekend_back,
+            Ink::ExtendedBack => self.extended_back,
+            Ink::Grid => self.grid,
+            Ink::LastPrice(direction) => self.of(direction),
             Ink::PanelBack => self.panel_back,
             Ink::HoverBack => self.hover_back,
             Ink::ActiveCell => self.active_cell,
@@ -196,6 +211,8 @@ impl Palette {
             LineKind::LongOption => self.long_option,
             LineKind::Entry => self.entry,
             LineKind::Manual => self.manual,
+            LineKind::KeyLevel => self.key_level,
+            LineKind::Alert => self.alert,
         }
     }
 
@@ -268,7 +285,14 @@ mod tests {
 
     fn decorations_differ(p: Palette) {
         let candles = [p.background, p.up, p.down, p.flat];
-        for ink in [Ink::Axis, Ink::Crosshair, Ink::LabelBack, Ink::WeekendBack] {
+        for ink in [
+            Ink::Axis,
+            Ink::Crosshair,
+            Ink::LabelBack,
+            Ink::WeekendBack,
+            Ink::ExtendedBack,
+            Ink::Grid,
+        ] {
             assert!(!candles.contains(&p.ink(ink)), "{ink:?}");
         }
         // Preislinien: unterscheidbar von Kerzen, Achsen und voneinander.
@@ -281,6 +305,8 @@ mod tests {
             p.crosshair,
             p.label_back,
             p.weekend_back,
+            p.extended_back,
+            p.grid,
         ];
         for kind in LineKind::ALL {
             let c = p.ink(Ink::Line(kind));

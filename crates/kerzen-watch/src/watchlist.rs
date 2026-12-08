@@ -674,6 +674,13 @@ impl Watchlist {
         self.weekend_quotes = rows;
     }
 
+    /// `true`, wenn für `key` gerade ein frischer Wochenendkurs aktiv ist.
+    pub fn has_weekend_quote(&self, key: &str) -> bool {
+        self.weekend_quotes
+            .iter()
+            .any(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
+    }
+
     /// Symbole mit offener Position, bei Optionen das des Basiswerts.
     pub fn set_held(&mut self, symbols: Vec<String>) {
         self.held = symbols;
@@ -874,6 +881,7 @@ mod tests {
             delayed: false,
             name: None,
             unknown: false,
+            last_ticks: Vec::new(),
         }
     }
 
@@ -1029,6 +1037,7 @@ mod tests {
                 delayed: false,
                 name: None,
                 unknown: false,
+                last_ticks: Vec::new(),
             },
         ]);
         let rows = row_list(&list, Some(&item("RTY")));

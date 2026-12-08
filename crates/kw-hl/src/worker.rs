@@ -29,6 +29,7 @@ use jiff::tz::TimeZone;
 use kw_core::weekend::{
     Anchor, MarketMatch, MatchKind, WeekendWindow, anchor_time_of, hl_interval, match_instrument,
     transform_weekend_bars, transform_weekend_bucket, weekend_refresh_bar_size, weekend_window,
+    weekend_window_for,
 };
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Tick};
 
@@ -80,6 +81,9 @@ pub struct ChartWatch {
     /// `true`, solange ein aktiver IB-Live-Stream läuft (deckt die laufende
     /// Wanduhrzeit ab, auch wenn nach Schluss kein neuer Tick mehr kommt).
     pub ib_live: bool,
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen (`1m`–`4h`):
+    /// das Wochenendfenster startet erst Fr 20:00 ET und endet Mo 04:00 ET.
+    pub extended_hours: bool,
 }
 
 impl ChartWatch {
@@ -468,7 +472,13 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             return false;
         }
         let any_chart = self.charts.iter().any(|c| {
-            weekend_window(c.instrument.kind, &c.instrument.currency, wall).is_some()
+            weekend_window_for(
+                c.instrument.kind,
+                &c.instrument.currency,
+                c.extended_hours && !c.bar_size.is_dated(),
+                wall,
+            )
+            .is_some()
                 && c.last_ib_bar.is_some()
         });
         if any_chart {
@@ -847,9 +857,12 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     });
                 }
             };
-            let Some(window) =
-                weekend_window(watch.instrument.kind, &watch.instrument.currency, wall)
-            else {
+            let Some(window) = weekend_window_for(
+                watch.instrument.kind,
+                &watch.instrument.currency,
+                watch.extended_hours && !watch.bar_size.is_dated(),
+                wall,
+            ) else {
                 clear(&mut self.chart_states, events);
                 continue;
             };
@@ -1445,6 +1458,8 @@ mod tests {
             time_zone: "US/Central".into(),
             contract_month: Some("202612".into()),
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -1463,6 +1478,8 @@ mod tests {
             time_zone: "US/Eastern".into(),
             contract_month: None,
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -1508,6 +1525,7 @@ mod tests {
                 last_ib_bar: Some(fri_bar),
                 ib_covered_at: Some(fri_close),
                 ib_live: false,
+                extended_hours: false,
             }],
             &mut events,
         );
@@ -1695,6 +1713,7 @@ mod tests {
                 last_ib_bar: Some(fri_bar),
                 ib_covered_at: Some(fri_close),
                 ib_live: false,
+                extended_hours: false,
             }],
             &mut events,
         );
@@ -1748,6 +1767,7 @@ mod tests {
                 last_ib_bar: Some(corrected_bar),
                 ib_covered_at: Some(fri_close),
                 ib_live: false,
+                extended_hours: false,
             }],
             &mut events,
         );
@@ -1780,6 +1800,7 @@ mod tests {
                 last_ib_bar: Some(bad_bar),
                 ib_covered_at: Some(fri_close),
                 ib_live: false,
+                extended_hours: false,
             }],
             &mut events,
         );
@@ -1829,6 +1850,7 @@ mod tests {
                 last_ib_bar: Some(bar_at(fri_close - 300, 6050.0)),
                 ib_covered_at: Some(fri_close),
                 ib_live: false,
+                extended_hours: false,
             }],
             &mut events,
         );
@@ -2077,6 +2099,7 @@ mod tests {
                 }),
                 ib_covered_at: Some(win_start + 60),
                 ib_live: true,
+                extended_hours: false,
             }],
             &mut events,
         );

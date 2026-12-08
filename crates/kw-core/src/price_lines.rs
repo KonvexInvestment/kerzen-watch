@@ -24,15 +24,21 @@ pub enum LineKind {
     Entry,
     /// Eigene Linie von Hand.
     Manual,
+    /// Automatische Sitzungs-Referenz (PDH, PDL, PDC, PMH/PML, ONH/ONL).
+    KeyLevel,
+    /// Aktiver Preis-Alarm.
+    Alert,
 }
 
 impl LineKind {
-    pub const ALL: [LineKind; 5] = [
+    pub const ALL: [LineKind; 7] = [
         LineKind::ShortPut,
         LineKind::ShortCall,
         LineKind::LongOption,
         LineKind::Entry,
         LineKind::Manual,
+        LineKind::KeyLevel,
+        LineKind::Alert,
     ];
 }
 

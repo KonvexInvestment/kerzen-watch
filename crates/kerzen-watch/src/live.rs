@@ -49,7 +49,7 @@ use kw_ib::ib::default_duration;
 use kw_ib::live::Status;
 use kw_ib::replay::{CLOSING_FILE, Closing};
 use kw_ib::select::InstrumentSpec;
-use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth};
+use kw_ib::worker::{LiveEvent, Switch, Worker, use_rth_for};
 
 use crate::chart::{Change, Chart};
 use crate::entry::Wish;
@@ -93,6 +93,9 @@ pub struct Live {
     /// Was der Worker zeigen soll, für den nächsten Wechsel.
     spec: InstrumentSpec,
     month: Option<String>,
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen (`1m`–`4h`);
+    /// bei `--record` immer `false`.
+    extended_hours: bool,
     /// Nummer des letzten Wechsels.
     generation: u64,
     /// Bis der Worker diesen Wechsel bestätigt, wird alles verworfen.
@@ -160,6 +163,7 @@ impl Live {
             stopped: None,
             spec,
             month: None,
+            extended_hours: false,
             generation: 0,
             awaiting: None,
             kept: None,
@@ -178,6 +182,68 @@ impl Live {
         self.spec = spec;
         self.month = month;
         self
+    }
+
+    /// Vor-/Nachbörse (`ETH`) für US-Aktien auf Intraday-Zeiträumen; bei
+    /// Mitschnitten (`--record`) stets aus.
+    pub fn with_extended_hours(mut self, extended_hours: bool) -> Live {
+        self.extended_hours = extended_hours && self.record.is_none();
+        self
+    }
+
+    /// Effektive ETH-Einstellung dieses Live-Charts.
+    pub fn extended_hours(&self) -> bool {
+        self.extended_hours && self.record.is_none()
+    }
+
+    /// `true`, wenn dieser Chart gerade eine US-Intraday-Aktienreihe mit ETH zeigt.
+    pub fn is_stock_eth_active(&self) -> bool {
+        self.extended_hours()
+            && !self.series.bar_size().is_dated()
+            && self
+                .instrument
+                .as_ref()
+                .is_some_and(Instrument::supports_us_eth)
+    }
+
+    /// Ende des laufenden Wochenendfensters, wenn gerade Hyperliquid-Kerzen
+    /// angezeigt werden (für die Begrenzung des Kerzen-Countdowns).
+    pub fn weekend_end(&self) -> Option<i64> {
+        self.weekend_from
+            .and_then(|_| self.weekend_info.as_ref().map(|i| i.window.end))
+    }
+
+    /// `true`, sobald ein gültiger IB-Snapshot vorliegt (auch unmittelbar vor
+    /// dem anschließenden `Status::Live`, sodass Alarme sofort geseeded werden).
+    pub fn has_snapshot(&self) -> bool {
+        self.stopped.is_none()
+            && self.awaiting.is_none()
+            && self.status != Status::NoData
+            && self.series.session() > 0
+    }
+
+    /// `true`, wenn `session` zur aktuell aktiven Live-Reihe gehört.
+    pub fn matches_session(&self, session: u64) -> bool {
+        session > 0 && self.series.session() == session
+    }
+
+    /// Laufende Wechsel-Generation dieses Charts (für Wochenend-Updates).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// `true`, wenn die Quelle der aktuell angezeigten letzten Kerze frisch ist
+    /// (bei aktiver Wochenendüberlagerung ausschließlich Hyperliquid, sonst der
+    /// laufende IB-Live-Stream).
+    pub fn is_live_or_weekend(&self) -> bool {
+        if self.stopped.is_some() || self.awaiting.is_some() || self.status == Status::NoData {
+            return false;
+        }
+        if self.weekend_from.is_some() {
+            self.weekend_info.as_ref().is_some_and(|i| !i.stale)
+        } else {
+            self.status == Status::Live && self.series.session() > 0
+        }
     }
 
     /// Chart zum Speichern, bis der erste Snapshot einen eigenen setzt:
@@ -224,6 +290,50 @@ impl Live {
             && self.stopped.is_none()
     }
 
+    /// Schaltet Vor-/Nachbörse (`ETH`) um; nur wenn der Chart eine betroffene
+    /// Intraday-Aktie (oder noch nicht aufgelöstes Aktiensymbol) ist, wird der
+    /// Worker umgeschaltet und der leere neue Chart zurückgegeben.
+    pub fn set_extended_hours(&mut self, on: bool) -> Option<Chart> {
+        if self.record.is_some() || self.extended_hours == on {
+            return None;
+        }
+        self.extended_hours = on;
+        if !self.can_switch() || self.series.bar_size().is_dated() {
+            return None;
+        }
+        if self
+            .instrument
+            .as_ref()
+            .is_some_and(|i| !i.supports_us_eth())
+        {
+            return None;
+        }
+        if self.instrument.is_none()
+            && matches!(
+                self.spec,
+                InstrumentSpec::Future(_) | InstrumentSpec::Index(_)
+            )
+        {
+            return None;
+        }
+        let (spec, month, bar_size) = (
+            self.spec.clone(),
+            self.month.clone(),
+            self.series.bar_size(),
+        );
+        self.reset_for_switch(spec, month, bar_size)
+    }
+
+    /// Wechselt auf eine volle Instrument-Anfrage samt optionalem Kontraktmonat
+    /// (behält die eigene Kerzengröße; z. B. beim Einschalten von Symbol-Sync).
+    pub fn switch_to_spec(&mut self, spec: InstrumentSpec, month: Option<String>) -> Option<Chart> {
+        if !self.can_switch() {
+            return None;
+        }
+        let bar_size = self.series.bar_size();
+        self.reset_for_switch(spec, month, bar_size)
+    }
+
     /// Wechselt Symbol oder Kerzengröße und gibt den leeren neuen Chart
     /// zurück; `None`, wenn kein Wechsel geht ([`Self::can_switch`]). Ein
     /// neues Symbol nimmt bei Futures den vorderen Kontrakt.
@@ -246,12 +356,22 @@ impl Live {
             // Betrifft die Watchlist, nicht den Chart.
             Wish::Group(_) | Wish::Raster(_) | Wish::Indicator(_) => return None,
         };
+        self.reset_for_switch(spec, month, bar_size)
+    }
+
+    fn reset_for_switch(
+        &mut self,
+        spec: InstrumentSpec,
+        month: Option<String>,
+        bar_size: BarSize,
+    ) -> Option<Chart> {
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {
             generation: self.generation,
             spec: spec.clone(),
             month: month.clone(),
             bar_size,
+            extended_hours: self.extended_hours(),
         });
         self.label = format!("{} {}", spec_symbol(&spec), bar_size.as_str());
         self.series = LiveSeries::new(bar_size);
@@ -326,6 +446,7 @@ impl Live {
             last_ib_bar: self.series.bars().last().copied(),
             ib_covered_at: self.ib_covered_at,
             ib_live: self.status == Status::Live && self.series.session() > 0,
+            extended_hours: self.is_stock_eth_active(),
         })
     }
 
@@ -346,7 +467,7 @@ impl Live {
             return None;
         }
         let bar_size = self.series.bar_size();
-        if bar_size == BarSize::W1 {
+        if bar_size == BarSize::W1 || self.is_stock_eth_active() {
             return None;
         }
         let instrument = self.instrument.clone()?;
@@ -557,12 +678,15 @@ impl Live {
         }
         let instrument = self.instrument.clone()?;
         let epoch = self.epoch?;
+        let bar_size = self.series.bar_size();
+        let use_rth = use_rth_for(&instrument, bar_size, self.extended_hours());
         self.older.pending = Some(before);
         Some(OlderRequest {
             chart,
             generation: self.generation,
             instrument,
-            bar_size: self.series.bar_size(),
+            bar_size,
+            use_rth,
             before,
             epoch,
         })
@@ -1099,7 +1223,7 @@ impl Live {
         let rejected = self.rejected + self.series.rejected();
         Some(Fixture {
             schema_version: SCHEMA_VERSION,
-            use_rth: use_rth(&instrument),
+            use_rth: use_rth_for(&instrument, bar_size, self.extended_hours()),
             instrument,
             bar_size,
             what_to_show: "TRADES".into(),
@@ -1164,6 +1288,8 @@ mod tests {
             time_zone: "US/Central".into(),
             contract_month: Some("202612".into()),
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -1213,6 +1339,7 @@ mod tests {
             spec: InstrumentSpec::parse("TEST", None),
             month: None,
             bar_size: BarSize::M5,
+            extended_hours: false,
         };
         let mut live = Live::new("TEST", BarSize::M5, record);
         live.set_worker(Worker::start(hub, request, |_| true).unwrap());
@@ -2075,5 +2202,173 @@ mod tests {
         assert_eq!(chart.bars.len(), 3);
         assert_eq!(chart.bars.last().unwrap().time, 4800);
         assert_eq!(live.series().len(), 3);
+    }
+
+    #[test]
+    fn eth_toggle_switches_only_intraday_stocks_and_hides_rth_quote_ref() {
+        let mut stock_inst = instrument();
+        stock_inst.kind = InstrumentKind::Stock;
+        stock_inst.symbol = "SPY".into();
+        stock_inst.local_symbol = "SPY".into();
+        stock_inst.time_zone = "US/Eastern".into();
+        let mut live = with_worker(None);
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        live.apply(
+            LiveEvent::Instrument(Box::new(stock_inst.clone())),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 600),
+                bars: vec![bar(300, 10.25), bar(600, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        assert!(live.is_live_or_weekend());
+        assert!(!live.is_stock_eth_active());
+        assert!(live.quote_ref().is_some());
+
+        // Intraday-Aktie schaltet auf ETH um und startet leer.
+        let mut chart = live
+            .set_extended_hours(true)
+            .expect("Intraday-Aktie schaltet um");
+        assert!(chart.bars.is_empty());
+        assert!(live.extended_hours());
+        // Nach Bestätigung + Instrument + Snapshot: ETH aktiv, kein RTH-Watchlist-Anker.
+        live.apply(LiveEvent::Switched { generation: 1 }, &mut chart, &mut nav);
+        live.apply(
+            LiveEvent::Instrument(Box::new(stock_inst.clone())),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 2,
+                span: span(300, 600),
+                bars: vec![bar(300, 10.25), bar(600, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(live.is_stock_eth_active());
+        assert!(
+            live.quote_ref().is_none(),
+            "ETH-Kerze darf keinen RTH-Anker liefern"
+        );
+        assert!(!live.older_request(1, true).unwrap().use_rth);
+
+        // Tageskerzen und Futures wechseln bei ETH-Schalter nicht.
+        let mut daily = live.switch(Wish::BarSize(BarSize::D1)).unwrap();
+        live.apply(LiveEvent::Switched { generation: 2 }, &mut daily, &mut nav);
+        live.apply(
+            LiveEvent::Instrument(Box::new(stock_inst)),
+            &mut daily,
+            &mut nav,
+        );
+        assert!(live.set_extended_hours(false).is_none());
+        assert!(!live.extended_hours());
+
+        // Mitschnitt (--record) nimmt ETH niemals an.
+        let rec = with_worker(Some(PathBuf::from("ignored")));
+        assert!(!rec.with_extended_hours(true).extended_hours());
+
+        // Nicht-US-Aktie (EUR / Europe/Berlin) wird vom ETH-Schalter ignoriert.
+        let mut eur_inst = instrument();
+        eur_inst.kind = InstrumentKind::Stock;
+        eur_inst.symbol = "SAP".into();
+        eur_inst.local_symbol = "SAP".into();
+        eur_inst.currency = "EUR".into();
+        eur_inst.time_zone = "Europe/Berlin".into();
+        let mut eur_live = with_worker(None);
+        let mut eur_chart = eur_live.empty_chart();
+        eur_live.apply(
+            LiveEvent::Instrument(Box::new(eur_inst)),
+            &mut eur_chart,
+            &mut nav,
+        );
+        assert!(eur_live.set_extended_hours(true).is_none());
+        assert!(!eur_live.is_stock_eth_active());
+
+        // USD-Aktie außerhalb von America/New_York (z. B. über conId an LSE)
+        // darf im Wochenend-Worker kein ETH-Fenster bekommen, weil IB weiter RTH liefert.
+        let mut lse_usd_inst = instrument();
+        lse_usd_inst.kind = InstrumentKind::Stock;
+        lse_usd_inst.symbol = "SHOP".into();
+        lse_usd_inst.local_symbol = "SHOP".into();
+        lse_usd_inst.currency = "USD".into();
+        lse_usd_inst.time_zone = "Europe/London".into();
+        let mut lse_live = with_worker(None).with_extended_hours(true);
+        let mut lse_chart = lse_live.empty_chart();
+        lse_live.apply(
+            LiveEvent::Instrument(Box::new(lse_usd_inst)),
+            &mut lse_chart,
+            &mut nav,
+        );
+        assert!(lse_live.extended_hours());
+        assert!(!lse_live.is_stock_eth_active());
+        assert!(
+            !lse_live
+                .chart_watch(1)
+                .expect("chart_watch vorhanden")
+                .extended_hours,
+            "nicht-NY-USD-Aktie muss RTH an kw-hl melden"
+        );
+
+        // Veraltete Wochenendüberlagerung stoppt Countdown trotz laufendem IB-Live-Status.
+        let mut wk = with_worker(None);
+        let mut wk_chart = wk.empty_chart();
+        let mut wk_inst = instrument();
+        wk_inst.kind = InstrumentKind::Future;
+        wk.apply(
+            LiveEvent::Instrument(Box::new(wk_inst)),
+            &mut wk_chart,
+            &mut nav,
+        );
+        wk.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 600),
+                bars: vec![bar(300, 10.25), bar(600, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut wk_chart,
+            &mut nav,
+        );
+        wk.apply(LiveEvent::Status(Status::Live), &mut wk_chart, &mut nav);
+        assert!(wk.is_live_or_weekend());
+        wk.apply_weekend(
+            WeekendEvent::ChartSnapshot {
+                chart: 1,
+                generation: 0,
+                info: WeekendInfo {
+                    coin: "xyz:SP500".into(),
+                    kind: MatchKind::Future,
+                    anchor: kw_core::weekend::Anchor::new(900, 10.5, 10.5, false).unwrap(),
+                    window: kw_core::weekend::WeekendWindow {
+                        start: 900,
+                        end: 3600,
+                    },
+                    stale: true,
+                },
+                bars: vec![bar(900, 10.75)],
+            },
+            &mut wk_chart,
+            &mut nav,
+        );
+        assert!(wk.weekend_from().is_some());
+        assert!(
+            !wk.is_live_or_weekend(),
+            "bei veralteter Wochenendüberlagerung darf IB-Live keinen Countdown speisen"
+        );
     }
 }

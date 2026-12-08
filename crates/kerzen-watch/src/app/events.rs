@@ -5,11 +5,14 @@ use super::*;
 impl ChartWindow {
     /// Ereignis dieses Fensters außer Schließen; `Err` beendet das
     /// Programm, `Some` ändert Watchlist, Zeichnungen, Raster oder Einstellungen.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn window_event(
         &mut self,
         event: WindowEvent,
         list: &Watchlist,
         drawings: &mut DrawingStore,
+        alerts: &mut AlertStore,
+        toast: Option<&ActiveToast>,
         holdings: &[Holding],
         settings: Settings,
     ) -> Result<Option<ListAction>, String> {
@@ -36,12 +39,26 @@ impl ChartWindow {
         let ind_menu = self.indicator_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
+        let ctx_menu = self.context_menu_layout();
+        if self.context_menu.is_some() && self.gfx.is_some() && ctx_menu.is_none() {
+            self.context_menu = None;
+            self.hover_context = None;
+        }
+        let toast_box = self.alert_toast_layout(topbar.as_ref(), sidebar, toast);
         let menu = if self.settings_open {
             self.settings_layout(&settings)
         } else {
             None
         };
 
+        let on_toast = toast_box
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(t, (x, y))| t.contains(x, y));
+        let on_ctx = ctx_menu
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(m, (x, y))| m.contains(x, y));
         let on_menu = menu
             .as_ref()
             .zip(self.mouse)
@@ -91,6 +108,33 @@ impl ChartWindow {
             }
         );
 
+        // 0. In-App-Alarm-Toast (oberste Ebene): Klick öffnet das Symbol,
+        //    Klick auf `×` oder Rechtsklick schließt sofort.
+        if let Some(t) = toast_box.as_ref()
+            && on_toast
+        {
+            if press {
+                self.price_axis_click = None;
+                return match self.mouse.and_then(|(x, y)| t.hit(x, y)) {
+                    Some(AlertToastHit::Dismiss) => Ok(Some(ListAction::DismissToast)),
+                    Some(AlertToastHit::Focus) => {
+                        Ok(toast.map(|a| ListAction::FocusToast(a.symbol.clone())))
+                    }
+                    None => Ok(None),
+                };
+            }
+            if right_press {
+                self.price_axis_click = None;
+                return Ok(Some(ListAction::DismissToast));
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) {
+                return Ok(None);
+            }
+        }
+
         // 1. Modales Menü der Einstellungen: Klick darin wählt, Klick daneben
         //    schließt; Rad und Pinch darüber bewegen keinen Chart.
         if let Some(m) = menu.as_ref() {
@@ -104,8 +148,21 @@ impl ChartWindow {
                     match self.mouse.and_then(|(x, y)| m.hit(x, y)) {
                         Some(SettingsHit::Theme(t)) => return Ok(Some(ListAction::Theme(t))),
                         Some(SettingsHit::Weekend(on)) => return Ok(Some(ListAction::Weekend(on))),
-                        Some(SettingsHit::Close) => self.toggle_settings(),
-                        None if !on_menu => self.toggle_settings(),
+                        Some(SettingsHit::ExtendedHours(on)) => {
+                            return Ok(Some(ListAction::ExtendedHours(on)));
+                        }
+                        Some(SettingsHit::Grid(on)) => return Ok(Some(ListAction::Grid(on))),
+                        Some(SettingsHit::SessionBreaks(on)) => {
+                            return Ok(Some(ListAction::SessionBreaks(on)));
+                        }
+                        Some(SettingsHit::KeyLevels(on)) => {
+                            return Ok(Some(ListAction::KeyLevels(on)));
+                        }
+                        Some(SettingsHit::AlertSound(on)) => {
+                            return Ok(Some(ListAction::AlertSound(on)));
+                        }
+                        Some(SettingsHit::Close) => self.toggle_settings(&settings),
+                        None if !on_menu => self.toggle_settings(&settings),
                         None => {}
                     }
                     return Ok(None);
@@ -115,7 +172,7 @@ impl ChartWindow {
                     button: MouseButton::Right,
                     ..
                 } if !on_menu => {
-                    self.toggle_settings();
+                    self.toggle_settings(&settings);
                     return Ok(None);
                 }
                 WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if on_menu => {
@@ -123,6 +180,69 @@ impl ChartWindow {
                 }
                 _ => {}
             }
+        }
+
+        // 1b. Rechtsklick-Kontextmenü im Chart.
+        if let Some(cm) = ctx_menu.as_ref() {
+            let next_hc = if on_ctx {
+                self.mouse.and_then(|(x, y)| cm.hit(x, y))
+            } else {
+                None
+            };
+            if next_hc != self.hover_context {
+                self.hover_context = next_hc;
+                self.want_frame();
+            }
+            if press {
+                self.price_axis_click = None;
+                if let Some(idx) = self.mouse.and_then(|(x, y)| cm.hit(x, y))
+                    && let Some((pane, action)) =
+                        self.context_menu
+                            .as_ref()
+                            .and_then(|m| match m.entries.get(idx) {
+                                Some(ContextEntry::Item { action, .. }) => {
+                                    Some((m.pane, action.clone()))
+                                }
+                                _ => None,
+                            })
+                {
+                    return Ok(self.execute_context_action(
+                        pane, action, &cells, scale, drawings, alerts, settings,
+                    ));
+                }
+                self.close_context_menu();
+                return Ok(None);
+            }
+            if right_press {
+                self.price_axis_click = None;
+                self.close_context_menu();
+                if !on_ctx
+                    && !on_menu
+                    && !on_layout
+                    && !on_ind_menu
+                    && !on_search
+                    && !on_top
+                    && !on_rail
+                    && !on_draw_bar
+                    && !on_list
+                    && !on_toast
+                    && let Some((i, _)) = self.under_mouse(&cells)
+                    && let Some(pos) = self.mouse
+                {
+                    self.activate(i);
+                    self.open_context_menu(i, pos, &cells, scale, drawings, alerts, settings);
+                }
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) && on_ctx
+            {
+                return Ok(None);
+            }
+        } else if self.hover_context.take().is_some() {
+            self.want_frame();
         }
 
         // 2. Layout-Popover unter der Kopfleiste.
@@ -155,6 +275,19 @@ impl ChartWindow {
                             }
                             self.want_frame();
                             return Ok(Some(ListAction::SameSize));
+                        }
+                        LayoutPopoverHit::SyncSymbol => {
+                            self.toggle_sync_symbol();
+                            self.want_frame();
+                            return Ok(Some(ListAction::GridSync));
+                        }
+                        LayoutPopoverHit::SyncCrosshair => {
+                            self.sync_crosshair = !self.sync_crosshair;
+                            for p in &mut self.panes {
+                                p.drawn_cross = None;
+                            }
+                            self.want_frame();
+                            return Ok(Some(ListAction::GridSync));
                         }
                     }
                 }
@@ -280,9 +413,14 @@ impl ChartWindow {
             self.want_frame();
         }
 
-        let modal_open =
-            menu.is_some() || layout_pop.is_some() || ind_menu.is_some() || search_dd.is_some();
-        let on_ui = on_menu
+        let modal_open = menu.is_some()
+            || ctx_menu.is_some()
+            || layout_pop.is_some()
+            || ind_menu.is_some()
+            || search_dd.is_some();
+        let on_ui = on_toast
+            || on_ctx
+            || on_menu
             || on_layout
             || on_ind_menu
             || on_search
@@ -296,6 +434,9 @@ impl ChartWindow {
         let under = self.under_mouse(&cells).filter(|_| !on_ui);
         let auto_hit = (!on_ui)
             .then(|| self.auto_button_at(&cells, scale))
+            .flatten();
+        let log_hit = (!on_ui)
+            .then(|| self.log_button_at(&cells, scale))
             .flatten();
         let price_axis_hit = (!on_ui)
             .then(|| self.price_axis_at(&cells, scale))
@@ -347,6 +488,13 @@ impl ChartWindow {
             (None, false)
         };
         let new_hover_auto = active_hover.then(|| auto_hit.map(|(i, ..)| i)).flatten();
+        let new_hover_log = active_hover.then(|| log_hit.map(|(i, ..)| i)).flatten();
+        let new_hover_jump = active_hover
+            .then_some(match target_hit {
+                Some((i, TargetTag::JumpToLatest)) => Some(i),
+                _ => None,
+            })
+            .flatten();
         if (
             new_hover_top,
             new_hover_rail,
@@ -354,6 +502,8 @@ impl ChartWindow {
             new_hover_list_row,
             new_hover_list_add,
             new_hover_auto,
+            new_hover_log,
+            new_hover_jump,
         ) != (
             self.hover_top,
             self.hover_rail,
@@ -361,6 +511,8 @@ impl ChartWindow {
             self.hover_list_row,
             self.hover_list_add,
             self.hover_auto,
+            self.hover_log,
+            self.hover_jump,
         ) {
             self.hover_top = new_hover_top;
             self.hover_rail = new_hover_rail;
@@ -368,6 +520,8 @@ impl ChartWindow {
             self.hover_list_row = new_hover_list_row;
             self.hover_list_add = new_hover_list_add;
             self.hover_auto = new_hover_auto;
+            self.hover_log = new_hover_log;
+            self.hover_jump = new_hover_jump;
             self.want_frame();
         }
 
@@ -393,8 +547,9 @@ impl ChartWindow {
         // Mauszeiger passend zum Kontext.
         let release = matches!(input::translate(&event), Some(Input::Release));
         let price_dragging = !release && self.is_price_dragging();
-        let over_auto =
-            (auto_hit.is_some() || target_hit.is_some()) && !drafting && (!panning || release);
+        let over_auto = (auto_hit.is_some() || log_hit.is_some() || target_hit.is_some())
+            && !drafting
+            && (!panning || release);
         let over_price = price_axis_hit.is_some() && !drafting && (!panning || release);
         let cursor_icon = if let Some((_, ref drag, _)) = self.drag_drawing {
             match drag.handle {
@@ -410,6 +565,14 @@ impl ChartWindow {
             }
         } else if price_dragging {
             CursorIcon::NsResize
+        } else if on_toast {
+            CursorIcon::Pointer
+        } else if on_ctx {
+            if self.hover_context.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
         } else if on_menu || on_layout || on_ind_menu || on_search {
             if self.hover_layout.is_some()
                 || self.hover_indicator.is_some()
@@ -494,8 +657,18 @@ impl ChartWindow {
                         TopBarHit::BarSize(size) if self.can_switch() => {
                             self.switch_size(self.active, size);
                         }
+                        TopBarHit::ExtendedHours if self.can_switch() => {
+                            return Ok(Some(ListAction::ExtendedHours(!settings.extended_hours)));
+                        }
                         TopBarHit::LayoutToggle if self.can_switch() => {
-                            self.layout_open = !self.layout_open;
+                            if self.layout_open {
+                                self.layout_open = false;
+                            } else {
+                                self.layout_open = true;
+                                if self.layout_popover(topbar.as_ref()).is_none() {
+                                    self.layout_open = false;
+                                }
+                            }
                             self.close_indicator_menu();
                             self.entry.cancel();
                             self.want_frame();
@@ -518,7 +691,7 @@ impl ChartWindow {
                             self.want_frame();
                             return Ok(Some(ListAction::ToggleList));
                         }
-                        TopBarHit::Settings => self.toggle_settings(),
+                        TopBarHit::Settings => self.toggle_settings(&settings),
                         TopBarHit::Indicators => {
                             self.indicators_open = !self.indicators_open;
                             self.hover_indicator = None;
@@ -715,7 +888,9 @@ impl ChartWindow {
                     }
                     let item = slot.and_then(|s| list.item_at(s));
                     let current = self.current().current_item();
-                    if let Some(item) = item.filter(|i| Some(*i) != current.as_ref()) {
+                    if let Some(item) = item.filter(|i| {
+                        Some(*i) != current.as_ref() || (self.sync_symbol && self.panes.len() > 1)
+                    }) {
                         self.switch(item.wish());
                     }
                     return Ok(None);
@@ -739,25 +914,61 @@ impl ChartWindow {
             }
         }
 
-        // 7a. × in der Legende entfernt einen Indikator der Zelle.
+        // 7a. Klickflächen im Chart (× der Indikator-Legende und „»“ zum Ende).
         if press
             && !dragging
             && !drafting
             && !panning
-            && let Some((i, TargetTag::RemoveIndicator(k))) = target_hit
+            && let Some((i, tag)) = target_hit
         {
             self.activate(i);
             self.price_axis_click = None;
-            let mut list = self.panes[i].indicators.list();
-            if k < list.len() {
-                list.remove(k);
+            match tag {
+                TargetTag::RemoveIndicator(k) => {
+                    let mut list = self.panes[i].indicators.list();
+                    if k < list.len() {
+                        list.remove(k);
+                    }
+                    return Ok(self
+                        .set_indicators(i, &list)
+                        .then_some(ListAction::Indicators));
+                }
+                TargetTag::JumpToLatest => {
+                    if let Some(&cell) = cells.get(i)
+                        && self.panes[i].jump_to_latest(cell, scale)
+                    {
+                        self.hover_jump = None;
+                        self.set_cursor_icon(CursorIcon::Crosshair);
+                        self.want_frame();
+                    }
+                    return Ok(None);
+                }
             }
-            return Ok(self
-                .set_indicators(i, &list)
-                .then_some(ListAction::Indicators));
         }
 
-        // 7b. Schaltfläche „Auto“ in der Ecke unter der Preisachse.
+        // 7b. Schaltflächen „Log“ und „Auto“ in der Ecke unter der Preisachse.
+        if let Some((i, cell, _)) = log_hit
+            && !dragging
+            && !drafting
+            && !panning
+        {
+            if press {
+                self.activate(i);
+                self.price_axis_click = None;
+                let next = !self.panes[i].log_scale();
+                if self.panes[i].set_log_scale(cell, scale, next) {
+                    self.want_frame();
+                    return Ok(Some(ListAction::LogScale));
+                }
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) {
+                return Ok(None);
+            }
+        }
         if let Some((i, cell, _)) = auto_hit
             && !dragging
             && !drafting
@@ -825,6 +1036,22 @@ impl ChartWindow {
             return Ok(action);
         }
 
+        // 9b. Rechtsklick im Chart oder auf der Preisachse öffnet das Kontextmenü
+        //     (sofern kein laufender Entwurf / Werkzeug in Schritt 9 abgebrochen wurde).
+        if right_press
+            && !dragging
+            && !drafting
+            && !panning
+            && !on_ui
+            && self.has_chrome()
+            && let Some((i, _)) = under
+            && let Some(pos) = self.mouse
+        {
+            self.activate(i);
+            self.open_context_menu(i, pos, &cells, scale, drawings, alerts, settings);
+            return Ok(None);
+        }
+
         // 10. Normale Chart-Navigation (Fadenkreuz, Verschieben, Zoomen).
         if let Some(input) = input::translate(&event) {
             let gesture_target = self.pressed.or(under.map(|(i, _)| i));
@@ -869,7 +1096,9 @@ impl ChartWindow {
             return Ok(None);
         }
         match event {
-            WindowEvent::RedrawRequested => self.redraw(list, drawings, holdings, settings)?,
+            WindowEvent::RedrawRequested => {
+                self.redraw(list, drawings, alerts, toast, holdings, settings)?;
+            }
             WindowEvent::ModifiersChanged(m) => {
                 let shift_changed = m.state().shift_key() != self.modifiers.shift_key();
                 self.modifiers = m.state();
@@ -910,9 +1139,10 @@ impl ChartWindow {
                 event,
                 is_synthetic: false,
                 ..
-            } => return Ok(self.key(&event, list, drawings)),
+            } => return Ok(self.key(&event, list, drawings, alerts, &settings)),
             WindowEvent::Resized(size) => {
                 self.price_axis_click = None;
+                self.close_context_menu();
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
                 };
@@ -923,6 +1153,13 @@ impl ChartWindow {
                 if g.configured {
                     g.window.request_redraw();
                 }
+                if self.settings_open && self.settings_layout(&settings).is_none() {
+                    self.settings_open = false;
+                }
+                if self.layout_open && self.layout_popover(self.topbar().as_ref()).is_none() {
+                    self.layout_open = false;
+                    self.hover_layout = None;
+                }
                 self.track_frame();
                 if self.pressed.is_none() {
                     self.rehit();
@@ -931,17 +1168,23 @@ impl ChartWindow {
             WindowEvent::Moved(_) => self.track_frame(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.price_axis_click = None;
+                self.close_context_menu();
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
                 };
                 log::info!("Skalierung {scale_factor}");
                 g.want_frame();
             }
-            WindowEvent::Occluded(false) => {
-                let Some(g) = self.gfx.as_mut() else {
-                    return Ok(None);
-                };
-                g.want_frame();
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if occluded {
+                    self.countdown_drawn = false;
+                    for p in &mut self.panes {
+                        p.last_countdown_drawn = false;
+                    }
+                } else if let Some(g) = self.gfx.as_mut() {
+                    g.want_frame();
+                }
             }
             _ => {
                 let Some(g) = self.gfx.as_mut() else {

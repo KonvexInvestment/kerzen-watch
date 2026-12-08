@@ -113,6 +113,17 @@ impl Quote {
     }
 }
 
+/// Echtzeit-Handelskurs (`TickType::Last`, nie verzögert) für die
+/// ungepufferte Alarm-Auswertung vor dem 250-ms-UI-Batching.
+fn realtime_last_price(tick: &TickTypes) -> Option<f64> {
+    let (kind, price) = match tick {
+        TickTypes::Price(p) => (&p.tick_type, p.price),
+        TickTypes::PriceSize(p) => (&p.price_tick_type, p.price),
+        _ => return None,
+    };
+    (matches!(kind, TickType::Last) && price.is_finite() && price > 0.0).then_some(price)
+}
+
 /// `true` bei einem Tick mit verzögertem Kurs oder der Meldung, dass
 /// verzögerte Kurse kommen; `false` bei laufenden; `None`, wenn der Tick
 /// nichts darüber sagt.
@@ -166,6 +177,10 @@ pub struct QuoteRow {
     /// nur mehrdeutig oder mit unbekannter Zeitzone): Die Gruppe „Depot“
     /// zeigt die Zeile nicht (Codex Raster R2).
     pub unknown: bool,
+    /// Alle seit dem vorigen Batch empfangenen Echtzeit-`Last`-Kurse in
+    /// Eingangsreihenfolge (ohne verzögerte Kurse), damit Alarme auch schnelle
+    /// Spitzen innerhalb von [`EMIT_EVERY`] erfassen.
+    pub last_ticks: Vec<f64>,
 }
 
 /// Ein Symbol der Watchlist.
@@ -337,6 +352,8 @@ struct Entry {
     background: bool,
     /// Wie [`QuoteRow::unknown`], solange `status` ein Fehler ist.
     unknown: bool,
+    /// Gesammelte Echtzeit-`Last`-Kurse seit dem letzten `take_row`.
+    pending_last: Vec<f64>,
 }
 
 impl Entry {
@@ -355,6 +372,7 @@ impl Entry {
             forget: None,
             background: l.background,
             unknown: false,
+            pending_last: Vec::new(),
         }
     }
 
@@ -377,6 +395,7 @@ impl Entry {
         log::warn!("Kurse {}: {why}", self.key);
         self.sub = None;
         self.renew = false;
+        self.pending_last.clear();
         self.status = QuoteStatus::Failed(failure_text(fault));
         self.unknown = fault == Fault::UnknownContract;
         self.retry_at = Some(now + RETRY);
@@ -389,7 +408,14 @@ impl Entry {
         }
     }
 
-    fn row(&self, stale: bool) -> QuoteRow {
+    fn take_row(&mut self, stale: bool) -> QuoteRow {
+        let is_stale = stale || self.sub.is_none() || self.renew;
+        let last_ticks = if is_stale || self.delayed {
+            self.pending_last.clear();
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pending_last)
+        };
         QuoteRow {
             key: self.key.clone(),
             quote: self.quote,
@@ -397,16 +423,49 @@ impl Entry {
             status: self.status.clone(),
             // Nach 1101 gilt das alte Abo erst nach der Erneuerung wieder
             // (Codex Review Takt): Depot-Zeilen warten darauf im Takt.
-            stale: stale || self.sub.is_none() || self.renew,
+            stale: is_stale,
             delayed: self.delayed,
             name: self.instrument.as_ref().map(|i| i.local_symbol.clone()),
             unknown: self.unknown && matches!(self.status, QuoteStatus::Failed(_)),
+            last_ticks,
         }
+    }
+
+    /// Übernimmt einen einzelnen Marktdaten-Tick (auch direkt in Unit-Tests nutzbar).
+    fn apply_tick(&mut self, tick: &TickTypes) -> bool {
+        let mut changed = self.quote.apply(tick);
+        if let Some(d) = delayed_tick(tick).filter(|d| *d != self.delayed) {
+            log::info!(
+                "Kurse {}: {}",
+                self.key,
+                if d { "verzögert" } else { "laufend" }
+            );
+            self.delayed = d;
+            if d {
+                self.pending_last.clear();
+            }
+            changed = true;
+        }
+        if !self.delayed
+            && let Some(p) = realtime_last_price(tick)
+            && self.pending_last.last() != Some(&p)
+            && self.pending_last.len() < 256
+        {
+            self.pending_last.push(p);
+            changed = true;
+        }
+        if self.status != QuoteStatus::Live
+            && (self.quote.last.is_some() || self.quote.close.is_some())
+        {
+            self.status = QuoteStatus::Live;
+            changed = true;
+        }
+        changed
     }
 
     /// Liest alles Eingegangene; `true`, wenn sich der Stand geändert hat.
     fn read(&mut self, now: Instant) -> bool {
-        let Some(sub) = self.sub.as_ref() else {
+        let Some(sub) = self.sub.take() else {
             return false;
         };
         let mut changed = false;
@@ -414,22 +473,7 @@ impl Entry {
         while let Some(item) = sub.try_next() {
             match item {
                 Ok(SubscriptionItem::Data(tick)) => {
-                    changed |= self.quote.apply(&tick);
-                    if let Some(d) = delayed_tick(&tick).filter(|d| *d != self.delayed) {
-                        log::info!(
-                            "Kurse {}: {}",
-                            self.key,
-                            if d { "verzögert" } else { "laufend" }
-                        );
-                        self.delayed = d;
-                        changed = true;
-                    }
-                    if self.status != QuoteStatus::Live
-                        && (self.quote.last.is_some() || self.quote.close.is_some())
-                    {
-                        self.status = QuoteStatus::Live;
-                        changed = true;
-                    }
+                    changed |= self.apply_tick(&tick);
                 }
                 Ok(SubscriptionItem::Notice(n)) => {
                     log::info!("Kurse {}: TWS {} {}", self.key, n.code, n.message);
@@ -439,6 +483,7 @@ impl Entry {
                         changed = true;
                     } else if n.code == DELAYED_NOTICE && !self.delayed {
                         self.delayed = true;
+                        self.pending_last.clear();
                         changed = true;
                     }
                 }
@@ -451,6 +496,7 @@ impl Entry {
         if failed.is_none() && sub.is_terminated() {
             failed = Some(IbError::Data("Abo beendet".into()));
         }
+        self.sub = Some(sub);
         if let Some(e) = failed {
             self.fail(now, Fault::of(e.class()), &e);
             changed = true;
@@ -588,6 +634,7 @@ fn run(
                     dirty = true;
                 }
                 e.renew = false;
+                e.pending_last.clear();
             }
         }
         if conn.is_none() && !entries.is_empty() {
@@ -708,6 +755,7 @@ fn run(
                 e.renew = false;
                 e.quote = Quote::default();
                 e.delayed = false;
+                e.pending_last.clear();
                 e.status = QuoteStatus::Waiting;
                 match session.market_data(&instrument) {
                     Ok(sub) => {
@@ -729,7 +777,7 @@ fn run(
         }
         if dirty && last_emit.is_none_or(|t| now >= t + EMIT_EVERY) {
             let stale = conn.is_none() || feed.stale();
-            if !emit(entries.iter().map(|e| e.row(stale)).collect()) {
+            if !emit(entries.iter_mut().map(|e| e.take_row(stale)).collect()) {
                 break;
             }
             last_emit = Some(now);
@@ -796,6 +844,25 @@ mod tests {
             .change_percent(),
             None
         );
+    }
+
+    #[test]
+    fn realtime_ticks_are_preserved_in_order_and_delayed_ticks_are_excluded() {
+        let mut entry = Entry::new(&Listed {
+            key: "SPY".into(),
+            spec: InstrumentSpec::parse("SPY", None),
+            background: false,
+        });
+        entry.apply_tick(&price(TickType::Last, 99.0));
+        entry.apply_tick(&price(TickType::Last, 101.0));
+        entry.apply_tick(&price(TickType::Last, 99.0));
+        assert_eq!(entry.pending_last, vec![99.0, 101.0, 99.0]);
+        assert_eq!(entry.quote.last, Some(99.0));
+
+        // Verzögerte Ticks leeren `pending_last` und fügen keine Echtzeit-Ticks an.
+        entry.apply_tick(&price(TickType::DelayedLast, 102.0));
+        assert!(entry.delayed);
+        assert!(entry.pending_last.is_empty());
     }
 
     #[test]

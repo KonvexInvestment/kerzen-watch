@@ -97,6 +97,8 @@ fn sample_instrument(symbol: &str) -> Instrument {
         time_zone: tz.into(),
         contract_month: None,
         last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
     }
 }
 

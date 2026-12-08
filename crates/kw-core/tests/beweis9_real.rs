@@ -107,20 +107,7 @@ fn axes_on_real_files_are_ticks_in_range_without_overlap() {
                     ),
                 }
             }
-            let decor = Decor {
-                index: &index,
-                tick,
-                metrics: METRICS,
-                status: None,
-                gaps: &[],
-                top: 0,
-                lines: &[],
-                name: None,
-                weekend_from: None,
-                drawings: None,
-                auto_button: None,
-                studies: None,
-            };
+            let decor = Decor::minimal(&index, tick, METRICS);
             let scene = chart_scene(bars, &view, &layout, decor, None);
             let times: Vec<_> = scene
                 .labels

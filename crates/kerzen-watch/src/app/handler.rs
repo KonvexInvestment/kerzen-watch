@@ -45,9 +45,72 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some((i, k)) = self.find_pane(chart) else {
                     return;
                 };
+                let is_switched = matches!(event, LiveEvent::Switched { .. });
+                let snap_session = match event {
+                    LiveEvent::Snapshot { session, .. } => Some(session),
+                    _ => None,
+                };
+                let is_status_live = matches!(event, LiveEvent::Status(LiveStatus::Live));
+                let upd_session = match event {
+                    LiveEvent::Update { session, .. } => Some(session),
+                    _ => None,
+                };
                 let refresh_weekend = !matches!(event, LiveEvent::Rejected { .. });
                 if self.windows[i].live_event(k, event) {
                     self.save();
+                }
+                if self.persist_alerts {
+                    if is_switched {
+                        self.alerts.clear_source(PriceSource::Chart(chart));
+                    } else if snap_session.is_some() || is_status_live || upd_session.is_some() {
+                        let info = {
+                            let p = &self.windows[i].panes[k];
+                            let no_weekend =
+                                p.live.as_ref().is_some_and(|l| l.weekend_from().is_none());
+                            let snap_ok = snap_session.is_some_and(|s| {
+                                no_weekend
+                                    && p.live
+                                        .as_ref()
+                                        .is_some_and(|l| l.has_snapshot() && l.matches_session(s))
+                            });
+                            let status_ok = is_status_live
+                                && no_weekend
+                                && p.live.as_ref().is_some_and(Live::has_snapshot);
+                            let upd_ok = upd_session.is_some_and(|s| {
+                                no_weekend
+                                    && p.live.as_ref().is_some_and(|l| {
+                                        l.is_live_or_weekend() && l.matches_session(s)
+                                    })
+                            });
+                            let last_close = p.chart.bars.last().map(|b| b.close);
+                            p.alert_key()
+                                .map(|key| (key, snap_ok, status_ok, upd_ok, last_close))
+                        };
+                        if let Some((key, snap_ok, status_ok, upd_ok, Some(lc))) = info {
+                            let source = PriceSource::Chart(chart);
+                            if snap_ok {
+                                // Ersatz-Snapshot (Reconnect / neuer Stream): Baseline
+                                // hart zurücksetzen, Lücke nicht als Kreuzung werten.
+                                self.alerts.reset_source(
+                                    source,
+                                    &key,
+                                    Timestamp::now().as_second(),
+                                    lc,
+                                );
+                            } else if status_ok {
+                                self.alerts.seed_source_if_unset(
+                                    source,
+                                    &key,
+                                    Timestamp::now().as_second(),
+                                    lc,
+                                );
+                            } else if upd_ok {
+                                // Jedes akzeptierte Live-Update auswerten, auch bei
+                                // unverändertem Schlusskurs (für geneigte Trendlinien).
+                                self.evaluate_pane_price(i, k, source, &key);
+                            }
+                        }
+                    }
                 }
                 if refresh_weekend {
                     self.sync_weekend_charts();
@@ -58,6 +121,20 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Weekend(event) => match event {
                 WeekendEvent::Quotes(rows) => {
                     if self.settings.weekend {
+                        if rows.is_empty() {
+                            self.alerts.clear_source(PriceSource::WeekendQuote);
+                        } else if self.persist_alerts {
+                            for q in &rows {
+                                if !q.stale {
+                                    self.evaluate_quote_price(
+                                        PriceSource::WeekendQuote,
+                                        &q.key,
+                                        q.price,
+                                        Some(q.min_tick),
+                                    );
+                                }
+                            }
+                        }
                         self.watchlist.set_weekend_quotes(rows);
                         for w in &mut self.windows {
                             w.list_changed();
@@ -74,6 +151,17 @@ impl ApplicationHandler<UserEvent> for App {
                     if !self.settings.weekend {
                         return;
                     }
+                    let snap_gen = match other {
+                        WeekendEvent::ChartSnapshot { generation, .. } => Some(generation),
+                        _ => None,
+                    };
+                    let upd_gen = match other {
+                        WeekendEvent::ChartUpdate {
+                            generation, stale, ..
+                        } if !stale => Some(generation),
+                        _ => None,
+                    };
+                    let is_clear = matches!(other, WeekendEvent::ChartClear { .. });
                     let chart = match &other {
                         WeekendEvent::ChartSnapshot { chart, .. }
                         | WeekendEvent::ChartUpdate { chart, .. }
@@ -82,6 +170,39 @@ impl ApplicationHandler<UserEvent> for App {
                     };
                     if let Some((i, k)) = self.find_pane(chart) {
                         self.windows[i].weekend_event(k, other);
+                        if self.persist_alerts {
+                            if is_clear {
+                                self.alerts.clear_source(PriceSource::Chart(chart));
+                            } else if snap_gen.is_some() || upd_gen.is_some() {
+                                let info = {
+                                    let p = &self.windows[i].panes[k];
+                                    let ok = |g: u64| {
+                                        p.live.as_ref().is_some_and(|l| {
+                                            l.is_live_or_weekend()
+                                                && l.weekend_from().is_some()
+                                                && l.generation() == g
+                                        })
+                                    };
+                                    let snap_ok = snap_gen.is_some_and(ok);
+                                    let upd_ok = upd_gen.is_some_and(ok);
+                                    let last_close = p.chart.bars.last().map(|b| b.close);
+                                    p.alert_key().map(|key| (key, snap_ok, upd_ok, last_close))
+                                };
+                                if let Some((key, snap_ok, upd_ok, Some(lc))) = info {
+                                    let source = PriceSource::Chart(chart);
+                                    if snap_ok {
+                                        self.alerts.reset_source(
+                                            source,
+                                            &key,
+                                            Timestamp::now().as_second(),
+                                            lc,
+                                        );
+                                    } else if upd_ok {
+                                        self.evaluate_pane_price(i, k, source, &key);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -112,6 +233,27 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ask_older(i);
             }
             UserEvent::Quotes(rows) => {
+                if self.persist_alerts {
+                    for row in &rows {
+                        // Nur frische Echtzeit-Ticks (nie verzögert, nie über
+                        // aktivem Wochenendkurs) und in ungebündelter Eingangsfolge!
+                        if !row.stale
+                            && !row.delayed
+                            && row.status == QuoteStatus::Live
+                            && !(self.settings.weekend
+                                && self.watchlist.has_weekend_quote(&row.key))
+                        {
+                            for &price in &row.last_ticks {
+                                self.evaluate_quote_price(
+                                    PriceSource::IbQuote,
+                                    &row.key,
+                                    price,
+                                    row.min_tick,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.watchlist.set_quotes(rows);
                 for w in &mut self.windows {
                     w.list_changed();
@@ -188,7 +330,7 @@ impl ApplicationHandler<UserEvent> for App {
                 Some(Shortcut::NewWindow) => return self.new_window(event_loop, i),
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
                 Some(Shortcut::Settings) => {
-                    self.windows[i].toggle_settings();
+                    self.windows[i].toggle_settings(&self.settings);
                     return;
                 }
                 Some(Shortcut::ToggleList) => {
@@ -196,6 +338,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // Nicht beim Mitschnitt: Dort gibt es keine Leiste, und
                     // der nächste normale Start soll sie zeigen.
                     if w.can_switch() {
+                        w.close_context_menu();
                         w.list = !w.list;
                         if w.pressed.is_none() {
                             w.rehit();
@@ -216,6 +359,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.drawings.undo()
                     {
                         for win in &mut self.windows {
+                            win.close_context_menu();
                             if let Some((ref k, id)) = win.selected_drawing
                                 && self.drawings.find(k, id).is_none()
                             {
@@ -226,6 +370,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         if self.setup.is_some() {
                             self.drawings.save();
+                        }
+                        if self.alerts.sync_drawings(&self.drawings) {
+                            self.save_alerts();
                         }
                     }
                     return;
@@ -239,6 +386,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.drawings.redo()
                     {
                         for win in &mut self.windows {
+                            win.close_context_menu();
                             if let Some((ref k, id)) = win.selected_drawing
                                 && self.drawings.find(k, id).is_none()
                             {
@@ -249,6 +397,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         if self.setup.is_some() {
                             self.drawings.save();
+                        }
+                        if self.alerts.sync_drawings(&self.drawings) {
+                            self.save_alerts();
                         }
                     }
                     return;
@@ -262,15 +413,37 @@ impl ApplicationHandler<UserEvent> for App {
             event,
             &self.watchlist,
             &mut self.drawings,
+            &mut self.alerts,
+            self.toast.as_ref(),
             &self.holdings,
             self.settings,
         ) {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
-            Ok(Some(ListAction::SameSize | ListAction::ToggleList | ListAction::Indicators)) => {
-                self.save()
-            }
+            Ok(Some(
+                ListAction::SameSize
+                | ListAction::GridSync
+                | ListAction::LogScale
+                | ListAction::ToggleList
+                | ListAction::Indicators,
+            )) => self.save(),
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),
+            Ok(Some(ListAction::ExtendedHours(on))) => self.set_extended_hours(on),
+            Ok(Some(ListAction::Grid(on))) => self.set_grid_lines(on),
+            Ok(Some(ListAction::SessionBreaks(on))) => self.set_session_breaks(on),
+            Ok(Some(ListAction::KeyLevels(on))) => self.set_key_levels(on),
+            Ok(Some(ListAction::AlertSound(on))) => self.set_alert_sound(on),
+            Ok(Some(ListAction::FocusToast(symbol))) => {
+                self.toast = None;
+                if self.windows[i].can_switch()
+                    && let Some(item) = Item::parse(&symbol)
+                {
+                    self.windows[i].switch(item.wish());
+                }
+                for w in &mut self.windows {
+                    w.want_frame();
+                }
+            }
             Ok(Some(action)) => self.list_action(action),
             Ok(None) => {}
             Err(message) => self.fail(event_loop, message),
@@ -284,5 +457,64 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Verschieben, Zoomen oder Größe: vielleicht nah am Anfang.
         self.ask_older(i);
+    }
+
+    /// Sekundentakt für den Kerzen-Countdown: weckt die Schleife nur dann
+    /// genau zur nächsten vollen Sekunde, wenn mindestens ein sichtbares
+    /// Fenster eine laufende Intraday-Kerze zeigt; sonst `ControlFlow::Wait`
+    /// ohne jede CPU-Last im Leerlauf.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failure.is_some() {
+            return;
+        }
+        let now_instant = Instant::now();
+        if let Some(toast) = self.toast.as_ref()
+            && now_instant.duration_since(toast.shown_at) >= TOAST_TTL
+        {
+            self.toast = None;
+            for w in &mut self.windows {
+                w.want_frame();
+            }
+        }
+        let now = Timestamp::now();
+        let now_secs = now.as_second();
+        let mut any_active = false;
+        for w in &mut self.windows {
+            if w.has_active_countdown(now_secs) {
+                any_active = true;
+                if self.countdown_sec != Some(now_secs) {
+                    w.want_frame();
+                }
+            } else if w.countdown_drawn && w.is_visible_window() {
+                // Countdown ist gerade abgelaufen (z. B. Markt geschlossen oder
+                // neue Kerze noch nicht da): genau einen Räum-Versuch anstoßen;
+                // schlägt die Oberfläche fehl, übernimmt FramePolicy ohne Schleife.
+                w.countdown_drawn = false;
+                for p in &mut w.panes {
+                    p.last_countdown_drawn = false;
+                }
+                w.want_frame();
+            }
+        }
+        let countdown_deadline = if any_active {
+            self.countdown_sec = Some(now_secs);
+            let sub_ns = u64::try_from(now.subsec_nanosecond().max(0)).unwrap_or(0);
+            let rem_ns = 1_000_000_000u64.saturating_sub(sub_ns);
+            let wait = Duration::from_nanos(rem_ns) + Duration::from_millis(15);
+            Some(now_instant + wait)
+        } else {
+            self.countdown_sec = None;
+            None
+        };
+        let toast_deadline = self.toast.as_ref().map(|t| t.shown_at + TOAST_TTL);
+        let next_wake = match (countdown_deadline, toast_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        match next_wake {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }

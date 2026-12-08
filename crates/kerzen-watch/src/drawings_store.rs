@@ -219,6 +219,12 @@ impl DrawingStore {
         self.get(key).iter().find(|d| d.id == id)
     }
 
+    /// `true`, wenn eine bestehende Datei beim Laden unlesbar war und der
+    /// Speicher deshalb unvollständig ist.
+    pub fn keep_file(&self) -> bool {
+        self.keep_file
+    }
+
     /// Kopie des aktuellen Stands als Ausgangspunkt für ein Ziehen (Undo).
     pub fn snapshot(&self) -> BTreeMap<String, Vec<Drawing>> {
         self.by_symbol.clone()

@@ -45,7 +45,7 @@ use crate::hub::Hub;
 use crate::ib::{HistoryRequest, Session, default_duration};
 use crate::quotes::QUIET;
 use crate::select::InstrumentSpec;
-use crate::worker::use_rth;
+use crate::worker::use_rth_for;
 
 /// Takt des Threads ohne Befehle.
 pub const TICK: Duration = Duration::from_millis(500);
@@ -71,6 +71,7 @@ const ANCHOR_SIZES: [BarSize; 7] = [
 
 enum Command {
     Wanted(Vec<InstrumentSpec>, Vec<BarSize>),
+    ExtendedHours(bool),
     Weekend {
         enabled: bool,
         specs: Vec<InstrumentSpec>,
@@ -114,6 +115,11 @@ impl Prefetcher {
         let _ = self.commands.send(Command::Wanted(specs, sizes));
     }
 
+    /// Vor-/Nachbörse (`ETH`) für das Vorladen von Intraday-Aktienreihen.
+    pub fn set_extended_hours(&self, extended_hours: bool) {
+        let _ = self.commands.send(Command::ExtendedHours(extended_hours));
+    }
+
     /// Wochenend-Auffrischung: am Wochenende fehlende oder veraltete
     /// IB-Freitagsanker (`1h`) für Watchlist- und Depot-Symbole mit aktivem
     /// Hyperliquid-Pendant im Hintergrund aus der TWS nachladen.
@@ -151,6 +157,18 @@ pub fn next_job(
     specs: &[InstrumentSpec],
     sizes: &[BarSize],
     known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
+    skip: impl FnMut(&SeriesKey) -> bool,
+) -> Option<(Instrument, SeriesKey)> {
+    next_job_for(specs, sizes, false, known, skip)
+}
+
+/// Wie [`next_job`], aber mit wahlweiser Vor-/Nachbörse (`extended_hours`) für
+/// Intraday-Aktien (`1m`–`4h`).
+pub fn next_job_for(
+    specs: &[InstrumentSpec],
+    sizes: &[BarSize],
+    extended_hours: bool,
+    known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
     mut skip: impl FnMut(&SeriesKey) -> bool,
 ) -> Option<(Instrument, SeriesKey)> {
     for spec in specs {
@@ -161,7 +179,7 @@ pub fn next_job(
             let key = SeriesKey {
                 con_id: instrument.con_id,
                 bar_size,
-                use_rth: use_rth(&instrument),
+                use_rth: use_rth_for(&instrument, bar_size, extended_hours),
             };
             if !skip(&key) {
                 return Some((instrument, key));
@@ -460,6 +478,7 @@ fn refresh_weekend(
 fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
     let mut specs: Vec<InstrumentSpec> = Vec::new();
     let mut sizes: Vec<BarSize> = Vec::new();
+    let mut extended_hours = false;
     let mut weekend_enabled = false;
     let mut weekend_specs: Vec<InstrumentSpec> = Vec::new();
     let mut active_coins: Vec<String> = Vec::new();
@@ -488,6 +507,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
                 Command::Wanted(s, z) => {
                     specs = s;
                     sizes = z;
+                }
+                Command::ExtendedHours(on) => {
+                    extended_hours = on;
                 }
                 Command::Weekend {
                     enabled,
@@ -595,9 +617,10 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
         if !has_regular {
             continue;
         }
-        let job = next_job(
+        let job = next_job_for(
             &specs,
             &sizes,
+            extended_hours,
             |spec| hub.instrument(spec, None),
             |key| {
                 let epoch = hub.epoch(key);
@@ -657,6 +680,8 @@ mod tests {
             time_zone: "US/Eastern".into(),
             contract_month: None,
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         }
     }
 
@@ -691,6 +716,20 @@ mod tests {
         assert_eq!(job.1, key(3, BarSize::H1));
         assert!(next_job(&specs, &sizes, known, |_| true).is_none());
         assert!(next_job(&specs, &[], known, |_| false).is_none());
+    }
+
+    #[test]
+    fn next_job_for_uses_eth_only_on_intraday_stocks() {
+        let specs = [InstrumentSpec::parse("AAA", None)];
+        let sizes = [BarSize::H1, BarSize::D1];
+        let known = |_: &InstrumentSpec| Some(stock(1, "AAA"));
+        let (_, intraday) = next_job_for(&specs, &sizes, true, known, |_| false).unwrap();
+        assert!(!intraday.use_rth, "Intraday-Aktie mit ETH nutzt volle Zeit");
+        let (_, daily) = next_job_for(&specs, &sizes, true, known, |k| *k == intraday).unwrap();
+        assert!(
+            daily.use_rth,
+            "Tageskerzen bleiben bei regulärer Handelszeit"
+        );
     }
 
     #[test]
@@ -797,6 +836,8 @@ mod tests {
             time_zone: "America/Chicago".into(),
             contract_month: Some("202612".into()),
             last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
         };
         let fut_specs = [InstrumentSpec::parse("ES", None)];
         let (_, fut_key, _) = next_weekend_job(

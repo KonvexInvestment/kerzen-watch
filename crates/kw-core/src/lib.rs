@@ -9,9 +9,11 @@
 //! hier darf Ein- oder Ausgabe machen, außer den ausdrücklich benannten
 //! Lese- und Schreibhilfen für Testdateien in [`fixture`].
 
+pub mod alerts;
 pub mod bar;
 pub mod cache;
 pub mod chart;
+pub mod context_menu;
 pub mod crosshair;
 pub mod decimal;
 pub mod drawings;
@@ -23,6 +25,7 @@ pub mod hours;
 pub mod indicator_menu;
 pub mod indicators;
 pub mod instrument;
+pub mod levels;
 pub mod live;
 pub mod nav;
 pub mod price_axis;
@@ -42,9 +45,18 @@ pub mod tz;
 pub mod view;
 pub mod weekend;
 
+pub use alerts::{
+    Alert, AlertCondition, AlertGeom, AlertTarget, AlertToastHit, AlertToastLayout, TriggeredAlert,
+    alert_lines, alert_toast_scene, evaluate_alerts, resolve_target_price, supports_drawing_alert,
+};
 pub use bar::{Bar, BarError, BarSize, Change, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
-pub use chart::{AutoButton, ChartLayout, Decor, chart_scene};
+pub use chart::{
+    AutoButton, BarContext, ChartLayout, Decor, JumpButton, LastPrice, LogButton, ScaleButtons,
+    bar_countdown, bar_countdown_session, bar_end_time, chart_scene, countdown_min_chars,
+    sync_column,
+};
+pub use context_menu::{ContextAction, ContextEntry, ContextMenuLayout, context_menu_scene};
 pub use decimal::Tick;
 pub use drawings::{
     Anchor as DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingDrag,
@@ -61,6 +73,7 @@ pub use hours::{MarketHours, MarketStatus};
 pub use indicator_menu::{IndicatorMenuLayout, indicator_menu_scene};
 pub use indicators::{Indicator, IndicatorSet, Output, Place, SessionRule};
 pub use instrument::{Instrument, InstrumentKind};
+pub use levels::{key_levels, session_break_times};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use price_format::PriceFormat;
@@ -80,9 +93,9 @@ pub use toolrail::{
     tooltip_scene,
 };
 pub use topbar::{
-    LAYOUT_PRESETS, LayoutPopoverHit, LayoutPopoverLayout, SearchDropdownLayout, TopBarHit,
-    TopBarLayout, TopBarState, layout_popover_scene, search_dropdown_scene, topbar_height_logical,
-    topbar_scene,
+    ETH_LABEL, GridSync, LAYOUT_PRESETS, LayoutPopoverHit, LayoutPopoverLayout,
+    SearchDropdownLayout, TopBarHit, TopBarLayout, TopBarState, layout_popover_scene,
+    search_dropdown_scene, topbar_height_logical, topbar_scene,
 };
 pub use view::{PlotRect, Viewport};
 pub use weekend::{Anchor, MarketMatch, MatchKind, WeekendWindow};

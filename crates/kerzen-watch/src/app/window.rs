@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Geöffnetes Rechtsklick-Kontextmenü im Fenster.
+pub(super) struct OpenContextMenu {
+    pub(super) pane: usize,
+    pub(super) anchor: (f64, f64),
+    pub(super) entries: Vec<ContextEntry>,
+}
+
 /// Ein Fenster mit Kopfleiste, Werkzeugleiste links, Charts im Raster und
 /// Watchlist rechts.
 pub(super) struct ChartWindow {
@@ -18,11 +25,24 @@ pub(super) struct ChartWindow {
     pub(super) layout_open: bool,
     /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen.
     pub(super) same_size: bool,
+    /// Symbol-Sync im Raster: Symbolwechsel gilt für alle Zellen (behält Kerzengrößen).
+    pub(super) sync_symbol: bool,
+    /// Zuletzt bestätigtes synchronisiertes `(symbol, exchange)` im Raster,
+    /// unabhängig von noch laufenden Umschaltungen in anderen Zellen.
+    pub(super) synced_symbol_kept: Option<(String, Option<String>)>,
+    /// Zeit-synchrones Fadenkreuz über alle Rasterzellen (Standard an).
+    pub(super) sync_crosshair: bool,
+    /// Fenster ist vollständig verdeckt (pausiert den Countdown-Timer).
+    pub(super) occluded: bool,
+    /// Im letzten Bild war mindestens ein Kerzen-Countdown gezeichnet.
+    pub(super) countdown_drawn: bool,
     /// Menü „Indikatoren“ unter der Kopfleiste offen; es wirkt auf die
     /// aktive Zelle.
     pub(super) indicators_open: bool,
     /// Menü der Einstellungen offen ([`kw_core::settings`]).
     pub(super) settings_open: bool,
+    /// Rechtsklick-Kontextmenü im Chart offen ([`kw_core::context_menu`]).
+    pub(super) context_menu: Option<OpenContextMenu>,
     /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
     /// Loslassen gehen bis zum Loslassen dorthin.
     pub(super) pressed: Option<usize>,
@@ -91,12 +111,17 @@ pub(super) struct ChartWindow {
     pub(super) hover_rail: Option<RailHit>,
     pub(super) hover_layout: Option<LayoutPopoverHit>,
     pub(super) hover_indicator: Option<Indicator>,
+    pub(super) hover_context: Option<usize>,
     pub(super) hover_search: Option<usize>,
     pub(super) hover_draw_bar: Option<DrawingBarHit>,
     pub(super) hover_list_row: Option<usize>,
     pub(super) hover_list_add: bool,
     /// Zelle, deren Schaltfläche „Auto“ unter der Preisachse überfahren wird.
     pub(super) hover_auto: Option<usize>,
+    /// Zelle, deren Schaltfläche „Log“ unter der Preisachse überfahren wird.
+    pub(super) hover_log: Option<usize>,
+    /// Zelle, deren Schaltfläche „»“ zum Zurückspringen überfahren wird.
+    pub(super) hover_jump: Option<usize>,
     /// Letzter Klick auf eine Preisachse (Zelle, Zeitpunkt, Fensterposition)
     /// zur Erkennung eines Doppelklicks (Zurücksetzen auf Automatik).
     pub(super) price_axis_click: Option<(usize, Instant, (f64, f64))>,
@@ -115,7 +140,13 @@ impl ChartWindow {
             layout_open: false,
             indicators_open: false,
             same_size: false,
+            sync_symbol: false,
+            synced_symbol_kept: None,
+            sync_crosshair: true,
+            occluded: false,
+            countdown_drawn: false,
             settings_open: false,
+            context_menu: None,
             pressed: None,
             hover: None,
             left_from: None,
@@ -152,11 +183,14 @@ impl ChartWindow {
             hover_rail: None,
             hover_layout: None,
             hover_indicator: None,
+            hover_context: None,
             hover_search: None,
             hover_draw_bar: None,
             hover_list_row: None,
             hover_list_add: false,
             hover_auto: None,
+            hover_log: None,
+            hover_jump: None,
             price_axis_click: None,
             switch_seq: 0,
         }
@@ -289,7 +323,7 @@ impl ChartWindow {
         let size = window.inner_size();
         let scale = window.scale_factor();
         let sym = self.current().display_name();
-        let state = self.topbar_state(&sym);
+        let state = self.topbar_state(&sym, false);
         TopBarLayout::new(
             size.width,
             size.height,
@@ -299,12 +333,17 @@ impl ChartWindow {
         )
     }
 
-    pub(super) fn topbar_state<'a>(&'a self, symbol: &'a str) -> TopBarState<'a> {
+    pub(super) fn topbar_state<'a>(
+        &'a self,
+        symbol: &'a str,
+        extended_hours: bool,
+    ) -> TopBarState<'a> {
         TopBarState {
             symbol,
             search_text: self.entry.is_open().then(|| self.entry.text()),
             search_invalid: self.entry.is_invalid(),
             bar_size: Some(self.current().bar_size_effective()),
+            extended_hours,
             grid: self.grid,
             layout_open: self.layout_open,
             same_size: self.same_size,
@@ -528,15 +567,440 @@ impl ChartWindow {
         )
     }
 
-    /// Menü der Einstellungen auf oder zu.
-    pub(super) fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
+    /// Menü der Einstellungen auf oder zu. Beim Öffnen bleibt es geschlossen,
+    /// wenn das Fenster selbst für die kompakte Darstellung zu klein ist, damit
+    /// kein unsichtbares Modal Tastatureingaben schluckt.
+    pub(super) fn toggle_settings(&mut self, settings: &Settings) {
         if self.settings_open {
+            self.settings_open = false;
+        } else if self.gfx.is_none() || self.settings_layout(settings).is_some() {
+            self.settings_open = true;
             self.layout_open = false;
             self.close_indicator_menu();
+            self.close_context_menu();
             self.entry.cancel();
         }
         self.want_frame();
+    }
+
+    /// Layout des offenen Rechtsklick-Kontextmenüs.
+    pub(super) fn context_menu_layout(&self) -> Option<ContextMenuLayout> {
+        let menu = self.context_menu.as_ref()?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        ContextMenuLayout::new(
+            menu.anchor,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &menu.entries,
+        )
+    }
+
+    /// Schließt das Rechtsklick-Kontextmenü; `true`, wenn es offen war.
+    pub(super) fn close_context_menu(&mut self) -> bool {
+        let was = self.context_menu.take().is_some();
+        self.hover_context = None;
+        if was {
+            self.want_frame();
+        }
+        was
+    }
+
+    /// Berechnet das Layout eines aktiven Alarm-Toasts oben rechts im Chart-Bereich.
+    pub(super) fn alert_toast_layout(
+        &self,
+        topbar: Option<&TopBarLayout>,
+        sidebar: Option<SidebarLayout>,
+        toast: Option<&ActiveToast>,
+    ) -> Option<AlertToastLayout> {
+        let toast = toast?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let top_y = topbar.map_or(0, |t| t.height);
+        let right_edge = sidebar.map_or(i64::from(size.width), |l| i64::from(l.chart_width()));
+        AlertToastLayout::new(
+            top_y,
+            right_edge,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &toast.text,
+            toast.extra_count,
+        )
+    }
+
+    /// Bestimmt den Kurs unter `(mx, my)` innerhalb der Haupt-Kerzenfläche oder
+    /// Preisachse von Zelle `pane`, samt Toleranz für nahe Preis-Alarme (~8 logische px).
+    pub(super) fn price_at_cursor(
+        &mut self,
+        pane: usize,
+        pos: (f64, f64),
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(f64, f64)> {
+        let cell = *cells.get(pane)?;
+        let (lx, ly) = pane::local_point(pos, cell);
+        let p = self.panes.get_mut(pane)?;
+        let layout = p.layout(cell, scale);
+        let in_plot = lx >= f64::from(layout.plot.x0)
+            && lx < f64::from(layout.plot.x0) + f64::from(layout.plot.width)
+            && ly >= f64::from(layout.plot.y0)
+            && ly < f64::from(layout.plot.y0) + f64::from(layout.plot.height);
+        if !in_plot && !layout.on_price_axis(lx, ly) {
+            return None;
+        }
+        let view = p.view(cell, scale)?;
+        let raw = view.y_to_price(ly);
+        if !raw.is_finite() {
+            return None;
+        }
+        let price = snap(raw, p.chart.min_tick);
+        if !price.is_finite() {
+            return None;
+        }
+        let p_lo = view.y_to_price(ly + 8.0 * scale);
+        let p_hi = view.y_to_price(ly - 8.0 * scale);
+        let tol = if p_lo.is_finite() && p_hi.is_finite() {
+            ((p_hi - p_lo).abs() * 0.5).max(p.chart.min_tick)
+        } else {
+            p.chart.min_tick.max(0.01)
+        };
+        Some((price, tol))
+    }
+
+    /// Standard-Bedingung für einen neuen Preis-Alarm anhand des letzten Kurses.
+    fn default_alert_condition(pane: &Pane, target_price: f64) -> AlertCondition {
+        match pane.chart.bars.last().map(|b| b.close) {
+            Some(last) if target_price > last => AlertCondition::CrossingUp,
+            Some(last) if target_price < last => AlertCondition::CrossingDown,
+            _ => AlertCondition::Crossing,
+        }
+    }
+
+    /// Öffnet das Rechtsklick-Kontextmenü für Zelle `pane` an `anchor`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_context_menu(
+        &mut self,
+        pane: usize,
+        anchor: (f64, f64),
+        cells: &[PlotRect],
+        scale: f64,
+        drawings: &DrawingStore,
+        alerts: &AlertStore,
+        settings: Settings,
+    ) {
+        if !self.has_chrome() || pane >= self.panes.len() {
+            return;
+        }
+        let clicked = self.price_at_cursor(pane, anchor, cells, scale);
+        let hit_drawing = (!self.drawings_hidden)
+            .then(|| self.drawing_hit_at(drawings, cells))
+            .flatten()
+            .filter(|(pi, _)| *pi == pane)
+            .map(|(_, h)| h.id);
+        let draw_key = self.panes[pane].drawing_key();
+        let alert_key = self.panes[pane].alert_key();
+        let now_secs = Timestamp::now().as_second();
+        let eval_time = self.panes[pane]
+            .live
+            .as_ref()
+            .is_some_and(Live::is_live_or_weekend)
+            .then_some(now_secs)
+            .or_else(|| self.panes[pane].chart.bars.last().map(|b| b.time))
+            .unwrap_or(now_secs);
+        let geom = self.panes[pane].alert_geom();
+        let geoms = [geom];
+
+        let mut entries = Vec::new();
+        if let (Some(did), Some(dk)) = (hit_drawing, draw_key.as_deref())
+            && let Some(d) = drawings.find(dk, did)
+        {
+            if supports_drawing_alert(&d.shape)
+                && let Some(ak) = alert_key.as_deref()
+            {
+                if let Some(aid) = alerts.find_drawing_alert(ak, did) {
+                    entries.push(ContextEntry::command(
+                        "Linien-Alarm entfernen",
+                        ContextAction::RemoveAlert(aid),
+                    ));
+                } else {
+                    entries.push(ContextEntry::command(
+                        "Linien-Alarm hinzufügen",
+                        ContextAction::AddDrawingAlert(did),
+                    ));
+                }
+            }
+            entries.push(ContextEntry::command(
+                "Zeichnung löschen",
+                ContextAction::RemoveDrawing(did),
+            ));
+        }
+        if let Some((price, tol)) = clicked {
+            if let Some(ak) = alert_key.as_deref() {
+                if let Some(aid) = alerts.find_price_alert_near(ak, price, tol) {
+                    let ap = alerts
+                        .target_price(aid, drawings, eval_time, &geoms)
+                        .unwrap_or(price);
+                    entries.push(ContextEntry::command(
+                        format!(
+                            "Alarm bei {} entfernen",
+                            self.panes[pane].price_text_exact(ap)
+                        ),
+                        ContextAction::RemoveAlert(aid),
+                    ));
+                }
+                entries.push(ContextEntry::command(
+                    format!(
+                        "Alarm bei {} (Alt+A)",
+                        self.panes[pane].price_text_exact(price)
+                    ),
+                    ContextAction::AddPriceAlert(price),
+                ));
+            }
+            if draw_key.is_some() {
+                entries.push(ContextEntry::command(
+                    format!(
+                        "Horizontale Linie bei {}",
+                        self.panes[pane].price_text_exact(price)
+                    ),
+                    ContextAction::AddHorizontalLine(price),
+                ));
+            }
+        }
+        if !entries.is_empty() {
+            entries.push(ContextEntry::Separator);
+        }
+        if self.panes[pane].nav.manual_price() {
+            entries.push(ContextEntry::command(
+                "Preisskala automatisch",
+                ContextAction::ResetPriceScale,
+            ));
+        }
+        entries.push(ContextEntry::toggle(
+            "Logarithmische Skala",
+            self.panes[pane].log_scale(),
+            ContextAction::ToggleLogScale,
+        ));
+        if self.can_switch() {
+            entries.push(ContextEntry::toggle(
+                "Vor-/Nachbörse (ETH)",
+                settings.extended_hours,
+                ContextAction::ToggleExtendedHours,
+            ));
+        }
+        entries.push(ContextEntry::toggle(
+            "Gitterlinien",
+            settings.grid,
+            ContextAction::ToggleGrid,
+        ));
+        entries.push(ContextEntry::toggle(
+            "Sitzungsgrenzen",
+            settings.session_breaks,
+            ContextAction::ToggleSessionBreaks,
+        ));
+        entries.push(ContextEntry::toggle(
+            "Vortages-Levels (PDH/PDL)",
+            settings.key_levels,
+            ContextAction::ToggleKeyLevels,
+        ));
+        if let Some(ak) = alert_key.as_deref() {
+            let count = alerts.active_count(ak);
+            if count > 0 {
+                entries.push(ContextEntry::Separator);
+                entries.push(ContextEntry::command(
+                    format!("Alle Alarme löschen ({count})"),
+                    ContextAction::ClearSymbolAlerts,
+                ));
+            }
+        }
+
+        self.layout_open = false;
+        self.hover_layout = None;
+        self.close_indicator_menu();
+        self.entry.cancel();
+        self.hover_context = None;
+        self.context_menu = Some(OpenContextMenu {
+            pane,
+            anchor,
+            entries,
+        });
+        if self.gfx.is_some() && self.context_menu_layout().is_none() {
+            self.context_menu = None;
+            return;
+        }
+        self.want_frame();
+    }
+
+    /// Führt eine gewählte Aktion aus dem Rechtsklick-Kontextmenü aus.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_context_action(
+        &mut self,
+        pane: usize,
+        action: ContextAction,
+        cells: &[PlotRect],
+        scale: f64,
+        drawings: &mut DrawingStore,
+        alerts: &mut AlertStore,
+        settings: Settings,
+    ) -> Option<ListAction> {
+        self.close_context_menu();
+        if pane >= self.panes.len() {
+            return None;
+        }
+        let draw_key = self.panes[pane].drawing_key();
+        let alert_key = self.panes[pane].alert_key();
+        match action {
+            ContextAction::AddPriceAlert(price) => {
+                let key = alert_key?;
+                let cond = Self::default_alert_condition(&self.panes[pane], price);
+                if self.panes[pane]
+                    .live
+                    .as_ref()
+                    .is_some_and(Live::is_live_or_weekend)
+                    && let Some(source) = self.panes[pane].alert_price_source()
+                    && let Some(last) = self.panes[pane].chart.bars.last()
+                {
+                    alerts.seed_source_if_unset(
+                        source,
+                        &key,
+                        Timestamp::now().as_second(),
+                        last.close,
+                    );
+                }
+                alerts
+                    .add_price_alert(&key, price, cond, false, String::new())
+                    .map(|_| ListAction::AlertsChanged)
+            }
+            ContextAction::RemoveAlert(id) => {
+                alerts.remove(id).then_some(ListAction::AlertsChanged)
+            }
+            ContextAction::AddDrawingAlert(did) => {
+                let key = alert_key?;
+                let draw_key = draw_key.as_deref().unwrap_or(&key);
+                let shape = drawings.find(draw_key, did).map(|d| &d.shape);
+                let is_sloped = shape.is_some_and(|s| {
+                    matches!(s, DrawingShape::Trendline { .. } | DrawingShape::Ray { .. })
+                });
+                let log_scale = is_sloped && self.panes[pane].log_scale();
+                let bar_size = is_sloped.then(|| self.panes[pane].bar_size_effective());
+                if self.panes[pane]
+                    .live
+                    .as_ref()
+                    .is_some_and(Live::is_live_or_weekend)
+                    && let Some(source) = self.panes[pane].alert_price_source()
+                    && let Some(last) = self.panes[pane].chart.bars.last()
+                {
+                    alerts.seed_source_if_unset(
+                        source,
+                        &key,
+                        Timestamp::now().as_second(),
+                        last.close,
+                    );
+                }
+                alerts
+                    .add_drawing_alert(
+                        &key,
+                        did,
+                        log_scale,
+                        bar_size,
+                        AlertCondition::Crossing,
+                        false,
+                        String::new(),
+                    )
+                    .map(|_| ListAction::AlertsChanged)
+            }
+            ContextAction::RemoveDrawing(did) => {
+                let key = draw_key?;
+                if drawings.remove(&key, did) {
+                    if self.selected_drawing.as_ref() == Some(&(key, did)) {
+                        self.selected_drawing = None;
+                    }
+                    self.hovered_drawing = None;
+                    self.want_frame();
+                    Some(ListAction::Drawings)
+                } else {
+                    None
+                }
+            }
+            ContextAction::AddHorizontalLine(price) => {
+                let key = draw_key?;
+                let shape = DrawingShape::HorizontalLine { price };
+                drawings.add(
+                    &key,
+                    shape,
+                    self.draw_color,
+                    self.draw_style,
+                    self.draw_width,
+                )?;
+                self.drawings_hidden = false;
+                self.want_frame();
+                Some(ListAction::Drawings)
+            }
+            ContextAction::ResetPriceScale => {
+                if let Some(&cell) = cells.get(pane)
+                    && self.panes[pane].reset_price_scale(cell, scale)
+                {
+                    self.hover_auto = None;
+                    self.want_frame();
+                }
+                None
+            }
+            ContextAction::ToggleLogScale => {
+                let cell = *cells.get(pane)?;
+                let next = !self.panes[pane].log_scale();
+                if self.panes[pane].set_log_scale(cell, scale, next) {
+                    self.want_frame();
+                    Some(ListAction::LogScale)
+                } else {
+                    None
+                }
+            }
+            ContextAction::ToggleExtendedHours => self
+                .can_switch()
+                .then_some(ListAction::ExtendedHours(!settings.extended_hours)),
+            ContextAction::ToggleGrid => Some(ListAction::Grid(!settings.grid)),
+            ContextAction::ToggleSessionBreaks => {
+                Some(ListAction::SessionBreaks(!settings.session_breaks))
+            }
+            ContextAction::ToggleKeyLevels => Some(ListAction::KeyLevels(!settings.key_levels)),
+            ContextAction::ClearSymbolAlerts => {
+                let key = alert_key?;
+                (alerts.clear_symbol(&key) > 0).then_some(ListAction::AlertsChanged)
+            }
+        }
+    }
+
+    /// Setzt per `Alt+A` einen Preis-Alarm genau am Mauszeiger (im Chart oder
+    /// auf der Preisachse).
+    pub(super) fn add_price_alert_at_cursor(
+        &mut self,
+        cells: &[PlotRect],
+        alerts: &mut AlertStore,
+    ) -> Option<ListAction> {
+        let pos = self.mouse?;
+        let scale = self.scale()?;
+        let (pane, _) = self.under_mouse(cells)?;
+        let (price, _) = self.price_at_cursor(pane, pos, cells, scale)?;
+        let key = self.panes[pane].alert_key()?;
+        let cond = Self::default_alert_condition(&self.panes[pane], price);
+        if self.panes[pane]
+            .live
+            .as_ref()
+            .is_some_and(Live::is_live_or_weekend)
+            && let Some(source) = self.panes[pane].alert_price_source()
+            && let Some(last) = self.panes[pane].chart.bars.last()
+        {
+            alerts.seed_source_if_unset(source, &key, Timestamp::now().as_second(), last.close);
+        }
+        alerts
+            .add_price_alert(&key, price, cond, false, String::new())
+            .map(|_| {
+                self.want_frame();
+                ListAction::AlertsChanged
+            })
     }
 
     /// Zelle unter der Maus mit ihrer Lage (nur innerhalb der Chart-Fläche).
@@ -577,7 +1041,7 @@ impl ChartWindow {
         }
         let (lx, ly) = pane::local_point(self.mouse?, cell);
         let layout = self.panes[i].layout(cell, scale);
-        let (bx, by, bw, bh) = layout.auto_button()?;
+        let (bx, by, bw, bh) = layout.scale_buttons(true, self.has_chrome()).auto?;
         let hit =
             lx >= bx as f64 && lx < (bx + bw) as f64 && ly >= by as f64 && ly < (by + bh) as f64;
         hit.then_some((
@@ -585,6 +1049,65 @@ impl ChartWindow {
             cell,
             (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
         ))
+    }
+
+    /// Zelle, Lage und Fenster-Rechteck der Schaltfläche „Log“, wenn die Maus
+    /// darüber steht.
+    pub(super) fn log_button_at(
+        &self,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(usize, PlotRect, kw_core::topbar::UiBox)> {
+        if !self.has_chrome() {
+            return None;
+        }
+        let (i, cell) = self.under_mouse(cells)?;
+        let (lx, ly) = pane::local_point(self.mouse?, cell);
+        let layout = self.panes[i].layout(cell, scale);
+        let (bx, by, bw, bh) = layout
+            .scale_buttons(self.panes[i].nav.manual_price(), true)
+            .log?;
+        let hit =
+            lx >= bx as f64 && lx < (bx + bw) as f64 && ly >= by as f64 && ly < (by + bh) as f64;
+        hit.then_some((
+            i,
+            cell,
+            (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+        ))
+    }
+
+    /// Quell-Zelle und Zeitstempel des synchronisierten Fadenkreuzes im Raster.
+    pub(super) fn synced_cross_time(&self, cells: &[PlotRect], scale: f64) -> Option<(usize, i64)> {
+        if !self.sync_crosshair
+            || self.panes.len() <= 1
+            || self.drag_drawing.is_some()
+            || self.draft.is_some()
+            || self.is_price_dragging()
+        {
+            return None;
+        }
+        let src = self.hover?;
+        let cell = *cells.get(src)?;
+        let time = self.panes.get(src)?.sync_time_at(cell, scale)?;
+        Some((src, time))
+    }
+
+    /// `true`, wenn das Fenster sichtbar ist (nicht verdeckt, nicht minimiert,
+    /// nicht Größe 0).
+    pub(super) fn is_visible_window(&self) -> bool {
+        if self.occluded {
+            return false;
+        }
+        let Some(g) = self.gfx.as_ref() else {
+            return false;
+        };
+        g.window.is_minimized() != Some(true) && g.config.width > 0 && g.config.height > 0
+    }
+
+    /// `true`, wenn das Fenster sichtbar ist und mindestens eine Zelle einen
+    /// sichtbaren, zeichenbaren Kerzen-Countdown hat.
+    pub(super) fn has_active_countdown(&self, now_secs: i64) -> bool {
+        self.is_visible_window() && self.panes.iter().any(|p| p.has_visible_countdown(now_secs))
     }
 
     /// Klickfläche (× in der Legende) unter der Maus mit ihrer Zelle.
@@ -745,21 +1268,49 @@ impl ChartWindow {
     /// einem Chart gilt erst mit seinem ersten Snapshot (Tippfehler von der
     /// Kommandozeile); im Raster zählen Zellen ohne Snapshot mit ihrer
     /// Anfrage, damit die anderen nicht verloren gehen (Codex Raster R1).
+    /// Ist Symbol-Sync aktiv und wurde das Zielsymbol bereits in mindestens
+    /// einer Zelle (typisch der aktiven Quellzelle) bestätigt, übernehmen alle
+    /// noch wartenden Zellen dieses bestätigte Symbol statt eines veralteten
+    /// `kept` in Zelle 0.
     pub(super) fn saved(&self) -> Option<Saved> {
+        let sync_confirmed = if self.sync_symbol && self.grid != Grid::ONE {
+            let want = self.current().live.as_ref().map(Live::chart_spec);
+            let live_match = want.and_then(|w| {
+                let order = std::iter::once(self.active)
+                    .chain((0..self.panes.len()).filter(|&k| k != self.active));
+                order.into_iter().find_map(|k| {
+                    let kept = self.panes.get(k)?.live.as_ref()?.kept()?;
+                    (kept.symbol == w.symbol && kept.exchange == w.exchange)
+                        .then(|| (kept.symbol.clone(), kept.exchange.clone()))
+                })
+            });
+            live_match.or_else(|| self.synced_symbol_kept.clone())
+        } else {
+            None
+        };
+        let apply_sync = |mut c: ChartSpec| -> ChartSpec {
+            if let Some((ref sym, ref exch)) = sync_confirmed {
+                c.symbol.clone_from(sym);
+                c.exchange.clone_from(exch);
+            }
+            c
+        };
         let spec = |p: &Pane| {
             let live = p.live.as_ref()?;
-            Some(live.kept().cloned().unwrap_or_else(|| live.chart_spec()))
+            Some(apply_sync(
+                live.kept().cloned().unwrap_or_else(|| live.chart_spec()),
+            ))
         };
         let first = self.panes.first()?.live.as_ref()?;
         let chart = match first.kept() {
-            Some(c) => c.clone(),
+            Some(c) => apply_sync(c.clone()),
             None if self.grid != Grid::ONE
                 && self
                     .panes
                     .iter()
                     .any(|p| p.live.as_ref().is_some_and(|l| l.kept().is_some())) =>
             {
-                first.chart_spec()
+                apply_sync(first.chart_spec())
             }
             None => return None,
         };
@@ -771,6 +1322,12 @@ impl ChartWindow {
             .map(|(k, p)| (k, p.indicators.list()))
             .filter(|(_, l)| *l != kw_core::indicators::default_list())
             .collect();
+        let log_panes = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| p.log_scale().then_some(k))
+            .collect();
         Some(Saved {
             list: self.list,
             chart,
@@ -779,16 +1336,20 @@ impl ChartWindow {
             active: self.active,
             cells,
             same_size: self.same_size,
+            sync_symbol: self.sync_symbol,
+            sync_crosshair: self.sync_crosshair,
+            log_panes,
             indicators,
         })
     }
 
     /// Fadenkreuze aller Zellen gleich denen des letzten Bildes.
     pub(super) fn crosses_drawn(&self, cells: &[PlotRect], scale: f64) -> bool {
-        self.panes
-            .iter()
-            .zip(cells)
-            .all(|(p, c)| Some(p.cross_key(*c, scale)) == p.drawn_cross)
+        let synced = self.synced_cross_time(cells, scale);
+        self.panes.iter().zip(cells).enumerate().all(|(i, (p, c))| {
+            let sync_time = synced.filter(|&(src, _)| src != i).map(|(_, t)| t);
+            Some(p.cross_key_with_sync(*c, scale, sync_time)) == p.drawn_cross
+        })
     }
 
     /// Eingabe an die Zelle `i`, in deren Koordinaten. Ohne Zellen (Fenster
@@ -822,6 +1383,8 @@ impl ChartWindow {
         self.hover = None;
         self.left_from = None;
         self.hover_auto = None;
+        self.hover_log = None;
+        self.hover_jump = None;
         self.price_axis_click = None;
         if let Some((x, y)) = self.mouse {
             let under = self.under_mouse(&cells).map(|(i, _)| i);
@@ -937,15 +1500,103 @@ impl ChartWindow {
     }
 
     /// Neuer leerer Chart für Symbol oder Kerzengröße in der aktiven Zelle;
-    /// eine Kerzengröße mit „alle“ in jeder Zelle.
+    /// Kerzengröße mit „alle“ in jeder Zelle, Symbol mit Symbol-Sync ebenso.
     pub(super) fn switch(&mut self, wish: Wish) {
         match wish {
             Wish::BarSize(size) => self.switch_size(self.active, size),
             Wish::Indicator(indicator) => {
                 self.toggle_indicator(indicator, true);
             }
+            Wish::Symbol(_) | Wish::Listed { .. } => self.switch_symbol(self.active, wish),
             wish => self.switch_pane(self.active, wish),
         }
+    }
+
+    /// Symbol `wish` für die Zelle `i`; mit Symbol-Sync auch in jeder anderen
+    /// Zelle des Rasters (deren Kerzengröße bleibt unverändert). Zellen, die
+    /// denselben vorderen Kontrakt bereits zeigen, werden nicht neu geladen.
+    pub(super) fn switch_symbol(&mut self, i: usize, wish: Wish) {
+        if self.sync_symbol && self.panes.len() > 1 {
+            let target = match &wish {
+                Wish::Symbol(s) => Some(InstrumentSpec::parse(s, None)),
+                Wish::Listed { symbol, exchange } => {
+                    Some(InstrumentSpec::parse(symbol, exchange.as_deref()))
+                }
+                _ => None,
+            };
+            for k in 0..self.panes.len() {
+                if let Some(ref want) = target
+                    && self.panes[k]
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.matches_front_spec(want))
+                {
+                    continue;
+                }
+                self.switch_pane(k, wish.clone());
+            }
+        } else {
+            self.switch_pane(i, wish);
+        }
+    }
+
+    /// Schaltet Symbol-Sync im Raster um und übernimmt beim Aktivieren das
+    /// Symbol (inkl. Kontraktmonat und bestätigtem `kept`) der aktiven Zelle.
+    pub(super) fn toggle_sync_symbol(&mut self) {
+        self.sync_symbol = !self.sync_symbol;
+        if self.sync_symbol {
+            self.synced_symbol_kept = self
+                .current()
+                .live
+                .as_ref()
+                .and_then(Live::kept)
+                .map(|k| (k.symbol.clone(), k.exchange.clone()));
+            if self.panes.len() > 1
+                && let Some((spec, month, _)) = self.current().live.as_ref().map(Live::request)
+            {
+                self.sync_other_panes_spec(self.active, spec, month);
+            }
+        } else {
+            self.synced_symbol_kept = None;
+        }
+    }
+
+    /// Übernimmt die volle Anfrage `(spec, month)` der Zelle `source` in alle
+    /// anderen Rasterzellen (beim Einschalten von Symbol-Sync; bewahrt auch
+    /// explizite Futures-Monate aus `--month`).
+    pub(super) fn sync_other_panes_spec(
+        &mut self,
+        source: usize,
+        spec: InstrumentSpec,
+        month: Option<String>,
+    ) {
+        if self.drag_drawing.is_some() {
+            return;
+        }
+        for k in 0..self.panes.len() {
+            if k == source {
+                continue;
+            }
+            if self.panes[k].live.as_ref().is_some_and(|l| {
+                let (s, m, _) = l.request();
+                s == spec && m == month
+            }) {
+                continue;
+            }
+            if self.panes[k].switch_to_spec(spec.clone(), month.clone()) {
+                self.after_pane_switched(k);
+            }
+        }
+    }
+
+    /// Schaltet Vor-/Nachbörse (`ETH`) in allen betroffenen Zellen um.
+    pub(super) fn set_extended_hours(&mut self, enabled: bool) {
+        for i in 0..self.panes.len() {
+            if self.panes[i].set_extended_hours(enabled) {
+                self.after_pane_switched(i);
+            }
+        }
+        self.want_frame();
     }
 
     /// Kerzengröße `size` für die Zelle `i`, mit „alle“ für jede Zelle, die
@@ -974,6 +1625,10 @@ impl ChartWindow {
         if !pane.switch(wish) {
             return;
         }
+        self.after_pane_switched(i);
+    }
+
+    fn after_pane_switched(&mut self, i: usize) {
         if matches!(
             self.draft,
             Some(DraftState::TwoPoint { pane: p, .. } | DraftState::ChannelWidth { pane: p, .. }) if p == i
@@ -989,8 +1644,17 @@ impl ChartWindow {
         if self.hover_auto == Some(i) {
             self.hover_auto = None;
         }
+        if self.hover_log == Some(i) {
+            self.hover_log = None;
+        }
+        if self.hover_jump == Some(i) {
+            self.hover_jump = None;
+        }
         if self.price_axis_click.is_some_and(|(p, ..)| p == i) {
             self.price_axis_click = None;
+        }
+        if self.context_menu.as_ref().is_some_and(|m| m.pane == i) {
+            self.close_context_menu();
         }
         let active_key = self.current().drawing_key();
         if self
@@ -1016,6 +1680,13 @@ impl ChartWindow {
             return false;
         };
         let changed = pane.live_event(event);
+        if changed.kept && self.sync_symbol {
+            self.synced_symbol_kept = pane
+                .live
+                .as_ref()
+                .and_then(Live::kept)
+                .map(|k| (k.symbol.clone(), k.exchange.clone()));
+        }
         if changed.min_size {
             self.apply_min_size();
         }

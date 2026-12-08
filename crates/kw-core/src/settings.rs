@@ -31,14 +31,28 @@ const OTHER: &str = "○";
 const TITLE: &str = "Einstellungen";
 const CLOSE: &str = "×";
 const THEME_TITLE: &str = "Farben";
-const WEEKEND_TITLE: &str = "Wochenendhandel";
-const WEEKEND_ON: &str = "Ein (Hyperliquid)";
-const WEEKEND_OFF: &str = "Aus";
+const OPTIONS_TITLE: &str = "Anzeige & Handel";
+const WEEKEND_LABEL: &str = "Wochenendhandel (Hyperliquid)";
+const ETH_LABEL: &str = "Vor-/Nachbörse Aktien (ETH)";
+const GRID_LABEL: &str = "Gitterlinien";
+const SESSION_BREAKS_LABEL: &str = "Sitzungsgrenzen";
+const KEY_LEVELS_LABEL: &str = "Vortages-Levels (PDH/PDL/PDC)";
+const ALERT_SOUND_LABEL: &str = "Alarm-Ton & Mitteilung";
 const FOOTER: &str = "Esc schließt";
 /// Schlüssel der Farben in `einstellungen.txt`.
 const THEME_KEY: &str = "farben";
 /// Schlüssel für den Wochenendhandel über Hyperliquid in `einstellungen.txt`.
 const WEEKEND_KEY: &str = "wochenende";
+/// Schlüssel für Vor-/Nachbörse (ETH) bei Aktien/ETFs in `einstellungen.txt`.
+const ETH_KEY: &str = "eth";
+/// Schlüssel für dezente Rasterlinien im Chart in `einstellungen.txt`.
+const GRID_KEY: &str = "gitter";
+/// Schlüssel für Sitzungsgrenzen im Intraday-Chart in `einstellungen.txt`.
+const SESSION_BREAKS_KEY: &str = "sitzungen";
+/// Schlüssel für automatische Vortages-/Overnight-Levels in `einstellungen.txt`.
+const KEY_LEVELS_KEY: &str = "levels";
+/// Schlüssel für Desktop-Benachrichtigung & Ton bei Preis-Alarmen.
+const ALERT_SOUND_KEY: &str = "alarm_ton";
 
 /// Farben des Programms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -82,6 +96,16 @@ pub struct Settings {
     pub theme: Theme,
     /// Wochenendhandel über Hyperliquid (HIP-3) einblenden.
     pub weekend: bool,
+    /// Vor- und Nachbörse (Extended Trading Hours) bei US-Aktien/ETFs (1m–4h).
+    pub extended_hours: bool,
+    /// Dezente Rasterlinien an Preis- und Zeitachse im Chart.
+    pub grid: bool,
+    /// Dezente senkrechte Sitzungsgrenzen (Session-Breaks) im Intraday-Chart.
+    pub session_breaks: bool,
+    /// Automatische Schlüssel-Niveaus (PDH/PDL/PDC, PMH/PML, ONH/ONL).
+    pub key_levels: bool,
+    /// Desktop-Benachrichtigung und Ton beim Auslösen eines Preis-Alarms.
+    pub alert_sound: bool,
 }
 
 impl Default for Settings {
@@ -89,6 +113,11 @@ impl Default for Settings {
         Settings {
             theme: Theme::default(),
             weekend: true,
+            extended_hours: false,
+            grid: true,
+            session_breaks: false,
+            key_levels: false,
+            alert_sound: true,
         }
     }
 }
@@ -126,6 +155,31 @@ impl Settings {
                         out.weekend = on;
                     }
                 }
+                ETH_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.extended_hours = on;
+                    }
+                }
+                GRID_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.grid = on;
+                    }
+                }
+                SESSION_BREAKS_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.session_breaks = on;
+                    }
+                }
+                KEY_LEVELS_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.key_levels = on;
+                    }
+                }
+                ALERT_SOUND_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.alert_sound = on;
+                    }
+                }
                 _ => {}
             }
         }
@@ -133,15 +187,31 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
+        let on_off = |b: bool| if b { "an" } else { "aus" };
         format!(
             "# kerzen-watch Einstellungen; das Programm schreibt diese Datei bei jeder Änderung neu.\n\
              # {THEME_KEY}: {}\n\
              {THEME_KEY}={}\n\
              # {WEEKEND_KEY}: an oder aus (Hyperliquid)\n\
-             {WEEKEND_KEY}={}\n",
+             {WEEKEND_KEY}={}\n\
+             # {ETH_KEY}: an oder aus (Vor-/Nachbörse bei Aktien/ETFs)\n\
+             {ETH_KEY}={}\n\
+             # {GRID_KEY}: an oder aus (Rasterlinien im Chart)\n\
+             {GRID_KEY}={}\n\
+             # {SESSION_BREAKS_KEY}: an oder aus (Sitzungsgrenzen im Intraday-Chart)\n\
+             {SESSION_BREAKS_KEY}={}\n\
+             # {KEY_LEVELS_KEY}: an oder aus (Vortages- und Overnight-Levels)\n\
+             {KEY_LEVELS_KEY}={}\n\
+             # {ALERT_SOUND_KEY}: an oder aus (Benachrichtigung und Ton bei Alarmen)\n\
+             {ALERT_SOUND_KEY}={}\n",
             Theme::ALL.map(Theme::word).join(" oder "),
             self.theme.word(),
-            if self.weekend { "an" } else { "aus" }
+            on_off(self.weekend),
+            on_off(self.extended_hours),
+            on_off(self.grid),
+            on_off(self.session_breaks),
+            on_off(self.key_levels),
+            on_off(self.alert_sound),
         )
     }
 }
@@ -151,13 +221,20 @@ impl Settings {
 pub enum SettingsHit {
     Theme(Theme),
     Weekend(bool),
+    ExtendedHours(bool),
+    Grid(bool),
+    SessionBreaks(bool),
+    KeyLevels(bool),
+    AlertSound(bool),
     Close,
 }
 
-/// Eine Zeile des Menüs: obere Kante, Einzug, Text, Stil und Treffer.
+/// Eine Zeile des Menüs: Lage, Einzug, Trefferbreite, Text, Stil und Treffer.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     top: i64,
+    col_x: i64,
+    col_w: i64,
     indent: i64,
     text: String,
     style: TextStyle,
@@ -194,98 +271,271 @@ impl SettingsLayout {
     ) -> Option<SettingsLayout> {
         let scale = normalize_scale(scale);
         let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        let row_h = i64::from(metrics.box_height(scale)) + 2 * pad_y;
+        let normal_pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
+        let tight_pad_y = (1.0 * scale).round().max(1.0) as i64;
+        let box_h = i64::from(metrics.box_height(scale));
         let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
         let indent = text_w("  ");
-        let mut rows = vec![Row {
-            top: 0,
-            indent: 0,
-            text: TITLE.to_owned(),
-            style: TextStyle::Strong,
-            hit: None,
-        }];
-        // Unter dem Titel eine Trennlinie mit etwas Luft.
-        let mut top = row_h + pad_y;
-        rows.push(Row {
-            top,
-            indent: 0,
-            text: THEME_TITLE.to_owned(),
-            style: TextStyle::Normal,
-            hit: None,
-        });
-        for theme in Theme::ALL {
-            top += row_h;
-            let chosen = theme == settings.theme;
-            rows.push(Row {
-                top,
-                indent,
-                text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, theme.label()),
-                style: if chosen {
-                    TextStyle::Crosshair
-                } else {
-                    TextStyle::Normal
-                },
-                hit: Some(SettingsHit::Theme(theme)),
-            });
-        }
-        top += row_h + pad_y;
-        rows.push(Row {
-            top,
-            indent: 0,
-            text: WEEKEND_TITLE.to_owned(),
-            style: TextStyle::Normal,
-            hit: None,
-        });
-        for (on, label) in [(true, WEEKEND_ON), (false, WEEKEND_OFF)] {
-            top += row_h;
-            let chosen = on == settings.weekend;
-            rows.push(Row {
-                top,
-                indent,
-                text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, label),
-                style: if chosen {
-                    TextStyle::Crosshair
-                } else {
-                    TextStyle::Normal
-                },
-                hit: Some(SettingsHit::Weekend(on)),
-            });
-        }
-        top += row_h + pad_y;
-        rows.push(Row {
-            top,
-            indent: 0,
-            text: FOOTER.to_owned(),
-            style: TextStyle::Normal,
-            hit: None,
-        });
-        let inner = rows
-            .iter()
-            .map(|r| r.indent + text_w(&r.text))
-            .max()
-            .unwrap_or(0)
-            .max(text_w(TITLE) + 2 * pad_x + text_w(CLOSE));
-        let w = inner + 4 * pad_x;
-        let h = top + row_h;
         let (width, height) = (i64::from(width), i64::from(height));
-        if w > width || h > height {
-            return None;
+
+        let options = [
+            (
+                settings.weekend,
+                WEEKEND_LABEL,
+                SettingsHit::Weekend(!settings.weekend),
+            ),
+            (
+                settings.extended_hours,
+                ETH_LABEL,
+                SettingsHit::ExtendedHours(!settings.extended_hours),
+            ),
+            (settings.grid, GRID_LABEL, SettingsHit::Grid(!settings.grid)),
+            (
+                settings.session_breaks,
+                SESSION_BREAKS_LABEL,
+                SettingsHit::SessionBreaks(!settings.session_breaks),
+            ),
+            (
+                settings.key_levels,
+                KEY_LEVELS_LABEL,
+                SettingsHit::KeyLevels(!settings.key_levels),
+            ),
+            (
+                settings.alert_sound,
+                ALERT_SOUND_LABEL,
+                SettingsHit::AlertSound(!settings.alert_sound),
+            ),
+        ];
+
+        // 1) Einspaltige Varianten (normal → kompakt → ultrakompakt ohne
+        //    Abschnittsüberschriften/Fußzeile); dazwischen 2-spaltige Variante
+        //    (Farben links, Optionen rechts) für breite, aber niedrige Raster.
+        let attempts = [
+            (normal_pad_y, false, true, true),
+            (compact_pad_y, false, true, true),
+            (compact_pad_y, true, true, true),
+            (tight_pad_y, true, true, false),
+            (tight_pad_y, false, false, false),
+        ];
+        for (pad_y, two_cols, with_headers, with_footer) in attempts {
+            let row_h = box_h + 2 * pad_y;
+            let mut rows = vec![Row {
+                top: 0,
+                col_x: 0,
+                col_w: 0,
+                indent: 0,
+                text: TITLE.to_owned(),
+                style: TextStyle::Strong,
+                hit: None,
+            }];
+            let (w, h) = if two_cols {
+                let col_gap = 3 * pad_x;
+                let mut left_rows = Vec::new();
+                let mut right_rows = Vec::new();
+                let mut top_l = row_h + pad_y;
+                if with_headers {
+                    left_rows.push(Row {
+                        top: top_l,
+                        col_x: 0,
+                        col_w: 0,
+                        indent: 0,
+                        text: THEME_TITLE.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    top_l += row_h;
+                }
+                for theme in Theme::ALL {
+                    let chosen = theme == settings.theme;
+                    left_rows.push(Row {
+                        top: top_l,
+                        col_x: 0,
+                        col_w: 0,
+                        indent,
+                        text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, theme.label()),
+                        style: if chosen {
+                            TextStyle::Crosshair
+                        } else {
+                            TextStyle::Normal
+                        },
+                        hit: Some(SettingsHit::Theme(theme)),
+                    });
+                    top_l += row_h;
+                }
+                let mut top_r = row_h + pad_y;
+                if with_headers {
+                    right_rows.push(Row {
+                        top: top_r,
+                        col_x: 0,
+                        col_w: 0,
+                        indent: 0,
+                        text: OPTIONS_TITLE.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    top_r += row_h;
+                }
+                for (on, label, hit) in options {
+                    right_rows.push(Row {
+                        top: top_r,
+                        col_x: 0,
+                        col_w: 0,
+                        indent,
+                        text: format!("{} {}", if on { CHOSEN } else { OTHER }, label),
+                        style: if on {
+                            TextStyle::Crosshair
+                        } else {
+                            TextStyle::Normal
+                        },
+                        hit: Some(hit),
+                    });
+                    top_r += row_h;
+                }
+                let left_w = left_rows
+                    .iter()
+                    .map(|r| r.indent + text_w(&r.text))
+                    .max()
+                    .unwrap_or(0);
+                let right_w = right_rows
+                    .iter()
+                    .map(|r| r.indent + text_w(&r.text))
+                    .max()
+                    .unwrap_or(0);
+                let inner = (left_w + col_gap + right_w)
+                    .max(text_w(TITLE) + 2 * pad_x + text_w(CLOSE))
+                    .max(if with_footer { text_w(FOOTER) } else { 0 });
+                let w = inner + 4 * pad_x;
+                let left_hit_w = 2 * pad_x + left_w + col_gap / 2;
+                for r in &mut left_rows {
+                    r.col_x = 0;
+                    r.col_w = left_hit_w;
+                }
+                for r in &mut right_rows {
+                    r.col_x = left_w + col_gap;
+                    r.col_w = w - left_hit_w;
+                }
+                rows.extend(left_rows);
+                rows.extend(right_rows);
+                let mut bottom = top_l.max(top_r);
+                if with_footer {
+                    bottom += pad_y;
+                    rows.push(Row {
+                        top: bottom,
+                        col_x: 0,
+                        col_w: w,
+                        indent: 0,
+                        text: FOOTER.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    bottom += row_h;
+                }
+                rows[0].col_w = w;
+                (w, bottom)
+            } else {
+                let mut top = row_h + pad_y;
+                if with_headers {
+                    rows.push(Row {
+                        top,
+                        col_x: 0,
+                        col_w: 0,
+                        indent: 0,
+                        text: THEME_TITLE.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    top += row_h;
+                }
+                for theme in Theme::ALL {
+                    let chosen = theme == settings.theme;
+                    rows.push(Row {
+                        top,
+                        col_x: 0,
+                        col_w: 0,
+                        indent,
+                        text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, theme.label()),
+                        style: if chosen {
+                            TextStyle::Crosshair
+                        } else {
+                            TextStyle::Normal
+                        },
+                        hit: Some(SettingsHit::Theme(theme)),
+                    });
+                    top += row_h;
+                }
+                if with_headers {
+                    top += pad_y;
+                    rows.push(Row {
+                        top,
+                        col_x: 0,
+                        col_w: 0,
+                        indent: 0,
+                        text: OPTIONS_TITLE.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    top += row_h;
+                }
+                for (on, label, hit) in options {
+                    rows.push(Row {
+                        top,
+                        col_x: 0,
+                        col_w: 0,
+                        indent,
+                        text: format!("{} {}", if on { CHOSEN } else { OTHER }, label),
+                        style: if on {
+                            TextStyle::Crosshair
+                        } else {
+                            TextStyle::Normal
+                        },
+                        hit: Some(hit),
+                    });
+                    top += row_h;
+                }
+                if with_footer {
+                    top += pad_y;
+                    rows.push(Row {
+                        top,
+                        col_x: 0,
+                        col_w: 0,
+                        indent: 0,
+                        text: FOOTER.to_owned(),
+                        style: TextStyle::Normal,
+                        hit: None,
+                    });
+                    top += row_h;
+                }
+                let inner = rows
+                    .iter()
+                    .map(|r| r.indent + text_w(&r.text))
+                    .max()
+                    .unwrap_or(0)
+                    .max(text_w(TITLE) + 2 * pad_x + text_w(CLOSE));
+                let w = inner + 4 * pad_x;
+                for r in &mut rows {
+                    r.col_w = w;
+                }
+                (w, top)
+            };
+            if w <= width && h <= height {
+                let close_w = text_w(CLOSE) + 2 * pad_x;
+                return Some(SettingsLayout {
+                    x0: (width - w) / 2,
+                    y0: (height - h) / 2,
+                    width: w,
+                    height: h,
+                    row_h,
+                    pad_x,
+                    pad_y,
+                    close: (w - close_w, close_w),
+                    rows,
+                    scale,
+                    metrics,
+                });
+            }
         }
-        let close_w = text_w(CLOSE) + 2 * pad_x;
-        Some(SettingsLayout {
-            x0: (width - w) / 2,
-            y0: (height - h) / 2,
-            width: w,
-            height: h,
-            row_h,
-            pad_x,
-            pad_y,
-            close: (w - close_w, close_w),
-            rows,
-            scale,
-            metrics,
-        })
+        None
     }
 
     /// `true`, wenn `(x, y)` (physisch im Fenster) im Menü liegt.
@@ -305,8 +555,13 @@ impl SettingsLayout {
             return Some(SettingsHit::Close);
         }
         self.rows.iter().find_map(|r| {
-            (r.top as f64..(r.top + self.row_h) as f64)
-                .contains(&ly)
+            let hit_x = if r.col_x == 0 {
+                (0.0..r.col_w as f64).contains(&lx)
+            } else {
+                let start = (self.width - r.col_w) as f64;
+                (start..self.width as f64).contains(&lx)
+            };
+            (hit_x && (r.top as f64..(r.top + self.row_h) as f64).contains(&ly))
                 .then_some(r.hit)
                 .flatten()
         })
@@ -337,7 +592,7 @@ pub fn settings_scene(l: &SettingsLayout, scene: &mut Scene) {
     for r in &l.rows {
         scene.labels.extend(label(
             &r.text,
-            left + r.indent,
+            left + r.col_x + r.indent,
             y0 + r.top + l.pad_y,
             r.style,
             clip,
@@ -398,18 +653,38 @@ mod tests {
         let black = Settings {
             theme: Theme::Black,
             weekend: false,
+            extended_hours: true,
+            grid: false,
+            session_breaks: true,
+            key_levels: true,
+            alert_sound: false,
         };
         assert_eq!(Settings::parse(&black.to_text()), black);
         assert!(black.to_text().contains("\nfarben=schwarz\n"));
         assert!(black.to_text().contains("\nwochenende=aus\n"));
+        assert!(black.to_text().contains("\neth=an\n"));
+        assert!(black.to_text().contains("\ngitter=aus\n"));
+        assert!(black.to_text().contains("\nsitzungen=an\n"));
+        assert!(black.to_text().contains("\nlevels=an\n"));
+        assert!(black.to_text().contains("\nalarm_ton=aus\n"));
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::default().theme, Theme::Standard);
         assert!(Settings::default().weekend);
+        assert!(!Settings::default().extended_hours);
+        assert!(Settings::default().grid);
+        assert!(!Settings::default().session_breaks);
+        assert!(!Settings::default().key_levels);
+        assert!(Settings::default().alert_sound);
         let odd = Settings::parse(
-            "# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\nwochenende=aus\nwochenende=vielleicht\n",
+            "# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\nwochenende=aus\nwochenende=vielleicht\neth=an\ngitter=aus\nsitzungen=an\nlevels=an\nalarm_ton=aus\n",
         );
         assert_eq!(odd.theme, Theme::Black, "lila ist keine Farbe");
         assert!(!odd.weekend);
+        assert!(odd.extended_hours);
+        assert!(!odd.grid);
+        assert!(odd.session_breaks);
+        assert!(odd.key_levels);
+        assert!(!odd.alert_sound);
     }
 
     #[test]
@@ -432,9 +707,13 @@ mod tests {
                 ("Farben", TextStyle::Normal),
                 ("● Standard", TextStyle::Crosshair),
                 ("○ Schwarz (OLED)", TextStyle::Normal),
-                ("Wochenendhandel", TextStyle::Normal),
-                ("● Ein (Hyperliquid)", TextStyle::Crosshair),
-                ("○ Aus", TextStyle::Normal),
+                ("Anzeige & Handel", TextStyle::Normal),
+                ("● Wochenendhandel (Hyperliquid)", TextStyle::Crosshair),
+                ("○ Vor-/Nachbörse Aktien (ETH)", TextStyle::Normal),
+                ("● Gitterlinien", TextStyle::Crosshair),
+                ("○ Sitzungsgrenzen", TextStyle::Normal),
+                ("○ Vortages-Levels (PDH/PDL/PDC)", TextStyle::Normal),
+                ("● Alarm-Ton & Mitteilung", TextStyle::Crosshair),
                 ("Esc schließt", TextStyle::Normal),
                 ("×", TextStyle::Strong),
             ]
@@ -446,8 +725,12 @@ mod tests {
             Some(SettingsHit::Theme(Theme::Standard)),
             Some(SettingsHit::Theme(Theme::Black)),
             None,
-            Some(SettingsHit::Weekend(true)),
             Some(SettingsHit::Weekend(false)),
+            Some(SettingsHit::ExtendedHours(true)),
+            Some(SettingsHit::Grid(false)),
+            Some(SettingsHit::SessionBreaks(true)),
+            Some(SettingsHit::KeyLevels(true)),
+            Some(SettingsHit::AlertSound(false)),
             None,
             Some(SettingsHit::Close),
         ]) {
@@ -479,6 +762,11 @@ mod tests {
             &Settings {
                 theme: Theme::Black,
                 weekend: false,
+                extended_hours: true,
+                grid: false,
+                session_breaks: true,
+                key_levels: true,
+                alert_sound: false,
             },
         )
         .unwrap();
@@ -491,10 +779,22 @@ mod tests {
                 .any(|t| t.text == "● Schwarz (OLED)" && t.style == TextStyle::Crosshair)
         );
         assert!(
+            scene.labels.iter().any(
+                |t| t.text == "○ Wochenendhandel (Hyperliquid)" && t.style == TextStyle::Normal
+            )
+        );
+        assert!(
             scene
                 .labels
                 .iter()
-                .any(|t| t.text == "● Aus" && t.style == TextStyle::Crosshair)
+                .any(|t| t.text == "● Vor-/Nachbörse Aktien (ETH)"
+                    && t.style == TextStyle::Crosshair)
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|t| t.text == "○ Gitterlinien" && t.style == TextStyle::Normal)
         );
     }
 
@@ -537,8 +837,30 @@ mod tests {
         let s = Settings::default();
         assert!(SettingsLayout::new(w, h, 1.0, METRICS, &s).is_some());
         assert!(SettingsLayout::new(w - 1, h, 1.0, METRICS, &s).is_none());
-        assert!(SettingsLayout::new(w, h - 1, 1.0, METRICS, &s).is_none());
-        // Das kleinste Fenster (360 × 240 logisch) hat es.
+        // Zu niedrig selbst für die kompakte Variante → kein Menü.
+        assert!(SettingsLayout::new(w, 80, 1.0, METRICS, &s).is_none());
+        // Das kleinste Fenster (360 × 240 logisch) und niedrige einzeilige
+        // Raster (z. B. 210 px und 193 px bei 16-px-Schrift) zeigen das Menü
+        // vollständig bedienbar.
         assert!(SettingsLayout::new(360, 240, 1.0, METRICS, &s).is_some());
+        let tall_font = TextMetrics {
+            advance: 7.0,
+            line_height: 16.0,
+        };
+        for h_short in [210, 193] {
+            let m = SettingsLayout::new(360, h_short, 1.0, tall_font, &s)
+                .expect("Einstellungen müssen in niedrigen Rastern kompakt passen");
+            assert!(m.height <= i64::from(h_short));
+            assert!(
+                m.rows
+                    .iter()
+                    .any(|r| r.hit == Some(SettingsHit::ExtendedHours(true)))
+            );
+            assert!(
+                m.rows
+                    .iter()
+                    .any(|r| r.hit == Some(SettingsHit::Grid(false)))
+            );
+        }
     }
 }

@@ -23,11 +23,18 @@
 //! Mindestgröße [`min_window_logical`] passt so jeder Text in seinen
 //! Ausschnitt (Codex S4 R1).
 
-use crate::bar::Bar;
+use jiff::Timestamp;
+use jiff::civil::{Date, Weekday};
+use jiff::tz::TimeZone;
+
+use crate::bar::{Bar, BarSize};
 use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
 use crate::drawings::{self, DrawingLayer};
-use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
+use crate::geometry::{
+    self, Column, Direction, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
+};
+use crate::instrument::InstrumentKind;
 use crate::nav::normalize_scale;
 use crate::price_axis::price_axis;
 use crate::price_format::PriceFormat;
@@ -189,6 +196,51 @@ impl ChartLayout {
         let h = i64::from(self.height) - y;
         (w > 0 && h > 0).then_some((x, y, w, h))
     }
+
+    /// Rechtecke `(x, y, w, h)` der Skalen-Schaltflächen (`Log` und ggf. `Auto`)
+    /// in der Ecke unter der Preisachse. Ohne `show_log` entspricht `auto`
+    /// genau [`Self::auto_button`].
+    pub fn scale_buttons(&self, show_auto: bool, show_log: bool) -> ScaleButtons {
+        let Some((cx, cy, cw, ch)) = self.auto_button() else {
+            return ScaleButtons::default();
+        };
+        match (show_log, show_auto) {
+            (false, false) => ScaleButtons::default(),
+            (false, true) => ScaleButtons {
+                log: None,
+                auto: Some((cx, cy, cw, ch)),
+            },
+            (true, false) => ScaleButtons {
+                log: Some((cx, cy, cw, ch)),
+                auto: None,
+            },
+            (true, true) => {
+                // Sehr schmale Achse (< 24 px): „Auto“ hat Vorrang, damit die
+                // manuelle Skala immer zurücksetzbar bleibt.
+                if cw < 24 {
+                    ScaleButtons {
+                        log: None,
+                        auto: Some((cx, cy, cw, ch)),
+                    }
+                } else {
+                    // 3:4-Verhältnis passend zu „Log“ (3) und „Auto“ (4).
+                    let lw = ((cw - 1) * 3) / 7;
+                    let aw = cw - lw - 1;
+                    ScaleButtons {
+                        log: Some((cx, cy, lw, ch)),
+                        auto: Some((cx + lw + 1, cy, aw, ch)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rechtecke der Skalen-Schaltflächen (`Log` / `Auto`) unter der Preisachse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScaleButtons {
+    pub log: Option<(i64, i64, i64, i64)>,
+    pub auto: Option<(i64, i64, i64, i64)>,
 }
 
 /// Zeichen des längsten Preises, der in dieser Reihe an der Achse stehen
@@ -295,6 +347,378 @@ pub enum AutoButton {
     Hovered,
 }
 
+/// Schaltfläche „Log“ in der Ecke unter der Preisachse (logarithmische Skala).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogButton {
+    pub active: bool,
+    pub hovered: bool,
+}
+
+/// Schaltfläche „»“ unten rechts in der Kerzenfläche (zur neuesten Kerze
+/// springen, wenn sie aus dem Bild geschoben wurde).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JumpButton {
+    Shown,
+    Hovered,
+}
+
+/// Aktuelle Preislinie, Preis-Badge auf der Achse und optional Kerzen-Countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastPrice<'a> {
+    /// Restzeit der laufenden Intraday-Kerze (`"04:12"` / `"1:05:30"`).
+    pub countdown: Option<&'a str>,
+}
+
+/// Mindestzeichenzahl der Preisachse, damit ein laufender Kerzen-Countdown
+/// (`MM:SS` bzw. `H:MM:SS`) in die Achsenspalte passt; `0` bei `1D`/`1W`.
+/// Auch `1h` beginnt bei `1:00:00` (7 Zeichen).
+pub fn countdown_min_chars(bar_size: BarSize) -> usize {
+    if bar_size.is_dated() {
+        0
+    } else if bar_size.seconds() >= 3600 {
+        7
+    } else {
+        5
+    }
+}
+
+/// Sitzungs- und Zeitrahmen-Kontext einer Reihe für Kerzenende ([`bar_end_time`]),
+/// Kerzen-Countdown ([`bar_countdown_session`]) und Fadenkreuz-Sync ([`sync_column`]).
+#[derive(Debug, Clone)]
+pub struct BarContext<'a> {
+    pub bar_size: BarSize,
+    pub kind: InstrumentKind,
+    pub currency: &'a str,
+    pub zone: &'a TimeZone,
+    pub extended_hours: bool,
+    pub weekend_from: Option<i64>,
+    pub weekend_end: Option<i64>,
+    /// Echte IB-Handelszeiten (`liquidHours`/`tradingHours`), sofern vom
+    /// Kontrakt bekannt; überschreiben im abgedeckten Zeitraum die Heuristik
+    /// und machen Countdowns/Sync auch für Auslandsbörsen und verkürzte
+    /// Futures-Feiertage exakt.
+    pub hours: Option<&'a crate::hours::MarketHours>,
+}
+
+fn is_us_ny_equity(ctx: &BarContext<'_>) -> bool {
+    ctx.currency.eq_ignore_ascii_case("USD")
+        && matches!(ctx.kind, InstrumentKind::Stock | InstrumentKind::Index)
+        && ctx.zone.iana_name() == Some("America/New_York")
+}
+
+fn is_us_future(ctx: &BarContext<'_>) -> bool {
+    ctx.currency.eq_ignore_ascii_case("USD")
+        && ctx.kind == InstrumentKind::Future
+        && matches!(
+            ctx.zone.iana_name(),
+            Some("America/Chicago" | "America/New_York")
+        )
+}
+
+/// Reguläre Rasterphase (`time mod step`) einer IB-Intraday-Reihe.
+///
+/// Bevorzugt volle Schritte (`diff == step`) innerhalb derselben Sitzung; erst
+/// wenn die Reihe keine vollen Schritte enthält (z. B. `SPY 4h` in Sommerzeit
+/// mit nur `09:30` und `12:00 EDT`), zählt ein kürzerer Schritt innerhalb
+/// derselben Sitzung (`SessionRule`). Sitzungswechsel wie `14:00 CT → 17:00 CT`
+/// (3 h Pause über den täglichen CME-Schluss) bleiben ausgeschlossen.
+fn series_bar_phase(bars: &[Bar], step: i64, ctx: &BarContext<'_>) -> Option<i64> {
+    if step <= 0 {
+        return None;
+    }
+    let rule = crate::indicators::SessionRule::new(ctx.kind, ctx.zone.clone(), ctx.bar_size);
+    let same_session = |a: i64, b: i64| matches!((rule.session_key(a), rule.session_key(b)), (Some(ka), Some(kb)) if ka == kb);
+    for w in bars.windows(2).rev() {
+        if ctx.weekend_from.is_some_and(|wf| w[1].time >= wf) {
+            continue;
+        }
+        let diff = w[1].time.saturating_sub(w[0].time);
+        if diff == step && same_session(w[0].time, w[1].time) {
+            return Some(w[1].time.rem_euclid(step));
+        }
+    }
+    for w in bars.windows(2).rev() {
+        if ctx.weekend_from.is_some_and(|wf| w[1].time >= wf) {
+            continue;
+        }
+        let diff = w[1].time.saturating_sub(w[0].time);
+        if diff > 0 && diff < step && same_session(w[0].time, w[1].time) {
+            return Some(w[1].time.rem_euclid(step));
+        }
+    }
+    None
+}
+
+enum BarEnd {
+    /// Eindeutige Kerzen-/Sitzungsgrenze.
+    Exact(i64),
+    /// Verkürzte US-Futures-Sitzung (Black Friday, 3.7., 24.12.) mit
+    /// produktabhängigem Viertelstundenschluss (12:15–13:45 CT): bis
+    /// `confirmed_until` (12:00 CT) sicher offen; dahinter Countdown aus und
+    /// Fadenkreuz-Sync ablehnen.
+    UncertainHoliday { confirmed_until: i64 },
+    /// Kontrakt außerhalb der bekannten US-Sitzungspläne (z. B. EUR-Aktie an
+    /// XETRA ohne `MarketHours`): Countdown unterdrücken, historisches Sync
+    /// nutzt die nominale Kerzendauer.
+    UnknownSession { nominal_end: i64 },
+}
+
+fn bar_end_internal(bars: &[Bar], bar_time: i64, ctx: &BarContext<'_>) -> Option<BarEnd> {
+    if ctx.bar_size.is_dated() {
+        return None;
+    }
+    let step = ctx.bar_size.seconds();
+    let mut end = bar_time.checked_add(step)?;
+    if let (Some(wf), Some(w_end)) = (ctx.weekend_from, ctx.weekend_end)
+        && bar_time >= wf
+    {
+        return Some(BarEnd::Exact(end.min(w_end)));
+    }
+    // Ausrichtung auf das reale IB-Kerzenraster (z. B. SPY 1h 09:30 → 10:00 ET,
+    // SPY 4h 09:30 EDT → 12:00 EDT bzw. 09:30 EST → 11:00 EST, ES 4h 17:00 CST → 18:00 CST).
+    let mut phase = series_bar_phase(bars, step, ctx);
+    if phase.is_none() && is_us_ny_equity(ctx) && matches!(ctx.bar_size, BarSize::H1 | BarSize::H4)
+    {
+        let tz = TimeZone::get("America/New_York").ok()?;
+        let ts = Timestamp::from_second(bar_time).ok()?;
+        let dt = tz.to_datetime(ts);
+        let is_open = (dt.hour() == 9 && dt.minute() == 30)
+            || (ctx.kind == InstrumentKind::Stock
+                && ctx.extended_hours
+                && ctx.bar_size == BarSize::H4
+                && dt.hour() == 4
+                && dt.minute() == 0);
+        if is_open {
+            phase = Some(0);
+        }
+    }
+    if let Some(p) = phase {
+        let rem = (p - bar_time).rem_euclid(step);
+        if rem > 0 {
+            end = end.min(bar_time.checked_add(rem)?);
+        }
+    }
+    // Echte IB-Handelszeiten (sofern bekannt und für `bar_time` abgedeckt)
+    // gelten exakt für alle Börsen weltweit inkl. verkürzter Feiertage.
+    if let Some(hours) = ctx.hours
+        && hours.is_covered(bar_time)
+    {
+        let session_end = hours.session_end_at(bar_time)?;
+        return Some(BarEnd::Exact(end.min(session_end)));
+    }
+    if is_us_ny_equity(ctx) {
+        let tz = TimeZone::get("America/New_York").ok()?;
+        let ts = Timestamp::from_second(bar_time).ok()?;
+        let dt = tz.to_datetime(ts);
+        if matches!(dt.weekday(), Weekday::Saturday | Weekday::Sunday) {
+            return None;
+        }
+        let early = crate::weekend::is_us_early_close_day(dt.date());
+        let close_hour = if ctx.kind == InstrumentKind::Stock && ctx.extended_hours {
+            if early { 17 } else { 20 }
+        } else if early {
+            13
+        } else {
+            16
+        };
+        let close_sec = crate::weekend::civil_to_sec(&tz, dt.date(), close_hour, 0)?;
+        if bar_time >= close_sec {
+            return None;
+        }
+        end = end.min(close_sec);
+        return Some(BarEnd::Exact(end));
+    }
+    if is_us_future(ctx) {
+        let tz = TimeZone::get("America/Chicago").ok()?;
+        let ts = Timestamp::from_second(bar_time).ok()?;
+        let dt = tz.to_datetime(ts);
+        if dt.weekday() == Weekday::Saturday
+            || (dt.weekday() == Weekday::Sunday && dt.hour() < 17)
+            || dt.hour() == 16
+        {
+            return None;
+        }
+        if let Some(close_sec) = crate::weekend::civil_to_sec(&tz, dt.date(), 16, 0)
+            && bar_time < close_sec
+        {
+            end = end.min(close_sec);
+            // Verkürzter Futures-Handelstag (Black Friday, 3.7., 24.12.):
+            // Produkt-Schlusszeiten liegen zwischen 12:15 und 13:45 CT
+            // (wie in `weekend::anchor_time_of`); 30m/1h/4h-Kerzen über
+            // 12:00 CT hinaus haben kein eindeutig ableitbares Ende.
+            if crate::weekend::is_us_early_close_day(dt.date())
+                && matches!(ctx.bar_size, BarSize::M30 | BarSize::H1 | BarSize::H4)
+                && let Some(early_start) = crate::weekend::civil_to_sec(&tz, dt.date(), 12, 0)
+                && end > early_start
+            {
+                return Some(BarEnd::UncertainHoliday {
+                    confirmed_until: early_start,
+                });
+            }
+        }
+        return Some(BarEnd::Exact(end));
+    }
+    Some(BarEnd::UnknownSession { nominal_end: end })
+}
+
+/// Tatsächliches Ende einer laufenden Intraday-Kerze in Unix-Sekunden unter
+/// Berücksichtigung verkürzter IB-Sitzungskerzen:
+/// - Eröffnungskerzen werden am realen Kerzenraster der Reihe ausgerichtet
+///   (z. B. SPY `1h` `09:30–10:00 ET`, SPY `4h` `09:30–12:00 EDT` / `09:30–11:00 EST`);
+/// - Sitzungsschluss kappt Endkerzen (`16:00 ET` / `13:00 ET` RTH, `20:00 ET` /
+///   `17:00 ET` ETH; `16:00 CT` bei US-Futures);
+/// - an verkürzten US-Futures-Feiertagen (bei `30m`/`1h`/`4h` über 12:00 CT)
+///   und bei Kontrakten außerhalb der bekannten US-Sitzungspläne (z. B.
+///   EUR-Aktien ohne `MarketHours`) wird `None` geliefert, damit der Countdown
+///   niemals über den echten Börsenschluss hinausläuft;
+/// - Hyperliquid-Wochenendkerzen laufen durchgehend bis `weekend_end`.
+pub fn bar_end_time(bars: &[Bar], bar_time: i64, ctx: &BarContext<'_>) -> Option<i64> {
+    match bar_end_internal(bars, bar_time, ctx)? {
+        BarEnd::Exact(end) => Some(end),
+        BarEnd::UncertainHoliday { .. } | BarEnd::UnknownSession { .. } => None,
+    }
+}
+
+fn format_countdown_until(bar_time: i64, end: i64, now_secs: i64) -> Option<String> {
+    if now_secs < bar_time || now_secs >= end {
+        return None;
+    }
+    let rem = end - now_secs;
+    if rem >= 3600 {
+        Some(format!(
+            "{}:{:02}:{:02}",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        ))
+    } else {
+        Some(format!("{:02}:{:02}", rem / 60, rem % 60))
+    }
+}
+
+/// Restzeit bis zum Abschluss einer laufenden Intraday-Kerze (nominale Dauer);
+/// `None` bei Tages-/Wochenkerzen oder außerhalb von `[bar_time, bar_time + bar_size)`.
+pub fn bar_countdown(bar_time: i64, bar_size: BarSize, now_secs: i64) -> Option<String> {
+    if bar_size.is_dated() {
+        return None;
+    }
+    let end = bar_time.checked_add(bar_size.seconds())?;
+    format_countdown_until(bar_time, end, now_secs)
+}
+
+/// Restzeit bis zum tatsächlichen Sitzungs-/Kerzenende ([`bar_end_time`]).
+pub fn bar_countdown_session(
+    bars: &[Bar],
+    bar_time: i64,
+    ctx: &BarContext<'_>,
+    now_secs: i64,
+) -> Option<String> {
+    let end = bar_end_time(bars, bar_time, ctx)?;
+    format_countdown_until(bar_time, end, now_secs)
+}
+
+/// Handelstag von `sync_time` für datierte Zielkerzen (`1D`/`1W`):
+/// - US-Futures nach Globex-Sitzungskonvention (`America/Chicago`, ab 17:00 CT
+///   zählt der Folgetag; 16:00–17:00 CT ist die tägliche Pause → `None`);
+/// - aktive Hyperliquid-Wochenend-Tageskerzen sowie Aktien/Indizes nach dem
+///   Ortsdatum der Börsenzeitzone.
+fn trading_date_for(sync_time: i64, ctx: &BarContext<'_>, allow_weekend_d1: bool) -> Option<Date> {
+    let ts = Timestamp::from_second(sync_time).ok()?;
+    if allow_weekend_d1
+        && ctx.weekend_from.is_some_and(|wf| sync_time >= wf)
+        && ctx.weekend_end.is_some_and(|we| sync_time < we)
+    {
+        return Some(ctx.zone.to_datetime(ts).date());
+    }
+    if is_us_future(ctx) {
+        let chi = TimeZone::get("America/Chicago").ok()?;
+        let local = chi.to_datetime(ts);
+        if local.hour() == 16 {
+            return None;
+        }
+        if local.hour() >= 17 {
+            local.date().tomorrow().ok()
+        } else {
+            Some(local.date())
+        }
+    } else {
+        Some(ctx.zone.to_datetime(ts).date())
+    }
+}
+
+fn monday_of(d: Date) -> Option<Date> {
+    let offset = i32::from(d.weekday().to_monday_zero_offset());
+    crate::weekend::date_shift(d, -offset)
+}
+
+/// Spalte für ein zeitbasiert synchronisiertes Fadenkreuz aus einer anderen
+/// Zelle des Rasters; `None`, wenn `sync_time` in eine Handelslücke fällt
+/// oder außerhalb des sichtbaren Ausschnitts liegt.
+///
+/// Datierte Reihen (`1D`, `1W`) ordnen über den Handelstag zu (bei US-Futures
+/// inkl. Globex-Abendhandel ab 17:00 Chicago für den Folgetag), Intraday-Reihen
+/// über das tatsächliche Kerzen- und Sitzungsende ([`bar_end_time`]).
+pub fn sync_column(
+    bars: &[Bar],
+    ctx: &BarContext<'_>,
+    view: &Viewport,
+    sync_time: i64,
+) -> Option<Column> {
+    if bars.is_empty() || !view.plot.is_drawable() {
+        return None;
+    }
+    let idx = match ctx.bar_size {
+        BarSize::D1 => {
+            let target = trading_date_for(sync_time, ctx, true)?;
+            let bar_date = |b: &Bar| {
+                Timestamp::from_second(b.time)
+                    .ok()
+                    .map(|t| ctx.zone.to_datetime(t).date())
+            };
+            let i = bars.partition_point(|b| bar_date(b).is_some_and(|d| d < target));
+            (bars.get(i).and_then(bar_date) == Some(target)).then_some(i)?
+        }
+        BarSize::W1 => {
+            let target = trading_date_for(sync_time, ctx, false)?;
+            if matches!(target.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                return None;
+            }
+            let target_mon = monday_of(target)?;
+            let bar_mon = |b: &Bar| {
+                Timestamp::from_second(b.time)
+                    .ok()
+                    .and_then(|t| monday_of(ctx.zone.to_datetime(t).date()))
+            };
+            let i = bars.partition_point(|b| bar_mon(b).is_some_and(|m| m < target_mon));
+            (bars.get(i).and_then(bar_mon) == Some(target_mon)).then_some(i)?
+        }
+        _ => {
+            let i = bars
+                .partition_point(|b| b.time <= sync_time)
+                .checked_sub(1)?;
+            let next_t = bars.get(i + 1).map(|b| b.time);
+            match bar_end_internal(bars, bars[i].time, ctx)? {
+                BarEnd::Exact(t) | BarEnd::UnknownSession { nominal_end: t } => {
+                    let bar_end = next_t.map_or(t, |n| t.min(n));
+                    if sync_time >= bar_end {
+                        return None;
+                    }
+                }
+                BarEnd::UncertainHoliday { confirmed_until } => {
+                    // Vor 12:00 CT (bzw. exakt am Kerzenbeginn) ist die Kerze
+                    // bestätigt; im unsicheren Teil dahinter kein Fadenkreuz.
+                    let confirmed_end = next_t.map_or(confirmed_until, |n| confirmed_until.min(n));
+                    if sync_time > bars[i].time && sync_time >= confirmed_end {
+                        return None;
+                    }
+                }
+            }
+            i
+        }
+    };
+    crosshair::column_for_index(bars, view, idx)
+}
+
 /// Was neben den Kerzen zum Bild gehört.
 #[derive(Debug, Clone, Copy)]
 pub struct Decor<'a> {
@@ -309,6 +733,10 @@ pub struct Decor<'a> {
     /// ([`LiveSeries::gaps`](crate::LiveSeries::gaps)), aufsteigend; je eine
     /// senkrechte Linie in Achsenfarbe vor dieser Kerze.
     pub gaps: &'a [i64],
+    /// Optionale Sitzungsgrenzen (Session-Breaks): Zeiten der ersten Kerze
+    /// jeder neuen Handelssitzung (aufsteigend); je eine dezente gestrichelte
+    /// senkrechte Trennlinie.
+    pub session_breaks: &'a [i64],
     /// Oben in der Fläche belegt (Leiste der Kerzengrößen,
     /// [`crate::toolbar`]), physisch: Werte des Fadenkreuzes und Zustand
     /// stehen darunter.
@@ -328,9 +756,49 @@ pub struct Decor<'a> {
     pub drawings: Option<&'a DrawingLayer<'a>>,
     /// Schaltfläche „Auto“ unter der Preisachse bei manueller Preisskala.
     pub auto_button: Option<AutoButton>,
+    /// Schaltfläche „Log“ unter der Preisachse (logarithmische Preisskala).
+    pub log_button: Option<LogButton>,
     /// Volumen und Indikatoren ([`crate::studies`]); die Unterflächen
     /// dafür kommen aus [`ChartLayout::with_panes`].
     pub studies: Option<&'a StudyLayer<'a>>,
+    /// Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
+    pub last_price: Option<LastPrice<'a>>,
+    /// Dezente Rasterlinien an Preis- und Zeitachse zeichnen.
+    pub show_grid: bool,
+    /// Vor-/Nachbörsenkerzen (ETH bei US-Aktien/ETFs) dezent hinterlegen.
+    pub extended_hours: bool,
+    /// Schaltfläche „»“ zum Zurückspringen an den aktuellen Kurs.
+    pub jump_latest: Option<JumpButton>,
+    /// Synchronisiertes Fadenkreuz (nur senkrechte Linie, Zeit und Werte)
+    /// aus einer anderen Zelle im Raster, wenn `cursor` `None` ist.
+    pub sync_column: Option<Column>,
+}
+
+impl<'a> Decor<'a> {
+    /// Minimale Ausstattung ohne Zusätze (für Tests und Basisansichten).
+    pub fn minimal(index: &'a TimeIndex, tick: Option<Tick>, metrics: TextMetrics) -> Decor<'a> {
+        Decor {
+            index,
+            tick,
+            metrics,
+            status: None,
+            gaps: &[],
+            session_breaks: &[],
+            top: 0,
+            lines: &[],
+            name: None,
+            weekend_from: None,
+            drawings: None,
+            auto_button: None,
+            log_button: None,
+            studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
+        }
+    }
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -613,6 +1081,49 @@ pub fn chart_scene(
         let y = ph + k * (i64::from(layout.pane_h) + 1);
         scene.overlays.extend(overlay(0, y, w, 1, Ink::Axis));
     }
+    // Vor-/Nachbörse (ETH bei US-Aktien/ETFs): dezente Unterlage je
+    // zusammenhängendem Abschnitt außerhalb der regulären Handelszeit, vor
+    // dem Wochenendbereich und unter den Kerzen.
+    if decor.extended_hours && !bars.is_empty() {
+        let range = view.drawn_range(bars.len());
+        let half = view.body_half();
+        let mut run_start: Option<usize> = None;
+        let flush_run = |scene: &mut Scene, start: usize, end: usize| {
+            let left = if start == 0 {
+                (view.local_column(0) - half).clamp(0, i128::from(pw)) as i64
+            } else {
+                ((view.local_column(start - 1) + view.local_column(start)).div_euclid(2))
+                    .clamp(0, i128::from(pw)) as i64
+            };
+            let right = if end + 1 < bars.len() {
+                ((view.local_column(end) + view.local_column(end + 1)).div_euclid(2))
+                    .clamp(0, i128::from(pw)) as i64
+            } else {
+                (view.local_column(end) + half + 1).clamp(0, i128::from(pw)) as i64
+            };
+            if right > left {
+                scene
+                    .underlays
+                    .extend(overlay(left, 0, right - left, ph, Ink::ExtendedBack));
+            }
+        };
+        for i in range {
+            let is_weekend = decor.weekend_from.is_some_and(|wf| bars[i].time >= wf);
+            if !is_weekend && decor.index.is_extended_hours(i) {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+            } else if let Some(s) = run_start.take() {
+                flush_run(&mut scene, s, i - 1);
+            }
+        }
+        if let Some(s) = run_start.take() {
+            let end = view.drawn_range(bars.len()).end.saturating_sub(1);
+            if end >= s {
+                flush_run(&mut scene, s, end);
+            }
+        }
+    }
     // Wochenendbereich: dezente Unterlage ab der Grenze zur ersten
     // Hyperliquid-Kerze, darunter keine Kerze verdeckend.
     if let Some(from) = decor.weekend_from {
@@ -650,6 +1161,59 @@ pub fn chart_scene(
                 .extend(overlay(x as i64, 0, 1, ph, Ink::Axis));
         }
     }
+    // Optionale Sitzungsgrenzen (Session-Breaks): gestrichelte vertikale
+    // Trennlinien nur im sichtbaren Kerzenbereich.
+    if !decor.session_breaks.is_empty() && !bars.is_empty() {
+        let drawn = view.drawn_range(bars.len());
+        if !drawn.is_empty() {
+            let t_lo = bars[drawn.start].time;
+            let t_hi = bars[drawn.end - 1].time;
+            let s_start = decor.session_breaks.partition_point(|&t| t < t_lo);
+            let s_end = decor.session_breaks.partition_point(|&t| t <= t_hi);
+            let dash = (3.0 * scale).round().max(1.0) as i64;
+            let gap = (4.0 * scale).round().max(1.0) as i64;
+            for &brk in &decor.session_breaks[s_start..s_end] {
+                let i = bars.partition_point(|b| b.time < brk);
+                if i == 0 || i >= bars.len() || bars[i].time != brk {
+                    continue;
+                }
+                let x = (view.local_column(i - 1) + view.local_column(i)).div_euclid(2);
+                if (0..i128::from(pw)).contains(&x) {
+                    let mut y = 0;
+                    while y < ph {
+                        scene.underlays.extend(overlay(
+                            x as i64,
+                            y,
+                            1,
+                            dash.min(ph - y),
+                            Ink::Axis,
+                        ));
+                        y += dash + gap;
+                    }
+                }
+            }
+        }
+    }
+    let axis = price_axis(view, decor.tick, layout.box_h);
+    let time_labels = decor.index.labels(view, metrics, scale, w);
+    // Dezente Rasterlinien an Preis- und Zeitachse, über Sitzungstönungen
+    // aber unter Volumen und Kerzen.
+    if decor.show_grid {
+        for l in &axis.labels {
+            let row = view.local_row(l.value);
+            if (0..ph).contains(&row) {
+                scene.underlays.extend(overlay(0, row, pw, 1, Ink::Grid));
+            }
+        }
+        for tl in &time_labels {
+            let col = view.local_column(tl.index);
+            if (0..i128::from(pw)).contains(&col) {
+                scene
+                    .underlays
+                    .extend(overlay(col as i64, 0, 1, tt, Ink::Grid));
+            }
+        }
+    }
     // Volumen unter die Kerzen, Linien der Indikatoren darüber.
     if let Some(layer) = decor.studies {
         studies::draw_plot(&mut scene, bars, view, layer);
@@ -658,7 +1222,6 @@ pub fn chart_scene(
     let mut legend_bottom = decor.top;
     let name = decor.name.filter(|n| !n.is_empty());
 
-    let axis = price_axis(view, decor.tick, layout.box_h);
     let price_x = pw + 1 + pad_x;
     let time_y = tt + 1 + pad_y;
     let mut prices: Vec<(i64, Label)> = axis
@@ -724,31 +1287,136 @@ pub fn chart_scene(
         }
         line_labels.plot.extend(dl.plot);
     }
+    // Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
+    // `(top, height, ink, price_label, countdown_label)`
+    let mut last_price_tag: Option<(i64, i64, Ink, Label, Option<Label>)> = None;
+    if let (Some(lp), Some(last)) = (decor.last_price, bars.last()) {
+        let dir = if last.close > last.open {
+            Direction::Up
+        } else if last.close < last.open {
+            Direction::Down
+        } else {
+            Direction::Flat
+        };
+        let row = view.local_row(last.close);
+        if (0..ph).contains(&row) {
+            let ink = Ink::LastPrice(dir);
+            let dash = (DASH_LOGICAL * scale).round().max(1.0) as i64;
+            let gap = (GAP_LOGICAL * scale).round().max(1.0) as i64;
+            let mut x = 0;
+            while x < pw {
+                scene
+                    .overlays
+                    .extend(overlay(x, row, dash.min(pw - x), 1, ink));
+                x += dash + gap;
+            }
+            let p_text = crosshair::price_format_exact(last.close, decor.tick).text(last.close);
+            if ph >= box_h && width_of(&p_text) + 2 * pad_x < w - pw {
+                let cd_str = lp
+                    .countdown
+                    .filter(|cd| ph >= 2 * box_h && width_of(cd) + 2 * pad_x < w - pw);
+                let (lp_top, lp_h) = if cd_str.is_some() {
+                    let t = (row - (box_h - 1) / 2).clamp(0, ph - 2 * box_h);
+                    (t, 2 * box_h)
+                } else {
+                    let t = (row - (box_h - 1) / 2).clamp(0, ph - box_h);
+                    (t, box_h)
+                };
+                if let Some(p_lab) = label(p_text, price_x, lp_top, TextStyle::OnLine, price_clip) {
+                    let cd_lab = cd_str.and_then(|cd| {
+                        label(
+                            cd.to_owned(),
+                            price_x,
+                            lp_top + box_h,
+                            TextStyle::OnLine,
+                            price_clip,
+                        )
+                    });
+                    last_price_tag = Some((lp_top, lp_h, ink, p_lab, cd_lab));
+                }
+            }
+        }
+    }
     // Positions- und Zeichnungs-Preistags gemeinsam an der Preisachse stapeln,
-    // damit nahe Linien sich niemals gegenseitig überschreiben.
+    // um den aktuellen Preiskasten herum, damit sich nichts überschreibt.
     let mut stacked_price_axis: Vec<(i64, Ink, Label)> = Vec::new();
     if ph >= box_h && !axis_tags.is_empty() {
         axis_tags.sort_by_key(|&(top, k, ..)| (top, k));
-        let mut tops: Vec<i64> = axis_tags.iter().map(|a| a.0).collect();
-        stack(&mut tops, box_h, 0, ph - box_h);
-        for ((_, _, ink, mut lab), top) in axis_tags.into_iter().zip(tops) {
-            if let Ok(top_i32) = i32::try_from(top) {
-                lab.top = top_i32;
-                stacked_price_axis.push((top, ink, lab));
+        if let Some((lp_top, lp_h, ..)) = last_price_tag {
+            let lp_bot = lp_top + lp_h;
+            let cap_above = usize::try_from((lp_top / box_h).max(0)).unwrap_or(0);
+            let cap_below = usize::try_from(((ph - lp_bot) / box_h).max(0)).unwrap_or(0);
+            let mut above = Vec::new();
+            let mut below = Vec::new();
+            for item in axis_tags {
+                if item.0 < lp_top {
+                    above.push(item);
+                } else {
+                    below.push(item);
+                }
+            }
+            // Ist eine Seite voll und die andere hat freien Platz, weichen die
+            // nächstgelegenen Tags auf die andere Seite des Preiskastens aus,
+            // bevor irgendwelche Preis-Labels verworfen werden.
+            if above.len() > cap_above && below.len() < cap_below {
+                let move_n = (above.len() - cap_above).min(cap_below - below.len());
+                let mut spill = above.split_off(above.len() - move_n);
+                spill.append(&mut below);
+                below = spill;
+            } else if below.len() > cap_below && above.len() < cap_above {
+                let move_n = (below.len() - cap_below).min(cap_above - above.len());
+                above.extend(below.drain(..move_n));
+            }
+            let mut emit_group = |group: Vec<(i64, usize, Ink, Label)>, lo: i64, hi: i64| {
+                if group.is_empty() || hi < lo {
+                    return;
+                }
+                let mut tops: Vec<i64> = group.iter().map(|a| a.0.clamp(lo, hi)).collect();
+                stack(&mut tops, box_h, lo, hi);
+                let mut last_bottom: Option<i64> = None;
+                for ((_, _, ink, mut lab), top) in group.into_iter().zip(tops) {
+                    if top < lo || top > hi {
+                        continue;
+                    }
+                    if last_bottom.is_some_and(|b| top < b) {
+                        continue;
+                    }
+                    if let Ok(top_i32) = i32::try_from(top) {
+                        lab.top = top_i32;
+                        last_bottom = Some(top + box_h);
+                        stacked_price_axis.push((top, ink, lab));
+                    }
+                }
+            };
+            if cap_above > 0 {
+                emit_group(above, 0, lp_top - box_h);
+            }
+            if cap_below > 0 {
+                emit_group(below, lp_bot, ph - box_h);
+            }
+        } else {
+            let mut tops: Vec<i64> = axis_tags.iter().map(|a| a.0).collect();
+            stack(&mut tops, box_h, 0, ph - box_h);
+            for ((_, _, ink, mut lab), top) in axis_tags.into_iter().zip(tops) {
+                if let Ok(top_i32) = i32::try_from(top) {
+                    lab.top = top_i32;
+                    stacked_price_axis.push((top, ink, lab));
+                }
             }
         }
     }
     for (b, _, _) in &stacked_price_axis {
         prices.retain(|(t, _)| *t + box_h + pad_y <= *b || *t >= *b + box_h + pad_y);
     }
+    if let Some((lp_top, lp_h, ..)) = last_price_tag {
+        prices.retain(|(t, _)| *t + box_h + pad_y <= lp_top || *t >= lp_top + lp_h + pad_y);
+    }
     // Hier kommen die Hintergründe der Texte in der Fläche hinein: über die
     // Linien, unter das Fadenkreuz.
     let plot_backs_at = scene.overlays.len();
     // Kästen des Fadenkreuzes in der Fläche, denen diese Texte weichen.
     let mut cross_boxes: Vec<(i64, i64, i64, i64)> = Vec::new();
-    let mut times: Vec<(i64, i64, Label)> = decor
-        .index
-        .labels(view, metrics, scale, w)
+    let mut times: Vec<(i64, i64, Label)> = time_labels
         .into_iter()
         .filter_map(|l| {
             let style = if l.strong {
@@ -764,16 +1432,37 @@ pub fn chart_scene(
         times.retain(|(l, r, _)| *r + pad_x <= dl || *l >= dl + dw + pad_x);
     }
 
+    // Lage der Schaltfläche „»“ vor dem Fadenkreuz festlegen, damit ein
+    // zweizeiliger Zeitkasten des Fadenkreuzes dem Button ausweicht statt ihn
+    // beim Überfahren auszublenden.
+    let jump_rect = decor
+        .jump_latest
+        .filter(|_| !bars.is_empty())
+        .and_then(|_| {
+            let jw = (width_of("»") + 2 * pad_x).max(box_h + pad_x);
+            let jh = box_h + 2 * pad_y;
+            let jx = pw - jw - pad_x;
+            let jy = ph - jh - pad_y;
+            (jx >= pad_x && jy >= decor.top + pad_y).then_some((jx, jy, jw, jh))
+        });
+
     let cross = crosshair::crosshair(bars, view, cursor);
     // Steht die Maus in einer Unterfläche, gibt es Spalte, Zeit und Werte,
-    // aber keinen Preis; Linie und Wert dort zeichnet [`studies`].
-    let column = cross.as_ref().map(|c| c.column).or_else(|| {
-        let (x, y) = cursor?;
-        let row = (y.is_finite() && y.abs() < 1e9).then(|| y.floor() as i64 - i64::from(p.y0))?;
-        (layout.panes > 0 && row > ph && row < tt)
-            .then(|| crosshair::column_at(bars, view, x))
-            .flatten()
-    });
+    // aber keinen Preis; Linie und Wert dort zeichnet [`studies`]. Ist die
+    // Maus nicht hier, übernimmt optional ein synchronisiertes Fadenkreuz
+    // (`decor.sync_column`) senkrechte Linie, Zeit und Werte.
+    let column = cross
+        .as_ref()
+        .map(|c| c.column)
+        .or_else(|| {
+            let (x, y) = cursor?;
+            let row =
+                (y.is_finite() && y.abs() < 1e9).then(|| y.floor() as i64 - i64::from(p.y0))?;
+            (layout.panes > 0 && row > ph && row < tt)
+                .then(|| crosshair::column_at(bars, view, x))
+                .flatten()
+        })
+        .or(decor.sync_column);
     if let Some(column) = column {
         let cx = column.x - i64::from(p.x0);
         scene.overlays.extend(overlay(cx, 0, 1, tt, Ink::Crosshair));
@@ -785,6 +1474,8 @@ pub fn chart_scene(
 
         // Zeit der Spalte im Kasten auf der Zeitachse; passt sie nicht in
         // die Breite des Fensters, in zwei Zeilen nach oben über die Fläche.
+        // Würde der Kasten den „»“-Button verdecken, rückt er links daneben
+        // (oder weicht ganz, wenn zu wenig Breite bleibt).
         let (first, last) = (column.first, column.last);
         let one = decor.index.crosshair_text(bars, first, last);
         let lines: Vec<String> = if width_of(&one) + 2 * pad_x <= w {
@@ -794,31 +1485,53 @@ pub fn chart_scene(
         };
         let box_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
         let box_top = (h - lines.len() as i64 * box_h - 2 * pad_y).max(0);
-        let left =
+        let mut left =
             ((cx as f64 + 0.5 - box_w as f64 / 2.0).round() as i64).clamp(0, (w - box_w).max(0));
-        scene
-            .overlays
-            .extend(overlay(left, box_top, box_w, h - box_top, Ink::LabelBack));
-        cross_boxes.push((left, box_top, box_w, h - box_top));
-        let clip = area(0, box_top, w, h - box_top);
-        for (k, text) in lines.into_iter().enumerate() {
-            let top = box_top + pad_y + k as i64 * box_h;
-            scene
-                .labels
-                .extend(label(text, left + pad_x, top, TextStyle::Crosshair, clip));
+        let mut draw_time_box = true;
+        if let Some(jr) = jump_rect
+            && intersects((left, box_top, box_w, h - box_top), jr)
+        {
+            let shifted = jr.0 - box_w - pad_x;
+            if shifted >= 0 {
+                left = shifted;
+            } else {
+                draw_time_box = false;
+            }
         }
-        times.retain(|(l, r, _)| *r + pad_x <= left || *l >= left + box_w + pad_x);
-        draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= left || dl >= left + box_w);
-        // Reicht ein zweizeiliger Kasten in die Preisachse, endet die Achse
-        // für Beschriftung und Preiskasten über ihm (Codex S4 R2).
-        let gutter_end = if left + box_w > pw + 1 {
-            box_top.min(ph)
+        let gutter_end = if draw_time_box {
+            scene
+                .overlays
+                .extend(overlay(left, box_top, box_w, h - box_top, Ink::LabelBack));
+            cross_boxes.push((left, box_top, box_w, h - box_top));
+            let clip = area(0, box_top, w, h - box_top);
+            for (k, text) in lines.into_iter().enumerate() {
+                let top = box_top + pad_y + k as i64 * box_h;
+                scene
+                    .labels
+                    .extend(label(text, left + pad_x, top, TextStyle::Crosshair, clip));
+            }
+            times.retain(|(l, r, _)| *r + pad_x <= left || *l >= left + box_w + pad_x);
+            draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= left || dl >= left + box_w);
+            // Reicht ein zweizeiliger Kasten in die Preisachse, endet die Achse
+            // für Beschriftung und Preiskasten über ihm (Codex S4 R2).
+            if left + box_w > pw + 1 {
+                box_top.min(ph)
+            } else {
+                ph
+            }
         } else {
             ph
         };
         if gutter_end < ph {
             prices.retain(|(t, _)| *t + box_h + pad_y <= gutter_end);
             stacked_price_axis.retain(|(t, _, _)| *t + box_h <= gutter_end);
+            if let Some((lp_top, lp_h, ink, p_lab, cd_lab)) = last_price_tag.take() {
+                if lp_top + lp_h <= gutter_end {
+                    last_price_tag = Some((lp_top, lp_h, ink, p_lab, cd_lab));
+                } else if lp_top + box_h <= gutter_end {
+                    last_price_tag = Some((lp_top, box_h, ink, p_lab, None));
+                }
+            }
         }
 
         // Preis an der Maus im Kasten auf der Preisachse, nie unter die
@@ -837,9 +1550,21 @@ pub fn chart_scene(
                 .labels
                 .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
             // Achsenbeschriftungen weichen dem Kasten samt Rand, Texte der
-            // Preislinien dem Kasten selbst.
+            // Preislinien und der aktuelle Preiskasten dem Kasten selbst.
             prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
             stacked_price_axis.retain(|(t, _, _)| *t + box_h <= top || *t >= top + box_h);
+            if let Some((lp_top, lp_h, ink, p_lab, cd_lab)) = last_price_tag.take() {
+                let hits_price = !(lp_top + box_h <= top || lp_top >= top + box_h);
+                if !hits_price {
+                    let hits_cd = cd_lab.is_some()
+                        && !(lp_top + lp_h <= top || lp_top + box_h >= top + box_h);
+                    if hits_cd {
+                        last_price_tag = Some((lp_top, box_h, ink, p_lab, None));
+                    } else {
+                        last_price_tag = Some((lp_top, lp_h, ink, p_lab, cd_lab));
+                    }
+                }
+            }
         }
 
         // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
@@ -1073,31 +1798,86 @@ pub fn chart_scene(
             }
         }
     }
-    // Kästen der Positions- und Zeichnungslinien an den Achsen (unter dem
-    // Fadenkreuz, über der regulären Achsenbeschriftung).
+    // Kästen der Positions-, Zeichnungs- und aktuellen Preislinie an den
+    // Achsen (unter dem Fadenkreuz, über der regulären Achsenbeschriftung).
     let mut axis_backs: Vec<Overlay> = Vec::new();
     for &(top, ink, _) in &stacked_price_axis {
         axis_backs.extend(overlay(pw + 1, top, w - pw - 1, box_h, ink));
     }
-    // Schaltfläche „Auto“ in der Ecke unter der Preisachse bei manueller
-    // Preisskala; weicht einem Zeitkasten des Fadenkreuzes und verdrängt
-    // überlappende Zeit-Beschriftungen/Tags.
-    let mut auto_label: Option<Label> = None;
+    let mut last_price_labels: Vec<Label> = Vec::new();
+    if let Some((lp_top, lp_h, ink, p_lab, cd_lab)) = last_price_tag {
+        axis_backs.extend(overlay(pw + 1, lp_top, w - pw - 1, lp_h, ink));
+        last_price_labels.push(p_lab);
+        last_price_labels.extend(cd_lab);
+    }
+    // Schaltflächen „Log“ und „Auto“ in der Ecke unter der Preisachse; weichen
+    // einem Zeitkasten des Fadenkreuzes und verdrängen überlappende Zeit-Texte.
+    let scale_btns = layout.scale_buttons(decor.auto_button.is_some(), decor.log_button.is_some());
+    let show_log = decor
+        .log_button
+        .zip(scale_btns.log)
+        .filter(|&(_, r)| !cross_boxes.iter().any(|c| intersects(r, *c)));
     let show_auto = decor
         .auto_button
-        .zip(layout.auto_button())
-        .filter(|&(_, (ax, ay, aw, ah))| {
-            !cross_boxes.iter().any(|c| intersects((ax, ay, aw, ah), *c))
-        });
-    if let Some((_, (ax, _, aw, _))) = show_auto {
-        times.retain(|(l, r, _)| *r + pad_x <= ax || *l >= ax + aw);
-        draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= ax || dl >= ax + aw);
+        .zip(scale_btns.auto)
+        .filter(|&(_, r)| !cross_boxes.iter().any(|c| intersects(r, *c)));
+    for (_, (bx, _, bw, _)) in show_log
+        .map(|(s, r)| (s.active, r))
+        .into_iter()
+        .chain(show_auto.map(|(_, r)| (false, r)))
+    {
+        times.retain(|(l, r, _)| *r + pad_x <= bx || *l >= bx + bw);
+        draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= bx || dl >= bx + bw);
     }
     for &(left, box_w, ink, _) in &draw_time_axis {
         axis_backs.extend(overlay(left, tt + 1, box_w, h - tt - 1, ink));
     }
+    let mut scale_labels: Vec<Label> = Vec::new();
+    if show_log.is_some() || show_auto.is_some() {
+        let corner_y = tt + 1;
+        let corner_h = h - corner_y;
+        axis_backs.extend(overlay(pw, corner_y, 1, corner_h, Ink::Axis));
+    }
+    if let Some((log_state, (lx, ly, lw, lh))) = show_log {
+        let back = if log_state.active {
+            Ink::ActiveCell
+        } else if log_state.hovered {
+            Ink::HoverBack
+        } else {
+            Ink::PanelBack
+        };
+        axis_backs.extend(overlay(lx, ly, lw, lh, back));
+        let text = if width_of("Log") + 2 <= lw {
+            Some("Log")
+        } else if width_of("L") + 2 <= lw {
+            Some("L")
+        } else {
+            None
+        };
+        if let Some(text) = text
+            && box_h <= lh
+        {
+            let tw = width_of(text);
+            let style = if log_state.active {
+                TextStyle::Accent
+            } else if log_state.hovered {
+                TextStyle::Crosshair
+            } else {
+                TextStyle::Normal
+            };
+            scale_labels.extend(label(
+                text.to_owned(),
+                lx + (lw - tw) / 2,
+                ly + (lh - box_h) / 2,
+                style,
+                area(lx, ly, lw, lh),
+            ));
+        }
+    }
+    if let (Some((_, (lx, ly, lw, lh))), Some(_)) = (show_log, show_auto) {
+        axis_backs.extend(overlay(lx + lw, ly, 1, lh, Ink::Axis));
+    }
     if let Some((auto_state, (ax, ay, aw, ah))) = show_auto {
-        axis_backs.extend(overlay(pw, ay, 1, ah, Ink::Axis));
         let back = match auto_state {
             AutoButton::Shown => Ink::HoverBack,
             AutoButton::Hovered => Ink::ActiveCell,
@@ -1118,14 +1898,53 @@ pub fn chart_scene(
                 AutoButton::Shown => TextStyle::Accent,
                 AutoButton::Hovered => TextStyle::Crosshair,
             };
-            auto_label = label(
+            scale_labels.extend(label(
                 text.to_owned(),
                 ax + (aw - tw) / 2,
                 ay + (ah - box_h) / 2,
                 style,
                 area(ax, ay, aw, ah),
-            );
+            ));
         }
+    }
+    // Schaltfläche „»“ unten rechts in der Kerzenfläche, wenn die neueste
+    // Kerze außerhalb des Bildes liegt. Der Zeitkasten des Fadenkreuzes ist
+    // bereits ausgewichen, sodass der Button auch unter dem Mauszeiger
+    // klickbar bleibt.
+    let mut jump_label: Option<Label> = None;
+    if let (Some(jb), Some(jrect @ (jx, jy, jw, jh))) = (decor.jump_latest, jump_rect)
+        && !cross_boxes.iter().any(|c| intersects(jrect, *c))
+    {
+        cross_boxes.push(jrect);
+        let back = match jb {
+            JumpButton::Shown => Ink::PanelBack,
+            JumpButton::Hovered => Ink::ActiveCell,
+        };
+        axis_backs.extend(overlay(jx, jy, jw, jh, back));
+        for (fx, fy, fw, fh) in [
+            (jx, jy, jw, 1),
+            (jx, jy + jh - 1, jw, 1),
+            (jx, jy, 1, jh),
+            (jx + jw - 1, jy, 1, jh),
+        ] {
+            axis_backs.extend(overlay(fx, fy, fw, fh, Ink::Axis));
+        }
+        let tw = width_of("»");
+        let style = match jb {
+            JumpButton::Shown => TextStyle::Strong,
+            JumpButton::Hovered => TextStyle::Crosshair,
+        };
+        jump_label = label(
+            "»".to_owned(),
+            jx + (jw - tw) / 2,
+            jy + (jh - box_h) / 2,
+            style,
+            area(jx, jy, jw, jh),
+        );
+        scene.targets.push(Target {
+            rect: area(jx, jy, jw, jh),
+            tag: TargetTag::JumpToLatest,
+        });
     }
     // Texte der Preislinien und Zeichnungen in der Fläche weichen den Werten
     // und dem Zeitkasten des Fadenkreuzes (Codex Optionen R1).
@@ -1145,9 +1964,11 @@ pub fn chart_scene(
     // Achsentext vor dem Text des Fadenkreuzes, damit dessen Kästen oben liegen.
     let mut labels: Vec<Label> = prices.into_iter().map(|(_, l)| l).collect();
     labels.extend(stacked_price_axis.into_iter().map(|(_, _, l)| l));
+    labels.extend(last_price_labels);
     labels.extend(times.into_iter().map(|(_, _, l)| l));
     labels.extend(draw_time_axis.into_iter().map(|(_, _, _, l)| l));
-    labels.extend(auto_label);
+    labels.extend(scale_labels);
+    labels.extend(jump_label);
     labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
@@ -1344,13 +2165,20 @@ mod tests {
                 metrics: METRICS,
                 status: None,
                 gaps: &[],
+                session_breaks: &[],
                 top: 0,
                 lines: &[],
                 name: None,
                 weekend_from: None,
                 drawings: None,
                 auto_button: None,
+                log_button: None,
                 studies: None,
+                last_price: None,
+                show_grid: false,
+                extended_hours: false,
+                jump_latest: None,
+                sync_column: None,
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
             // und mit eingeblendeter „Auto“-Schaltfläche.
@@ -1489,13 +2317,20 @@ mod tests {
                 metrics: METRICS,
                 status: None,
                 gaps: &[],
+                session_breaks: &[],
                 top: 0,
                 lines: &[],
                 name: None,
                 weekend_from: None,
                 drawings: None,
                 auto_button: None,
+                log_button: None,
                 studies: None,
+                last_price: None,
+                show_grid: false,
+                extended_hours: false,
+                jump_latest: None,
+                sync_column: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -1554,13 +2389,20 @@ mod tests {
             metrics: METRICS,
             status: Some("lädt"),
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1588,13 +2430,20 @@ mod tests {
             metrics: METRICS,
             status: Some("getrennt, neuer Versuch in 5 s"),
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1657,13 +2506,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &lines,
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -1697,13 +2553,20 @@ mod tests {
             metrics: METRICS,
             status: Some(status),
             gaps: &[],
+            session_breaks: &[],
             top: 40,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1745,13 +2608,20 @@ mod tests {
             metrics: METRICS,
             status: Some("lädt"),
             gaps: &[],
+            session_breaks: &[],
             top: 40,
             lines: &[],
             name: Some("TESTZ6"),
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1853,13 +2723,20 @@ mod tests {
             metrics: METRICS,
             status: Some(status),
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -1929,13 +2806,20 @@ mod tests {
             metrics: METRICS,
             status: Some(status),
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2008,13 +2892,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &lines,
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2087,13 +2978,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &lines,
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2191,13 +3089,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &gaps,
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2234,13 +3139,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: Some(data[30].time),
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2310,13 +3222,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &pos,
             name: None,
             weekend_from: None,
             drawings: Some(&layer),
             auto_button: None,
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -2361,13 +3280,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: Some(AutoButton::Shown),
+            log_button: None,
             studies: None,
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let auto = scene
@@ -2470,13 +3396,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: Some(&layer),
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         // Volumen im unteren Fünftel der Kerzenfläche.
@@ -2514,8 +3447,9 @@ mod tests {
         let mut tags: Vec<usize> = scene
             .targets
             .iter()
-            .map(|t| match t.tag {
-                TargetTag::RemoveIndicator(k) => k,
+            .filter_map(|t| match t.tag {
+                TargetTag::RemoveIndicator(k) => Some(k),
+                TargetTag::JumpToLatest => None,
             })
             .collect();
         tags.sort_unstable();
@@ -2551,13 +3485,20 @@ mod tests {
             metrics: METRICS,
             status: None,
             gaps: &[],
+            session_breaks: &[],
             top: 0,
             lines: &[],
             name: None,
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            log_button: None,
             studies: Some(&layer),
+            last_price: None,
+            show_grid: false,
+            extended_hours: false,
+            jump_latest: None,
+            sync_column: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let right = layout.plot.x0 + layout.plot.width as i32;
@@ -2570,5 +3511,802 @@ mod tests {
                 .iter()
                 .all(|t| t.rect.x0 + t.rect.width as i32 <= right)
         );
+    }
+
+    #[test]
+    fn bar_countdown_formats_intraday_and_ignores_dated_or_expired() {
+        let t0 = 1_796_000_000;
+        assert_eq!(bar_countdown(t0, BarSize::M5, t0), Some("05:00".into()));
+        assert_eq!(
+            bar_countdown(t0, BarSize::M5, t0 + 48),
+            Some("04:12".into())
+        );
+        assert_eq!(
+            bar_countdown(t0, BarSize::M5, t0 + 299),
+            Some("00:01".into())
+        );
+        assert_eq!(bar_countdown(t0, BarSize::M5, t0 + 300), None);
+        assert_eq!(bar_countdown(t0, BarSize::M5, t0 - 1), None);
+        assert_eq!(
+            bar_countdown(t0, BarSize::H4, t0 + 1),
+            Some("3:59:59".into())
+        );
+        assert_eq!(bar_countdown(t0, BarSize::H1, t0), Some("1:00:00".into()));
+        assert_eq!(bar_countdown(t0, BarSize::D1, t0 + 10), None);
+        assert_eq!(bar_countdown(t0, BarSize::W1, t0 + 10), None);
+    }
+
+    #[test]
+    fn last_price_countdown_grid_log_jump_and_sync_render_without_overlap() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        // Kerzen von 08:30 (ETH) bis 10:30 (RTH) New York.
+        let start = jiff::civil::date(2026, 12, 1)
+            .at(8, 30, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_second();
+        let data: Vec<Bar> = (0..40)
+            .map(|i| {
+                let p = 500.0 + i as f64 * 0.5;
+                Bar {
+                    time: start + i * 300,
+                    open: p,
+                    high: p + 1.0,
+                    low: p - 0.5,
+                    close: p + 0.75,
+                    volume: 100.0,
+                }
+            })
+            .collect();
+        let tick = Tick::of(0.01);
+        let index = TimeIndex::new(&data, tz.clone(), 300);
+        let layout = ChartLayout::new(1000, 600, 1.0, METRICS, price_chars(&data, tick));
+        let mut nav = Navigator::new(0.01);
+        nav.set_log_scale(&data, true);
+        let view = nav.layout(&data, layout.plot, 1.0);
+        let ctx = BarContext {
+            bar_size: BarSize::M5,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &tz,
+            extended_hours: true,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        let sync = sync_column(&data, &ctx, &view, data[10].time);
+        assert!(sync.is_some());
+        let decor = Decor {
+            last_price: Some(LastPrice {
+                countdown: Some("03:45"),
+            }),
+            show_grid: true,
+            extended_hours: true,
+            log_button: Some(LogButton {
+                active: true,
+                hovered: false,
+            }),
+            auto_button: Some(AutoButton::Shown),
+            jump_latest: Some(JumpButton::Shown),
+            sync_column: sync,
+            ..Decor::minimal(&index, tick, METRICS)
+        };
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        assert!(scene.underlays.iter().any(|u| u.ink == Ink::ExtendedBack));
+        assert!(scene.underlays.iter().any(|u| u.ink == Ink::Grid));
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| matches!(o.ink, Ink::LastPrice(Direction::Up)))
+        );
+        assert!(scene.labels.iter().any(|l| l.text == "03:45"));
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|l| l.text == "Log" || l.text == "L")
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|l| l.text == "Auto" || l.text == "A")
+        );
+        assert!(
+            scene
+                .targets
+                .iter()
+                .any(|t| t.tag == TargetTag::JumpToLatest)
+        );
+        // Keine Überlappung zwischen Labels auf der Preisachse.
+        let price_labels: Vec<&Label> = scene
+            .labels
+            .iter()
+            .filter(|l| l.clip.x0 > layout.plot.width as i32 && l.clip.y0 == 0)
+            .collect();
+        for (i, a) in price_labels.iter().enumerate() {
+            for b in &price_labels[i + 1..] {
+                assert!(
+                    !overlaps(a, b, METRICS, 1.0, layout.box_h as i32),
+                    "Preisachse überlappt: {a:?} und {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_countdown_caps_opening_hour_four_hour_and_early_close_bars() {
+        assert_eq!(countdown_min_chars(BarSize::H1), 7);
+        assert_eq!(countdown_min_chars(BarSize::H4), 7);
+        assert_eq!(countdown_min_chars(BarSize::M30), 5);
+        assert_eq!(countdown_min_chars(BarSize::D1), 0);
+
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let chi = TimeZone::get("America/Chicago").unwrap();
+        let stock_h1 = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &ny,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        // SPY 1h-Eröffnungskerze 09:30–10:00 EST am 2026-12-08: um 09:45 noch 15:00.
+        let open_930 = "2026-12-08T14:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], open_930, &stock_h1, open_930 + 15 * 60),
+            Some("15:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], open_930, &stock_h1, open_930 + 30 * 60),
+            None
+        );
+
+        // SPY 4h-Eröffnungskerze: in EST 09:30 → 11:00 EST (90 min), in EDT 09:30 → 12:00 EDT (150 min).
+        let stock_h4 = BarContext {
+            bar_size: BarSize::H4,
+            ..stock_h1.clone()
+        };
+        let open_est = "2026-11-12T14:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let next_est = "2026-11-12T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(bar_end_time(&[], open_est, &stock_h4), Some(next_est));
+        assert_eq!(
+            bar_countdown_session(&[], open_est, &stock_h4, open_est + 60 * 60),
+            Some("30:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], open_est, &stock_h4, next_est),
+            None
+        );
+
+        let open_edt = "2026-10-29T13:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let next_edt = "2026-10-29T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(bar_end_time(&[], open_edt, &stock_h4), Some(next_edt));
+
+        // Black Friday 2026-11-27 11:00 EST (4h-Kerze): RTH schließt 13:00 EST.
+        let bf_1100 = "2026-11-27T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], bf_1100, &stock_h4, bf_1100 + 105 * 60),
+            Some("15:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], bf_1100, &stock_h4, bf_1100 + 120 * 60),
+            None
+        );
+
+        // Verkürzte US-Futures-Sitzung (Black Friday 2026-11-27):
+        // 11:00–12:00 CT ist eindeutig, 12:00 CT 1h (Schluss je Produkt 12:15–13:45)
+        // unterdrückt den Countdown statt bis 13:00 CT weiterzulaufen.
+        let fut_h1 = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chi,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        let bf_1100_ct = "2026-11-27T17:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let bf_1200_ct = "2026-11-27T18:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], bf_1100_ct, &fut_h1, bf_1100_ct + 45 * 60),
+            Some("15:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], bf_1200_ct, &fut_h1, bf_1200_ct + 10 * 60),
+            None
+        );
+        // 15m-Kerzen treffen die Viertelstundenschlüsse (z. B. 12:15 CT) exakt.
+        let fut_m15 = BarContext {
+            bar_size: BarSize::M15,
+            ..fut_h1
+        };
+        assert_eq!(
+            bar_countdown_session(&[], bf_1200_ct, &fut_m15, bf_1200_ct + 10 * 60),
+            Some("05:00".into())
+        );
+    }
+
+    #[test]
+    fn sync_column_rejects_historical_gaps_and_hits_clipped_edge_candles() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let stock_m5 = BarContext {
+            bar_size: BarSize::M5,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &ny,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        // Freitag 15:55 und Montag 09:30 (Wochenendlücke dazwischen).
+        let fri = "2026-12-04T20:55:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let mon = "2026-12-07T14:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let bars = vec![
+            Bar {
+                time: fri,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 0.0,
+            },
+            Bar {
+                time: mon,
+                open: 101.0,
+                high: 102.0,
+                low: 100.5,
+                close: 101.5,
+                volume: 0.0,
+            },
+        ];
+        let view = Viewport::start(
+            &bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 400,
+                height: 300,
+            },
+            1.0,
+            0.01,
+        );
+        // Sonntag 18:00 liegt in der Lücke zwischen Fr 15:55 und Mo 09:30 → kein Treffer.
+        let sun = "2026-12-06T23:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert!(sync_column(&bars, &stock_m5, &view, sun).is_none());
+        // Innerhalb der Freitagskerze → Treffer auf Kerze 0.
+        assert_eq!(
+            sync_column(&bars, &stock_m5, &view, fri + 120).map(|c| c.first),
+            Some(0)
+        );
+        // Angeschnittene Randkerze (Mitte links außerhalb von plot.x0, Körper ragt hinein).
+        let edge_view =
+            Viewport::with_left_edge(0.6, 20.0, view.price_lo, view.price_hi, view.plot, 1.0);
+        assert!(edge_view.drawn_range(bars.len()).contains(&0));
+        assert!(edge_view.column_of(0) < 0);
+        let col = sync_column(&bars, &stock_m5, &edge_view, fri + 60)
+            .expect("angeschnittene Randkerze muss synchronisiert werden");
+        assert_eq!(col.first, 0);
+        assert_eq!(col.x, 0);
+    }
+
+    #[test]
+    fn sync_column_uses_futures_trading_date_and_intraday_session_close() {
+        let chi = TimeZone::get("America/Chicago").unwrap();
+        let ny = TimeZone::get("America/New_York").unwrap();
+        // ES-Tageskerzen für Di 2026-12-01 und Mi 2026-12-02 (Mitternacht Chicago).
+        let tue_d1 = "2026-12-01T06:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let wed_d1 = "2026-12-02T06:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let d1_bars = vec![
+            Bar {
+                time: tue_d1,
+                open: 6000.0,
+                high: 6010.0,
+                low: 5990.0,
+                close: 6005.0,
+                volume: 0.0,
+            },
+            Bar {
+                time: wed_d1,
+                open: 6005.0,
+                high: 6020.0,
+                low: 6000.0,
+                close: 6015.0,
+                volume: 0.0,
+            },
+        ];
+        let plot = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 400,
+            height: 300,
+        };
+        let d1_view = Viewport::start(&d1_bars, plot, 1.0, 0.25);
+        let fut_d1 = BarContext {
+            bar_size: BarSize::D1,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chi,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        // Dienstag 18:00 Chicago (= 00:00 UTC Mi) gehört bereits zur Mittwochssitzung.
+        let tue_1800_ct = "2026-12-02T00:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            sync_column(&d1_bars, &fut_d1, &d1_view, tue_1800_ct).map(|c| c.first),
+            Some(1)
+        );
+        // Dienstag 15:30 Chicago gehört zur Dienstagssitzung.
+        let tue_1530_ct = "2026-12-01T21:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            sync_column(&d1_bars, &fut_d1, &d1_view, tue_1530_ct).map(|c| c.first),
+            Some(0)
+        );
+        // Dienstag 16:30 Chicago liegt in der täglichen CME-Wartungspause → kein Treffer.
+        let tue_1630_ct = "2026-12-01T22:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert!(sync_column(&d1_bars, &fut_d1, &d1_view, tue_1630_ct).is_none());
+
+        // Verkürzte SPY-4h-RTH-Kerze ab 15:00 EST (endet 16:00 EST): 17:30 EST darf nicht treffen.
+        let spy_1500_est = "2026-12-01T20:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let spy_bars = vec![Bar {
+            time: spy_1500_est,
+            open: 600.0,
+            high: 602.0,
+            low: 599.0,
+            close: 601.0,
+            volume: 0.0,
+        }];
+        let spy_view = Viewport::start(&spy_bars, plot, 1.0, 0.01);
+        let spy_h4 = BarContext {
+            bar_size: BarSize::H4,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &ny,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        assert_eq!(
+            sync_column(&spy_bars, &spy_h4, &spy_view, spy_1500_est + 30 * 60).map(|c| c.first),
+            Some(0)
+        );
+        assert!(sync_column(&spy_bars, &spy_h4, &spy_view, spy_1500_est + 150 * 60).is_none());
+    }
+
+    #[test]
+    fn axis_tags_spill_to_free_side_around_last_price_badge() {
+        let bars = vec![Bar {
+            time: 1_700_000_000,
+            open: 100.0,
+            high: 110.0,
+            low: 80.0,
+            close: 108.0, // Nahe am oberen Rand → oben Platz für 1 Tag, unten viel Platz.
+            volume: 0.0,
+        }];
+        let idx = TimeIndex::new(&bars, TimeZone::UTC, 300);
+        let layout = ChartLayout::new(800, 300, 1.0, METRICS, 8);
+        let view = Viewport::with_left_edge(0.0, 12.0, 80.0, 110.0, layout.plot, 1.0);
+        let lines = vec![
+            PriceLine {
+                price: 109.8,
+                kind: crate::price_lines::LineKind::Manual,
+                text: "Call A".into(),
+                dashed: false,
+            },
+            PriceLine {
+                price: 109.2,
+                kind: crate::price_lines::LineKind::Manual,
+                text: "Call B".into(),
+                dashed: false,
+            },
+        ];
+        let decor = Decor {
+            last_price: Some(LastPrice { countdown: None }),
+            lines: &lines,
+            ..Decor::minimal(&idx, Tick::of(0.01), METRICS)
+        };
+        let scene = chart_scene(&bars, &view, &layout, decor, None);
+        assert!(
+            scene.labels.iter().any(|l| l.text == "109.80"),
+            "erster Strike muss erhalten bleiben: {:?}",
+            scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(
+            scene.labels.iter().any(|l| l.text == "109.20"),
+            "zweiter Strike muss auf freien Platz unterhalb ausweichen: {:?}",
+            scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn last_price_badge_preserves_off_tick_bond_settlement() {
+        let tick = Tick::of(1.0 / 32.0).unwrap();
+        let bars = vec![Bar {
+            time: 1_700_000_000,
+            open: 112.5,
+            high: 113.0,
+            low: 112.0,
+            close: 112.51, // Off-Tick Settlement (kein genaues 1/32)
+            volume: 0.0,
+        }];
+        let idx = TimeIndex::new(&bars, TimeZone::UTC, 300);
+        let layout = ChartLayout::new(800, 400, 1.0, METRICS, 12);
+        let view = Viewport::start(&bars, layout.plot, 1.0, tick.value());
+        let decor = Decor {
+            last_price: Some(LastPrice { countdown: None }),
+            ..Decor::minimal(&idx, Some(tick), METRICS)
+        };
+        let scene = chart_scene(&bars, &view, &layout, decor, None);
+        assert!(
+            scene.labels.iter().any(|l| l.text == "112.51000"),
+            "Off-Tick-Bond-Schlusskurs darf nicht auf 1/32 gerundet werden: {:?}",
+            scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(!scene.labels.iter().any(|l| l.text == "112'16"));
+
+        // Auch Dezimal-Off-Tick (z. B. ES mit 0.25-Tick, Settlement 4500.125).
+        let es_tick = Tick::of(0.25).unwrap();
+        let es_bars = vec![Bar {
+            time: 1_700_000_000,
+            open: 4500.0,
+            high: 4502.0,
+            low: 4499.0,
+            close: 4500.125,
+            volume: 0.0,
+        }];
+        let es_idx = TimeIndex::new(&es_bars, TimeZone::UTC, 300);
+        let es_view = Viewport::start(&es_bars, layout.plot, 1.0, es_tick.value());
+        let es_decor = Decor {
+            last_price: Some(LastPrice { countdown: None }),
+            ..Decor::minimal(&es_idx, Some(es_tick), METRICS)
+        };
+        let es_scene = chart_scene(&es_bars, &es_view, &layout, es_decor, None);
+        assert!(
+            es_scene.labels.iter().any(|l| l.text == "4500.125"),
+            "Dezimal-Off-Tick-Schlusskurs darf nicht gerundet werden: {:?}",
+            es_scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn countdown_suppresses_unknown_sessions_and_excludes_futures_reopen_from_phase() {
+        // 1) Nicht-US-Aktie (EUR / Europe/Berlin): Börsenschluss (z. B. 17:30 CET)
+        //    ohne MarketHours unbekannt → Countdown wird unterdrückt.
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let eur_ctx = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Stock,
+            currency: "EUR",
+            zone: &berlin,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        let xetra_1700 = "2026-12-08T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], xetra_1700, &eur_ctx, xetra_1700 + 45 * 60),
+            None
+        );
+        // Auch USD-Aktie außerhalb von America/New_York (z. B. Europe/London)
+        // darf keinen New-York-Schluss bekommen.
+        let london = TimeZone::get("Europe/London").unwrap();
+        let lse_usd_ctx = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &london,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        assert_eq!(
+            bar_countdown_session(&[], xetra_1700, &lse_usd_ctx, xetra_1700 + 10 * 60),
+            None
+        );
+
+        // 2) Winter-Futures 4h (UTC-Raster 00/04/08/12/16/20 UTC):
+        //    10:00 CST (16:00 UTC) → 14:00 CST (20:00 UTC) → 17:00 CST (23:00 UTC).
+        //    Die 3-Stunden-Lücke über den täglichen 16:00-Schluss darf nicht als
+        //    Phase gelten; 17:00 CST muss um 18:00 CST (00:00 UTC) enden.
+        let chi = TimeZone::get("America/Chicago").unwrap();
+        let fut_h4 = BarContext {
+            bar_size: BarSize::H4,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chi,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        let t10 = "2026-12-08T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let t14 = "2026-12-08T20:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let t17 = "2026-12-08T23:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let t18 = "2026-12-09T00:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let mk = |time: i64| Bar {
+            time,
+            open: 6000.0,
+            high: 6010.0,
+            low: 5990.0,
+            close: 6005.0,
+            volume: 100.0,
+        };
+        let bars = vec![mk(t10), mk(t14), mk(t17)];
+        assert_eq!(bar_end_time(&bars, t17, &fut_h4), Some(t18));
+        assert_eq!(
+            bar_countdown_session(&bars, t17, &fut_h4, t17 + 15 * 60),
+            Some("45:00".into())
+        );
+    }
+
+    #[test]
+    fn sync_column_declines_uncertain_holiday_futures_portion() {
+        let chi = TimeZone::get("America/Chicago").unwrap();
+        let fut_h1 = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chi,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        // Black Friday 2026-11-27: 11:00 CT und 12:00 CT (ES schließt 12:15 CT).
+        let bf_1100 = "2026-11-27T17:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let bf_1200 = "2026-11-27T18:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let bars = vec![
+            Bar {
+                time: bf_1100,
+                open: 6000.0,
+                high: 6005.0,
+                low: 5995.0,
+                close: 6002.0,
+                volume: 0.0,
+            },
+            Bar {
+                time: bf_1200,
+                open: 6002.0,
+                high: 6006.0,
+                low: 6000.0,
+                close: 6004.0,
+                volume: 0.0,
+            },
+        ];
+        let view = Viewport::start(
+            &bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 400,
+                height: 300,
+            },
+            1.0,
+            0.25,
+        );
+        // 11:30 CT (vor 12:00) trifft 11:00-Kerze; 12:00 exakt trifft 12:00-Kerze;
+        // 12:45 CT im unsicheren Teil hinter 12:00 CT wird abgelehnt.
+        assert_eq!(
+            sync_column(&bars, &fut_h1, &view, bf_1100 + 30 * 60).map(|c| c.first),
+            Some(0)
+        );
+        assert_eq!(
+            sync_column(&bars, &fut_h1, &view, bf_1200).map(|c| c.first),
+            Some(1)
+        );
+        assert!(sync_column(&bars, &fut_h1, &view, bf_1200 + 45 * 60).is_none());
+    }
+
+    #[test]
+    fn jump_button_stays_clickable_when_two_line_crosshair_time_hovers_it() {
+        // Schmale Zelle mit zusammengefasster Mehr-Kerzen-Spalte (langer Zeittext
+        // bricht in zwei Zeilen um und würde den „»“-Button unten rechts treffen).
+        let t0 = "2026-12-01T14:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let bars: Vec<Bar> = (0..400)
+            .map(|i| Bar {
+                time: t0 + i * 300,
+                open: 100.0,
+                high: 102.0,
+                low: 98.0,
+                close: 101.0,
+                volume: 0.0,
+            })
+            .collect();
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let idx = TimeIndex::new(&bars, tz, 300);
+        let layout = ChartLayout::new(260, 200, 1.0, METRICS, 7);
+        // Extrem herausgezoomt, sodass mehrere Kerzen in eine Pixelspalte fallen.
+        let view = Viewport::with_left_edge(0.0, 0.25, 95.0, 105.0, layout.plot, 1.0);
+        // Maus genau über dem „»“-Button unten rechts.
+        let pad_x = i64::from(layout.pad_x);
+        let pad_y = i64::from(layout.pad_y);
+        let box_h = i64::from(layout.box_h);
+        let jw = (i64::from(METRICS.box_width("»", 1.0)) + 2 * pad_x).max(box_h + pad_x);
+        let jh = box_h + 2 * pad_y;
+        let jx = i64::from(layout.plot.width) - jw - pad_x;
+        let jy = i64::from(layout.plot.height) - jh - pad_y;
+        let cursor = Some((jx as f64 + jw as f64 * 0.5, jy as f64 + jh as f64 * 0.5));
+        let decor = Decor {
+            jump_latest: Some(JumpButton::Hovered),
+            ..Decor::minimal(&idx, Tick::of(0.01), METRICS)
+        };
+        let scene = chart_scene(&bars, &view, &layout, decor, cursor);
+        assert!(
+            scene
+                .targets
+                .iter()
+                .any(|t| t.tag == TargetTag::JumpToLatest),
+            "»-Button darf beim Überfahren mit zweizeiligem Fadenkreuz-Zeittext nicht verschwinden"
+        );
+        assert!(scene.labels.iter().any(|l| l.text == "»"));
+    }
+
+    #[test]
+    fn market_hours_enable_exact_countdown_and_sync_worldwide() {
+        // 1) XETRA-Aktie (EUR / Europe/Berlin): mit echten IB-liquidHours
+        //    (09:00–17:30 CET) endet die 17:00-1h-Kerze exakt um 17:30 CET.
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let xetra_hours =
+            crate::hours::MarketHours::parse(&["20261208:0900-20261208:1730"], &berlin).unwrap();
+        let eur_ctx = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Stock,
+            currency: "EUR",
+            zone: &berlin,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: Some(&xetra_hours),
+        };
+        let xetra_1700 = "2026-12-08T16:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], xetra_1700, &eur_ctx, xetra_1700 + 20 * 60),
+            Some("10:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], xetra_1700, &eur_ctx, xetra_1700 + 30 * 60),
+            None
+        );
+
+        // 2) CME-Future am Black Friday mit echten tradingHours (Schluss 12:15 CT):
+        //    12:00-1h-Kerze zählt exakt bis 12:15 CT und Sync akzeptiert 12:05, lehnt 12:20 ab.
+        let chi = TimeZone::get("America/Chicago").unwrap();
+        let es_bf =
+            crate::hours::MarketHours::parse(&["20261126:1700-20261127:1215"], &chi).unwrap();
+        let fut_ctx = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chi,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: Some(&es_bf),
+        };
+        let bf_1200 = "2026-11-27T18:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(
+            bar_countdown_session(&[], bf_1200, &fut_ctx, bf_1200 + 5 * 60),
+            Some("10:00".into())
+        );
+        assert_eq!(
+            bar_countdown_session(&[], bf_1200, &fut_ctx, bf_1200 + 15 * 60),
+            None
+        );
+        let bars = vec![Bar {
+            time: bf_1200,
+            open: 6000.0,
+            high: 6005.0,
+            low: 5995.0,
+            close: 6002.0,
+            volume: 0.0,
+        }];
+        let view = Viewport::start(
+            &bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 400,
+                height: 300,
+            },
+            1.0,
+            0.25,
+        );
+        assert_eq!(
+            sync_column(&bars, &fut_ctx, &view, bf_1200 + 5 * 60).map(|c| c.first),
+            Some(0)
+        );
+        assert!(sync_column(&bars, &fut_ctx, &view, bf_1200 + 20 * 60).is_none());
     }
 }

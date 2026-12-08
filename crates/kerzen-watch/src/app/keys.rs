@@ -11,24 +11,34 @@ impl ChartWindow {
         event: &KeyEvent,
         list: &Watchlist,
         drawings: &mut DrawingStore,
+        alerts: &mut AlertStore,
+        settings: &Settings,
     ) -> Option<ListAction> {
         // Bei offenem Menü der Einstellungen wirkt keine Taste auf Chart,
         // Zeichnungen oder Watchlist dahinter; Esc schließt es (Codex
-        // Einstellungen R1).
+        // Einstellungen R1). Passt das Menü nicht ins Fenster, wird der
+        // Zustand sofort zurückgesetzt, statt Eingaben unsichtbar zu schlucken.
         if self.settings_open {
-            if event.state == ElementState::Pressed
-                && event.logical_key == Key::Named(NamedKey::Escape)
-            {
-                self.toggle_settings();
+            if self.gfx.is_some() && self.settings_layout(settings).is_none() {
+                self.settings_open = false;
+            } else {
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                {
+                    self.toggle_settings(settings);
+                }
+                return None;
             }
-            return None;
         }
         if event.state != ElementState::Pressed {
             return None;
         }
-        // Escape schließt Popovers, Eingabe, laufende Entwürfe/Messungen,
-        // wechselt zurück zum Fadenkreuz oder hebt die Auswahl auf.
+        // Escape schließt Kontextmenü, Popovers, Eingabe, laufende
+        // Entwürfe/Messungen, wechselt zurück zum Fadenkreuz oder hebt die Auswahl auf.
         if event.logical_key == Key::Named(NamedKey::Escape) {
+            if self.close_context_menu() {
+                return None;
+            }
             if self.close_indicator_menu() {
                 return None;
             }
@@ -81,27 +91,39 @@ impl ChartWindow {
         // R1).
         let hash = event.text.as_deref() == Some("#");
 
-        // Werkzeug-Kürzel: Alt + T/R/H/V/B/C/F/M (ohne Eingabe, offenes
-        // Layout-Menü und nicht `#`).
+        // Werkzeug-Kürzel: Alt + T/R/H/V/B/C/F/M sowie Alt + A (Preis-Alarm am
+        // Mauszeiger), ohne Eingabe, offenes Menü und nicht `#`.
         if self.has_chrome()
             && !self.entry.is_open()
             && !self.layout_open
             && !self.indicators_open
+            && self.context_menu.is_none()
             && !event.repeat
             && !hash
-            && let Some(tool) = tool_shortcut(&event.key_without_modifiers(), m)
         {
-            self.tool = if self.tool == tool {
-                DrawTool::Crosshair
-            } else {
-                tool
-            };
-            self.draft = None;
-            self.measure = None;
-            self.hovered_drawing = None;
-            self.layout_open = false;
-            self.want_frame();
-            return None;
+            let plain_key = event.key_without_modifiers();
+            if m.alt_key()
+                && !m.super_key()
+                && !m.control_key()
+                && !m.shift_key()
+                && matches!(&plain_key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
+            {
+                let cells = self.cells();
+                return self.add_price_alert_at_cursor(&cells, alerts);
+            }
+            if let Some(tool) = tool_shortcut(&plain_key, m) {
+                self.tool = if self.tool == tool {
+                    DrawTool::Crosshair
+                } else {
+                    tool
+                };
+                self.draft = None;
+                self.measure = None;
+                self.hovered_drawing = None;
+                self.layout_open = false;
+                self.want_frame();
+                return None;
+            }
         }
 
         if m.super_key() || ((m.control_key() || m.alt_key()) && !hash) {
@@ -116,6 +138,7 @@ impl ChartWindow {
             && !self.entry.is_open()
             && !self.layout_open
             && !self.indicators_open
+            && self.context_menu.is_none()
             && !self.drawings_hidden
             && self.drag_drawing.is_none()
             && self.draft.is_none()
@@ -143,6 +166,24 @@ impl ChartWindow {
                     self.want_frame();
                     return Some(ListAction::Drawings);
                 }
+            }
+            return None;
+        }
+
+        // Taste `Ende` springt im aktiven Chart zurück an die neueste Kerze.
+        if !self.entry.is_open()
+            && !self.layout_open
+            && !self.indicators_open
+            && self.context_menu.is_none()
+            && self.drag_drawing.is_none()
+            && self.draft.is_none()
+            && event.logical_key == Key::Named(NamedKey::End)
+        {
+            if let (Some(&cell), Some(scale)) = (cells.get(self.active), self.scale())
+                && self.panes[self.active].jump_to_latest(cell, scale)
+            {
+                self.hover_jump = None;
+                self.want_frame();
             }
             return None;
         }
@@ -215,6 +256,7 @@ impl ChartWindow {
             _ => event.text.as_deref().is_some_and(|t| {
                 self.layout_open = false;
                 self.close_indicator_menu();
+                self.close_context_menu();
                 self.entry.type_text(t)
             }),
         };

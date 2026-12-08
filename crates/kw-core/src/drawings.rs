@@ -707,6 +707,22 @@ fn dist_to_ray(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     (px - (ax + t * dx)).hypot(py - (ay + t * dy))
 }
 
+/// Gemeinsame Bildschirmposition des Breitengriffs eines Parallelkanals
+/// (Mitte der zweiten Kante im Bildschirmraum, konsistent für Zeichnen und
+/// Trefferprüfung auch bei logarithmischer Skala).
+fn channel_handle_pos(
+    a: Anchor,
+    b: Anchor,
+    price_offset: f64,
+    ax: f64,
+    bx: f64,
+    view: &Viewport,
+) -> (f64, f64) {
+    let ay2 = view.price_to_y(a.price + price_offset);
+    let by2 = view.price_to_y(b.price + price_offset);
+    ((ax + bx) * 0.5, (ay2 + by2) * 0.5)
+}
+
 /// Alle Ankerpunkte (physische Koordinaten + Griffart) einer Zeichnung.
 fn handles_of(
     shape: &DrawingShape,
@@ -776,9 +792,7 @@ fn handles_of(
             let (Some((ax, ay)), Some((bx, by))) = (pt(a), pt(b)) else {
                 return Vec::new();
             };
-            let mid_x = (ax + bx) * 0.5;
-            let mid_p = (a.price + b.price) * 0.5 + price_offset;
-            let mid_y = view.price_to_y(mid_p);
+            let (mid_x, mid_y) = channel_handle_pos(a, b, price_offset, ax, bx, view);
             vec![
                 (HandleKind::AnchorA, ax, ay),
                 (HandleKind::AnchorB, bx, by),
@@ -951,6 +965,69 @@ pub fn channel_offset_at(
     min_tick: f64,
 ) -> f64 {
     let cur_price = snap(view.y_to_price(y), min_tick);
+    if view.is_log() && a.price > 0.0 && b.price > 0.0 {
+        let min_pos = if min_tick.is_finite() && min_tick > 0.0 {
+            min_tick
+        } else {
+            1e-9
+        };
+        let min_d = -(a.price.min(b.price)) + min_pos;
+        let clamp_positive = |d: f64| -> f64 {
+            let clamped = d.max(min_d);
+            let snapped = snap(clamped, min_tick);
+            if a.price + snapped > 0.0 && b.price + snapped > 0.0 {
+                snapped
+            } else {
+                clamped
+            }
+        };
+        let (Some(ax), Some(bx)) = (
+            time_to_x(bars, bar_seconds, view, a.time),
+            time_to_x(bars, bar_seconds, view, b.time),
+        ) else {
+            return clamp_positive(cur_price - a.price);
+        };
+        let dx = bx - ax;
+        let t = if dx.abs() > 1e-6 { (x - ax) / dx } else { 0.5 };
+        // Innerhalb `[0, 1]` direkt `(1 - t) * y(a + d) + t * y(b + d) == y`
+        // lösen; außerhalb `[0, 1]` die verlängerte Basislinie im Log-Bildraum
+        // um `y - base_y` verschieben und die streng monotone Mittelpunkts-
+        // gleichung lösen, damit beide Kanten und der Griff positiv bleiben.
+        let (t_solve, target_y) = if (0.0..=1.0).contains(&t) {
+            (t, y)
+        } else {
+            let ay = view.price_to_y(a.price);
+            let by = view.price_to_y(b.price);
+            let base_y = ay + t * (by - ay);
+            (0.5, 0.5 * (ay + by) + (y - base_y))
+        };
+        let eval = |d: f64| {
+            (1.0 - t_solve) * view.price_to_y(a.price + d) + t_solve * view.price_to_y(b.price + d)
+        };
+        if eval(min_d) <= target_y {
+            return clamp_positive(min_d);
+        }
+        let mut lo = min_d;
+        let mut hi = (cur_price - a.price.min(b.price)).max(lo + min_pos);
+        for _ in 0..40 {
+            if eval(hi) <= target_y || !hi.is_finite() {
+                break;
+            }
+            hi = if hi > 0.0 { hi * 2.0 } else { 1.0 };
+        }
+        if eval(hi) <= target_y && hi.is_finite() {
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if eval(mid) > target_y {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return clamp_positive(0.5 * (lo + hi));
+        }
+        return clamp_positive(cur_price - a.price);
+    }
     let Some(ax) = time_to_x(bars, bar_seconds, view, a.time) else {
         return cur_price - a.price;
     };
@@ -958,12 +1035,8 @@ pub fn channel_offset_at(
         return cur_price - a.price;
     };
     let dx = bx - ax;
-    let base_price = if dx.abs() > 1e-6 {
-        let t = (x - ax) / dx;
-        a.price + t * (b.price - a.price)
-    } else {
-        (a.price + b.price) * 0.5
-    };
+    let t = if dx.abs() > 1e-6 { (x - ax) / dx } else { 0.5 };
+    let base_price = a.price + t * (b.price - a.price);
     snap(cur_price - base_price, min_tick)
 }
 
@@ -995,10 +1068,30 @@ pub fn apply_drag(
     let (cur_x, cur_y) = cur_px;
     let (start_x, start_y) = drag.start_px;
     let delta_bars = (view.x_to_index(cur_x) - view.x_to_index(start_x)).round() as i64;
+    let delta_y = cur_y - start_y;
     let delta_price = view.y_to_price(cur_y) - view.y_to_price(start_y);
+    let min_pos = if min_tick.is_finite() && min_tick > 0.0 {
+        min_tick
+    } else {
+        f64::MIN_POSITIVE
+    };
+    let move_price = |price: f64| -> f64 {
+        if view.is_log() && price > 0.0 {
+            // Verschiebung im Bildschirmraum bewahrt Höhe, Neigung und
+            // Positivität aller Ankerpunkte auf der Log-Skala.
+            let moved = view.y_to_price(view.price_to_y(price) + delta_y);
+            if moved.is_finite() && moved > 0.0 {
+                snap(moved, min_tick).max(min_pos)
+            } else {
+                price
+            }
+        } else {
+            snap(price + delta_price, min_tick)
+        }
+    };
     let move_anchor = |a: Anchor| Anchor {
         time: shift_time(bars, bar_seconds, a.time, delta_bars),
-        price: snap(a.price + delta_price, min_tick),
+        price: move_price(a.price),
     };
     let cur_anchor =
         || anchor_at(bars, bar_seconds, view, cur_px, min_tick, magnet).map(|(a, _)| a);
@@ -1101,11 +1194,32 @@ pub fn apply_drag(
                 price_offset: offset,
             }
         }
-        (DrawingShape::Channel { a, b, price_offset }, _) => DrawingShape::Channel {
-            a: move_anchor(*a),
-            b: move_anchor(*b),
-            price_offset: *price_offset,
-        },
+        (DrawingShape::Channel { a, b, price_offset }, _) => {
+            let new_a = move_anchor(*a);
+            let new_b = move_anchor(*b);
+            let new_offset = if view.is_log() && a.price > 0.0 && a.price + *price_offset > 0.0 {
+                let min_pos = if min_tick.is_finite() && min_tick > 0.0 {
+                    min_tick
+                } else {
+                    1e-9
+                };
+                let min_d = -(new_a.price.min(new_b.price)) + min_pos;
+                let raw = (move_price(a.price + *price_offset) - new_a.price).max(min_d);
+                let snapped = snap(raw, min_tick);
+                if new_a.price + snapped > 0.0 && new_b.price + snapped > 0.0 {
+                    snapped
+                } else {
+                    raw
+                }
+            } else {
+                *price_offset
+            };
+            DrawingShape::Channel {
+                a: new_a,
+                b: new_b,
+                price_offset: new_offset,
+            }
+        }
         (DrawingShape::FibRetracement { a, b }, HandleKind::AnchorA) => {
             let new_a = cur_anchor().unwrap_or(*a);
             DrawingShape::FibRetracement { a: new_a, b: *b }
@@ -1502,7 +1616,8 @@ pub fn draw_layer(
                     if is_selected || is_hovered || is_draft {
                         push_handle(scene, ax, ay, scale, d.color, p);
                         push_handle(scene, bx, by, scale, d.color, p);
-                        push_handle(scene, (ax + bx) * 0.5, (ay2 + by2) * 0.5, scale, d.color, p);
+                        let (hx, hy) = channel_handle_pos(a, b, price_offset, ax, bx, view);
+                        push_handle(scene, hx, hy, scale, d.color, p);
                     }
                 }
             }
@@ -2652,5 +2767,196 @@ mod tests {
             &layer,
         );
         assert!(labels.plot.iter().any(|(_, l)| l.text.starts_with('▲')));
+    }
+
+    #[test]
+    fn log_scale_body_drag_preserves_screen_height_and_channel_handle_hits() {
+        let bars: Vec<Bar> = (0..40)
+            .map(|i| Bar {
+                time: 1_700_000_000 + i * 300,
+                open: 20.0 + i as f64 * 2.0,
+                high: 25.0 + i as f64 * 2.0,
+                low: 18.0 + i as f64 * 2.0,
+                close: 22.0 + i as f64 * 2.0,
+                volume: 0.0,
+            })
+            .collect();
+        let mut view = Viewport::start(
+            &bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 600,
+                height: 400,
+            },
+            1.0,
+            0.01,
+        );
+        view.log_scale = true;
+        view.price_lo = 10.0;
+        view.price_hi = 200.0;
+
+        // 1. Rechteck-Körper in Log-Skala nach unten ziehen: bleibt positiv und behält Bildschirmhöhe.
+        let rect_origin = DrawingShape::Rectangle {
+            a: Anchor {
+                time: bars[10].time,
+                price: 50.0,
+            },
+            b: Anchor {
+                time: bars[20].time,
+                price: 100.0,
+            },
+        };
+        let height_before = (view.price_to_y(50.0) - view.price_to_y(100.0)).abs();
+        let drag = DrawingDrag {
+            key: "TEST".into(),
+            id: 1,
+            handle: HandleKind::Body,
+            origin: rect_origin,
+            start_px: (200.0, 100.0),
+        };
+        let moved = apply_drag(&drag, &bars, 300, &view, (200.0, 260.0), 0.01, false, false);
+        let DrawingShape::Rectangle { a, b } = moved else {
+            panic!("Rechteck erwartet");
+        };
+        assert!(a.price > 0.0 && b.price > 0.0);
+        let height_after = (view.price_to_y(a.price) - view.price_to_y(b.price)).abs();
+        assert!(
+            (height_after - height_before).abs() < 1.0,
+            "Log-Höhe verzerrt: {height_before} -> {height_after}"
+        );
+
+        // 2. Schräger Parallelkanal in Log-Skala: gerenderter Griff trifft exakt `ChannelOffset`.
+        let ch = Drawing {
+            id: 2,
+            color: DrawingColor::Blue,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Thin,
+            shape: DrawingShape::Channel {
+                a: Anchor {
+                    time: bars[10].time,
+                    price: 20.0,
+                },
+                b: Anchor {
+                    time: bars[25].time,
+                    price: 120.0,
+                },
+                price_offset: 15.0,
+            },
+        };
+        let ax = time_to_x(&bars, 300, &view, bars[10].time).unwrap();
+        let bx = time_to_x(&bars, 300, &view, bars[25].time).unwrap();
+        let ay2 = view.price_to_y(35.0);
+        let by2 = view.price_to_y(135.0);
+        let (hx, hy) = ((ax + bx) * 0.5, (ay2 + by2) * 0.5);
+        let hit = hit_test(
+            std::slice::from_ref(&ch),
+            &bars,
+            300,
+            &view,
+            (hx, hy),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(hit.handle, HandleKind::ChannelOffset);
+        // Ziehen des Griffs auf `hy - 20` setzt den gerenderten Griff genau dorthin.
+        let new_off = channel_offset_at(
+            Anchor {
+                time: bars[10].time,
+                price: 20.0,
+            },
+            Anchor {
+                time: bars[25].time,
+                price: 120.0,
+            },
+            &bars,
+            300,
+            &view,
+            (hx, hy - 20.0),
+            0.01,
+        );
+        let new_mid_y = (view.price_to_y(20.0 + new_off) + view.price_to_y(120.0 + new_off)) * 0.5;
+        assert!(
+            (new_mid_y - (hy - 20.0)).abs() < 1.0,
+            "Kanalgriff verfehlt Ziel-Y: {new_mid_y} vs {}",
+            hy - 20.0
+        );
+
+        // Klick horizontal jenseits der Basisstrecke (t = 2, a = 100, b = 200, Preis 150)
+        // muss in Log-Skala weiterhin strikt positive Kanten und einen treffbaren Griff liefern.
+        let a2 = Anchor {
+            time: bars[5].time,
+            price: 100.0,
+        };
+        let b2 = Anchor {
+            time: bars[15].time,
+            price: 200.0,
+        };
+        let ax2 = time_to_x(&bars, 300, &view, a2.time).unwrap();
+        let bx2 = time_to_x(&bars, 300, &view, b2.time).unwrap();
+        let x_beyond = ax2 + 2.0 * (bx2 - ax2);
+        let y_150 = view.price_to_y(150.0);
+        let off_beyond = channel_offset_at(a2, b2, &bars, 300, &view, (x_beyond, y_150), 0.01);
+        assert!(
+            a2.price + off_beyond > 0.0 && b2.price + off_beyond > 0.0,
+            "Log-Kanal jenseits der Basisstrecke darf nicht negativ werden: off={off_beyond}"
+        );
+        let shape_beyond = DrawingShape::Channel {
+            a: a2,
+            b: b2,
+            price_offset: off_beyond,
+        };
+        let handles = handles_of(&shape_beyond, &bars, 300, &view);
+        assert!(
+            handles.iter().any(|&(k, x, y)| {
+                k == HandleKind::ChannelOffset && x.is_finite() && y.is_finite()
+            }),
+            "Breitengriff muss im Log-Modus darstellbar bleiben: {handles:?}"
+        );
+
+        // Log-Körperzug eines Kanals (Tick 1, a=100, b=10, offset=-9) um Faktor 0.4
+        // nach unten darf den zweiten Endpunkt `new_b + new_offset` nicht auf 0 drücken.
+        let drag_ch = DrawingShape::Channel {
+            a: Anchor {
+                time: bars[5].time,
+                price: 100.0,
+            },
+            b: Anchor {
+                time: bars[15].time,
+                price: 10.0,
+            },
+            price_offset: -9.0,
+        };
+        let y_start = view.price_to_y(100.0);
+        let y_end = view.price_to_y(40.0);
+        let drag = DrawingDrag {
+            key: "TEST".into(),
+            id: 4,
+            handle: HandleKind::Body,
+            origin: drag_ch,
+            start_px: (ax2, y_start),
+        };
+        let moved = apply_drag(&drag, &bars, 300, &view, (ax2, y_end), 1.0, false, false);
+        let DrawingShape::Channel {
+            a: ma,
+            b: mb,
+            price_offset: moff,
+        } = moved
+        else {
+            panic!("Kanal erwartet");
+        };
+        assert!(
+            ma.price + moff > 0.0 && mb.price + moff > 0.0,
+            "beide Kanal-Endpunkte müssen nach Log-Zug positiv bleiben: a={}, b={}, off={}",
+            ma.price,
+            mb.price,
+            moff
+        );
+        let moved_handles = handles_of(&moved, &bars, 300, &view);
+        assert!(
+            moved_handles
+                .iter()
+                .any(|&(k, x, y)| k == HandleKind::ChannelOffset && x.is_finite() && y.is_finite())
+        );
     }
 }

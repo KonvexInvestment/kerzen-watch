@@ -60,8 +60,14 @@ const NO_LIST: &str = "ohne-liste";
 const RASTER: &str = "raster=";
 const ACTIVE: &str = "aktiv=";
 const CELL: &str = "zelle=";
-/// Feld „alle“ an.
+/// Feld „alle“ an (Zeitraum).
 const SAME_SIZE: &str = "zeit=alle";
+/// Symbol-Sync im Raster an.
+const SAME_SYMBOL: &str = "sym=alle";
+/// Fadenkreuz-Sync im Raster aus (Standard ist an).
+const NO_SYNC_CROSS: &str = "kreuz=aus";
+/// Zellen mit logarithmischer Preisskala (`log=0,2`).
+const LOG_PANES: &str = "log=";
 /// Auswahl der Indikatoren einer Zelle.
 const INDICATORS: &str = "ind=";
 /// Platzhalter einer Zelle ohne speicherbaren Chart.
@@ -120,6 +126,12 @@ pub struct Saved {
     pub cells: Vec<Option<ChartSpec>>,
     /// Eine Kerzengröße gilt für alle Zellen (`zeit=alle`).
     pub same_size: bool,
+    /// Ein Symbol gilt für alle Zellen (`sym=alle`).
+    pub sync_symbol: bool,
+    /// Zeit-synchrones Fadenkreuz im Raster (Standard an; `kreuz=aus` für aus).
+    pub sync_crosshair: bool,
+    /// Indizes der Zellen mit logarithmischer Preisskala (`log=0,2`).
+    pub log_panes: Vec<usize>,
     /// Auswahl der Indikatoren je Zelle (Nummer ab 0), nur wo sie vom
     /// Standard abweicht; aufsteigend nach Zelle.
     pub indicators: Vec<(usize, Vec<Indicator>)>,
@@ -135,6 +147,9 @@ impl Default for Saved {
             active: 0,
             cells: Vec::new(),
             same_size: false,
+            sync_symbol: false,
+            sync_crosshair: true,
+            log_panes: Vec::new(),
             indicators: Vec::new(),
         }
     }
@@ -263,6 +278,15 @@ fn parse_window(value: &str) -> Option<Saved> {
         }
     }
     chosen.sort_by_key(|(k, _)| *k);
+    let mut log_panes: Vec<usize> = keyed
+        .iter()
+        .filter_map(|w| w.strip_prefix(LOG_PANES))
+        .flat_map(|s| s.split(','))
+        .filter_map(|p| p.parse::<usize>().ok())
+        .filter(|&k| k < grid.count())
+        .collect();
+    log_panes.sort_unstable();
+    log_panes.dedup();
     Some(Saved {
         indicators: chosen,
         list,
@@ -276,6 +300,9 @@ fn parse_window(value: &str) -> Option<Saved> {
         active,
         cells,
         same_size: grid != Grid::ONE && keyed.contains(&SAME_SIZE),
+        sync_symbol: grid != Grid::ONE && keyed.contains(&SAME_SYMBOL),
+        sync_crosshair: !(grid != Grid::ONE && keyed.contains(&NO_SYNC_CROSS)),
+        log_panes,
     })
 }
 
@@ -333,6 +360,14 @@ impl Zuletzt {
                     text.push(' ');
                     text.push_str(SAME_SIZE);
                 }
+                if w.sync_symbol {
+                    text.push(' ');
+                    text.push_str(SAME_SYMBOL);
+                }
+                if !w.sync_crosshair {
+                    text.push(' ');
+                    text.push_str(NO_SYNC_CROSS);
+                }
                 // Nicht speicherbare Zellen behalten ihren Platz; beim Lesen
                 // füllt die App ihn auf.
                 for c in &w.cells {
@@ -344,6 +379,24 @@ impl Zuletzt {
                         )),
                         None => text.push_str(&format!(" {CELL}{NO_CELL}")),
                     }
+                }
+            }
+            let mut logs: Vec<usize> = w
+                .log_panes
+                .iter()
+                .copied()
+                .filter(|&k| k < w.grid.count())
+                .collect();
+            logs.sort_unstable();
+            logs.dedup();
+            if !logs.is_empty() {
+                text.push(' ');
+                text.push_str(LOG_PANES);
+                for (idx, k) in logs.iter().enumerate() {
+                    if idx > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(&k.to_string());
                 }
             }
             for (k, list) in &w.indicators {
@@ -677,5 +730,38 @@ mod tests {
         // Ein Chart ohne Raster behält seine Auswahl.
         let w = &Zuletzt::parse("fenster=SPY 5m ind=0:bb20-2.5\n").windows[0];
         assert_eq!(w.indicators, vec![(0, vec![Indicator::Bollinger(20, 25)])]);
+    }
+
+    #[test]
+    fn grid_sync_and_log_panes_round_trip() {
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 7496,
+            windows: vec![Saved {
+                chart: chart("SPY", None, BarSize::M5),
+                grid: Grid::new(2, 2).unwrap(),
+                active: 1,
+                cells: vec![
+                    Some(chart("QQQ", None, BarSize::M15)),
+                    Some(chart("IWM", None, BarSize::H1)),
+                    Some(chart("DIA", None, BarSize::D1)),
+                ],
+                same_size: false,
+                sync_symbol: true,
+                sync_crosshair: false,
+                log_panes: vec![0, 2],
+                ..Saved::default()
+            }],
+        };
+        let text = z.to_text();
+        assert!(text.contains(" sym=alle "));
+        assert!(text.contains(" kreuz=aus "));
+        assert!(text.contains(" log=0,2"));
+        assert_eq!(Zuletzt::parse(&text), z);
+        // Ohne Raster gelten sym=alle / kreuz=aus nicht; Log bleibt für Zelle 0.
+        let single = &Zuletzt::parse("fenster=SPY 5m sym=alle kreuz=aus log=0,5,x\n").windows[0];
+        assert!(!single.sync_symbol);
+        assert!(single.sync_crosshair);
+        assert_eq!(single.log_panes, vec![0]);
     }
 }

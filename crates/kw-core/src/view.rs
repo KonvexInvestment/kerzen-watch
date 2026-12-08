@@ -118,6 +118,8 @@ pub struct Viewport {
     pub plot: PlotRect,
     /// Skalierungsfaktor des Fensters (1, 1,5, 2 …).
     pub scale: f64,
+    /// Logarithmische Preisskala (`false` = linear).
+    pub log_scale: bool,
 }
 
 /// Größte ungerade Körperbreite `w ≤ 0,8 · s` für `s ≥ 4`, sonst 1; `spacing`
@@ -168,7 +170,32 @@ fn floor_div(a: i128, b: i128) -> i128 {
     }
 }
 
+/// Exaktes `ln(a / b)` ohne Auslöschung nahe `a ≈ b`; `a, b > 0` und endlich.
+pub(crate) fn ln_ratio(a: f64, b: f64) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    let r = a / b;
+    if r.is_finite() && (0.5..=2.0).contains(&r) {
+        let diff = a - b;
+        if diff.is_finite() {
+            return (diff / b).ln_1p();
+        }
+    }
+    a.ln() - b.ln()
+}
+
 impl Viewport {
+    /// `true`, wenn die logarithmische Preisskala aktiv und der Preisbereich
+    /// dafür gültig ist (`0 < price_lo < price_hi`, beide endlich).
+    pub fn is_log(&self) -> bool {
+        self.log_scale
+            && self.price_lo.is_finite()
+            && self.price_hi.is_finite()
+            && self.price_lo > 0.0
+            && self.price_hi > self.price_lo
+    }
+
     /// Physische Pixel je Kerze als Kommazahl.
     pub fn spacing_px(&self) -> f64 {
         self.spacing as f64 / SUBPIXEL as f64
@@ -241,6 +268,22 @@ impl Viewport {
     /// y eines Preises relativ zum oberen Rand der Fläche (gebrochen, wächst nach unten).
     pub fn local_y(&self, price: f64) -> f64 {
         let h = f64::from(self.plot.height);
+        if self.is_log() {
+            if !(price.is_finite() && price > 0.0) {
+                return f64::INFINITY;
+            }
+            if price == self.price_hi {
+                return 0.0;
+            }
+            if price == self.price_lo {
+                return h;
+            }
+            let span = ln_ratio(self.price_hi, self.price_lo);
+            if !(span.is_finite() && span > 0.0) {
+                return f64::INFINITY;
+            }
+            return ln_ratio(self.price_hi, price) * h / span;
+        }
         let span = self.price_hi - self.price_lo;
         let num = (self.price_hi - price) * h;
         if num.is_finite() && span.is_finite() {
@@ -263,6 +306,38 @@ impl Viewport {
     pub fn y_to_price(&self, y: f64) -> f64 {
         let (lo, hi) = (self.price_lo, self.price_hi);
         let t = (y - f64::from(self.plot.y0)) / f64::from(self.plot.height);
+        if self.is_log() {
+            if t == 0.0 {
+                return hi;
+            }
+            if t == 1.0 {
+                return lo;
+            }
+            let span = ln_ratio(hi, lo);
+            let p = if t <= 0.5 {
+                let f = (-t * span).exp();
+                let prod = hi * f;
+                if prod.is_finite() && prod > 0.0 {
+                    prod
+                } else {
+                    (hi.ln() - t * span).exp()
+                }
+            } else {
+                let f = ((1.0 - t) * span).exp();
+                let prod = lo * f;
+                if prod.is_finite() && prod > 0.0 {
+                    prod
+                } else {
+                    (lo.ln() + (1.0 - t) * span).exp()
+                }
+            };
+            let clamped = p.clamp(f64::from_bits(1), f64::MAX);
+            return if (0.0..=1.0).contains(&t) {
+                clamped.clamp(lo, hi)
+            } else {
+                clamped
+            };
+        }
         let span = hi - lo;
         if t == 0.0 {
             hi
@@ -278,9 +353,34 @@ impl Viewport {
     }
 
     /// Zeile eines Preises relativ zum oberen Rand, nicht begrenzt:
-    /// `⌊(hi − p) · Höhe / (hi − lo)⌋`, exakt, solange die Zeile betragsmäßig
-    /// unter 2⁵⁰ liegt; weiter draußen stimmt die Seite.
+    /// `⌊(hi − p) · Höhe / (hi − lo)⌋` (linear) bzw. logarithmisch bei
+    /// [`Self::is_log`]. Exakt in linearer Skala, solange die Zeile
+    /// betragsmäßig unter 2⁵⁰ liegt; weiter draußen stimmt die Seite.
     pub fn local_row(&self, price: f64) -> i64 {
+        if self.is_log() {
+            let h = i64::from(self.plot.height);
+            if !(price.is_finite() && price > 0.0) {
+                return h + 1;
+            }
+            if price == self.price_hi {
+                return 0;
+            }
+            if price == self.price_lo {
+                return h;
+            }
+            let y = self.local_y(price);
+            if !y.is_finite() {
+                return if price > self.price_hi { -1 } else { h + 1 };
+            }
+            let row = y.floor().clamp(-1e15, 1e15) as i64;
+            if price > self.price_lo && price < self.price_hi && h > 0 {
+                return row.clamp(0, h - 1);
+            }
+            if price > self.price_hi {
+                return row.min(-1);
+            }
+            return row.max(h);
+        }
         exact::floor_row(
             self.price_hi,
             self.price_lo,
@@ -314,6 +414,7 @@ impl Viewport {
             price_hi: 1.0,
             plot,
             scale,
+            log_scale: false,
         };
         v.fit_prices(bars, min_tick);
         v
@@ -337,16 +438,40 @@ impl Viewport {
                     (lo.min(b.low), hi.max(b.high))
                 })
         });
-        let (lo, hi) = data.unwrap_or((0.0, 1.0));
-        // Rand aus der halben Spanne, damit hi − lo nicht überläuft.
-        let pad = (hi / 2.0 - lo / 2.0) * (2.0 * PRICE_PADDING);
-        let lo = (lo - pad).max(f64::MIN);
-        let hi = (hi + pad).min(f64::MAX);
         let tick = if min_tick.is_finite() && min_tick > 0.0 {
             min_tick
         } else {
             0.0
         };
+        if self.log_scale {
+            let (raw_lo, raw_hi) = match data {
+                Some((data_lo, data_hi)) if data_lo > 0.0 && data_hi.is_finite() => {
+                    let span = ln_ratio(data_hi, data_lo);
+                    let pad = span * PRICE_PADDING;
+                    let lo = (data_lo.ln() - pad).exp().max(f64::from_bits(1));
+                    let hi = (data_hi.ln() + pad).exp().min(f64::MAX);
+                    (lo, hi)
+                }
+                _ => (1.0, 10.0),
+            };
+            let (mut lo, mut hi) = ensure_log_span(raw_lo, raw_hi, tick);
+            if let Some((data_lo, data_hi)) = data
+                && data_lo > 0.0
+            {
+                let below = data_lo.next_down();
+                if below > 0.0 {
+                    lo = lo.min(below);
+                }
+                hi = hi.max(data_hi);
+            }
+            (self.price_lo, self.price_hi) = (lo, hi);
+            return;
+        }
+        let (lo, hi) = data.unwrap_or((0.0, 1.0));
+        // Rand aus der halben Spanne, damit hi − lo nicht überläuft.
+        let pad = (hi / 2.0 - lo / 2.0) * (2.0 * PRICE_PADDING);
+        let lo = (lo - pad).max(f64::MIN);
+        let hi = (hi + pad).min(f64::MAX);
         let (mut lo, mut hi) = ensure_span(lo, hi, tick);
         // Ein Rand, den die Rundung verschluckt hat, wird nach außen
         // nachgeholt; das vergrößert die Spanne nur.
@@ -391,8 +516,58 @@ impl Viewport {
             price_hi,
             plot,
             scale,
+            log_scale: false,
         }
     }
+}
+
+/// Wie [`ensure_span`], hält aber `lo > 0.0` für die logarithmische Skala.
+pub(crate) fn ensure_log_span(lo: f64, hi: f64, tick: f64) -> (f64, f64) {
+    let min_pos = f64::from_bits(1);
+    let mut lo = if lo.is_finite() && lo > 0.0 {
+        lo
+    } else {
+        min_pos
+    };
+    let mut hi = if hi.is_finite() && hi > lo {
+        hi
+    } else {
+        lo.next_up().min(f64::MAX)
+    };
+    let enough = |lo: f64, hi: f64| {
+        lo > 0.0 && hi > lo && exact::sign_of_sum([(hi, 1), (lo, -1), (tick, -4)]) != Ordering::Less
+    };
+    if enough(lo, hi) {
+        return (lo, hi);
+    }
+    if exact::sign_of_sum([(f64::MAX, 1), (min_pos, -1), (tick, -4)]) == Ordering::Less {
+        return (min_pos, f64::MAX);
+    }
+    let (lin_lo, lin_hi) = ensure_span(lo, hi, tick);
+    if lin_lo > 0.0 && lin_hi > lin_lo {
+        return (lin_lo, lin_hi);
+    }
+    // `lin_lo <= 0`: Untergrenze positiv halten, Rest nach oben.
+    lo = (lo * 0.5).max(min_pos);
+    let need_hi = (lo + 4.0 * tick).min(f64::MAX);
+    hi = hi.max(need_hi);
+    let mut step = f64::MIN_POSITIVE * f64::EPSILON;
+    while !enough(lo, hi) {
+        let next_hi = (hi + step).min(f64::MAX);
+        hi = if next_hi > hi {
+            next_hi
+        } else {
+            hi.next_up().min(f64::MAX)
+        };
+        if hi == f64::MAX && !enough(lo, hi) {
+            lo = (lo * 0.5).max(min_pos);
+            if lo == min_pos {
+                break;
+            }
+        }
+        step *= 2.0;
+    }
+    (lo, hi)
 }
 
 /// Weitet `lo..hi`, bis `hi > lo` und `hi − lo ≥ 4 · tick` gilt, exakt
@@ -522,6 +697,7 @@ mod tests {
             price_hi: 125.0,
             plot: plot(100, 700),
             scale: 1.0,
+            log_scale: false,
         };
         assert_eq!(v.local_row(48.0), 490);
         assert_eq!(v.local_row(125.0), 0);
@@ -552,6 +728,7 @@ mod tests {
             price_hi: 1.0,
             plot: plot(1, 10),
             scale: 1.0,
+            log_scale: false,
         };
         assert_eq!(v.local_column(1), 0);
         assert_eq!(v.local_column(0), -1);
@@ -680,6 +857,7 @@ mod tests {
             price_hi: hi,
             plot: plot(100, height),
             scale: 1.0,
+            log_scale: false,
         }
     }
 
@@ -827,6 +1005,7 @@ mod tests {
             price_hi: 1.0,
             plot: plot(100, 10),
             scale: 1.0,
+            log_scale: false,
         };
         let s = i128::from(i64::MAX / SUBPIXEL);
         let gap = v.local_column(usize::MAX) - v.local_column(usize::MAX - 1);
@@ -848,6 +1027,7 @@ mod tests {
             price_hi: 1.0,
             plot: plot(10, 10),
             scale: 1.0,
+            log_scale: false,
         };
         assert_eq!(v.drawn_range(1), 0..1);
     }
@@ -963,7 +1143,7 @@ mod tests {
             i in 0usize..2_000_000,
         ) {
             let v = Viewport { anchor, anchor_center, spacing, price_lo: 0.0, price_hi: 1.0,
-                plot: PlotRect { x0, y0: 0, width: 100, height: 10 }, scale: 1.0 };
+                plot: PlotRect { x0, y0: 0, width: 100, height: 10 }, scale: 1.0, log_scale: false };
             let gap = v.column_of(i + 1) - v.column_of(i);
             let s = spacing / SUBPIXEL;
             prop_assert!(gap >= s && gap <= s + 1, "gap {gap} bei s {s}");
@@ -978,7 +1158,7 @@ mod tests {
             len in 0usize..80,
         ) {
             let v = Viewport { anchor, anchor_center, spacing, price_lo: 0.0, price_hi: 1.0,
-                plot: plot(width, 10), scale: 1.0 };
+                plot: plot(width, 10), scale: 1.0, log_scale: false };
             let half = i128::from((v.body_width() - 1) / 2);
             let want: Vec<usize> = (0..len)
                 .filter(|&i| {
@@ -989,5 +1169,49 @@ mod tests {
             let got: Vec<usize> = v.drawn_range(len).collect();
             prop_assert_eq!(got, want);
         }
+
+        #[test]
+        fn log_scale_round_trip_and_fit_stay_positive_and_monotonic(
+            lo_exp in -2.0f64..5.0,
+            ratio_exp in 0.001f64..3.5,
+            frac in 0.0f64..=1.0,
+            height in 10u32..2000,
+        ) {
+            let lo = 10f64.powf(lo_exp);
+            let hi = lo * 10f64.powf(ratio_exp);
+            let mut v = prices(lo, hi, height);
+            v.log_scale = true;
+            let y = frac * f64::from(height);
+            let p = v.y_to_price(y);
+            prop_assert!(p.is_finite() && p >= lo && p <= hi, "{lo}..{hi} y={y} -> {p}");
+            let y2 = v.local_y(p);
+            prop_assert!((y2 - y).abs() < 1e-6, "y={y} p={p} y2={y2}");
+            let r_hi = v.local_row(hi);
+            let r_lo = v.local_row(lo);
+            prop_assert_eq!(r_hi, 0);
+            prop_assert_eq!(r_lo, i64::from(height));
+            // Nicht-positive Preise erzeugen kein NaN und liegen unter der Fläche.
+            prop_assert!(v.local_row(0.0) >= i64::from(height));
+            prop_assert!(v.local_row(-5.0) >= i64::from(height));
+        }
+    }
+
+    #[test]
+    fn log_scale_fit_keeps_narrow_huge_prices_exact_without_cancellation() {
+        let bars = [flat(1e16), flat(1e16 + 2.0)];
+        let mut v = Viewport::start(&bars, plot(800, 400), 1.0, 0.01);
+        v.log_scale = true;
+        v.fit_prices(&bars, 0.01);
+        assert!(v.is_log());
+        assert!(v.price_lo > 0.0 && v.price_lo < 1e16 && v.price_hi >= 1e16 + 2.0);
+        for b in &bars {
+            let r = v.local_row(b.low);
+            assert!((0..400).contains(&r), "row={r} view={v:?}");
+        }
+        // Geometrische Mitte liegt exakt auf halber Höhe.
+        let mut g = prices(10.0, 1000.0, 400);
+        g.log_scale = true;
+        assert!((g.local_y(100.0) - 200.0).abs() < 1e-9);
+        assert!((g.y_to_price(200.0) - 100.0).abs() < 1e-9);
     }
 }

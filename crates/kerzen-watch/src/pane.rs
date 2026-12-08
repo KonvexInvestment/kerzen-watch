@@ -17,14 +17,17 @@ use kw_core::raster;
 use kw_core::studies::{self, StudyLayer};
 use kw_core::view::Viewport;
 use kw_core::{
-    AutoButton, BarSize, ChartLayout, Decor, DrawAnchor, Drawing, DrawingLayer, Holding, Input,
-    MeasureOverlay, Navigator, PlotRect, PriceLine, Scene, Target, TargetTag, TextMetrics,
-    chart_scene, crosshair,
+    AlertGeom, AutoButton, BarContext, BarSize, ChartLayout, Decor, DrawAnchor, Drawing,
+    DrawingLayer, Holding, Input, JumpButton, LastPrice, LogButton, MeasureOverlay, Navigator,
+    PlotRect, PriceLine, Scene, Target, TargetTag, TextMetrics, TextStyle, Tick,
+    bar_countdown_session, chart_scene, countdown_min_chars, crosshair, sync_column,
 };
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
+use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::LiveEvent;
 
+use crate::alerts_store::PriceSource;
 use crate::chart::{Axes, Change, Chart};
 use crate::entry::Wish;
 use crate::input;
@@ -72,6 +75,10 @@ pub struct Pane {
     /// Klickflächen des zuletzt gezeigten Bildes (× in der Legende), in
     /// Koordinaten der Zelle.
     pub targets: Vec<Target>,
+    /// Im letzten Bild dieser Zelle wurde ein Kerzen-Countdown gezeichnet.
+    pub last_countdown_drawn: bool,
+    /// Nutzbare Innenbreite der Preisachse im letzten Bild (`None` vor erstem Bild).
+    last_axis_inner_w: Option<i64>,
 }
 
 /// `input` in Koordinaten der Zelle `cell`.
@@ -98,6 +105,8 @@ impl Pane {
         Pane {
             indicators,
             targets: Vec::new(),
+            last_countdown_drawn: false,
+            last_axis_inner_w: None,
             id,
             nav: Navigator::with_pointer(chart.min_tick, input::pointer()),
             axes,
@@ -130,6 +139,21 @@ impl Pane {
         }
     }
 
+    /// Schlüssel der Preis- und Linien-Alarme: bei Live-Charts nur vordere
+    /// Kontrakte (kein `--month`, kein `--record`), bei Offline-Charts
+    /// `"_OFFLINE"` nur im Speicher.
+    pub fn alert_key(&self) -> Option<String> {
+        if self.live.is_some() {
+            self.can_switch()
+                .then(|| self.current_item().map(|it| it.key()))
+                .flatten()
+        } else if self.auto_pan.is_none() {
+            Some("_OFFLINE".into())
+        } else {
+            None
+        }
+    }
+
     /// Kurzer Anzeigename des Charts für Kopfleiste und Legende.
     pub fn display_name(&self) -> String {
         if let Some(live) = self.live.as_ref() {
@@ -148,11 +172,37 @@ impl Pane {
         self.bar_size().unwrap_or(self.chart.bar_size)
     }
 
-    /// Zeichenzahl der Preisachse: mindestens die der Reihe, bei manueller
-    /// Preisskala so breit wie der sichtbare Bereich (auch über
-    /// [`MAX_PRICE_CHARS`] hinaus), solange die Kerzenfläche darstellbar bleibt.
+    /// Zeichenzahl der Preisachse: mindestens die der Reihe (plus Platz für
+    /// laufenden Countdown und Off-Tick-Schlusskurs, sofern die Zelle dadurch
+    /// nicht unter ihre Mindestgröße fällt), bei manueller Preisskala so breit
+    /// wie der sichtbare Bereich (auch über [`MAX_PRICE_CHARS`] hinaus),
+    /// solange die Kerzenfläche darstellbar bleibt.
     fn price_chars(&self, cell: PlotRect, scale: f64) -> usize {
-        let base = self.axes.price_chars.min(MAX_PRICE_CHARS);
+        let mut base = self.axes.price_chars.min(MAX_PRICE_CHARS);
+        let close_chars = self.chart.bars.last().map_or(0, |b| {
+            crosshair::price_format_exact(b.close, self.axes.tick)
+                .text(b.close)
+                .chars()
+                .count()
+                .min(MAX_PRICE_CHARS)
+        });
+        let cd_chars = if self.live.is_some() {
+            countdown_min_chars(self.bar_size_effective())
+        } else {
+            0
+        };
+        let extra = base.max(close_chars).max(cd_chars);
+        if extra > base {
+            let (min_w, min_h) = self.axes.min_size_for(extra, self.raster);
+            let fits_extra = f64::from(cell.width) / scale + 0.5 >= min_w
+                && f64::from(cell.height) / scale + 0.5 >= min_h
+                && ChartLayout::new(cell.width, cell.height, scale, self.axes.metrics, extra)
+                    .plot
+                    .is_drawable();
+            if fits_extra {
+                base = extra;
+            }
+        }
         let Some(v) = self.nav.view().filter(|_| self.nav.manual_price()) else {
             return base;
         };
@@ -315,11 +365,187 @@ impl Pane {
         changed
     }
 
-    /// Fadenkreuz der aktuellen Ansicht am aktuellen Mausort.
-    pub fn cross_key(&self, cell: PlotRect, scale: f64) -> CrossKey {
+    /// `true`, wenn die logarithmische Preisskala eingeschaltet ist.
+    pub fn log_scale(&self) -> bool {
+        self.nav.log_scale()
+    }
+
+    /// Schaltet die logarithmische Preisskala ein oder aus und passt die
+    /// Ansicht an. `true`, wenn sich der Zustand änderte.
+    pub fn set_log_scale(&mut self, cell: PlotRect, scale: f64, on: bool) -> bool {
+        let changed = self.nav.set_log_scale(&self.chart.bars, on);
+        if changed && let Some(plot) = self.plot(cell, scale) {
+            self.nav.layout(&self.chart.bars, plot, scale);
+        }
+        changed
+    }
+
+    /// Setzt die logarithmische Preisskala beim Laden aus `zuletzt.txt`
+    /// (noch ohne Fenstergröße).
+    pub fn set_log_scale_initial(&mut self, on: bool) {
+        self.nav.set_log_scale(&self.chart.bars, on);
+    }
+
+    /// `true`, wenn die letzte Kerze aktuell sichtbar ist (kein Sprung-Button).
+    #[cfg(test)]
+    pub fn is_at_latest(&self) -> bool {
+        self.nav.is_at_latest(&self.chart.bars)
+    }
+
+    /// Springt zurück an das rechte Ende der Reihe (`»` / Taste `Ende`).
+    pub fn jump_to_latest(&mut self, cell: PlotRect, scale: f64) -> bool {
+        let changed = self.nav.jump_to_latest(&self.chart.bars);
+        if changed && let Some(plot) = self.plot(cell, scale) {
+            self.nav.layout(&self.chart.bars, plot, scale);
+        }
+        changed
+    }
+
+    /// `true`, wenn dieser Chart eine Intraday-Aktienreihe mit aktiver
+    /// Vor-/Nachbörse (`ETH`) zeigt.
+    pub fn is_stock_eth_active(&self) -> bool {
+        self.live.as_ref().is_some_and(Live::is_stock_eth_active)
+    }
+
+    /// Automatische Schlüssel-Niveaus (`PDH`, `PDL`, `PDC`, `PMH`/`PML`, `ONH`/`ONL`),
+    /// strikt aus der maßgeblichen IB-Reihe ohne synthetische Wochenendkerzen.
+    pub fn key_levels(&self) -> Vec<PriceLine> {
+        let bars = match self.live.as_ref().and_then(Live::weekend_from) {
+            Some(from) => {
+                let cut = self.chart.bars.partition_point(|b| b.time < from);
+                &self.chart.bars[..cut]
+            }
+            None => &self.chart.bars,
+        };
+        kw_core::key_levels(
+            bars,
+            self.bar_size_effective(),
+            self.chart.kind,
+            &self.chart.time_zone,
+            self.is_stock_eth_active(),
+        )
+    }
+
+    /// Tick-Stufe dieser Zelle für exakte Preisformatierung.
+    pub fn tick(&self) -> Option<Tick> {
+        self.axes.tick
+    }
+
+    /// Exakte Preisschreibweise ohne Rundung von Off-Tick-Werten (z. B. Anleihen).
+    pub fn price_text_exact(&self, price: f64) -> String {
+        crosshair::price_format_exact(price, self.axes.tick).text(price)
+    }
+
+    /// Darstellungs-Geometrie dieser Zelle für liniengekoppelte Alarme.
+    pub fn alert_geom(&self) -> AlertGeom<'_> {
+        AlertGeom {
+            bars: &self.chart.bars,
+            bar_seconds: self.bar_size_effective().seconds(),
+        }
+    }
+
+    /// Eindeutige Datenquelle dieser Zelle für die Alarm-Auswertung.
+    pub fn alert_price_source(&self) -> Option<PriceSource> {
+        self.live.is_some().then_some(PriceSource::Chart(self.id))
+    }
+
+    /// Sitzungs- und Zeitrahmen-Kontext dieser Zelle für Kerzenende und Fadenkreuz-Sync.
+    pub fn bar_context(&self) -> BarContext<'_> {
+        let inst = self.live.as_ref().and_then(Live::instrument);
+        let currency = inst.map_or("USD", |i| i.currency.as_str());
+        let eth = self.is_stock_eth_active();
+        BarContext {
+            bar_size: self.bar_size_effective(),
+            kind: self.chart.kind,
+            currency,
+            zone: &self.chart.time_zone,
+            extended_hours: eth,
+            weekend_from: self.live.as_ref().and_then(Live::weekend_from),
+            weekend_end: self.live.as_ref().and_then(Live::weekend_end),
+            hours: inst.and_then(|i| i.hours_for(eth)),
+        }
+    }
+
+    /// Restzeit der laufenden Intraday-Kerze bei aktiver Live-/Wochenend-Quelle,
+    /// begrenzt auf die tatsächliche Sitzungs- bzw. Kerzengrenze.
+    pub fn countdown_at(&self, now_secs: i64) -> Option<String> {
+        let live = self.live.as_ref()?;
+        if !live.is_live_or_weekend() {
+            return None;
+        }
+        let last = self.chart.bars.last()?;
+        let ctx = self.bar_context();
+        bar_countdown_session(&self.chart.bars, last.time, &ctx, now_secs)
+    }
+
+    /// `true`, wenn diese Zelle im letzten Bild tatsächlich einen sichtbaren
+    /// Kerzen-Countdown gezeichnet hat (also nicht durch Fadenkreuz-Überlappung
+    /// oder fehlende Breite ausgeblendet wurde) und die Kerze noch läuft.
+    pub fn has_visible_countdown(&self, now_secs: i64) -> bool {
+        if !self.last_countdown_drawn || self.bar_size_effective().is_dated() {
+            return false;
+        }
+        let Some(cd) = self.countdown_at(now_secs) else {
+            return false;
+        };
+        let Some(last) = self.chart.bars.last() else {
+            return false;
+        };
+        let Some(view) = self.nav.view() else {
+            return false;
+        };
+        let ph = i64::from(view.plot.height);
+        let box_h = (self.axes.metrics.line_height * view.scale).ceil().max(1.0) as i64;
+        if ph < 2 * box_h || !(0..ph).contains(&view.local_row(last.close)) {
+            return false;
+        }
+        if let Some(inner_w) = self.last_axis_inner_w {
+            let need = i64::from(self.axes.metrics.box_width(&cd, view.scale));
+            if need > inner_w {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Zeitstempel der Kerze unter dem Mauszeiger (für das synchronisierte
+    /// Fadenkreuz in anderen Rasterzellen).
+    pub fn sync_time_at(&self, cell: PlotRect, scale: f64) -> Option<i64> {
+        let cursor = self.cursor(cell, scale)?;
         let view = self.nav.view()?;
         let layout = self.layout(cell, scale);
-        self.key_at(&layout, view, self.cursor(cell, scale))
+        let (_, last, _) = self.key_at(&layout, view, Some(cursor))?;
+        self.chart.bars.get(last).map(|b| b.time)
+    }
+
+    /// Fadenkreuz der aktuellen Ansicht am aktuellen Mausort.
+    #[cfg(test)]
+    pub fn cross_key(&self, cell: PlotRect, scale: f64) -> CrossKey {
+        self.cross_key_with_sync(cell, scale, None)
+    }
+
+    /// Fadenkreuz der aktuellen Ansicht am Mausort oder (ohne eigenen Zeiger)
+    /// an einer synchronisierten Zeit `sync_time`.
+    pub fn cross_key_with_sync(
+        &self,
+        cell: PlotRect,
+        scale: f64,
+        sync_time: Option<i64>,
+    ) -> CrossKey {
+        let view = self.nav.view()?;
+        let layout = self.layout(cell, scale);
+        let cursor = self.cursor(cell, scale);
+        if let Some(key) = self.key_at(&layout, view, cursor) {
+            return Some(key);
+        }
+        if cursor.is_none()
+            && self.fits(cell, scale)
+            && let Some(time) = sync_time
+            && let Some(col) = sync_column(&self.chart.bars, &self.bar_context(), view, time)
+        {
+            return Some((col.first, col.last, i64::MIN));
+        }
+        None
     }
 
     /// Fadenkreuz in der Kerzenfläche, sonst in einer Unterfläche der
@@ -388,22 +614,51 @@ impl Pane {
         (self.axes.min_window, self.axes.min_cell) != before
     }
 
-    /// Neuer leerer Chart für Symbol oder Kerzengröße; die Maus bleibt, wo
-    /// sie ist. `true`, wenn gewechselt wurde.
+    /// Neuer leerer Chart für Symbol oder Kerzengröße; die Maus und die
+    /// Skalenwahl (`Log`) bleiben erhalten. `true`, wenn gewechselt wurde.
     pub fn switch(&mut self, wish: Wish) -> bool {
         let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
             return false;
         };
+        self.reset_after_switch(chart);
+        true
+    }
+
+    /// Wechselt auf eine volle Instrument-Anfrage samt Kontraktmonat und behält
+    /// die eigene Kerzengröße (für Symbol-Sync im Raster).
+    pub fn switch_to_spec(&mut self, spec: InstrumentSpec, month: Option<String>) -> bool {
+        let Some(chart) = self
+            .live
+            .as_mut()
+            .and_then(|l| l.switch_to_spec(spec, month))
+        else {
+            return false;
+        };
+        self.reset_after_switch(chart);
+        true
+    }
+
+    /// Schaltet Vor-/Nachbörse (`ETH`) um; `true`, wenn der Chart neu lädt.
+    pub fn set_extended_hours(&mut self, on: bool) -> bool {
+        let Some(chart) = self.live.as_mut().and_then(|l| l.set_extended_hours(on)) else {
+            return false;
+        };
+        self.reset_after_switch(chart);
+        true
+    }
+
+    fn reset_after_switch(&mut self, chart: Chart) {
         let cursor = self.nav.cursor();
+        let log = self.nav.log_scale();
         self.chart = chart;
         self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
+        self.nav.set_log_scale(&self.chart.bars, log);
         if let Some((x, y)) = cursor {
             self.nav
                 .input(&self.chart.bars, Input::CursorMoved { x, y });
         }
         self.drawn_cross = None;
         self.data_changed(Change::Full);
-        true
     }
 
     /// Ereignis des Workers.
@@ -476,7 +731,9 @@ impl Pane {
         }
     }
 
-    /// Szene der Zelle in ihren eigenen Koordinaten und das Fadenkreuz darin.
+    /// Szene der Zelle in ihren eigenen Koordinaten und das Fadenkreuz darin
+    /// (Kurzform für Tests ohne Zusatzoptionen).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn scene(
         &mut self,
@@ -488,40 +745,107 @@ impl Pane {
         drawings: Option<&DrawingLayer<'_>>,
         auto_hover: bool,
     ) -> (Scene, CrossKey) {
+        let extra = Extras {
+            status: status.map(str::to_owned),
+            lines: lines.to_vec(),
+            name: name.map(str::to_owned),
+            auto_hover,
+            ..Extras::default()
+        };
+        self.scene_with(cell, scale, &extra, drawings)
+    }
+
+    /// Szene der Zelle in ihren eigenen Koordinaten mit allen Optionen aus
+    /// [`Extras`].
+    pub fn scene_with(
+        &mut self,
+        cell: PlotRect,
+        scale: f64,
+        extra: &Extras,
+        drawings: Option<&DrawingLayer<'_>>,
+    ) -> (Scene, CrossKey) {
         let layout = self.layout(cell, scale);
         // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
         // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
         if !layout.plot.is_drawable() {
             self.targets.clear();
+            self.last_countdown_drawn = false;
+            self.last_axis_inner_w = Some(0);
             return (Scene::default(), None);
         }
         // Erst die Ansicht: Ein Skalierungswechsel rechnet die Maus dort um
         // (Codex Raster R1).
         let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
         let cursor = self.cursor(cell, scale);
-        let auto_button = self.nav.manual_price().then_some(if auto_hover {
+        let auto_button = self.nav.manual_price().then_some(if extra.auto_hover {
             AutoButton::Hovered
         } else {
             AutoButton::Shown
         });
+        let log_button = extra.show_log.then_some(LogButton {
+            active: self.nav.log_scale(),
+            hovered: extra.log_hover,
+        });
+        let last_price =
+            (extra.show_last_price && !self.chart.bars.is_empty()).then_some(LastPrice {
+                countdown: extra.countdown.as_deref(),
+            });
+        let jump_latest = (extra.show_jump
+            && !self.chart.bars.is_empty()
+            && !self.nav.is_at_latest(&self.chart.bars))
+        .then_some(if extra.jump_hover {
+            JumpButton::Hovered
+        } else {
+            JumpButton::Shown
+        });
+        let sync_col = if cursor.is_none() && self.fits(cell, scale) {
+            let ctx = self.bar_context();
+            extra
+                .sync_time
+                .and_then(|t| sync_column(&self.chart.bars, &ctx, &view, t))
+        } else {
+            None
+        };
         let layer = StudyLayer {
             outputs: self.indicators.outputs(),
         };
+        let session_breaks: &[i64] = if extra.show_session_breaks {
+            &self.axes.session_breaks
+        } else {
+            &[]
+        };
         let decor = Decor {
             studies: Some(&layer),
-            status,
+            status: extra.status.as_deref(),
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
+            session_breaks,
             weekend_from: self.live.as_ref().and_then(Live::weekend_from),
             top: 0,
-            lines,
-            name,
+            lines: &extra.lines,
+            name: extra.name.as_deref(),
             drawings,
             auto_button,
+            log_button,
+            last_price,
+            show_grid: extra.show_grid,
+            extended_hours: extra.extended_hours,
+            jump_latest,
+            sync_column: sync_col,
             ..self.axes.decor()
         };
         let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
-        let cross = self.key_at(&layout, &view, cursor);
+        let cross = self
+            .key_at(&layout, &view, cursor)
+            .or_else(|| sync_col.map(|c| (c.first, c.last, i64::MIN)));
         self.targets.clone_from(&scene.targets);
+        let axis_w = i64::from(layout.width) - i64::from(layout.plot.width) - 1;
+        self.last_axis_inner_w = Some((axis_w - 2 * i64::from(layout.pad_x)).max(0));
+        self.last_countdown_drawn = extra.countdown.as_deref().is_some_and(|cd| {
+            scene
+                .labels
+                .iter()
+                .any(|l| l.style == TextStyle::OnLine && l.text == cd)
+        });
         (scene, cross)
     }
 }
@@ -568,6 +892,26 @@ pub struct Extras {
     pub drawings: Option<PaneDrawings>,
     /// Maus steht über der Schaltfläche „Auto“ dieser Zelle.
     pub auto_hover: bool,
+    /// Schaltfläche „Log“ in der Ecke unter der Preisachse zeigen.
+    pub show_log: bool,
+    /// Maus steht über der Schaltfläche „Log“ dieser Zelle.
+    pub log_hover: bool,
+    /// Dezente Gitterlinien im Hintergrund zeigen.
+    pub show_grid: bool,
+    /// Dezente senkrechte Sitzungsgrenzen im Intraday-Chart zeigen.
+    pub show_session_breaks: bool,
+    /// Vor-/Nachbörsenkerzen dezent tönen (nur Intraday-Aktien mit ETH).
+    pub extended_hours: bool,
+    /// Live-Preislinie und Preis-Badge auf der Preisachse zeigen.
+    pub show_last_price: bool,
+    /// Restzeit der laufenden Kerze unter dem Preis-Badge.
+    pub countdown: Option<String>,
+    /// Schaltfläche „»“ zum Zurückspringen anzeigen, wenn nach links gescrollt.
+    pub show_jump: bool,
+    /// Maus steht über der Schaltfläche „»“ dieser Zelle.
+    pub jump_hover: bool,
+    /// Synchronisierte Zeit eines Fadenkreuzes aus einer anderen Rasterzelle.
+    pub sync_time: Option<i64>,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet
@@ -586,15 +930,7 @@ pub fn compose(
     let mut crosses = Vec::with_capacity(cells.len());
     for ((pane, cell), extra) in panes.iter_mut().zip(cells).zip(extras) {
         let layer = extra.drawings.as_ref().map(PaneDrawings::as_layer);
-        let (mut part, cross) = pane.scene(
-            *cell,
-            scale,
-            extra.status.as_deref(),
-            &extra.lines,
-            extra.name.as_deref(),
-            layer.as_ref(),
-            extra.auto_hover,
-        );
+        let (mut part, cross) = pane.scene_with(*cell, scale, extra, layer.as_ref());
         part.translate(cell.x0, cell.y0);
         // Nichts malt in die Nachbarzellen (Codex Raster R1).
         if cells.len() > 1 {
@@ -1126,5 +1462,230 @@ mod tests {
         pane.input(Input::CursorMoved { x: 300.5, y: line }, cell, 1.0);
         assert_eq!(pane.cross_key(cell, 1.0), None);
         assert!(matches!(t.tag, TargetTag::RemoveIndicator(_)));
+    }
+
+    #[test]
+    fn log_scale_jump_to_latest_and_sync_crosshair_work_on_pane() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 900,
+            height: 500,
+        };
+        let mut pane = Pane::new(1, Chart::synthetic(), None, metrics);
+        let extra = Extras {
+            show_log: true,
+            show_grid: true,
+            show_last_price: true,
+            show_jump: true,
+            ..Extras::default()
+        };
+        let (scene0, _) = pane.scene_with(cell, 1.0, &extra, None);
+        assert!(scene0.labels.iter().any(|l| l.text == "Log"));
+        assert!(pane.is_at_latest());
+        assert!(
+            !scene0
+                .targets
+                .iter()
+                .any(|t| t.tag == TargetTag::JumpToLatest)
+        );
+        // Log einschalten.
+        assert!(pane.set_log_scale(cell, 1.0, true));
+        assert!(pane.log_scale());
+        assert!(pane.nav.view().unwrap().log_scale);
+        // Nach links verschieben → Sprung-Button erscheint und bringt zurück.
+        assert!(pane.nav.pan_px(&pane.chart.bars, 400.0));
+        assert!(!pane.is_at_latest());
+        let (scene1, _) = pane.scene_with(cell, 1.0, &extra, None);
+        assert!(
+            scene1
+                .targets
+                .iter()
+                .any(|t| t.tag == TargetTag::JumpToLatest)
+        );
+        assert!(pane.jump_to_latest(cell, 1.0));
+        assert!(pane.is_at_latest());
+        // Synchronisiertes Fadenkreuz ohne eigenen Zeiger liefert sentinel-Key.
+        let sync_t = pane.chart.bars[pane.chart.bars.len() - 10].time;
+        let sync_extra = Extras {
+            sync_time: Some(sync_t),
+            ..extra
+        };
+        let (scene2, cross) = pane.scene_with(cell, 1.0, &sync_extra, None);
+        assert_eq!(cross.map(|(_, _, r)| r), Some(i64::MIN));
+        assert_eq!(pane.cross_key_with_sync(cell, 1.0, Some(sync_t)), cross);
+        assert!(
+            scene2
+                .overlays
+                .iter()
+                .any(|o| o.ink == kw_core::Ink::Crosshair && o.w == 1)
+        );
+    }
+
+    #[test]
+    fn countdown_reserves_axis_width_and_pauses_when_last_close_panned_offscreen() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 900,
+            height: 500,
+        };
+        // Aktie bei 5.00 (nur 4 Preiszeichen) auf 4h (Countdown `H:MM:SS` = 7 Zeichen).
+        let bar_t = "2026-12-08T14:30:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second();
+        let bars = vec![kw_core::Bar {
+            time: bar_t,
+            open: 5.0,
+            high: 5.2,
+            low: 4.9,
+            close: 5.1,
+            volume: 100.0,
+        }];
+        let mut live = Live::new("LOW", BarSize::H4, None);
+        let mut chart = Chart {
+            title: "kerzen-watch – LOW 4h".into(),
+            bars: bars.clone(),
+            min_tick: 0.01,
+            time_zone: kw_core::tz::exchange_zone("US/Eastern").unwrap(),
+            bar_size: BarSize::H4,
+            kind: kw_core::InstrumentKind::Stock,
+        };
+        let mut nav = Navigator::new(0.01);
+        live.apply(
+            LiveEvent::Instrument(Box::new(kw_core::Instrument {
+                con_id: 9,
+                kind: kw_core::InstrumentKind::Stock,
+                symbol: "LOW".into(),
+                local_symbol: "LOW".into(),
+                exchange: "SMART".into(),
+                primary_exchange: Some("ARCA".into()),
+                trading_class: "LOW".into(),
+                currency: "USD".into(),
+                multiplier: None,
+                min_tick: 0.01,
+                time_zone: "US/Eastern".into(),
+                contract_month: None,
+                last_trade_date: None,
+                liquid_hours: None,
+                trading_hours: None,
+            })),
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: kw_core::Span {
+                    from: bar_t,
+                    to: bar_t + 14400,
+                },
+                bars,
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(
+            LiveEvent::Status(kw_ib::live::Status::Live),
+            &mut chart,
+            &mut nav,
+        );
+        let mut pane = Pane::new(1, chart, Some(live), metrics);
+        let now_secs = bar_t + 60;
+        let cd = pane.countdown_at(now_secs).expect("4h-Countdown");
+        // IB-4h-Eröffnungskerze 09:30–11:00 EST dauert 90 min (1:29:00 = 7 Zeichen).
+        assert_eq!(cd, "1:29:00");
+        let extra = Extras {
+            show_last_price: true,
+            countdown: Some(cd.clone()),
+            ..Extras::default()
+        };
+        let (scene, _) = pane.scene_with(cell, 1.0, &extra, None);
+        assert!(
+            scene.labels.iter().any(|l| l.text == cd),
+            "4h-Countdown muss in Achse einer $5-Aktie passen"
+        );
+        assert!(pane.last_countdown_drawn);
+        assert!(pane.has_visible_countdown(now_secs));
+
+        // Parkt das Fadenkreuz direkt auf der Höhe des letzten Schlusskurses,
+        // blendet `chart_scene` den Countdown aus — der Sekundentakt muss sofort ruhen.
+        let view = pane.nav.view().unwrap();
+        let close_y = f64::from(view.plot.y0) + view.local_row(5.10) as f64 + 0.5;
+        let bar_x = f64::from(view.plot.x0) + view.local_column(0) as f64 + 0.5;
+        pane.input(
+            Input::CursorMoved {
+                x: bar_x,
+                y: close_y,
+            },
+            cell,
+            1.0,
+        );
+        let (occluded_scene, _) = pane.scene_with(cell, 1.0, &extra, None);
+        assert!(
+            !occluded_scene
+                .labels
+                .iter()
+                .any(|l| l.style == TextStyle::OnLine && l.text == cd),
+            "Fadenkreuz auf dem Schlusskurs muss Countdown ausblenden"
+        );
+        assert!(!pane.last_countdown_drawn);
+        assert!(
+            !pane.has_visible_countdown(now_secs),
+            "verdeckter Countdown darf keinen Sekundentakt auslösen"
+        );
+        // Maus wegbewegen → Countdown und Timer wieder aktiv.
+        pane.input(Input::CursorLeft, cell, 1.0);
+        let _ = pane.scene_with(cell, 1.0, &extra, None);
+        assert!(pane.last_countdown_drawn);
+        assert!(pane.has_visible_countdown(now_secs));
+
+        // Preisskala manuell verschieben, bis 5.10 außerhalb des Plots liegt → kein Timer.
+        let lay = pane.layout(cell, 1.0);
+        let axis_x = f64::from(lay.plot.width) + 10.0;
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 200.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Press, cell, 1.0);
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 120.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Release, cell, 1.0);
+        pane.input(Input::CursorMoved { x: 200.0, y: 200.0 }, cell, 1.0);
+        pane.input(Input::Press, cell, 1.0);
+        pane.input(
+            Input::CursorMoved {
+                x: 200.0,
+                y: 2000.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Release, cell, 1.0);
+        assert!(
+            !pane.has_visible_countdown(now_secs),
+            "aus dem Bild geschobener Schlusskurs darf keinen Sekundentakt halten"
+        );
     }
 }
