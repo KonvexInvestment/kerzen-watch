@@ -73,6 +73,7 @@ const NON_STOCK_TICKERS: &[&str] = &[
     "GOLD",
     "H100",
     "HO",
+    "HYPE2",
     "HYUNDAI",
     "IBIDEN",
     "IBOV",
@@ -197,12 +198,13 @@ fn match_future(symbol: &str, trading_class: &str, active_coins: &[String]) -> O
         ("ES" | "MES", _) | (_, "ES" | "MES") => (&["xyz:SP500", "mkts:US500"], false),
         ("NQ" | "MNQ", _) | (_, "NQ" | "MNQ") => (&["xyz:XYZ100", "mkts:USTECH"], false),
         ("RTY" | "M2K", _) | (_, "RTY" | "M2K") => (&["mkts:SMALL2000", "xyz:RTY"], false),
+        ("NKD", _) | (_, "NKD") => (&["xyz:JP225"], false),
         ("VX" | "VXM", _) | (_, "VX" | "VIX") => (&["xyz:VIX"], false),
         ("GC" | "MGC", _) | (_, "GC" | "MGC") => (&["xyz:GOLD"], false),
         ("SI" | "SIL", _) | (_, "SI" | "SIL") => (&["xyz:SILVER"], false),
-        ("CL" | "MCL", _) | (_, "CL" | "MCL") => (&["xyz:CL"], false),
+        ("CL" | "MCL" | "QM", _) | (_, "CL" | "MCL" | "QM") => (&["xyz:CL"], false),
         ("BZ", _) | (_, "BZ") => (&["xyz:BRENTOIL"], false),
-        ("NG" | "QG", _) | (_, "NG") => (&["xyz:NATGAS"], false),
+        ("NG" | "QG" | "MNG", _) | (_, "NG" | "QG" | "MNG") => (&["xyz:NATGAS"], false),
         ("HG" | "MHG", _) | (_, "HG") => (&["xyz:COPPER"], false),
         ("PL", _) | (_, "PL") => (&["xyz:PLATINUM"], false),
         ("PA", _) | (_, "PA") => (&["xyz:PALLADIUM"], false),
@@ -234,40 +236,11 @@ fn match_index(symbol: &str, active_coins: &[String]) -> Option<MarketMatch> {
     Some(MarketMatch::of(coin, MatchKind::Index, false))
 }
 
-fn match_stock(symbol: &str, active_coins: &[String]) -> Option<MarketMatch> {
-    // 1. Bekannte ETF-Proxys auf hochliquide Index-, Rohstoff- oder Krypto-Perps.
-    let proxy: Option<&[&str]> = match symbol {
-        "SPY" | "VOO" | "IVV" | "SPLG" => Some(&["xyz:SP500", "mkts:US500"]),
-        "QQQ" | "QQQM" => Some(&["xyz:XYZ100", "mkts:USTECH"]),
-        "GLD" | "IAU" | "GLDM" => Some(&["xyz:GOLD"]),
-        "SLV" => Some(&["xyz:SILVER"]),
-        "USO" => Some(&["xyz:CL"]),
-        "BNO" => Some(&["xyz:BRENTOIL"]),
-        "UNG" => Some(&["xyz:NATGAS"]),
-        "CPER" => Some(&["xyz:COPPER"]),
-        "PPLT" => Some(&["xyz:PLATINUM"]),
-        "PALL" => Some(&["xyz:PALLADIUM"]),
-        "IBIT" | "FBTC" | "BITB" | "ARKB" => Some(&["BTC"]),
-        "ETHA" | "FETH" => Some(&["ETH"]),
-        _ => None,
-    };
-    if let Some(candidates) = proxy
-        && let Some(coin) = first_active(candidates, active_coins)
-    {
-        return Some(MarketMatch::of(coin, MatchKind::Proxy, false));
-    }
-
-    // 2. Direkter HIP-3-Aktien-/ETF-Perp (nur auf HIP-3-DEXes, nie Haupt-DEX).
-    if symbol.is_empty()
-        || !symbol.bytes().all(|b| b.is_ascii_alphanumeric())
-        || NON_STOCK_TICKERS.binary_search(&symbol).is_ok()
-    {
-        return None;
-    }
+fn find_direct_hip3(symbol: &str, active_coins: &[String]) -> Option<String> {
     for dex in DEX_PRIORITY {
         let wanted = format!("{dex}:{symbol}");
         if active_coins.iter().any(|c| c == &wanted) {
-            return Some(MarketMatch::of(&wanted, MatchKind::Direct, false));
+            return Some(wanted);
         }
     }
     let mut others: Vec<&str> = active_coins
@@ -278,9 +251,52 @@ fn match_stock(symbol: &str, active_coins: &[String]) -> Option<MarketMatch> {
         })
         .collect();
     others.sort_unstable();
-    others
-        .first()
-        .map(|coin| MarketMatch::of(coin, MatchKind::Direct, false))
+    others.first().map(|&coin| coin.to_owned())
+}
+
+fn match_stock(symbol: &str, active_coins: &[String]) -> Option<MarketMatch> {
+    // 1. Bekannte ETF-Proxys auf hochliquide Index-, Rohstoff-, FX- oder Krypto-Perps.
+    let proxy: Option<(&[&str], bool)> = match symbol {
+        "SPY" | "VOO" | "IVV" | "SPLG" | "SPYM" => Some((&["xyz:SP500", "mkts:US500"], false)),
+        "QQQ" | "QQQM" => Some((&["xyz:XYZ100", "mkts:USTECH"], false)),
+        "GLD" | "IAU" | "GLDM" => Some((&["xyz:GOLD"], false)),
+        "SLV" => Some((&["xyz:SILVER"], false)),
+        "USO" => Some((&["xyz:CL"], false)),
+        "BNO" => Some((&["xyz:BRENTOIL"], false)),
+        "UNG" => Some((&["xyz:NATGAS"], false)),
+        "CPER" => Some((&["xyz:COPPER"], false)),
+        "PPLT" => Some((&["xyz:PLATINUM"], false)),
+        "PALL" => Some((&["xyz:PALLADIUM"], false)),
+        "FXE" => Some((&["xyz:EUR"], false)),
+        "FXB" => Some((&["xyz:GBP"], false)),
+        "FXY" => Some((&["xyz:JPY"], true)),
+        "IBIT" | "FBTC" | "BITB" | "ARKB" | "GBTC" | "HODL" | "EZBC" => Some((&["BTC"], false)),
+        "ETHA" | "FETH" | "ETHE" | "ETHW" => Some((&["ETH"], false)),
+        _ => None,
+    };
+    if let Some((candidates, inverted)) = proxy
+        && let Some(coin) = first_active(candidates, active_coins)
+    {
+        return Some(MarketMatch::of(coin, MatchKind::Proxy, inverted));
+    }
+
+    // 2. Direkter HIP-3-Aktien-/ETF-Perp (nur auf HIP-3-DEXes, nie Haupt-DEX).
+    if symbol.is_empty()
+        || !symbol.bytes().all(|b| b.is_ascii_alphanumeric())
+        || NON_STOCK_TICKERS.binary_search(&symbol).is_ok()
+    {
+        return None;
+    }
+    if let Some(coin) = find_direct_hip3(symbol, active_coins) {
+        return Some(MarketMatch::of(&coin, MatchKind::Direct, false));
+    }
+
+    // 3. Anteilsklassen-Proxy, falls die andere Klasse direkt auf HIP-3 läuft.
+    if symbol == "GOOG" {
+        return find_direct_hip3("GOOGL", active_coins)
+            .map(|coin| MarketMatch::of(&coin, MatchKind::Proxy, false));
+    }
+    None
 }
 
 /// Halboffenes Wochenendfenster `[start, end)` in Unix-Sekunden.
@@ -965,16 +981,20 @@ mod tests {
             "xyz:EUR",
             "xyz:GBP",
             "xyz:JPY",
+            "xyz:JP225",
             "xyz:NVDA",
             "xyz:AAPL",
+            "xyz:GOOGL",
             "xyz:TSLA",
             "xyz:TLT",
             "xyz:SMH",
             "xyz:ANT",
             "para:ANTH",
+            "para:HYPE2",
             "para:SMH",
             "para:MELI",
             "para:10Y",
+            "io:GOOGL",
             "io:NVDA",
             "io:IONQ",
         ]
@@ -1009,6 +1029,18 @@ mod tests {
         assert_eq!(
             match_instrument(&inst(InstrumentKind::Future, "CL", "CL", "USD"), &coins),
             Some(MarketMatch::of("xyz:CL", MatchKind::Future, false))
+        );
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Future, "QM", "QM", "USD"), &coins),
+            Some(MarketMatch::of("xyz:CL", MatchKind::Future, false))
+        );
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Future, "MNG", "MNG", "USD"), &coins),
+            Some(MarketMatch::of("xyz:NATGAS", MatchKind::Future, false))
+        );
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Future, "NKD", "NKD", "USD"), &coins),
+            Some(MarketMatch::of("xyz:JP225", MatchKind::Future, false))
         );
         // FX: EUR direkt, JPY invertiert (xyz:JPY = USD/JPY, CME 6J = JPY/USD)
         assert_eq!(
@@ -1051,6 +1083,10 @@ mod tests {
             Some(MarketMatch::of("xyz:SP500", MatchKind::Proxy, false))
         );
         assert_eq!(
+            match_instrument(&inst(InstrumentKind::Stock, "SPYM", "SPYM", "USD"), &coins),
+            Some(MarketMatch::of("xyz:SP500", MatchKind::Proxy, false))
+        );
+        assert_eq!(
             match_instrument(&inst(InstrumentKind::Stock, "QQQ", "QQQ", "USD"), &coins),
             Some(MarketMatch::of("xyz:XYZ100", MatchKind::Proxy, false))
         );
@@ -1059,8 +1095,55 @@ mod tests {
             Some(MarketMatch::of("xyz:GOLD", MatchKind::Proxy, false))
         );
         assert_eq!(
-            match_instrument(&inst(InstrumentKind::Stock, "IBIT", "IBIT", "USD"), &coins),
-            Some(MarketMatch::of("BTC", MatchKind::Proxy, false))
+            match_instrument(&inst(InstrumentKind::Stock, "FXE", "FXE", "USD"), &coins),
+            Some(MarketMatch::of("xyz:EUR", MatchKind::Proxy, false))
+        );
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Stock, "FXB", "FXB", "USD"), &coins),
+            Some(MarketMatch::of("xyz:GBP", MatchKind::Proxy, false))
+        );
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Stock, "FXY", "FXY", "USD"), &coins),
+            Some(MarketMatch::of("xyz:JPY", MatchKind::Proxy, true))
+        );
+        for btc_etf in ["IBIT", "GBTC", "HODL", "EZBC"] {
+            assert_eq!(
+                match_instrument(
+                    &inst(InstrumentKind::Stock, btc_etf, btc_etf, "USD"),
+                    &coins
+                ),
+                Some(MarketMatch::of("BTC", MatchKind::Proxy, false))
+            );
+        }
+        for eth_etf in ["ETHA", "ETHE", "ETHW"] {
+            assert_eq!(
+                match_instrument(
+                    &inst(InstrumentKind::Stock, eth_etf, eth_etf, "USD"),
+                    &coins
+                ),
+                Some(MarketMatch::of("ETH", MatchKind::Proxy, false))
+            );
+        }
+        // Anteilsklassen-Proxy GOOG → xyz:GOOGL (Fallback io:GOOGL; direkter xyz:GOOG hat Vorrang)
+        assert_eq!(
+            match_instrument(&inst(InstrumentKind::Stock, "GOOG", "GOOG", "USD"), &coins),
+            Some(MarketMatch::of("xyz:GOOGL", MatchKind::Proxy, false))
+        );
+        let io_only = vec!["io:GOOGL".to_owned()];
+        assert_eq!(
+            match_instrument(
+                &inst(InstrumentKind::Stock, "GOOG", "GOOG", "USD"),
+                &io_only
+            ),
+            Some(MarketMatch::of("io:GOOGL", MatchKind::Proxy, false))
+        );
+        let with_direct_goog = vec!["xyz:GOOG".to_owned(), "xyz:GOOGL".to_owned()];
+        assert_eq!(
+            match_instrument(
+                &inst(InstrumentKind::Stock, "GOOG", "GOOG", "USD"),
+                &with_direct_goog
+            ),
+            Some(MarketMatch::of("xyz:GOOG", MatchKind::Direct, false))
         );
         // Direkte Aktien: Vorrang xyz > para > io
         assert_eq!(
@@ -1083,8 +1166,8 @@ mod tests {
             match_instrument(&inst(InstrumentKind::Stock, "ANT", "ANT", "USD"), &coins),
             Some(MarketMatch::of("xyz:ANT", MatchKind::Direct, false))
         );
-        // Kollisionsschutz: Colgate-Palmolive (CL), Barrick (GOLD), Pre-IPO (ANTH), Krypto (BTC)
-        for bad_stock in ["CL", "GOLD", "ANTH", "BTC", "ETH", "EUR", "10Y"] {
+        // Kollisionsschutz: Colgate-Palmolive (CL), Barrick (GOLD), Pre-IPO (ANTH), Krypto (BTC, HYPE2)
+        for bad_stock in ["CL", "GOLD", "ANTH", "BTC", "ETH", "EUR", "10Y", "HYPE2"] {
             assert_eq!(
                 match_instrument(
                     &inst(InstrumentKind::Stock, bad_stock, bad_stock, "USD"),
@@ -1174,6 +1257,15 @@ mod tests {
         assert!(imp_jpy.validate().is_ok());
         assert!(imp_jpy.high > imp_jpy.open && imp_jpy.low < imp_jpy.open);
         assert!(imp_jpy.close < imp_jpy.open);
+
+        // Invertierter FX-ETF-Proxy (FXY gegen xyz:JPY): steigendes USD/JPY senkt FXY.
+        let fxy = Anchor::new(1_796_000_000, 60.0, 150.0, true).unwrap();
+        assert!(fxy.sanity_check(MatchKind::Proxy));
+        assert_eq!(fxy.basis_percent(), None);
+        assert_eq!(fxy.implied_price(153.0, 2), Some(58.82));
+        assert!(
+            (fxy.change_percent(153.0).unwrap() - ((150.0 / 153.0 - 1.0) * 100.0)).abs() < 1e-12
+        );
     }
 
     #[test]
