@@ -601,6 +601,8 @@ pub enum TooltipSide {
     Right,
     /// Unter dem Knopf (Kopfleiste oder Kontextleiste).
     Below,
+    /// Über dem Knopf (z. B. Schaltfläche „Auto“ am unteren Rand).
+    Above,
 }
 
 /// Zeichnet einen schwebenden Tooltip zu `anchor` (`(x, y, w, h)` physisch)
@@ -634,6 +636,7 @@ pub fn tooltip_scene(
     let (mut x0, mut y0) = match side {
         TooltipSide::Right => (ax + aw + gap, ay + (ah - h) / 2),
         TooltipSide::Below => (ax + (aw - w) / 2, ay + ah + gap),
+        TooltipSide::Above => (ax + (aw - w) / 2, ay - h - gap),
     };
     let margin = (4.0 * scale).round() as i64;
     let mx = margin.min((ww - w).max(0) / 2);
@@ -762,5 +765,21 @@ mod tests {
         );
         assert_eq!(scene.labels.len(), 1);
         assert_eq!(scene.labels[0].text, "Trendlinie (Alt+T)");
+
+        // Tooltip über einer Schaltfläche unten rechts bleibt im Fenster.
+        let mut above = Scene::default();
+        tooltip_scene(
+            (740, 575, 60, 25),
+            "Preisskala automatisch",
+            TooltipSide::Above,
+            800,
+            600,
+            1.0,
+            METRICS,
+            &mut above,
+        );
+        assert_eq!(above.labels.len(), 1);
+        assert!(above.labels[0].top < 575);
+        assert!(above.labels[0].left + METRICS.box_width(&above.labels[0].text, 1.0) as i32 <= 800);
     }
 }

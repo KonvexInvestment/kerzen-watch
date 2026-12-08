@@ -40,8 +40,9 @@ use crate::view::{PRICE_PADDING, PlotRect, Viewport};
 pub const PAD_X_LOGICAL: f64 = 8.0;
 pub const PAD_Y_LOGICAL: f64 = 4.0;
 
-/// Höchstens so viele Zeichen breit wird die Preisachse. Reihen mit
-/// längeren Preisen weist die Prüfung beim Laden ab.
+/// Höchstens so viele Zeichen breit darf die Preisachse einer geladenen Reihe
+/// im Automatikmodus sein. Reihen mit längeren Preisen weist die Prüfung beim
+/// Laden ab; manuelles Herauszoomen darf die Anzeige darüber hinaus verbreitern.
 pub const MAX_PRICE_CHARS: usize = 24;
 
 /// Untergrenze der Fenstergröße in logischen Pixeln.
@@ -80,8 +81,12 @@ impl ChartLayout {
         let box_h = metrics.box_height(scale);
         let pad_x = (PAD_X_LOGICAL * scale).round() as u32;
         let pad_y = (PAD_Y_LOGICAL * scale).round() as u32;
-        let text_w =
-            (price_chars.min(MAX_PRICE_CHARS) as f64 * metrics.advance * scale).ceil() as u32;
+        let text_w_f = (price_chars as f64 * metrics.advance * scale).ceil();
+        let text_w = if text_w_f.is_finite() && text_w_f < f64::from(u32::MAX) {
+            text_w_f as u32
+        } else {
+            u32::MAX
+        };
         let axis_w = text_w.saturating_add(2 * pad_x + 1);
         let axis_h = box_h.saturating_add(2 * pad_y + 1);
         ChartLayout {
@@ -98,6 +103,32 @@ impl ChartLayout {
             pad_x,
             pad_y,
         }
+    }
+
+    /// `true`, wenn `(x, y)` (physisch, lokal in der Zelle) auf der Preisachse
+    /// liegt (ab der senkrechten Trennlinie bis zum rechten Rand, über der
+    /// Zeitachse).
+    pub fn on_price_axis(&self, x: f64, y: f64) -> bool {
+        if !self.plot.is_drawable() || !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
+        let px1 = f64::from(self.plot.x0) + f64::from(self.plot.width);
+        let py0 = f64::from(self.plot.y0);
+        let py1 = py0 + f64::from(self.plot.height);
+        x >= px1 && x < f64::from(self.width) && y >= py0 && y < py1
+    }
+
+    /// Rechteck `(x, y, w, h)` (physisch, lokal in der Zelle) der Ecke unter
+    /// der Preisachse für die Schaltfläche „Auto“ bei manueller Preisskala.
+    pub fn auto_button(&self) -> Option<(i64, i64, i64, i64)> {
+        if !self.plot.is_drawable() {
+            return None;
+        }
+        let x = i64::from(self.plot.x0) + i64::from(self.plot.width) + 1;
+        let y = i64::from(self.plot.y0) + i64::from(self.plot.height) + 1;
+        let w = i64::from(self.width) - x;
+        let h = i64::from(self.height) - y;
+        (w > 0 && h > 0).then_some((x, y, w, h))
     }
 }
 
@@ -128,6 +159,25 @@ pub fn price_chars_of(stats: &PriceStats, tick: Option<Tick>) -> usize {
     let format = PriceFormat::with_decimals(tick, decimals);
     let chars = |x: f64| format.chars(x) + usize::from(x < 0.0);
     chars(lowest).max(chars(highest))
+}
+
+/// Zeichen des längsten Preises im sichtbaren Bereich `lo..=hi` (etwa bei
+/// manueller Preisskala, wenn der Bereich über die Kerzen hinausgeht).
+pub fn price_chars_for_range(lo: f64, hi: f64, tick: Option<Tick>) -> usize {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return 0;
+    }
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let decimals = tick.map_or(MAX_DECIMALS, |t| t.decimals());
+    let format = PriceFormat::with_decimals(tick, decimals);
+    // Rundungsspielraum an den Enden (z. B. 99,999 → 100,00).
+    let round_slack = match format {
+        PriceFormat::Decimal(d) => 10_f64.powi(-(d.min(MAX_DECIMALS) as i32)),
+        PriceFormat::ThirtySeconds { parts } => 1.0 / f64::from(32 * parts.max(1)),
+    };
+    let slack = round_slack + hi.abs().max(lo.abs()) * 1e-12;
+    let chars = |x: f64| format.chars((x.abs() + slack).min(f64::MAX)) + usize::from(x < 0.0);
+    chars(lo).max(chars(hi))
 }
 
 /// Kleinste Fenstergröße in logischen Pixeln, bei der jeder Text des
@@ -167,13 +217,23 @@ fn text_min(
 ) -> (f64, f64) {
     const SLACK: f64 = 4.0;
     let (adv, line) = (metrics.advance, metrics.line_height);
-    let axis_w = price_chars.min(MAX_PRICE_CHARS) as f64 * adv + 2.0 * PAD_X_LOGICAL + 1.0;
+    let axis_w = price_chars as f64 * adv + 2.0 * PAD_X_LOGICAL + 1.0;
     let legend_w = legend_part_chars as f64 * adv + 2.0 * PAD_X_LOGICAL;
     let time_w = time_line_chars as f64 * adv + 2.0 * PAD_X_LOGICAL;
     let w = (axis_w + legend_w).max(time_w) + SLACK;
     let axis_h = line + 2.0 * PAD_Y_LOGICAL + 1.0;
     let h = axis_h + 4.0 * line + 2.0 * PAD_Y_LOGICAL + line + SLACK;
     (w, h)
+}
+
+/// Schaltfläche „Auto“ in der Ecke unter der Preisachse (nur bei manueller
+/// Preisskala).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AutoButton {
+    /// Manuelle Preisskala aktiv.
+    Shown,
+    /// Manuelle Preisskala aktiv, Maus über der Schaltfläche.
+    Hovered,
 }
 
 /// Was neben den Kerzen zum Bild gehört.
@@ -207,6 +267,8 @@ pub struct Decor<'a> {
     /// Zeichentools (Trendlinien, horizontale/vertikale Linien, Zonen,
     /// Kanäle, Fibonacci, Messwerkzeug).
     pub drawings: Option<&'a DrawingLayer<'a>>,
+    /// Schaltfläche „Auto“ unter der Preisachse bei manueller Preisskala.
+    pub auto_button: Option<AutoButton>,
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -884,8 +946,53 @@ pub fn chart_scene(
     for &(top, ink, _) in &stacked_price_axis {
         axis_backs.extend(overlay(pw + 1, top, w - pw - 1, box_h, ink));
     }
+    // Schaltfläche „Auto“ in der Ecke unter der Preisachse bei manueller
+    // Preisskala; weicht einem Zeitkasten des Fadenkreuzes und verdrängt
+    // überlappende Zeit-Beschriftungen/Tags.
+    let mut auto_label: Option<Label> = None;
+    let show_auto = decor
+        .auto_button
+        .zip(layout.auto_button())
+        .filter(|&(_, (ax, ay, aw, ah))| {
+            !cross_boxes.iter().any(|c| intersects((ax, ay, aw, ah), *c))
+        });
+    if let Some((_, (ax, _, aw, _))) = show_auto {
+        times.retain(|(l, r, _)| *r + pad_x <= ax || *l >= ax + aw);
+        draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= ax || dl >= ax + aw);
+    }
     for &(left, box_w, ink, _) in &draw_time_axis {
         axis_backs.extend(overlay(left, ph + 1, box_w, h - ph - 1, ink));
+    }
+    if let Some((auto_state, (ax, ay, aw, ah))) = show_auto {
+        axis_backs.extend(overlay(pw, ay, 1, ah, Ink::Axis));
+        let back = match auto_state {
+            AutoButton::Shown => Ink::HoverBack,
+            AutoButton::Hovered => Ink::ActiveCell,
+        };
+        axis_backs.extend(overlay(ax, ay, aw, ah, back));
+        let text = if width_of("Auto") + 2 <= aw {
+            Some("Auto")
+        } else if width_of("A") + 2 <= aw {
+            Some("A")
+        } else {
+            None
+        };
+        if let Some(text) = text
+            && box_h <= ah
+        {
+            let tw = width_of(text);
+            let style = match auto_state {
+                AutoButton::Shown => TextStyle::Accent,
+                AutoButton::Hovered => TextStyle::Crosshair,
+            };
+            auto_label = label(
+                text.to_owned(),
+                ax + (aw - tw) / 2,
+                ay + (ah - box_h) / 2,
+                style,
+                area(ax, ay, aw, ah),
+            );
+        }
     }
     // Texte der Preislinien und Zeichnungen in der Fläche weichen den Werten
     // und dem Zeitkasten des Fadenkreuzes (Codex Optionen R1).
@@ -907,6 +1014,7 @@ pub fn chart_scene(
     labels.extend(stacked_price_axis.into_iter().map(|(_, _, l)| l));
     labels.extend(times.into_iter().map(|(_, _, l)| l));
     labels.extend(draw_time_axis.into_iter().map(|(_, _, _, l)| l));
+    labels.extend(auto_label);
     labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
@@ -1102,8 +1210,10 @@ mod tests {
                 name: None,
                 weekend_from: None,
                 drawings: None,
+                auto_button: None,
             };
-            // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2).
+            // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
+            // und mit eingeblendeter „Auto“-Schaltfläche.
             for (scale, decor) in [1.0, 1.25, 1.5, 2.0].into_iter().flat_map(|s| {
                 [
                     (s, decor),
@@ -1111,6 +1221,7 @@ mod tests {
                         s,
                         Decor {
                             name: Some("TESTZ6"),
+                            auto_button: Some(AutoButton::Shown),
                             ..decor
                         },
                     ),
@@ -1130,16 +1241,22 @@ mod tests {
                     assert!(views[1].spacing_px() < 1.0);
                     let box_h = i64::from(layout.box_h);
                     for view in &views {
+                        let mut hit_count = 0usize;
                         for k in 0..24 {
                             for y in [0.5, ph / 2.0, ph - 0.5] {
                                 let x = (f64::from(k) + 0.5) * pw / 24.0;
+                                let has_hit =
+                                    crosshair::crosshair(&data, view, Some((x, y))).is_some();
                                 let scene = chart_scene(&data, view, &layout, decor, Some((x, y)));
                                 let cross = scene
                                     .labels
                                     .iter()
                                     .filter(|l| l.style == TextStyle::Crosshair)
                                     .count();
-                                assert!(cross >= 3, "{w}×{h} @{scale}: {cross}");
+                                if has_hit {
+                                    hit_count += 1;
+                                    assert!(cross >= 3, "{w}×{h} @{scale}: {cross}");
+                                }
                                 for l in &scene.labels {
                                     let width = i64::from(METRICS.box_width(&l.text, scale));
                                     let c = l.clip;
@@ -1153,7 +1270,9 @@ mod tests {
                                     );
                                 }
                                 for o in &scene.overlays {
-                                    if o.x == layout.plot.width as i32 + 1 {
+                                    if o.x == layout.plot.width as i32 + 1
+                                        && o.y < layout.plot.height as i32
+                                    {
                                         assert!(o.y + o.h as i32 <= layout.plot.height as i32);
                                     }
                                 }
@@ -1179,7 +1298,7 @@ mod tests {
                                     }
                                 }
                                 // Zeit in zwei Zeilen: Preis, Zeit 2, Werte ≥ 1.
-                                if cross >= 4 && y == ph - 0.5 && k == 23 {
+                                if cross >= 4 && y == ph - 0.5 && k >= 16 {
                                     let time_lines = scene
                                         .labels
                                         .iter()
@@ -1193,6 +1312,7 @@ mod tests {
                                 }
                             }
                         }
+                        assert!(hit_count >= 16 * 3, "{w}×{h} @{scale}: {hit_count}");
                     }
                 }
             }
@@ -1234,6 +1354,7 @@ mod tests {
                 name: None,
                 weekend_from: None,
                 drawings: None,
+                auto_button: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -1297,6 +1418,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1329,6 +1451,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1396,6 +1519,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -1434,6 +1558,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1480,6 +1605,7 @@ mod tests {
             name: Some("TESTZ6"),
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1586,6 +1712,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -1660,6 +1787,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1737,6 +1865,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1814,6 +1943,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1916,6 +2046,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1957,6 +2088,7 @@ mod tests {
             name: None,
             weekend_from: Some(data[30].time),
             drawings: None,
+            auto_button: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2031,6 +2163,7 @@ mod tests {
             name: None,
             weekend_from: None,
             drawings: Some(&layer),
+            auto_button: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -2045,5 +2178,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn price_axis_hit_and_auto_button_render_cleanly() {
+        let data = bars(80);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let layout = ChartLayout::new(1000, 600, 1.0, METRICS, price_chars(&data, tick));
+        let (pw, ph) = (f64::from(layout.plot.width), f64::from(layout.plot.height));
+        assert!(!layout.on_price_axis(pw - 0.5, ph / 2.0));
+        assert!(layout.on_price_axis(pw, ph / 2.0));
+        assert!(layout.on_price_axis(pw + 10.0, 0.0));
+        assert!(!layout.on_price_axis(pw + 10.0, ph));
+        assert!(!layout.on_price_axis(1000.0, ph / 2.0));
+        assert!(!layout.on_price_axis(f64::NAN, 10.0));
+
+        let (ax, ay, aw, ah) = layout.auto_button().unwrap();
+        assert_eq!(
+            (ax, ay),
+            (layout.plot.width as i64 + 1, layout.plot.height as i64 + 1)
+        );
+        assert!(aw > 0 && ah > 0);
+
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &[],
+            name: None,
+            weekend_from: None,
+            drawings: None,
+            auto_button: Some(AutoButton::Shown),
+        };
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let auto = scene
+            .labels
+            .iter()
+            .find(|l| l.text == "Auto")
+            .expect("Auto-Schaltfläche");
+        assert_eq!(auto.style, TextStyle::Accent);
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| { o.ink == Ink::HoverBack && o.x == ax as i32 && o.y == ay as i32 })
+        );
+
+        // Gehovert: ActiveCell + Crosshair-Textfarbe.
+        let hovered = chart_scene(
+            &data,
+            &view,
+            &layout,
+            Decor {
+                auto_button: Some(AutoButton::Hovered),
+                ..decor
+            },
+            None,
+        );
+        let auto_h = hovered
+            .labels
+            .iter()
+            .find(|l| l.text == "Auto")
+            .expect("Auto gehovert");
+        assert_eq!(auto_h.style, TextStyle::Crosshair);
+        assert!(
+            hovered
+                .overlays
+                .iter()
+                .any(|o| { o.ink == Ink::ActiveCell && o.x == ax as i32 && o.y == ay as i32 })
+        );
+
+        // Sehr schmale Preisachse (1 Zeichen): Fallback „A“.
+        let narrow_axis = ChartLayout::new(600, 400, 1.0, METRICS, 1);
+        let v_narrow = Navigator::new(1.0).layout(&data, narrow_axis.plot, 1.0);
+        let s_narrow = chart_scene(&data, &v_narrow, &narrow_axis, decor, None);
+        assert!(s_narrow.labels.iter().any(|l| l.text == "A"));
+    }
+
+    #[test]
+    fn price_chars_for_range_covers_widened_manual_prices_and_rounding() {
+        let cents = Tick::of(0.01);
+        assert_eq!(price_chars_for_range(1.0, 6.0, cents), 4);
+        assert_eq!(price_chars_for_range(-1000.0, 1006.0, cents), 8);
+        assert_eq!(price_chars_for_range(0.0, 99.999, cents), 6);
+        assert_eq!(price_chars_for_range(0.0, 99.5, cents), 5);
+        assert_eq!(price_chars_for_range(f64::NAN, 10.0, cents), 0);
+        let bond = Tick::of(1.0 / 64.0);
+        assert_eq!(
+            price_chars_for_range(-100.0, 120.0, bond),
+            PriceFormat::of(bond.unwrap()).chars(100.0) + 1
+        );
+        // Manuelle Preisskala darf auch über `MAX_PRICE_CHARS` (24) hinaus
+        // verbreitert werden (z. B. 1e-16-Tick weit herausgezoomt → 27 Zeichen).
+        let wide_layout = ChartLayout::new(1200, 600, 1.0, METRICS, 27);
+        let cap_layout = ChartLayout::new(1200, 600, 1.0, METRICS, MAX_PRICE_CHARS);
+        assert!(wide_layout.plot.width < cap_layout.plot.width);
     }
 }

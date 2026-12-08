@@ -694,6 +694,7 @@ fn snapshot_raster() {
                     lines,
                     name: several.then(|| format!("TEST{i}")),
                     drawings: None,
+                    auto_hover: false,
                 }
             })
             .collect();
@@ -708,6 +709,7 @@ fn snapshot_raster() {
                 &e.lines,
                 e.name.as_deref(),
                 None,
+                e.auto_hover,
             );
             let (cw, ch) = (i64::from(c.width), i64::from(c.height));
             let outside =
@@ -1065,6 +1067,7 @@ fn snapshot_layout_drawings() {
                 magnet_snap: None,
                 hidden: false,
             }),
+            auto_hover: false,
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(
@@ -1172,6 +1175,7 @@ fn snapshot_layout_drawings() {
                     drawings: sample_drawings[..3].to_vec(),
                     ..PaneDrawings::default()
                 }),
+                auto_hover: false,
             })
             .collect();
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
@@ -1246,6 +1250,7 @@ fn snapshot_layout_drawings() {
             lines: Vec::new(),
             name: Some("DEMO · 5m".into()),
             drawings: None,
+            auto_hover: false,
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(&topbar, &top_state, None, &mut scene);
@@ -1322,6 +1327,7 @@ fn snapshot_layout_drawings() {
                 drawings: sample_drawings[..3].to_vec(),
                 ..PaneDrawings::default()
             }),
+            auto_hover: false,
         }];
         let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
         topbar_scene(&topbar, &top_state, None, &mut scene);

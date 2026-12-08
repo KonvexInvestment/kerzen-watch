@@ -33,8 +33,50 @@ pub const SUBPIXEL: i64 = 1 << 16;
 /// Standardabstand der Startansicht in logischen Pixeln je Kerze.
 pub const START_SPACING_LOGICAL: f64 = 8.0;
 
+/// Freier Abstand rechts zwischen letzter Kerze und Preisachse in logischen
+/// Pixeln (Startansicht; beim Folgen neuer Kerzen bleibt dieser Abstand
+/// erhalten).
+pub const RIGHT_MARGIN_LOGICAL: f64 = 40.0;
+
+/// Bereich der Skalierung, mit dem gerechnet wird; außerhalb wird begrenzt,
+/// nicht endlich oder nicht positiv gilt als 1.
+pub const SCALE_RANGE: (f64, f64) = (0.125, 32.0);
+
 /// Rand über und unter den sichtbaren Kerzen, als Anteil der Preisspanne.
 pub const PRICE_PADDING: f64 = 0.05;
+
+/// Skalierung, mit der gerechnet wird, siehe [`SCALE_RANGE`].
+pub fn normalize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+    } else {
+        1.0
+    }
+}
+
+/// Freier rechter Rand in Teilpixeln (`1/SUBPIXEL` px):
+/// [`RIGHT_MARGIN_LOGICAL`] logische Pixel, begrenzt auf höchstens ein
+/// Viertel der Fläche und so, dass die letzte Kerze nicht links der
+/// Flächenmitte liegt.
+pub fn right_margin(width_sub: i128, spacing: i128, scale: f64) -> i128 {
+    let scale = normalize_scale(scale);
+    let wanted = i128::from(spacing_from_px(RIGHT_MARGIN_LOGICAL * scale));
+    let max_for_mid = (width_sub - width_sub / 2 - spacing / 2).max(0);
+    let max_quarter = width_sub / 4;
+    wanted.min(max_for_mid).min(max_quarter)
+}
+
+/// Mitte der letzten Kerze in der Startlage (in Teilpixeln ab dem linken
+/// Rand der Fläche): eine einzelne Kerze und eine Fläche schmaler als ein
+/// Platz mittig, sonst um [`right_margin`] plus einen halben Platz vor dem
+/// rechten Rand.
+pub fn start_last_center(width_sub: i128, spacing: i128, scale: f64, len: usize) -> i128 {
+    if len <= 1 || width_sub < spacing {
+        width_sub / 2
+    } else {
+        width_sub - right_margin(width_sub, spacing, scale) - spacing / 2
+    }
+}
 
 /// Plotfläche in physischen Pixeln. `x0`, `y0` ist die linke obere Ecke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,21 +290,21 @@ impl Viewport {
         )
     }
 
-    /// Startansicht: die letzte Kerze steht ganz rechts (ihre Mitte eine
-    /// halbe Kerzenbreite vor dem rechten Rand), bei
-    /// [`START_SPACING_LOGICAL`] logischen Pixeln je Kerze. Eine einzelne
-    /// Kerze steht mittig. Der Preisbereich passt sich an.
+    /// Startansicht: die letzte Kerze steht mit [`RIGHT_MARGIN_LOGICAL`]
+    /// logischen Pixeln freiem Abstand links vor der Preisachse (ihre Mitte
+    /// eine halbe Kerzenbreite davor), bei [`START_SPACING_LOGICAL`] logischen
+    /// Pixeln je Kerze. Eine einzelne Kerze oder eine zu schmale Fläche steht
+    /// mittig. Der Preisbereich passt sich an.
     pub fn start(bars: &[Bar], plot: PlotRect, scale: f64, min_tick: f64) -> Viewport {
+        let scale = normalize_scale(scale);
         let spacing = spacing_from_px(START_SPACING_LOGICAL * scale).max(SUBPIXEL);
-        let width = i64::from(plot.width) * SUBPIXEL;
+        let width = i128::from(plot.width) * i128::from(SUBPIXEL);
         let (anchor, anchor_center) = match bars.len() {
-            0 | 1 => (0, width / 2),
-            // Fläche schmaler als ein Kerzenplatz: die letzte Kerze mittig,
-            // sonst läge nur ihre Lücke in der Fläche.
-            n if width < spacing => (n as i64 - 1, width / 2),
-            // Mitte < Breite, weil spacing / 2 ≥ SUBPIXEL / 2 > 0; Mitte ≥ 0,
-            // weil Breite ≥ spacing.
-            n => (n as i64 - 1, width - spacing / 2),
+            0 | 1 => (0, (width / 2) as i64),
+            n => (
+                n as i64 - 1,
+                start_last_center(width, i128::from(spacing), scale, n) as i64,
+            ),
         };
         let mut v = Viewport {
             anchor,
@@ -359,7 +401,7 @@ impl Viewport {
 /// Rundung die Weitung, rückt der Rand mit wachsender Schrittweite nach
 /// außen. Die Grenzen werden dabei nie enger als die Eingabe. Ist
 /// `4 · tick` größer als jeder endliche Bereich, ist es `f64::MIN..f64::MAX`.
-fn ensure_span(lo: f64, hi: f64, tick: f64) -> (f64, f64) {
+pub(crate) fn ensure_span(lo: f64, hi: f64, tick: f64) -> (f64, f64) {
     let enough = |lo: f64, hi: f64| {
         hi > lo && exact::sign_of_sum([(hi, 1), (lo, -1), (tick, -4)]) != Ordering::Less
     };
@@ -518,25 +560,30 @@ mod tests {
     #[test]
     fn start_view_shows_last_bars() {
         let bars: Vec<Bar> = (0..1000).map(|i| bar(i, 10.0, 11.0)).collect();
-        // Skalierung 2: 16 physische Pixel je Kerze, 800 px. Letzte Mitte bei 800 − 8 = 792,
-        // Kerze 950 bei 792 − 49 · 16 = 8 (Körper 3..13), Kerze 949 bei −8 (Körper −13..−3).
+        // Skalierung 2: 16 physische Pixel je Kerze, 80 px rechter Rand, 800 px Fläche.
+        // Letzte Mitte bei 800 − 80 − 8 = 712, Kerze 955 bei 712 − 44 · 16 = 8 (Körper 3..13),
+        // Kerze 954 bei −8 (Körper −13..−3).
         let v = Viewport::start(&bars, plot(800, 400), 2.0, 0.01);
         assert_eq!(v.spacing, 16 * SUBPIXEL);
-        assert_eq!(v.column_of(999), 792);
-        assert_eq!(v.drawn_range(bars.len()), 950..1000);
-        // Skalierung 1,5: 12 px je Kerze, 600 px → Kerze 950 bei 594 − 49 · 12 = 6.
+        assert_eq!(v.column_of(999), 712);
+        assert_eq!(v.drawn_range(bars.len()), 955..1000);
+        // Skalierung 1,5: 12 px je Kerze, 60 px Rand, 600 px → Kerze 955 bei 534 − 44 · 12 = 6.
         let v = Viewport::start(&bars, plot(600, 400), 1.5, 0.01);
         assert_eq!(v.spacing, 12 * SUBPIXEL);
-        assert_eq!(v.drawn_range(bars.len()), 950..1000);
+        assert_eq!(v.column_of(999), 534);
+        assert_eq!(v.drawn_range(bars.len()), 955..1000);
     }
 
     #[test]
-    fn start_view_at_150_percent_puts_the_last_centre_half_a_bar_from_the_edge() {
-        // Codex S2-R1 Nr. 3: 1000 Kerzen, 1079 px, s = 12: letzte Mitte 1079 − 6 = 1073.
+    fn start_view_at_150_percent_puts_the_last_centre_before_the_right_margin() {
+        // 1000 Kerzen, 1079 px, s = 12, Rand 60 px: letzte Mitte 1079 − 60 − 6 = 1013.
         let bars: Vec<Bar> = (0..1000).map(|i| bar(i, 10.0, 11.0)).collect();
         let v = Viewport::start(&bars, plot(1079, 400), 1.5, 0.01);
-        assert_eq!(v.column_of(999), 1073);
-        assert_eq!(v.column_of(998), 1061);
+        assert_eq!(v.column_of(999), 1013);
+        assert_eq!(v.column_of(998), 1001);
+        // Logischer Abstand zwischen rechtem Platzrand und Preisachse = RIGHT_MARGIN_LOGICAL.
+        let right_edge_px = v.index_to_x(1000.0);
+        assert!((1079.0 - right_edge_px - RIGHT_MARGIN_LOGICAL * 1.5).abs() < 1e-9);
     }
 
     #[test]

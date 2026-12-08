@@ -41,7 +41,7 @@ pub mod weekend;
 
 pub use bar::{Bar, BarError, BarSize, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
-pub use chart::{ChartLayout, Decor, chart_scene};
+pub use chart::{AutoButton, ChartLayout, Decor, chart_scene};
 pub use decimal::Tick;
 pub use drawings::{
     Anchor as DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingDrag,

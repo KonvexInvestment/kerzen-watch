@@ -2448,8 +2448,8 @@ mod tests {
                     price: bars[0].low,
                 },
                 b: Anchor {
-                    time: bars[200].time,
-                    price: bars[200].high,
+                    time: bars[210].time,
+                    price: bars[210].high,
                 },
             }),
             magnet_snap: None,
