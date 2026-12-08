@@ -336,6 +336,37 @@ pub struct AlertToastLayout {
     sub: String,
 }
 
+/// Längster Text im Toast in Zeichen, bevor überhaupt gemessen wird:
+/// Notizen aus `alarme.json` haben keine Grenze (Codex Abschluss R2).
+const TOAST_MAX_CHARS: usize = 300;
+
+/// `text`, gekürzt mit `…`, bis er in `avail` passt; leer, wenn nicht
+/// einmal `…` passt. Die Länge sucht eine Halbierung, also nur wenige
+/// Messungen auch bei langen Notizen.
+fn fit_text(text: &str, avail: i64, width: &impl Fn(&str) -> i64) -> String {
+    let chars: Vec<char> = text.chars().take(TOAST_MAX_CHARS + 1).collect();
+    let cut = |n: usize| -> String {
+        chars[..n].iter().collect::<String>().trim_end().to_owned() + "…"
+    };
+    if chars.len() <= TOAST_MAX_CHARS && width(text) <= avail {
+        return text.to_owned();
+    }
+    // Größtes n mit passender Kürzung (die Breite wächst mit n).
+    let (mut lo, mut hi) = (0usize, chars.len().min(TOAST_MAX_CHARS));
+    if width(&cut(0)) > avail {
+        return String::new();
+    }
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&cut(mid)) <= avail {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cut(lo)
+}
+
 impl AlertToastLayout {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -360,13 +391,19 @@ impl AlertToastLayout {
         };
         let accent_w = (3.0 * scale).round().max(2.0) as i64;
         let close_w = text_w("×") + 2 * pad_x;
-        let main_w = text_w(text).max(text_w(&sub));
-        let w = (accent_w + pad_x + main_w + pad_x + close_w).min(i64::from(win_w) - 2 * pad_x);
+        let margin = (10.0 * scale).round() as i64;
+        // Breite höchstens bis vor `right_edge` (Preisachse), Texte werden
+        // dafür gekürzt (Codex Abschluss R1).
+        let fixed = accent_w + 2 * pad_x + close_w;
+        let avail = (right_edge - 2 * margin).min(i64::from(win_w) - 2 * pad_x);
+        let text = fit_text(text, avail - fixed, &text_w);
+        let sub = fit_text(&sub, avail - fixed, &text_w);
+        let main_w = text_w(&text).max(text_w(&sub));
+        let w = fixed + main_w;
         let h = 2 * box_h + 3 * pad_y;
-        if w <= close_w + 4 * pad_x || h > i64::from(win_h) - top_y - pad_y {
+        if main_w <= 0 || w <= close_w + 4 * pad_x || h > i64::from(win_h) - top_y - pad_y {
             return None;
         }
-        let margin = (10.0 * scale).round() as i64;
         let mx = margin.min((i64::from(win_w) - w).max(0) / 2);
         let x0 = (right_edge - w - mx).clamp(mx, i64::from(win_w) - w - mx);
         let my = margin.min((i64::from(win_h) - top_y - h).max(0));
@@ -384,7 +421,7 @@ impl AlertToastLayout {
             pad_y,
             scale,
             metrics,
-            text: text.to_owned(),
+            text,
             sub,
         })
     }
@@ -759,5 +796,24 @@ mod tests {
         .unwrap();
         assert!(narrow.x0 >= 0 && narrow.x0 + narrow.width <= 320);
         assert!(narrow.y0 >= 36 && narrow.y0 + narrow.height <= 300);
+
+        // Lange Notiz bei breitem Fenster: Der Toast endet vor `right_edge`
+        // (Preisachse), der Text ist gekürzt.
+        let long = "Alarm SPY ▲ 505.25 (Ziel 505.00) ".to_owned() + &"Notiz ".repeat(40);
+        let capped = AlertToastLayout::new(36, 700, 1600, 700, 1.0, metrics, &long, 0).unwrap();
+        assert!(capped.x0 + capped.width <= 700, "endet vor der Preisachse");
+        assert!(capped.text.ends_with('…'));
+        assert!(capped.text.starts_with("Alarm SPY"));
+        // Sehr lange Notiz: gekürzt, ohne jede Länge einzeln zu messen.
+        let huge = "x".repeat(100_000);
+        let calls = std::cell::Cell::new(0);
+        let width = |t: &str| {
+            calls.set(calls.get() + 1);
+            t.chars().count() as i64 * 7
+        };
+        let fitted = fit_text(&huge, 700, &width);
+        assert!(fitted.ends_with('…') && width(&fitted) <= 700);
+        assert!(calls.get() < 20, "nur wenige Messungen: {}", calls.get());
+        assert_eq!(fit_text("kurz", 700, &width), "kurz");
     }
 }

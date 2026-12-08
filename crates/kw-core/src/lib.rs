@@ -53,8 +53,8 @@ pub use bar::{Bar, BarError, BarSize, Change, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
 pub use chart::{
     AutoButton, BarContext, ChartLayout, Decor, JumpButton, LastPrice, LogButton, ScaleButtons,
-    bar_countdown, bar_countdown_session, bar_end_time, chart_scene, countdown_min_chars,
-    sync_column,
+    SyncPoint, bar_countdown, bar_countdown_session, bar_end_time, chart_scene,
+    countdown_min_chars, sync_column, sync_column_at,
 };
 pub use context_menu::{ContextAction, ContextEntry, ContextMenuLayout, context_menu_scene};
 pub use decimal::Tick;

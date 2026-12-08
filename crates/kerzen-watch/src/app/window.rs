@@ -619,7 +619,10 @@ impl ChartWindow {
         let window = &self.gfx.as_ref()?.window;
         let size = window.inner_size();
         let top_y = topbar.map_or(0, |t| t.height);
-        let right_edge = sidebar.map_or(i64::from(size.width), |l| i64::from(l.chart_width()));
+        let chart_right = sidebar.map_or(i64::from(size.width), |l| i64::from(l.chart_width()));
+        let right_edge =
+            crate::pane::toast_right_edge(&self.panes, &self.cells(), window.scale_factor())
+                .map_or(chart_right, |e| e.min(chart_right));
         AlertToastLayout::new(
             top_y,
             right_edge,
@@ -802,7 +805,7 @@ impl ChartWindow {
             ContextAction::ToggleSessionBreaks,
         ));
         entries.push(ContextEntry::toggle(
-            "Vortages-Levels (PDH/PDL)",
+            "Levels: Vortag, Vorbörse, Nacht",
             settings.key_levels,
             ContextAction::ToggleKeyLevels,
         ));
@@ -1077,7 +1080,11 @@ impl ChartWindow {
     }
 
     /// Quell-Zelle und Zeitstempel des synchronisierten Fadenkreuzes im Raster.
-    pub(super) fn synced_cross_time(&self, cells: &[PlotRect], scale: f64) -> Option<(usize, i64)> {
+    pub(super) fn synced_cross_time(
+        &self,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(usize, kw_core::SyncPoint)> {
         if !self.sync_crosshair
             || self.panes.len() <= 1
             || self.drag_drawing.is_some()

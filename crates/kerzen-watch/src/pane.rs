@@ -19,8 +19,8 @@ use kw_core::view::Viewport;
 use kw_core::{
     AlertGeom, AutoButton, BarContext, BarSize, ChartLayout, Decor, DrawAnchor, Drawing,
     DrawingLayer, Holding, Input, JumpButton, LastPrice, LogButton, MeasureOverlay, Navigator,
-    PlotRect, PriceLine, Scene, Target, TargetTag, TextMetrics, TextStyle, Tick,
-    bar_countdown_session, chart_scene, countdown_min_chars, crosshair, sync_column,
+    PlotRect, PriceLine, Scene, SyncPoint, Target, TargetTag, TextMetrics, TextStyle, Tick,
+    bar_countdown_session, chart_scene, countdown_min_chars, crosshair, sync_column_at,
 };
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -90,6 +90,20 @@ pub fn local(input: Input, cell: PlotRect) -> Input {
         },
         other => other,
     }
+}
+
+/// Linker Rand der Preisachse der Zelle oben rechts, in Koordinaten des
+/// Fensters: Dort endet der Alarm-Toast, damit er keine Achsenmarken und
+/// Linienbeschriftungen verdeckt. `None` ohne Zellen.
+pub fn toast_right_edge(panes: &[Pane], cells: &[PlotRect], scale: f64) -> Option<i64> {
+    let top = cells.iter().map(|c| c.y0).min()?;
+    let (i, cell) = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.y0 == top)
+        .max_by_key(|(_, c)| i64::from(c.x0) + i64::from(c.width))?;
+    let plot = panes.get(i)?.layout(*cell, scale).plot;
+    Some(i64::from(cell.x0) + i64::from(plot.x0) + i64::from(plot.width))
 }
 
 /// Mausort `(x, y)` des Fensters in Koordinaten der Zelle `cell`.
@@ -508,14 +522,18 @@ impl Pane {
         true
     }
 
-    /// Zeitstempel der Kerze unter dem Mauszeiger (für das synchronisierte
-    /// Fadenkreuz in anderen Rasterzellen).
-    pub fn sync_time_at(&self, cell: PlotRect, scale: f64) -> Option<i64> {
+    /// Ort der Kerze unter dem Mauszeiger (für das synchronisierte
+    /// Fadenkreuz in anderen Rasterzellen); bei Tages- und Wochenkerzen mit
+    /// ihrem Handelstag, damit andere Zeitzonen denselben Tag treffen.
+    pub fn sync_time_at(&self, cell: PlotRect, scale: f64) -> Option<SyncPoint> {
         let cursor = self.cursor(cell, scale)?;
         let view = self.nav.view()?;
         let layout = self.layout(cell, scale);
         let (_, last, _) = self.key_at(&layout, view, Some(cursor))?;
-        self.chart.bars.get(last).map(|b| b.time)
+        self.chart
+            .bars
+            .get(last)
+            .map(|b| SyncPoint::of_bar(b.time, self.bar_size_effective(), &self.chart.time_zone))
     }
 
     /// Fadenkreuz der aktuellen Ansicht am aktuellen Mausort.
@@ -530,7 +548,7 @@ impl Pane {
         &self,
         cell: PlotRect,
         scale: f64,
-        sync_time: Option<i64>,
+        sync_time: Option<SyncPoint>,
     ) -> CrossKey {
         let view = self.nav.view()?;
         let layout = self.layout(cell, scale);
@@ -541,7 +559,7 @@ impl Pane {
         if cursor.is_none()
             && self.fits(cell, scale)
             && let Some(time) = sync_time
-            && let Some(col) = sync_column(&self.chart.bars, &self.bar_context(), view, time)
+            && let Some(col) = sync_column_at(&self.chart.bars, &self.bar_context(), view, time)
         {
             return Some((col.first, col.last, i64::MIN));
         }
@@ -802,7 +820,7 @@ impl Pane {
             let ctx = self.bar_context();
             extra
                 .sync_time
-                .and_then(|t| sync_column(&self.chart.bars, &ctx, &view, t))
+                .and_then(|t| sync_column_at(&self.chart.bars, &ctx, &view, t))
         } else {
             None
         };
@@ -911,7 +929,7 @@ pub struct Extras {
     /// Maus steht über der Schaltfläche „»“ dieser Zelle.
     pub jump_hover: bool,
     /// Synchronisierte Zeit eines Fadenkreuzes aus einer anderen Rasterzelle.
-    pub sync_time: Option<i64>,
+    pub sync_time: Option<SyncPoint>,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet
@@ -1510,7 +1528,7 @@ mod tests {
         assert!(pane.jump_to_latest(cell, 1.0));
         assert!(pane.is_at_latest());
         // Synchronisiertes Fadenkreuz ohne eigenen Zeiger liefert sentinel-Key.
-        let sync_t = pane.chart.bars[pane.chart.bars.len() - 10].time;
+        let sync_t = SyncPoint::instant(pane.chart.bars[pane.chart.bars.len() - 10].time);
         let sync_extra = Extras {
             sync_time: Some(sync_t),
             ..extra

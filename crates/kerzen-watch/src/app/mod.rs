@@ -119,7 +119,7 @@ use kw_ib::hub::Hub;
 use kw_ib::live::Status as LiveStatus;
 use kw_ib::positions::PositionWorker;
 use kw_ib::prefetch::Prefetcher;
-use kw_ib::quotes::{QuoteRow, QuoteStatus, QuoteWorker};
+use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus, QuoteWorker};
 use kw_ib::search::{SearchResult, SearchWorker};
 use kw_ib::select::InstrumentSpec;
 use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
@@ -244,7 +244,12 @@ pub(super) struct ActiveToast {
     pub(super) text: String,
     pub(super) extra_count: usize,
     pub(super) shown_at: Instant,
+    /// Hinweis ([`App::notice`]) statt ausgelöstem Alarm.
+    pub(super) notice: bool,
 }
+
+/// Höchstens so viele Hinweise warten hinter dem gezeigten Toast.
+const MAX_QUEUED_NOTICES: usize = 4;
 
 /// Anzeigedauer eines Alarm-Toasts, bevor er sich selbst ausblendet.
 const TOAST_TTL: Duration = Duration::from_secs(12);
@@ -334,6 +339,24 @@ pub struct App {
     weekend_charts: Vec<ChartWatch>,
     /// Zuletzt an den Wochenend-Worker gemeldete Watchlist-Referenzen.
     weekend_quotes: Vec<QuoteWatch>,
+    /// Schlüssel der zuletzt an den Kurs-Thread gegebenen Liste
+    /// ([`Self::quote_list`]); endet ein Abo, wird seine Alarm-Basis
+    /// vergessen.
+    quoted_keys: Vec<String>,
+    /// Symbole, die nur wegen eines Alarms ein Kursabo haben.
+    alert_quote_keys: Vec<String>,
+    /// Alarm-Symbole ohne Kursabo (über [`MAX_ALERT_QUOTES`]); ein neues
+    /// zeigt einen Hinweis.
+    uncovered_alerts: Vec<String>,
+    /// Nur-Alarm-Symbole, deren Abo keine Echtzeitkurse liefert (schon
+    /// gemeldet).
+    alert_quote_problems: Vec<String>,
+    /// Zuletzt gesehene Abo-Nummer je Kursschlüssel (groß geschrieben,
+    /// [`QuoteRow::generation`]).
+    quote_generations: std::collections::HashMap<String, u64>,
+    /// Hinweise, die hinter dem gezeigten Toast warten: Sie verdrängen nie
+    /// einen ausgelösten Alarm (Codex Abschluss R3).
+    notices: std::collections::VecDeque<ActiveToast>,
     /// Aktive Hyperliquid-Perps aus `allPerpMetas` für die gezielte
     /// Wochenend-Auffrischung von Watchlist und Depot im IB-Vorlader.
     weekend_active_coins: Vec<String>,
@@ -369,6 +392,12 @@ impl App {
             weekend: None,
             weekend_charts: Vec::new(),
             weekend_quotes: Vec::new(),
+            quoted_keys: Vec::new(),
+            alert_quote_keys: Vec::new(),
+            uncovered_alerts: Vec::new(),
+            alert_quote_problems: Vec::new(),
+            quote_generations: std::collections::HashMap::new(),
+            notices: std::collections::VecDeque::new(),
             weekend_active_coins: Vec::new(),
             countdown_sec: None,
         }
@@ -504,7 +533,7 @@ impl App {
         }
         self.settings.key_levels = enabled;
         crate::einstellungen::save(&self.settings);
-        log::info!("Vortages-Levels: {}", if enabled { "ein" } else { "aus" });
+        log::info!("Levels: {}", if enabled { "ein" } else { "aus" });
         for w in &mut self.windows {
             w.want_frame();
         }
@@ -523,9 +552,161 @@ impl App {
         }
     }
 
-    fn save_alerts(&self) {
+    fn save_alerts(&mut self) {
         if self.setup.is_some() && self.persist_alerts {
             self.alerts.save();
+        }
+        self.refresh_quotes();
+    }
+
+    /// Zeigt einen Hinweis im Toast der Alarme (ohne Ton und
+    /// System-Mitteilung); `symbol` öffnet ein Klick. Steht schon ein Toast,
+    /// wartet der Hinweis dahinter ([`Self::next_toast`]).
+    fn notice(&mut self, symbol: String, text: String) {
+        let toast = ActiveToast {
+            symbol,
+            text,
+            extra_count: 0,
+            shown_at: Instant::now(),
+            notice: true,
+        };
+        let busy = self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.shown_at.elapsed() < TOAST_TTL);
+        if busy {
+            if self.notices.len() < MAX_QUEUED_NOTICES {
+                self.notices.push_back(toast);
+            }
+            return;
+        }
+        self.toast = Some(toast);
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    /// Beendet den gezeigten Toast; der nächste wartende Hinweis folgt.
+    fn next_toast(&mut self) {
+        self.toast = self.notices.pop_front().map(|t| ActiveToast {
+            shown_at: Instant::now(),
+            ..t
+        });
+        for w in &mut self.windows {
+            w.want_frame();
+        }
+    }
+
+    /// Merkt die Abo-Nummer einer Kurszeile; bei einem neuen Abo unter
+    /// demselben Schlüssel vergisst der Alarm-Speicher die alte Basis
+    /// (Codex Abschluss R3).
+    fn note_generation(&mut self, row: &QuoteRow) {
+        let key = row.key.to_ascii_uppercase();
+        if self.quote_generations.get(&key) != Some(&row.generation) {
+            self.alerts.forget(PriceSource::IbQuote, &row.key);
+            self.quote_generations.insert(key, row.generation);
+        }
+    }
+
+    /// `true`, wenn Ticks von `key` aus dem laufenden Abo stammen können:
+    /// Nach dem Ende eines Abos (etwa weil sein letzter Einmal-Alarm mitten
+    /// in einem Batch auslöste) zählen die restlichen Ticks nicht mehr und
+    /// legen keine neue Basis an (Codex Abschluss R2). Ohne Kurs-Thread
+    /// (Tests) gilt jeder Schlüssel.
+    fn is_quoted(&self, key: &str) -> bool {
+        self.quotes.is_none() || self.quoted_keys.iter().any(|k| k.eq_ignore_ascii_case(key))
+    }
+
+    /// Meldet Symbole, die nur wegen eines Alarms abonniert sind und doch
+    /// keine Echtzeitkurse bekommen (kein Abo bei IB, nur verzögert): Sie
+    /// haben keine Zeile in der Leiste, die das zeigen könnte, und ihre
+    /// Alarme lösen dann nur mit offenem Chart aus (Codex Abschluss R2).
+    /// Jedes Symbol einmal, bis es wieder Echtzeitkurse hat.
+    fn check_alert_quotes(&mut self, rows: &[QuoteRow]) {
+        let fresh =
+            track_quote_problems(rows, &self.alert_quote_keys, &mut self.alert_quote_problems);
+        if let Some(first) = fresh.first() {
+            log::warn!("Alarm-Symbole ohne IB-Echtzeitkurs: {}", fresh.join(", "));
+            let symbol = first.split(' ').next().unwrap_or_default().to_owned();
+            // Nicht „nur mit offenem Chart“: Am Wochenende können implizite
+            // Kurse den Alarm weiter auslösen (Codex Abschluss R3).
+            self.notice(
+                symbol,
+                format!("{} · kein IB-Echtzeitkurs für Alarm", fresh.join(", ")),
+            );
+        }
+    }
+
+    /// Symbole für den Kurs-Thread: die Watchlist ([`Watchlist::listed`]),
+    /// dahinter Symbole mit aktivem Alarm ohne eigene Kurszeile (höchstens
+    /// [`MAX_ALERT_QUOTES`]), damit ihre Alarme auch ohne Watchlist-Eintrag
+    /// und ohne offenen Chart auslösen. Sie erscheinen nicht in der Leiste.
+    fn quote_list(&self) -> Vec<Listed> {
+        quote_list_for(&self.watchlist, &self.alerts.watched_symbols())
+    }
+
+    /// Gibt dem Kurs-Thread die aktuelle Liste ([`Self::quote_list`]).
+    /// Endet dabei ein Abo, vergisst der Alarm-Speicher dessen letzten Kurs
+    /// (Codex Abschluss R1). Ändern sich die Symbole nur wegen eines Alarms,
+    /// ziehen Wochenendkurse und ihr Vorladen nach. Ein Alarm-Symbol, das
+    /// neu ohne Abo bleibt (Grenze [`MAX_ALERT_QUOTES`]), zeigt einen Hinweis
+    /// statt still nicht überwacht zu werden.
+    fn refresh_quotes(&mut self) {
+        let list = self.quote_list();
+        let keys: Vec<String> = list.iter().map(|l| l.key.clone()).collect();
+        // Beginnt oder endet ein Abo, gilt keine alte Basis (Codex Abschluss
+        // R1, R2): Der erste Kurs eines neuen Abos ist nur die neue Basis.
+        for old in &self.quoted_keys {
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case(old)) {
+                self.alerts.forget(PriceSource::IbQuote, old);
+            }
+        }
+        for new in &keys {
+            if !self.quoted_keys.iter().any(|k| k.eq_ignore_ascii_case(new)) {
+                self.alerts.forget(PriceSource::IbQuote, new);
+            }
+        }
+        let listed = self.watchlist.listed();
+        let alert_only: Vec<String> = keys
+            .iter()
+            .filter(|k| !listed.iter().any(|l| l.key.eq_ignore_ascii_case(k)))
+            .cloned()
+            .collect();
+        let uncovered = uncovered_alert_symbols(&keys, &self.alerts.watched_symbols());
+        let fresh: Vec<String> = uncovered
+            .iter()
+            .filter(|u| {
+                !self
+                    .uncovered_alerts
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(u))
+            })
+            .cloned()
+            .collect();
+        if self.quotes.is_some() && !fresh.is_empty() {
+            // Die Symbole zuerst und vollständig im Log (Codex Abschluss R2,
+            // R3): Der Toast kürzt bei schmalem Fenster.
+            log::warn!(
+                "Alarm-Symbole ohne Kursabo (höchstens {MAX_ALERT_QUOTES}): {}",
+                uncovered.join(", ")
+            );
+            self.notice(
+                fresh[0].clone(),
+                format!(
+                    "{} · Alarm nur mit offenem Chart (über {MAX_ALERT_QUOTES} ohne Watchlist)",
+                    fresh.join(", ")
+                ),
+            );
+        }
+        self.uncovered_alerts = uncovered;
+        self.quoted_keys = keys;
+        if let Some(q) = self.quotes.as_ref() {
+            q.set_list(list);
+        }
+        if alert_only != self.alert_quote_keys {
+            self.alert_quote_keys = alert_only;
+            self.sync_weekend_quotes();
+            self.sync_weekend_prefetch();
         }
     }
 
@@ -542,11 +723,19 @@ impl App {
             log::info!("{}", a.message(tick));
         }
         let now = Instant::now();
-        let extra_prev = self
+        let live = self
             .toast
-            .as_ref()
-            .filter(|t| now.duration_since(t.shown_at) < TOAST_TTL)
-            .map_or(0, |t| t.extra_count + 1);
+            .take()
+            .filter(|t| now.duration_since(t.shown_at) < TOAST_TTL);
+        let extra_prev = match &live {
+            Some(t) if !t.notice => t.extra_count + 1,
+            _ => 0,
+        };
+        // Ein verdrängter Hinweis kommt nach dem Alarm wieder.
+        if let Some(t) = live.filter(|t| t.notice) {
+            self.notices.push_front(t);
+            self.notices.truncate(MAX_QUEUED_NOTICES);
+        }
         let extra_count = extra_prev + fired.len().saturating_sub(1);
         notify::send_alert(
             "kerzen-watch",
@@ -558,6 +747,7 @@ impl App {
             text,
             extra_count,
             shown_at: now,
+            notice: false,
         });
         for w in &mut self.windows {
             w.want_frame();
@@ -624,11 +814,12 @@ impl App {
             return Err("Kurse ohne Verbindung".into());
         };
         let proxy = self.proxy.clone();
-        let worker = QuoteWorker::start(hub, self.watchlist.listed(), move |rows| {
+        let worker = QuoteWorker::start(hub, self.quote_list(), move |rows| {
             proxy.send_event(UserEvent::Quotes(rows)).is_ok()
         })
         .map_err(|e| format!("Kurs-Thread nicht gestartet: {e}"))?;
         self.quotes = Some(worker);
+        self.refresh_quotes();
         if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone())
             && hub.has_cache()
         {
@@ -795,7 +986,7 @@ impl App {
         let Some(worker) = self.weekend.as_ref() else {
             return;
         };
-        let listed = self.watchlist.listed();
+        let listed = self.quote_list();
         let mut watches = Vec::with_capacity(listed.len());
         for l in listed {
             // Offener Chart mit genau dieser Anfrage (vorderer Kontrakt, != 1W);
@@ -815,6 +1006,22 @@ impl App {
         }
         if watches != self.weekend_quotes {
             worker.set_quotes(watches.clone());
+            // Beginn und Ende einer Wochenend-Überwachung: keine alte Basis
+            // (Codex Abschluss R1, R3).
+            for old in &self.weekend_quotes {
+                if !watches.iter().any(|w| w.key.eq_ignore_ascii_case(&old.key)) {
+                    self.alerts.forget(PriceSource::WeekendQuote, &old.key);
+                }
+            }
+            for new in &watches {
+                if !self
+                    .weekend_quotes
+                    .iter()
+                    .any(|w| w.key.eq_ignore_ascii_case(&new.key))
+                {
+                    self.alerts.forget(PriceSource::WeekendQuote, &new.key);
+                }
+            }
             self.weekend_quotes = watches;
         }
     }
@@ -885,7 +1092,7 @@ impl App {
             p.set_weekend(false, Vec::new(), Vec::new());
             return;
         }
-        let listed = self.watchlist.listed();
+        let listed = self.quote_list();
         let mut specs = Vec::with_capacity(listed.len());
         for l in listed.iter().filter(|l| !l.background) {
             specs.push(l.spec.clone());
@@ -941,10 +1148,7 @@ impl App {
                 return;
             }
             ListAction::DismissToast => {
-                self.toast = None;
-                for w in &mut self.windows {
-                    w.want_frame();
-                }
+                self.next_toast();
                 return;
             }
             // Gilt einem Fenster oder allen ([`App::set_grid`],
@@ -972,9 +1176,7 @@ impl App {
             return;
         }
         self.watchlist.save();
-        if let Some(q) = self.quotes.as_ref() {
-            q.set_list(self.watchlist.listed());
-        }
+        self.refresh_quotes();
         self.sync_prefetch(true);
         self.sync_weekend_quotes();
         for w in &mut self.windows {
@@ -1529,6 +1731,83 @@ fn close_pane(p: &mut Pane) {
 /// Sammelt die Kerzenindex-Geometrien aller offenen Zellen zu `symbol`
 /// (je Kerzengröße einmal, aktive Zellen zuerst), damit liniengekoppelte
 /// Alarme exakt in ihrer Ursprungs-Kerzengröße ausgewertet werden.
+/// Höchstens so viele Symbole bekommen nur wegen eines Alarms ein Kursabo
+/// (zusätzlich zu den [`watchlist::MAX_ITEMS`] der Watchlist).
+pub const MAX_ALERT_QUOTES: usize = 20;
+
+/// [`App::quote_list`] ohne App: Watchlist zuerst, dann Alarm-Symbole ohne
+/// eigene Zeile (Groß-/Kleinschreibung egal), höchstens
+/// [`MAX_ALERT_QUOTES`]. Schlüssel, die keine Watchlist-Zeile werden
+/// könnten, fallen weg.
+fn quote_list_for(list: &Watchlist, alert_symbols: &[String]) -> Vec<Listed> {
+    let mut out = list.listed();
+    // Im Takt des Hintergrunds wie die Zeilen nur aus dem Depot: Sie sollen
+    // Start und Wiederverbindung der Charts nicht bremsen (Codex Abschluss R1).
+    let extra: Vec<Listed> = alert_symbols
+        .iter()
+        .filter(|k| !out.iter().any(|l| l.key.eq_ignore_ascii_case(k)))
+        .filter_map(|k| Item::parse(k))
+        .take(MAX_ALERT_QUOTES)
+        .map(|i| Listed {
+            key: i.key(),
+            spec: i.spec(),
+            background: true,
+        })
+        .collect();
+    out.extend(extra);
+    out
+}
+
+/// Führt `known` (schon gemeldete Nur-Alarm-Symbole ohne Echtzeitkurs) mit
+/// dem Stand `rows` nach und gibt die neu betroffenen als `"KEY Grund"`
+/// zurück. Ein Symbol fällt aus `known`, sobald es wieder frische
+/// Echtzeitkurse hat; veraltete oder wartende Zeilen ändern nichts.
+fn track_quote_problems(
+    rows: &[QuoteRow],
+    alert_only: &[String],
+    known: &mut Vec<String>,
+) -> Vec<String> {
+    // Wer kein Nur-Alarm-Symbol mehr ist (etwa jetzt in der Watchlist),
+    // fällt heraus und wird bei einem späteren Ausfall wieder gemeldet
+    // (Codex Abschluss R3).
+    known.retain(|k| alert_only.iter().any(|a| a.eq_ignore_ascii_case(k)));
+    let mut fresh = Vec::new();
+    for row in rows {
+        if !alert_only.iter().any(|k| k.eq_ignore_ascii_case(&row.key)) {
+            continue;
+        }
+        let problem = match row.status {
+            QuoteStatus::Failed(reason) => Some(reason),
+            QuoteStatus::Live if row.delayed && !row.stale => Some("nur verzögert"),
+            QuoteStatus::Live if !row.stale => None,
+            _ => continue,
+        };
+        let seen = known.iter().position(|k| k.eq_ignore_ascii_case(&row.key));
+        match (problem, seen) {
+            (Some(reason), None) => {
+                known.push(row.key.clone());
+                fresh.push(format!("{} {reason}", row.key));
+            }
+            (None, Some(i)) => {
+                known.remove(i);
+            }
+            _ => {}
+        }
+    }
+    fresh
+}
+
+/// Alarm-Symbole ohne Kursabo in `keys` (Schlüssel, die keine Zeile werden
+/// könnten, zählen nicht).
+fn uncovered_alert_symbols(keys: &[String], alert_symbols: &[String]) -> Vec<String> {
+    alert_symbols
+        .iter()
+        .filter(|s| Item::parse(s).is_some())
+        .filter(|s| !keys.iter().any(|k| k.eq_ignore_ascii_case(s)))
+        .cloned()
+        .collect()
+}
+
 fn geoms_for_symbol<'a>(windows: &'a [ChartWindow], symbol: &str) -> Vec<AlertGeom<'a>> {
     let mut out: Vec<AlertGeom<'a>> = Vec::new();
     for w in windows {

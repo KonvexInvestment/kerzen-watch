@@ -331,7 +331,11 @@ mod tests {
             ContextEntry::toggle("Logarithmische Skala", true, ContextAction::ToggleLogScale),
             ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
             ContextEntry::toggle("Sitzungsgrenzen", false, ContextAction::ToggleSessionBreaks),
-            ContextEntry::toggle("Vortages-Levels", false, ContextAction::ToggleKeyLevels),
+            ContextEntry::toggle(
+                "Levels: Vortag, Vorbörse, Nacht",
+                false,
+                ContextAction::ToggleKeyLevels,
+            ),
         ];
         // Klick nahe der rechten unteren Ecke klappt sauber ins Fenster hinein.
         let m = ContextMenuLayout::new((1190.0, 690.0), 1200, 700, 1.0, METRICS, &entries).unwrap();

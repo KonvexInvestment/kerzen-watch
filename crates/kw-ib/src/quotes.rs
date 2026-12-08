@@ -37,6 +37,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -181,7 +182,15 @@ pub struct QuoteRow {
     /// Eingangsreihenfolge (ohne verzögerte Kurse), damit Alarme auch schnelle
     /// Spitzen innerhalb von [`EMIT_EVERY`] erfassen.
     pub last_ticks: Vec<f64>,
+    /// Nummer des Abos, aus dem die Kurse stammen; neu bei jedem Abo, im
+    /// ganzen Programm eindeutig (0 = noch keins). Wechselt sie (neues Abo
+    /// nach 1101 oder Verbindungsverlust, neuer vorderer Kontrakt), ist der
+    /// erste Kurs für Alarme nur die neue Basis (Codex Abschluss R3).
+    pub generation: u64,
 }
+
+/// Nächste Nummer eines Abos ([`QuoteRow::generation`]).
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Ein Symbol der Watchlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +363,8 @@ struct Entry {
     unknown: bool,
     /// Gesammelte Echtzeit-`Last`-Kurse seit dem letzten `take_row`.
     pending_last: Vec<f64>,
+    /// Wie [`QuoteRow::generation`].
+    generation: u64,
 }
 
 impl Entry {
@@ -373,6 +384,7 @@ impl Entry {
             background: l.background,
             unknown: false,
             pending_last: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -428,6 +440,7 @@ impl Entry {
             name: self.instrument.as_ref().map(|i| i.local_symbol.clone()),
             unknown: self.unknown && matches!(self.status, QuoteStatus::Failed(_)),
             last_ticks,
+            generation: self.generation,
         }
     }
 
@@ -761,6 +774,7 @@ fn run(
                     Ok(sub) => {
                         e.sub = Some(sub);
                         e.retry_at = None;
+                        e.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(err) => e.fail(now, Fault::of(err.class()), &err),
                 }

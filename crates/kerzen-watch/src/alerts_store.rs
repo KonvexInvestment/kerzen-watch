@@ -385,6 +385,37 @@ impl AlertStore {
             .count()
     }
 
+    /// Symbole mit mindestens einem aktiven Alarm, ohne Doppelte (für die
+    /// Kursabos auch ohne Watchlist-Zeile). Reihenfolge nach dem ältesten
+    /// Alarm je Symbol (kleinste Kennung): Ein neues Symbol hinter der Grenze
+    /// [`crate::app::MAX_ALERT_QUOTES`] verdrängt so kein schon überwachtes
+    /// (Codex Abschluss R1).
+    pub fn watched_symbols(&self) -> Vec<String> {
+        let mut first: Vec<(u64, String)> = Vec::new();
+        for a in self
+            .alerts
+            .iter()
+            .filter(|a| a.enabled && a.symbol != "_OFFLINE")
+        {
+            match first
+                .iter_mut()
+                .find(|(_, s)| s.eq_ignore_ascii_case(&a.symbol))
+            {
+                Some(entry) => entry.0 = entry.0.min(a.id),
+                None => first.push((a.id, a.symbol.clone())),
+            }
+        }
+        first.sort_by_key(|(id, _)| *id);
+        first.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Vergisst die letzte Beobachtung von `symbol` aus `source`, etwa wenn
+    /// sein Kursabo endet: Ein späteres Abo beginnt mit einer neuen Basis,
+    /// statt die Lücke als Kreuzung zu werten (Codex Abschluss R1).
+    pub fn forget(&mut self, source: PriceSource, symbol: &str) {
+        self.last_obs.remove(&(source, normalize_key(symbol)));
+    }
+
     /// Gesamtzahl der belegten Alarm-Slots (für Tests).
     #[cfg(test)]
     pub fn total_count(&self) -> usize {

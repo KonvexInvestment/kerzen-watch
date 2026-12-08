@@ -100,7 +100,7 @@ impl Default for Palette {
             crosshair: Srgb8::new(0x75, 0x86, 0x96),
             label_back: Srgb8::new(0x36, 0x3a, 0x45),
             weekend_back: Srgb8::new(0x18, 0x1e, 0x2c),
-            extended_back: Srgb8::new(0x16, 0x1b, 0x28),
+            extended_back: Srgb8::new(0x19, 0x1f, 0x2f),
             grid: Srgb8::new(0x1d, 0x22, 0x2e),
             panel_back: Srgb8::new(0x18, 0x1c, 0x27),
             hover_back: Srgb8::new(0x23, 0x28, 0x36),

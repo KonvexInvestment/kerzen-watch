@@ -125,7 +125,14 @@ impl ApplicationHandler<UserEvent> for App {
                             self.alerts.clear_source(PriceSource::WeekendQuote);
                         } else if self.persist_alerts {
                             for q in &rows {
-                                if !q.stale {
+                                // Nur laufende Überwachungen: Ein Stand aus
+                                // einer schon beendeten legt keine neue
+                                // Basis an (Codex Abschluss R3).
+                                let watched = self
+                                    .weekend_quotes
+                                    .iter()
+                                    .any(|w| w.key.eq_ignore_ascii_case(&q.key));
+                                if !q.stale && watched {
                                     self.evaluate_quote_price(
                                         PriceSource::WeekendQuote,
                                         &q.key,
@@ -135,9 +142,12 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                         }
+                        let redraw = self.watchlist.weekend_quotes_change_rows(&rows);
                         self.watchlist.set_weekend_quotes(rows);
-                        for w in &mut self.windows {
-                            w.list_changed();
+                        if redraw {
+                            for w in &mut self.windows {
+                                w.list_changed();
+                            }
                         }
                     }
                 }
@@ -211,9 +221,9 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(worker) = self.weekend.as_ref()
                     && let Some(hub) = self.setup.as_ref().map(|s| &s.hub)
                 {
+                    // Auch Symbole nur mit Alarm (Codex Abschluss R2).
                     let keys: Vec<String> = self
-                        .watchlist
-                        .listed()
+                        .quote_list()
                         .into_iter()
                         .filter(|l| {
                             hub.instrument_in_memory(&l.spec, None)
@@ -235,6 +245,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Quotes(rows) => {
                 if self.persist_alerts {
                     for row in &rows {
+                        self.note_generation(row);
                         // Nur frische Echtzeit-Ticks (nie verzögert, nie über
                         // aktivem Wochenendkurs) und in ungebündelter Eingangsfolge!
                         if !row.stale
@@ -244,6 +255,9 @@ impl ApplicationHandler<UserEvent> for App {
                                 && self.watchlist.has_weekend_quote(&row.key))
                         {
                             for &price in &row.last_ticks {
+                                if !self.is_quoted(&row.key) {
+                                    break;
+                                }
                                 self.evaluate_quote_price(
                                     PriceSource::IbQuote,
                                     &row.key,
@@ -254,9 +268,13 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 }
+                self.check_alert_quotes(&rows);
+                let redraw = self.watchlist.quotes_change_rows(&rows);
                 self.watchlist.set_quotes(rows);
-                for w in &mut self.windows {
-                    w.list_changed();
+                if redraw {
+                    for w in &mut self.windows {
+                        w.list_changed();
+                    }
                 }
             }
             UserEvent::Search(result) => {
@@ -282,9 +300,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Gruppe „Depot“: neue Symbole brauchen Kurse und Vorladen.
                 if self.watchlist.set_depot(&depot_targets(&holdings)) {
                     log::info!("Depot: {} Ziele", self.watchlist.depot().len());
-                    if let Some(q) = self.quotes.as_ref() {
-                        q.set_list(self.watchlist.listed());
-                    }
+                    self.refresh_quotes();
                     self.sync_prefetch(true);
                     self.sync_weekend_quotes();
                 }
@@ -434,7 +450,7 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(Some(ListAction::KeyLevels(on))) => self.set_key_levels(on),
             Ok(Some(ListAction::AlertSound(on))) => self.set_alert_sound(on),
             Ok(Some(ListAction::FocusToast(symbol))) => {
-                self.toast = None;
+                self.next_toast();
                 if self.windows[i].can_switch()
                     && let Some(item) = Item::parse(&symbol)
                 {
@@ -471,10 +487,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(toast) = self.toast.as_ref()
             && now_instant.duration_since(toast.shown_at) >= TOAST_TTL
         {
-            self.toast = None;
-            for w in &mut self.windows {
-                w.want_frame();
-            }
+            self.next_toast();
         }
         let now = Timestamp::now();
         let now_secs = now.as_second();

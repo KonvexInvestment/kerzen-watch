@@ -36,7 +36,7 @@ const WEEKEND_LABEL: &str = "Wochenendhandel (Hyperliquid)";
 const ETH_LABEL: &str = "Vor-/Nachbörse Aktien (ETH)";
 const GRID_LABEL: &str = "Gitterlinien";
 const SESSION_BREAKS_LABEL: &str = "Sitzungsgrenzen";
-const KEY_LEVELS_LABEL: &str = "Vortages-Levels (PDH/PDL/PDC)";
+const KEY_LEVELS_LABEL: &str = "Levels: Vortag, Vorbörse, Nacht";
 const ALERT_SOUND_LABEL: &str = "Alarm-Ton & Mitteilung";
 const FOOTER: &str = "Esc schließt";
 /// Schlüssel der Farben in `einstellungen.txt`.
@@ -712,7 +712,7 @@ mod tests {
                 ("○ Vor-/Nachbörse Aktien (ETH)", TextStyle::Normal),
                 ("● Gitterlinien", TextStyle::Crosshair),
                 ("○ Sitzungsgrenzen", TextStyle::Normal),
-                ("○ Vortages-Levels (PDH/PDL/PDC)", TextStyle::Normal),
+                ("○ Levels: Vortag, Vorbörse, Nacht", TextStyle::Normal),
                 ("● Alarm-Ton & Mitteilung", TextStyle::Crosshair),
                 ("Esc schließt", TextStyle::Normal),
                 ("×", TextStyle::Strong),

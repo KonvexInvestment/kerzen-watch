@@ -861,3 +861,144 @@ fn ib_and_weekend_quotes_are_isolated_per_source() {
     assert_eq!(wk.len(), 1);
     alerts.clear_source(PriceSource::WeekendQuote);
 }
+
+#[test]
+fn alert_symbols_without_a_watchlist_row_get_quotes() {
+    let list = Watchlist::parse("SPY\nQQQ@NASDAQ\n");
+    let mut alerts = AlertStore::default();
+    alerts.add_price_alert("spy", 600.0, AlertCondition::Crossing, false, String::new());
+    alerts.add_price_alert("IWM", 220.0, AlertCondition::Crossing, false, String::new());
+    alerts.add_price_alert(
+        "#756733",
+        5.0,
+        AlertCondition::Crossing,
+        false,
+        String::new(),
+    );
+    // Reihenfolge nach dem ältesten Alarm je Symbol.
+    let symbols = alerts.watched_symbols();
+    assert_eq!(symbols, vec!["SPY", "IWM", "#756733"]);
+    let quoted = quote_list_for(&list, &symbols);
+    let keys: Vec<String> = quoted.iter().map(|l| l.key.clone()).collect();
+    // SPY steht schon in der Watchlist und zählt nur einmal.
+    assert_eq!(keys, vec!["SPY", "QQQ@NASDAQ", "IWM", "#756733"]);
+    // Nur-Alarm-Symbole laufen im Takt des Hintergrunds.
+    assert!(quoted[2..].iter().all(|l| l.background));
+    assert_eq!(&quoted[..2], &list.listed()[..]);
+    assert!(uncovered_alert_symbols(&keys, &symbols).is_empty());
+
+    // Ohne Alarme bleibt es die Watchlist; zu viele Alarm-Symbole werden gekappt.
+    assert_eq!(quote_list_for(&list, &[]), list.listed());
+    let mut many_alerts = AlertStore::default();
+    for i in 0..MAX_ALERT_QUOTES + 5 {
+        many_alerts.add_price_alert(
+            &format!("X{i}"),
+            1.0,
+            AlertCondition::Crossing,
+            false,
+            String::new(),
+        );
+    }
+    let many = many_alerts.watched_symbols();
+    let capped = quote_list_for(&list, &many);
+    assert_eq!(capped.len(), list.listed().len() + MAX_ALERT_QUOTES);
+    let keys: Vec<String> = capped.iter().map(|l| l.key.clone()).collect();
+    // Die ältesten bleiben überwacht; die fünf neuesten nicht, und sie
+    // werden gemeldet. Ein später angelegtes Symbol, das alphabetisch vorne
+    // stünde, verdrängt keins (Codex Abschluss R1).
+    assert!(keys.contains(&"X0".to_owned()) && keys.contains(&"X19".to_owned()));
+    let open = uncovered_alert_symbols(&keys, &many);
+    assert_eq!(open, vec!["X20", "X21", "X22", "X23", "X24"]);
+    many_alerts.add_price_alert("A", 1.0, AlertCondition::Crossing, false, String::new());
+    let again = many_alerts.watched_symbols();
+    let keys_again: Vec<String> = quote_list_for(&list, &again)
+        .into_iter()
+        .map(|l| l.key)
+        .collect();
+    assert_eq!(keys_again, keys);
+    assert_eq!(
+        uncovered_alert_symbols(&keys_again, &again).last().unwrap(),
+        "A"
+    );
+}
+
+#[test]
+fn forgetting_a_quote_baseline_needs_a_fresh_one() {
+    let mut alerts = AlertStore::default();
+    alerts.add_price_alert("IWM", 220.0, AlertCondition::Crossing, false, String::new());
+    alerts.seed_source_if_unset(PriceSource::IbQuote, "IWM", 100, 210.0);
+    let drawings = DrawingStore::default();
+    // Gegenprobe: Mit Basis 210 löste 230 aus.
+    let mut kept = alerts.clone();
+    assert_eq!(
+        kept.on_observation(
+            PriceSource::IbQuote,
+            "IWM",
+            200,
+            230.0,
+            false,
+            &drawings,
+            &[]
+        )
+        .len(),
+        1
+    );
+    alerts.forget(PriceSource::IbQuote, "iwm");
+    // Nach dem Vergessen ist der erste Kurs nur die neue Basis: kein Alarm,
+    // obwohl er auf der anderen Seite der Linie liegt.
+    assert!(
+        alerts
+            .on_observation(
+                PriceSource::IbQuote,
+                "IWM",
+                200,
+                230.0,
+                false,
+                &drawings,
+                &[]
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn hidden_alert_quotes_without_realtime_are_reported_once() {
+    let row = |key: &str, status: QuoteStatus, delayed: bool, stale: bool| QuoteRow {
+        key: key.to_owned(),
+        quote: kw_ib::quotes::Quote::default(),
+        min_tick: None,
+        status,
+        stale,
+        delayed,
+        name: None,
+        unknown: false,
+        last_ticks: Vec::new(),
+        generation: 0,
+    };
+    let alert_only = vec!["IWM".to_owned(), "#756733".to_owned()];
+    let mut known = Vec::new();
+    let rows = vec![
+        row("SPY", QuoteStatus::Failed("kein Abo"), false, false),
+        row("IWM", QuoteStatus::Failed("kein Abo"), false, false),
+        row("#756733", QuoteStatus::Live, true, false),
+    ];
+    // Watchlist-Zeilen (SPY) zeigen ihren Zustand selbst; gemeldet werden
+    // nur die Nur-Alarm-Symbole, jedes einmal.
+    assert_eq!(
+        track_quote_problems(&rows, &alert_only, &mut known),
+        vec!["IWM kein Abo", "#756733 nur verzögert"]
+    );
+    assert!(track_quote_problems(&rows, &alert_only, &mut known).is_empty());
+    // Veraltet oder wartend ändert nichts; frische Echtzeitkurse heben die
+    // Meldung auf, ein neuer Ausfall meldet wieder.
+    let waiting = vec![row("IWM", QuoteStatus::Waiting, false, false)];
+    assert!(track_quote_problems(&waiting, &alert_only, &mut known).is_empty());
+    assert_eq!(known.len(), 2);
+    let live = vec![row("IWM", QuoteStatus::Live, false, false)];
+    assert!(track_quote_problems(&live, &alert_only, &mut known).is_empty());
+    assert_eq!(known, vec!["#756733"]);
+    assert_eq!(
+        track_quote_problems(&rows[1..2], &alert_only, &mut known),
+        vec!["IWM kein Abo"]
+    );
+}

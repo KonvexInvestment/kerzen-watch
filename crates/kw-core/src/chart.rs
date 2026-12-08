@@ -618,10 +618,14 @@ pub fn bar_countdown_session(
 }
 
 /// Handelstag von `sync_time` für datierte Zielkerzen (`1D`/`1W`):
-/// - US-Futures nach Globex-Sitzungskonvention (`America/Chicago`, ab 17:00 CT
-///   zählt der Folgetag; 16:00–17:00 CT ist die tägliche Pause → `None`);
-/// - aktive Hyperliquid-Wochenend-Tageskerzen sowie Aktien/Indizes nach dem
-///   Ortsdatum der Börsenzeitzone.
+/// - aktive Hyperliquid-Wochenend-Tageskerzen nach dem Ortsdatum;
+/// - in einer bekannten IB-Sitzung (höchstens 24 h) das Datum ihres Endes,
+///   so zählt eine Abendsitzung für den Folgetag (Codex Abschluss R1, R2:
+///   in beiden Richtungen des Fadenkreuz-Syncs gleich);
+/// - sonst US-Futures nach Globex-Sitzungskonvention (`America/Chicago`, ab
+///   17:00 CT zählt der Folgetag; 16:00–17:00 CT ist die tägliche Pause →
+///   `None`);
+/// - sonst das Ortsdatum der Börsenzeitzone.
 fn trading_date_for(sync_time: i64, ctx: &BarContext<'_>, allow_weekend_d1: bool) -> Option<Date> {
     let ts = Timestamp::from_second(sync_time).ok()?;
     if allow_weekend_d1
@@ -629,6 +633,24 @@ fn trading_date_for(sync_time: i64, ctx: &BarContext<'_>, allow_weekend_d1: bool
         && ctx.weekend_end.is_some_and(|we| sync_time < we)
     {
         return Some(ctx.zone.to_datetime(ts).date());
+    }
+    if let Some((start, end)) = ctx.hours.and_then(|h| h.session_bounds_at(sync_time))
+        && end - start <= MAX_SESSION_FOR_DATE
+    {
+        let date_of = |t: i64| {
+            Timestamp::from_second(t)
+                .ok()
+                .map(|ts| ctx.zone.to_datetime(ts).date())
+        };
+        let (first, last) = (date_of(start)?, date_of(end - 1)?);
+        // Eine Nachtsitzung, die ins Wochenende reicht (Fr-Abend bis Sa
+        // früh), gehört zum nächsten Werktag (Codex Abschluss R3).
+        let skip = match last.weekday() {
+            Weekday::Saturday if last > first => 2,
+            Weekday::Sunday if last > first => 1,
+            _ => 0,
+        };
+        return crate::weekend::date_shift(last, skip);
     }
     if is_us_future(ctx) {
         let chi = TimeZone::get("America/Chicago").ok()?;
@@ -651,25 +673,97 @@ fn monday_of(d: Date) -> Option<Date> {
     crate::weekend::date_shift(d, -offset)
 }
 
+/// Ort eines synchronisierten Fadenkreuzes: Zeit der Quellkerze und, wenn die
+/// Quelle datiert ist (`1D`/`1W`), ihr Handelstag (bei Wochen der Montag).
+///
+/// Datierte Kerzen stehen für ein Datum, nicht für einen Zeitpunkt; ihre Zeit
+/// ist Mitternacht in der Börsenzeitzone der Quelle. In einer anderen
+/// Zeitzone gedeutet fiele sie auf den Vortag (London-Dienstag 00:00 ist in
+/// New York noch Montag), deshalb trägt der Punkt das Datum mit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncPoint {
+    pub time: i64,
+    pub date: Option<Date>,
+}
+
+impl SyncPoint {
+    /// Ein Zeitpunkt (Intraday-Quelle).
+    pub fn instant(time: i64) -> SyncPoint {
+        SyncPoint { time, date: None }
+    }
+
+    /// Punkt der Kerze mit Zeit `bar_time` aus einer Reihe mit `bar_size` in
+    /// der Börsenzeitzone `zone`.
+    pub fn of_bar(bar_time: i64, bar_size: BarSize, zone: &TimeZone) -> SyncPoint {
+        let date = bar_size
+            .is_dated()
+            .then(|| Timestamp::from_second(bar_time).ok())
+            .flatten()
+            .map(|t| zone.to_datetime(t).date());
+        let date = match bar_size {
+            BarSize::W1 => date.and_then(monday_of),
+            _ => date,
+        };
+        SyncPoint {
+            time: bar_time,
+            date,
+        }
+    }
+}
+
+/// Längste Sitzung, deren Ende als Handelstag gilt; längere (zusammen-
+/// hängende Sitzungen über mehrere Tage) sagen über den Tag nichts.
+const MAX_SESSION_FOR_DATE: i64 = 24 * 3600;
+
+/// Handelstag einer Intraday-Kerze ab `time` (für Ziele aus datierten
+/// Quellen): wie [`trading_date_for`] samt Wochenendüberlagerung, deren
+/// Tageskerzen nach dem Ortsdatum gebildet sind (Codex Abschluss R1); in der
+/// Wartungspause der US-Futures das Ortsdatum.
+fn intraday_trading_date(time: i64, ctx: &BarContext<'_>) -> Option<Date> {
+    trading_date_for(time, ctx, true).or_else(|| {
+        Timestamp::from_second(time)
+            .ok()
+            .map(|ts| ctx.zone.to_datetime(ts).date())
+    })
+}
+
 /// Spalte für ein zeitbasiert synchronisiertes Fadenkreuz aus einer anderen
 /// Zelle des Rasters; `None`, wenn `sync_time` in eine Handelslücke fällt
-/// oder außerhalb des sichtbaren Ausschnitts liegt.
-///
-/// Datierte Reihen (`1D`, `1W`) ordnen über den Handelstag zu (bei US-Futures
-/// inkl. Globex-Abendhandel ab 17:00 Chicago für den Folgetag), Intraday-Reihen
-/// über das tatsächliche Kerzen- und Sitzungsende ([`bar_end_time`]).
+/// oder außerhalb des sichtbaren Ausschnitts liegt. Wie [`sync_column_at`]
+/// mit einem Zeitpunkt ohne Datum.
 pub fn sync_column(
     bars: &[Bar],
     ctx: &BarContext<'_>,
     view: &Viewport,
     sync_time: i64,
 ) -> Option<Column> {
+    sync_column_at(bars, ctx, view, SyncPoint::instant(sync_time))
+}
+
+/// Spalte für ein synchronisiertes Fadenkreuz am Punkt `point`.
+///
+/// - Datierte Ziele (`1D`, `1W`) ordnen über den Handelstag zu: aus einer
+///   datierten Quelle deren Datum, sonst der Handelstag des Zeitpunkts (bei
+///   US-Futures inkl. Globex-Abendhandel ab 17:00 Chicago für den Folgetag).
+/// - Intraday-Ziele aus einer datierten Quelle zeigen die erste Kerze dieses
+///   Handelstags, sonst die Kerze, deren tatsächliches Kerzen- und
+///   Sitzungsende ([`bar_end_time`]) nach dem Zeitpunkt liegt.
+pub fn sync_column_at(
+    bars: &[Bar],
+    ctx: &BarContext<'_>,
+    view: &Viewport,
+    point: SyncPoint,
+) -> Option<Column> {
     if bars.is_empty() || !view.plot.is_drawable() {
         return None;
     }
+    let sync_time = point.time;
     let idx = match ctx.bar_size {
         BarSize::D1 => {
-            let target = trading_date_for(sync_time, ctx, true)?;
+            let target = match point.date {
+                Some(d) => d,
+                None => trading_date_for(sync_time, ctx, true)?,
+            };
             let bar_date = |b: &Bar| {
                 Timestamp::from_second(b.time)
                     .ok()
@@ -679,7 +773,10 @@ pub fn sync_column(
             (bars.get(i).and_then(bar_date) == Some(target)).then_some(i)?
         }
         BarSize::W1 => {
-            let target = trading_date_for(sync_time, ctx, false)?;
+            let target = match point.date {
+                Some(d) => d,
+                None => trading_date_for(sync_time, ctx, false)?,
+            };
             if matches!(target.weekday(), Weekday::Saturday | Weekday::Sunday) {
                 return None;
             }
@@ -691,6 +788,14 @@ pub fn sync_column(
             };
             let i = bars.partition_point(|b| bar_mon(b).is_some_and(|m| m < target_mon));
             (bars.get(i).and_then(bar_mon) == Some(target_mon)).then_some(i)?
+        }
+        _ if point.date.is_some() => {
+            let target = point.date?;
+            let i = bars.partition_point(|b| {
+                intraday_trading_date(b.time, ctx).is_some_and(|d| d < target)
+            });
+            (bars.get(i).and_then(|b| intraday_trading_date(b.time, ctx)) == Some(target))
+                .then_some(i)?
         }
         _ => {
             let i = bars
@@ -4308,5 +4413,250 @@ mod tests {
             Some(0)
         );
         assert!(sync_column(&bars, &fut_ctx, &view, bf_1200 + 20 * 60).is_none());
+    }
+
+    fn day_bar(time: i64, close: f64) -> Bar {
+        Bar {
+            time,
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 0.0,
+        }
+    }
+
+    fn at(text: &str) -> i64 {
+        text.parse::<Timestamp>().unwrap().as_second()
+    }
+
+    #[test]
+    fn dated_sync_keeps_the_trading_date_across_time_zones() {
+        let london = TimeZone::get("Europe/London").unwrap();
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let plot = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 400,
+            height: 300,
+        };
+        // Quelle: Londoner Tageskerze Di 2026-12-01 (Mitternacht London =
+        // 00:00 UTC, in New York noch Montag 19:00).
+        let src = SyncPoint::of_bar(at("2026-12-01T00:00:00Z"), BarSize::D1, &london);
+        assert_eq!(src.date, Some(jiff::civil::date(2026, 12, 1)));
+        // Ziel: New Yorker Tageskerzen Mo und Di (Mitternacht New York).
+        let ny_d1 = vec![
+            day_bar(at("2026-11-30T05:00:00Z"), 600.0),
+            day_bar(at("2026-12-01T05:00:00Z"), 601.0),
+        ];
+        let view = Viewport::start(&ny_d1, plot, 1.0, 0.01);
+        let ctx = BarContext {
+            bar_size: BarSize::D1,
+            kind: InstrumentKind::Stock,
+            currency: "USD",
+            zone: &ny,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: None,
+        };
+        // Nur der Zeitpunkt träfe den Montag; mit Datum der Dienstag.
+        assert_eq!(
+            sync_column(&ny_d1, &ctx, &view, src.time).map(|c| c.first),
+            Some(0)
+        );
+        assert_eq!(
+            sync_column_at(&ny_d1, &ctx, &view, src).map(|c| c.first),
+            Some(1)
+        );
+
+        // Wochen: Londoner Woche ab Mo 2026-11-30 00:00 London (in New York
+        // Sonntag), New Yorker Wochenkerzen ab Mo 2026-11-23 und 2026-11-30.
+        let src_w = SyncPoint::of_bar(at("2026-11-30T00:00:00Z"), BarSize::W1, &london);
+        assert_eq!(src_w.date, Some(jiff::civil::date(2026, 11, 30)));
+        let ny_w1 = vec![
+            day_bar(at("2026-11-23T05:00:00Z"), 590.0),
+            day_bar(at("2026-11-30T05:00:00Z"), 600.0),
+        ];
+        let view_w = Viewport::start(&ny_w1, plot, 1.0, 0.01);
+        let ctx_w = BarContext {
+            bar_size: BarSize::W1,
+            ..ctx.clone()
+        };
+        assert!(
+            sync_column(&ny_w1, &ctx_w, &view_w, src_w.time).is_none(),
+            "Sonntag in New York wird als Zeitpunkt verworfen"
+        );
+        assert_eq!(
+            sync_column_at(&ny_w1, &ctx_w, &view_w, src_w).map(|c| c.first),
+            Some(1)
+        );
+
+        // Intraday-Ziel aus datierter Quelle: erste Kerze des Handelstags.
+        let ny_h1 = vec![
+            day_bar(at("2026-11-30T20:00:00Z"), 600.0),
+            day_bar(at("2026-12-01T14:30:00Z"), 601.0),
+            day_bar(at("2026-12-01T15:30:00Z"), 602.0),
+        ];
+        let view_h = Viewport::start(&ny_h1, plot, 1.0, 0.01);
+        let ctx_h = BarContext {
+            bar_size: BarSize::H1,
+            ..ctx.clone()
+        };
+        assert_eq!(
+            sync_column_at(&ny_h1, &ctx_h, &view_h, src).map(|c| c.first),
+            Some(1)
+        );
+        // Intraday-Quelle bleibt ein Zeitpunkt.
+        let intraday = SyncPoint::of_bar(at("2026-12-01T15:45:00Z"), BarSize::M15, &ny);
+        assert_eq!(intraday.date, None);
+        assert_eq!(
+            sync_column_at(&ny_h1, &ctx_h, &view_h, intraday).map(|c| c.first),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn dated_sync_into_weekend_overlay_and_overnight_sessions() {
+        let chicago = TimeZone::get("America/Chicago").unwrap();
+        let plot = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 400,
+            height: 300,
+        };
+        // ES-Stundenkerzen mit Wochenendüberlagerung ab Fr 16:00 CT: Fr
+        // 17:00 CT gehört nach der Globex-Regel zum Folgetag, in der
+        // Überlagerung aber zum Freitag (Tageskerzen nach Ortsdatum).
+        let es_h1 = vec![
+            day_bar(at("2026-12-04T21:00:00Z"), 6000.0), // Fr 15:00 CT (IB)
+            day_bar(at("2026-12-04T23:00:00Z"), 6001.0), // Fr 17:00 CT (HL)
+            day_bar(at("2026-12-05T06:00:00Z"), 6002.0), // Sa 00:00 CT (HL)
+            day_bar(at("2026-12-05T07:00:00Z"), 6003.0), // Sa 01:00 CT (HL)
+        ];
+        let view = Viewport::start(&es_h1, plot, 1.0, 0.25);
+        let ctx = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Future,
+            currency: "USD",
+            zone: &chicago,
+            extended_hours: false,
+            weekend_from: Some(at("2026-12-04T22:00:00Z")),
+            weekend_end: Some(at("2026-12-06T23:00:00Z")),
+            hours: None,
+        };
+        let saturday = SyncPoint::of_bar(at("2026-12-05T06:00:00Z"), BarSize::D1, &chicago);
+        assert_eq!(saturday.date, Some(jiff::civil::date(2026, 12, 5)));
+        assert_eq!(
+            sync_column_at(&es_h1, &ctx, &view, saturday).map(|c| c.first),
+            Some(2),
+            "Samstag in der Überlagerung, nicht Fr 17:00 CT"
+        );
+
+        // Auslands-Future mit Abendsitzung Mo 18:00 bis Di 06:00 (Ortszeit),
+        // dann Di 08:00 bis 17:00: Die Abendsitzung zählt zum Dienstag.
+        let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
+        let hours = crate::hours::MarketHours::parse(
+            &["20261130:1800-20261201:0600", "20261201:0800-1700"],
+            &tokyo,
+        )
+        .unwrap();
+        let jp_h1 = vec![
+            day_bar(at("2026-11-30T07:00:00Z"), 100.0), // Mo 16:00 (davor)
+            day_bar(at("2026-11-30T09:00:00Z"), 101.0), // Mo 18:00 → Di
+            day_bar(at("2026-11-30T15:00:00Z"), 102.0), // Di 00:00
+        ];
+        let view_jp = Viewport::start(&jp_h1, plot, 1.0, 0.01);
+        let ctx_jp = BarContext {
+            bar_size: BarSize::H1,
+            kind: InstrumentKind::Future,
+            currency: "JPY",
+            zone: &tokyo,
+            extended_hours: false,
+            weekend_from: None,
+            weekend_end: None,
+            hours: Some(&hours),
+        };
+        let tuesday = SyncPoint::of_bar(at("2026-11-30T15:00:00Z"), BarSize::D1, &tokyo);
+        assert_eq!(tuesday.date, Some(jiff::civil::date(2026, 12, 1)));
+        assert_eq!(
+            sync_column_at(&jp_h1, &ctx_jp, &view_jp, tuesday).map(|c| c.first),
+            Some(1),
+            "erste Kerze der Abendsitzung, die zum Dienstag zählt"
+        );
+        // Rückweg: Die Kerze Mo 18:00 zeigt in den Tageskerzen den Dienstag
+        // (Codex Abschluss R2); Mo 16:00 außerhalb der Sitzungen den Montag.
+        let jp_d1 = vec![
+            day_bar(at("2026-11-29T15:00:00Z"), 100.0), // Mo
+            day_bar(at("2026-11-30T15:00:00Z"), 101.0), // Di
+        ];
+        let view_d = Viewport::start(&jp_d1, plot, 1.0, 0.01);
+        let ctx_d = BarContext {
+            bar_size: BarSize::D1,
+            ..ctx_jp.clone()
+        };
+        assert_eq!(
+            sync_column(&jp_d1, &ctx_d, &view_d, at("2026-11-30T09:00:00Z")).map(|c| c.first),
+            Some(1)
+        );
+        assert_eq!(
+            sync_column(&jp_d1, &ctx_d, &view_d, at("2026-11-30T07:00:00Z")).map(|c| c.first),
+            Some(0)
+        );
+
+        // Freitagabend-Sitzung bis Samstag früh zählt zum Montag (Codex
+        // Abschluss R3), in beiden Richtungen und für Wochen.
+        let fri = crate::hours::MarketHours::parse(
+            &[
+                "20261204:0845-1545",
+                "20261204:1700-20261205:0600",
+                "20261207:0845-1545",
+            ],
+            &tokyo,
+        )
+        .unwrap();
+        let ctx_fri = BarContext {
+            hours: Some(&fri),
+            ..ctx_jp.clone()
+        };
+        let fri_h1 = vec![
+            day_bar(at("2026-12-04T05:00:00Z"), 100.0), // Fr 14:00
+            day_bar(at("2026-12-04T08:00:00Z"), 101.0), // Fr 17:00 → Mo
+            day_bar(at("2026-12-06T23:45:00Z"), 102.0), // Mo 08:45
+        ];
+        let view_fri = Viewport::start(&fri_h1, plot, 1.0, 0.01);
+        let monday = SyncPoint::of_bar(at("2026-12-06T15:00:00Z"), BarSize::D1, &tokyo);
+        assert_eq!(monday.date, Some(jiff::civil::date(2026, 12, 7)));
+        assert_eq!(
+            sync_column_at(&fri_h1, &ctx_fri, &view_fri, monday).map(|c| c.first),
+            Some(1)
+        );
+        let fri_d1 = vec![
+            day_bar(at("2026-12-03T15:00:00Z"), 100.0), // Fr
+            day_bar(at("2026-12-06T15:00:00Z"), 101.0), // Mo
+        ];
+        let view_fd = Viewport::start(&fri_d1, plot, 1.0, 0.01);
+        let ctx_fd = BarContext {
+            bar_size: BarSize::D1,
+            ..ctx_fri.clone()
+        };
+        assert_eq!(
+            sync_column(&fri_d1, &ctx_fd, &view_fd, at("2026-12-04T20:00:00Z")).map(|c| c.first),
+            Some(1),
+            "Sa 05:00 Tokio in der Nachtsitzung → Montag"
+        );
+        let fri_w1 = vec![
+            day_bar(at("2026-11-29T15:00:00Z"), 100.0), // Woche ab Mo 30.11.
+            day_bar(at("2026-12-06T15:00:00Z"), 101.0), // Woche ab Mo 07.12.
+        ];
+        let view_fw = Viewport::start(&fri_w1, plot, 1.0, 0.01);
+        let ctx_fw = BarContext {
+            bar_size: BarSize::W1,
+            ..ctx_fri.clone()
+        };
+        assert_eq!(
+            sync_column(&fri_w1, &ctx_fw, &view_fw, at("2026-12-04T20:00:00Z")).map(|c| c.first),
+            Some(1)
+        );
     }
 }

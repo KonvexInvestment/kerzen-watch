@@ -1752,11 +1752,13 @@ fn snapshot_p1() {
                 p
             })
             .collect();
-        // Maus in Zelle 0 auf der 90. Kerze → synchronisiertes Fadenkreuz in Zellen 1–3.
+        // Maus in Zelle 0 auf einer Kerze der regulären Sitzung →
+        // synchronisiertes Fadenkreuz in Zellen 1–3 (deren Kontext kennt ohne
+        // Live-Abo keine Vor-/Nachbörse; eine Kerze nach 16:00 träfe dort nichts).
         let layout0 = panes[0].layout(cells[0], scale);
         panes[0].input(
             Input::CursorMoved {
-                x: f64::from(layout0.plot.width) * 0.65,
+                x: f64::from(layout0.plot.width) * 0.5,
                 y: f64::from(layout0.plot.height) * 0.45,
             },
             cells[0],
@@ -1955,7 +1957,7 @@ fn snapshot_p2a() {
             ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
             ContextEntry::toggle("Sitzungsgrenzen", true, ContextAction::ToggleSessionBreaks),
             ContextEntry::toggle(
-                "Vortages-Levels (PDH/PDL)",
+                "Levels: Vortag, Vorbörse, Nacht",
                 true,
                 ContextAction::ToggleKeyLevels,
             ),
@@ -1966,7 +1968,7 @@ fn snapshot_p2a() {
         context_menu_scene(&ctx, Some(0), &mut scene);
         let toast = AlertToastLayout::new(
             topbar.height,
-            i64::from(w),
+            pane::toast_right_edge(&panes, &cells, scale).unwrap_or(i64::from(w)),
             w,
             h,
             scale,

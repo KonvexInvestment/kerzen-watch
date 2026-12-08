@@ -668,6 +668,43 @@ impl Watchlist {
         self.quotes = rows;
     }
 
+    /// Schlüssel aller Zeilen, die die Leiste zeigen kann (auch hinter der
+    /// Grenze der Abos, [`MAX_ITEMS`]).
+    fn shown_keys(&self) -> Vec<String> {
+        self.items().into_iter().map(Item::key).collect()
+    }
+
+    /// `true`, wenn `rows` gegen den gemerkten Stand eine Zeile der Leiste
+    /// ändert. Kurse von Symbolen, die nur wegen eines Alarms abonniert
+    /// sind, und die Liste der Einzelkurse für Alarme zählen nicht: Sie
+    /// zeichnen die Leiste nicht neu (Codex Abschluss R1, R2).
+    pub fn quotes_change_rows(&self, rows: &[QuoteRow]) -> bool {
+        let keys = self.shown_keys();
+        let shown = |rs: &[QuoteRow]| -> Vec<QuoteRow> {
+            rs.iter()
+                .filter(|r| keys.iter().any(|k| k.eq_ignore_ascii_case(&r.key)))
+                .map(|r| QuoteRow {
+                    last_ticks: Vec::new(),
+                    generation: 0,
+                    ..r.clone()
+                })
+                .collect()
+        };
+        shown(&self.quotes) != shown(rows)
+    }
+
+    /// Wie [`Self::quotes_change_rows`] für die Wochenendkurse.
+    pub fn weekend_quotes_change_rows(&self, rows: &[WeekendQuote]) -> bool {
+        let keys = self.shown_keys();
+        let shown = |rs: &[WeekendQuote]| -> Vec<WeekendQuote> {
+            rs.iter()
+                .filter(|r| keys.iter().any(|k| k.eq_ignore_ascii_case(&r.key)))
+                .cloned()
+                .collect()
+        };
+        shown(&self.weekend_quotes) != shown(rows)
+    }
+
     /// Setzt die impliziten Wochenendkurse aus Hyperliquid (leer außerhalb des
     /// Wochenendes oder wenn ausgeschaltet).
     pub fn set_weekend_quotes(&mut self, rows: Vec<WeekendQuote>) {
@@ -871,6 +908,31 @@ mod tests {
         Item::parse(w).unwrap()
     }
 
+    #[test]
+    fn hidden_quotes_do_not_redraw_the_sidebar() {
+        let mut list = Watchlist::parse("SPY\nQQQ\n");
+        list.set_quotes(vec![
+            quote("SPY", Some(600.0), Some(598.0), 0.01),
+            quote("IWM", Some(220.0), Some(219.0), 0.01),
+        ]);
+        // Nur der Kurs eines Alarm-Symbols ohne Zeile ändert sich.
+        let hidden = vec![
+            quote("SPY", Some(600.0), Some(598.0), 0.01),
+            quote("IWM", Some(221.0), Some(219.0), 0.01),
+        ];
+        assert!(!list.quotes_change_rows(&hidden));
+        // Einzelkurse für Alarme allein zählen nicht.
+        let mut ticks = hidden.clone();
+        ticks[0].last_ticks = vec![600.0];
+        assert!(!list.quotes_change_rows(&ticks));
+        // Eine gezeigte Zeile schon.
+        let shown = vec![
+            quote("SPY", Some(601.0), Some(598.0), 0.01),
+            quote("IWM", Some(221.0), Some(219.0), 0.01),
+        ];
+        assert!(list.quotes_change_rows(&shown));
+    }
+
     fn quote(key: &str, last: Option<f64>, close: Option<f64>, tick: f64) -> QuoteRow {
         QuoteRow {
             key: key.into(),
@@ -882,6 +944,7 @@ mod tests {
             name: None,
             unknown: false,
             last_ticks: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -1038,6 +1101,7 @@ mod tests {
                 name: None,
                 unknown: false,
                 last_ticks: Vec::new(),
+                generation: 0,
             },
         ]);
         let rows = row_list(&list, Some(&item("RTY")));
