@@ -4,7 +4,7 @@
 //! (`wgpu-30.0.2/src/lib.rs:161-166`). Die Umrechnung nach linear rechnet die
 //! CPU in `f64`, damit der Rückweg genau das Ausgangsbyte trifft.
 
-use kw_core::{Direction, Ink, LineKind, TextStyle, Theme};
+use kw_core::{Direction, DrawingColor, Ink, LineKind, TextStyle, Theme};
 
 /// Farbe in sRGB, 8 Bit je Kanal, deckend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,6 +62,14 @@ pub struct Palette {
     pub label_back: Srgb8,
     /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
     pub weekend_back: Srgb8,
+    /// Ruhiger Chrom-Hintergrund für Kopfleiste, Werkzeugleiste und Watchlist.
+    pub panel_back: Srgb8,
+    /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
+    pub hover_back: Srgb8,
+    /// Hintergrund gewählter Schaltflächen, aktiver Reiter und Eingabefelder.
+    pub active_cell: Srgb8,
+    /// Akzentfarbe für aktive Werkzeuge, Fokusrahmen und Unterstreichungen.
+    pub accent: Srgb8,
     /// Preislinien: verkaufte Puts, verkaufte Calls, gekaufte Optionen,
     /// Einstand, eigene Linien.
     pub short_put: Srgb8,
@@ -84,6 +92,10 @@ impl Default for Palette {
             crosshair: Srgb8::new(0x75, 0x86, 0x96),
             label_back: Srgb8::new(0x36, 0x3a, 0x45),
             weekend_back: Srgb8::new(0x18, 0x1e, 0x2c),
+            panel_back: Srgb8::new(0x18, 0x1c, 0x27),
+            hover_back: Srgb8::new(0x23, 0x28, 0x36),
+            active_cell: Srgb8::new(0x2c, 0x33, 0x45),
+            accent: Srgb8::new(0x4f, 0x86, 0xff),
             short_put: Srgb8::new(0xff, 0xb7, 0x4d),
             short_call: Srgb8::new(0xb3, 0x9d, 0xdb),
             long_option: Srgb8::new(0x81, 0xd4, 0xfa),
@@ -111,6 +123,10 @@ impl Palette {
             axis: Srgb8::new(0x26, 0x29, 0x30),
             label_back: Srgb8::new(0x1c, 0x1e, 0x24),
             weekend_back: Srgb8::new(0x0c, 0x10, 0x18),
+            panel_back: Srgb8::new(0x0a, 0x0b, 0x0f),
+            hover_back: Srgb8::new(0x15, 0x17, 0x1e),
+            active_cell: Srgb8::new(0x20, 0x24, 0x2f),
+            accent: Srgb8::new(0x4f, 0x86, 0xff),
             ..Palette::default()
         }
     }
@@ -131,7 +147,25 @@ impl Palette {
             Ink::Crosshair => self.crosshair,
             Ink::LabelBack => self.label_back,
             Ink::WeekendBack => self.weekend_back,
+            Ink::PanelBack => self.panel_back,
+            Ink::HoverBack => self.hover_back,
+            Ink::ActiveCell => self.active_cell,
+            Ink::Accent => self.accent,
+            Ink::Background => self.background,
+            Ink::Drawing(color) => self.drawing(color),
             Ink::Line(kind) => self.line(kind),
+        }
+    }
+
+    /// Farbe einer Zeichnung.
+    pub fn drawing(&self, color: DrawingColor) -> Srgb8 {
+        match color {
+            DrawingColor::Blue => self.manual,
+            DrawingColor::Amber => self.short_put,
+            DrawingColor::Teal => self.up,
+            DrawingColor::Red => self.down,
+            DrawingColor::Violet => self.short_call,
+            DrawingColor::Gray => self.text_strong,
         }
     }
 
@@ -155,6 +189,8 @@ impl Palette {
             TextStyle::Down => self.down,
             TextStyle::Line(kind) => self.line(kind),
             TextStyle::OnLine => self.background,
+            TextStyle::Drawing(color) => self.drawing(color),
+            TextStyle::Accent => self.accent,
         }
     }
 }
@@ -234,6 +270,26 @@ mod tests {
         }
         for style in [TextStyle::Normal, TextStyle::Strong, TextStyle::Crosshair] {
             assert!(!candles.contains(&p.text_of(style)), "{style:?}");
+        }
+        // Chrom-Ebenen unterscheiden sich vom Chart-Hintergrund und voneinander.
+        let chrome = [
+            p.background,
+            p.panel_back,
+            p.hover_back,
+            p.active_cell,
+            p.accent,
+        ];
+        for (i, a) in chrome.iter().enumerate() {
+            for b in &chrome[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // Jede Zeichenfarbe hat einen eigenen Ton.
+        let mut draw_seen = Vec::new();
+        for c in DrawingColor::ALL {
+            let rgb = p.drawing(c);
+            assert!(!draw_seen.contains(&rgb), "{c:?}");
+            draw_seen.push(rgb);
         }
     }
 }

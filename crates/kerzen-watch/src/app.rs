@@ -78,6 +78,7 @@
 //!   der Rückruf setzt deshalb sofort eine Marke, die vor jedem Holen einer
 //!   Textur geprüft wird.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,16 +87,21 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
+use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
 use kw_core::holdings::{depot_targets, held_symbols};
-use kw_core::price_lines::{HIT_LOGICAL, line_at, snap};
+use kw_core::price_lines::snap;
 use kw_core::raster::{self, Grid};
 use kw_core::sidebar::sidebar_width_logical;
-use kw_core::toolbar::{RasterField, ToolbarHit};
 use kw_core::weekend::{anchor_time_of, weekend_window};
 use kw_core::{
-    BarSize, Holding, Input, PlotRect, Pointer, Settings, SettingsHit, SettingsLayout,
-    SidebarLayout, TextMetrics, Theme, ToolbarLayout, menu_mark_scene, settings_scene,
-    sidebar_scene,
+    BarSize, DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingColor,
+    DrawingDrag, DrawingHit, DrawingShape, HandleKind, Holding, Input, LayoutPopoverHit,
+    LayoutPopoverLayout, LineStyle, MeasureOverlay, PlotRect, Pointer, RailHit, RailState,
+    SearchDropdownLayout, Settings, SettingsHit, SettingsLayout, SidebarLayout, StrokeWidth,
+    TextMetrics, Theme, ToolRailLayout, TooltipSide, TopBarHit, TopBarLayout, TopBarState,
+    add_mark_scene, drawing_bar_scene, layout_popover_scene, search_dropdown_scene, settings_scene,
+    sidebar_scene_hover, toolrail_scene, toolrail_width_logical, tooltip_scene,
+    topbar_height_logical, topbar_scene,
 };
 use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
 use kw_ib::backfill::{Backfill, OlderBars};
@@ -117,13 +123,13 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::chart::Chart;
+use crate::drawings_store::DrawingStore;
 use crate::entry::{Entry, Wish, choice_of};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
-use crate::lines::{Drag, ManualLines};
 use crate::live::{Live, spec_symbol};
 use crate::pace::{self, AutoPan};
-use crate::pane::{self, Extras, Pane};
+use crate::pane::{self, Extras, Pane, PaneDrawings};
 use crate::timing;
 use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
 use crate::zuletzt::{ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt};
@@ -163,13 +169,15 @@ enum ListAction {
     Toggle(GroupId),
     /// Tickersuche nach dem getippten Text; ändert die Watchlist nicht.
     Search(String),
-    /// Eigene Linien geändert: speichern, alle Fenster neu zeichnen.
-    Lines,
+    /// Zeichnungen geändert: speichern (bei Live) und alle Fenster neu zeichnen.
+    Drawings,
     /// Raster des Fensters ändern (Paket 3); braucht die App für neue
     /// Worker, die Grenze und die Watchlist.
     Raster(Grid),
     /// Feld „alle“ umgeschaltet: `zuletzt.txt` neu schreiben.
     SameSize,
+    /// Watchlist über die Kopfleiste ein-/ausgeblendet: `zuletzt.txt` neu schreiben.
+    ToggleList,
     /// Farben im Menü der Einstellungen gewählt: gilt für alle Fenster.
     Theme(Theme),
     /// Wochenendhandel im Menü der Einstellungen umgeschaltet.
@@ -288,7 +296,39 @@ pub const MAX_CHARTS: usize = 32;
 /// ([`raster::separator_px`]), höchstens also 1,5 logische.
 const SEP_LOGICAL: f64 = 2.0;
 
-/// Ein Fenster mit seinen Charts im Raster.
+/// Mindest-Ziehweg in logischen Pixeln, ab dem Loslassen einen 2-Punkt-Entwurf
+/// direkt abschließt (unterstützt sowohl Klick-Klick als auch Ziehen-Loslassen).
+const DRAG_DRAW_THRESHOLD_LOGICAL: f64 = 6.0;
+
+/// Vorschau eines laufenden Entwurfs, einer Messung und eines Magnet-Fangpunkts.
+#[derive(Default)]
+struct DraftPreview {
+    drawing: Option<(usize, Drawing)>,
+    measure: Option<(usize, MeasureOverlay)>,
+    magnet: Option<(usize, DrawAnchor)>,
+}
+
+/// Laufender Entwurf beim Setzen einer neuen Zeichnung.
+#[derive(Debug, Clone)]
+enum DraftState {
+    /// Erster Punkt gesetzt; zweiter Punkt folgt der Maus.
+    TwoPoint {
+        pane: usize,
+        tool: DrawTool,
+        a: DrawAnchor,
+        press_px: (f64, f64),
+        holding: bool,
+    },
+    /// Basislinie eines Parallelkanals steht; Breite folgt der Maus.
+    ChannelWidth {
+        pane: usize,
+        a: DrawAnchor,
+        b: DrawAnchor,
+    },
+}
+
+/// Ein Fenster mit Kopfleiste, Werkzeugleiste links, Charts im Raster und
+/// Watchlist rechts.
 struct ChartWindow {
     /// Nummer des Fensters (eigene Grafik bei verlorenem Gerät).
     id: u64,
@@ -296,12 +336,11 @@ struct ChartWindow {
     /// hat.
     panes: Vec<Pane>,
     grid: Grid,
-    /// Zelle, auf die Watchlist, Tastatur und Titel wirken.
+    /// Zelle, auf die Watchlist, Tastatur, Kopfleiste und Titel wirken.
     active: usize,
-    /// Vorwahlen des Rasters in der Leiste der ersten Zelle offen.
-    raster_open: bool,
-    /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen (Wunsch nach dem
-    /// Live-Test).
+    /// Grafisches Layout-Popover unter der Kopfleiste offen.
+    layout_open: bool,
+    /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen.
     same_size: bool,
     /// Menü der Einstellungen offen ([`kw_core::settings`]).
     settings_open: bool,
@@ -334,18 +373,48 @@ struct ChartWindow {
     mouse: Option<(f64, f64)>,
     /// Mausposition beim Verlassen des Fensters.
     left_at: Option<(f64, f64)>,
-    /// Die Maus steht auf der Leiste (Pfeil statt Fadenkreuz).
-    over_list: bool,
-    /// Die Maus steht auf einer Leiste der Kerzengrößen.
-    over_bar: bool,
+    /// Zuletzt gesetzter Mauszeiger (vermeidet unnötige Aufrufe ans System).
+    cursor_icon: CursorIcon,
     /// Erste gezeigte Zeile der Leiste (Blättern in langen Listen).
     list_first: usize,
     /// Beim nächsten Bild die Zeile des Charts in den sichtbaren Teil holen.
     list_reveal: bool,
     /// Angefangene Zeile beim Blättern mit dem Touchpad, physisch.
     list_scroll_px: f64,
-    /// Die Maus zeigt den Doppelpfeil einer eigenen Linie.
-    over_line: bool,
+    /// Start-Index der linken Werkzeugleiste in sehr niedrigen Fenstern.
+    rail_scroll: usize,
+    /// Angefangener Scroll-Schritt der linken Werkzeugleiste (Touchpad).
+    rail_scroll_px: f64,
+    /// Aktives Werkzeug der linken Leiste.
+    tool: DrawTool,
+    /// Standardstil für neue Zeichnungen (merkt sich letzte Wahl).
+    draw_color: DrawingColor,
+    draw_style: LineStyle,
+    draw_width: StrokeWidth,
+    /// OHLC-Magnet ein/aus.
+    magnet: bool,
+    /// Nach dem Zeichnen im gewählten Werkzeug bleiben.
+    stay_in_tool: bool,
+    /// Alle Zeichnungen vorübergehend ausblenden.
+    drawings_hidden: bool,
+    /// Aktuell markierte Zeichnung (Symbolschlüssel und ID).
+    selected_drawing: Option<(String, u64)>,
+    /// Zeichnung unter der Maus (Zelle und Treffer).
+    hovered_drawing: Option<(usize, DrawingHit)>,
+    /// Laufendes Ziehen einer Zeichnung: Zelle, Ziehdaten, Stand davor (Undo).
+    drag_drawing: Option<(usize, DrawingDrag, BTreeMap<String, Vec<Drawing>>)>,
+    /// Laufender Entwurf beim Setzen einer neuen Zeichnung.
+    draft: Option<DraftState>,
+    /// Abgeschlossene flüchtige Messung (Zelle und Endpunkte).
+    measure: Option<(usize, MeasureOverlay)>,
+    /// Hover-Zustände für Chrom-Elemente (für direktes visuelles Feedback).
+    hover_top: Option<TopBarHit>,
+    hover_rail: Option<RailHit>,
+    hover_layout: Option<LayoutPopoverHit>,
+    hover_search: Option<usize>,
+    hover_draw_bar: Option<DrawingBarHit>,
+    hover_list_row: Option<usize>,
+    hover_list_add: bool,
     /// Zählt jeden Symbol- oder Kerzengrößenwechsel einer Zelle (vermeidet
     /// Watch-Scans bei bloßer Mausbewegung oder Neuzeichnen).
     switch_seq: u64,
@@ -358,7 +427,7 @@ impl ChartWindow {
             panes: vec![pane],
             grid: Grid::ONE,
             active: 0,
-            raster_open: false,
+            layout_open: false,
             same_size: false,
             settings_open: false,
             pressed: None,
@@ -375,12 +444,31 @@ impl ChartWindow {
             list: true,
             mouse: None,
             left_at: None,
-            over_list: false,
-            over_bar: false,
+            cursor_icon: CursorIcon::Crosshair,
             list_first: 0,
             list_reveal: true,
             list_scroll_px: 0.0,
-            over_line: false,
+            rail_scroll: 0,
+            rail_scroll_px: 0.0,
+            tool: DrawTool::Crosshair,
+            draw_color: DrawingColor::Blue,
+            draw_style: LineStyle::Solid,
+            draw_width: StrokeWidth::Thin,
+            magnet: false,
+            stay_in_tool: false,
+            drawings_hidden: false,
+            selected_drawing: None,
+            hovered_drawing: None,
+            drag_drawing: None,
+            draft: None,
+            measure: None,
+            hover_top: None,
+            hover_rail: None,
+            hover_layout: None,
+            hover_search: None,
+            hover_draw_bar: None,
+            hover_list_row: None,
+            hover_list_add: false,
             switch_seq: 0,
         }
     }
@@ -402,14 +490,23 @@ impl ChartWindow {
         self.panes.first().is_some_and(Pane::can_switch)
     }
 
+    /// Kopfleiste und linke Werkzeugleiste zeigen: bei allen Live-Fenstern
+    /// ohne `--record` und bei interaktiven Datei-/künstlichen Charts.
+    fn has_chrome(&self) -> bool {
+        self.can_switch()
+            || self
+                .panes
+                .first()
+                .is_some_and(|p| p.live.is_none() && p.auto_pan.is_none())
+    }
+
     fn scale(&self) -> Option<f64> {
         Some(self.gfx.as_ref()?.window.scale_factor())
     }
 
-    /// Kleinste Größe in logischen Punkten, ab der jede Zelle ihre
-    /// Mindestgröße hat: bei einem Chart die des Charts, im Raster je
-    /// Spalte und Zeile die größte Mindestgröße einer Zelle.
-    fn min_size(&self) -> (f64, f64) {
+    /// Mindestgröße der reinen Chart-Fläche (ohne Kopfleiste, Werkzeugleiste
+    /// und Watchlist), in logischen Punkten.
+    fn chart_min_size(&self) -> (f64, f64) {
         if self.grid == Grid::ONE {
             return self.panes[0].axes.min_window;
         }
@@ -422,6 +519,18 @@ impl ChartWindow {
         let w = cols * w + (cols - 1.0) * SEP_LOGICAL;
         let h = rows * h + (rows - 1.0) * SEP_LOGICAL;
         (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
+    }
+
+    /// Kleinste Fenstergröße in logischen Punkten, inkl. Kopfleiste und linker
+    /// Werkzeugleiste.
+    fn min_size(&self) -> (f64, f64) {
+        let (w, h) = self.chart_min_size();
+        if !self.has_chrome() {
+            return (w, h);
+        }
+        let top_h = topbar_height_logical(self.panes[0].axes.metrics);
+        let rail_w = toolrail_width_logical();
+        (w + rail_w, h + top_h)
     }
 
     /// Gibt eine neue Mindestgröße ans Fenster; ist es kleiner, wächst es
@@ -482,6 +591,55 @@ impl ChartWindow {
         }
     }
 
+    /// Kopfleiste oben im Fenster.
+    fn topbar(&self) -> Option<TopBarLayout> {
+        if !self.has_chrome() {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let sym = self.current().display_name();
+        let state = self.topbar_state(&sym);
+        TopBarLayout::new(
+            size.width,
+            size.height,
+            scale,
+            self.panes[0].axes.metrics,
+            &state,
+        )
+    }
+
+    fn topbar_state<'a>(&'a self, symbol: &'a str) -> TopBarState<'a> {
+        TopBarState {
+            symbol,
+            search_text: self.entry.is_open().then(|| self.entry.text()),
+            search_invalid: self.entry.is_invalid(),
+            bar_size: Some(self.current().bar_size_effective()),
+            grid: self.grid,
+            layout_open: self.layout_open,
+            same_size: self.same_size,
+            list_open: self.list && self.can_switch(),
+            settings_open: self.settings_open,
+            can_switch: self.can_switch(),
+        }
+    }
+
+    /// Werkzeugleiste links unterhalb der Kopfleiste; `None`, wenn zu wenig
+    /// Breite bliebe oder kein Chrom aktiv ist.
+    fn toolrail(&self, top_h: i64) -> Option<ToolRailLayout> {
+        if !self.has_chrome() {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let rail =
+            ToolRailLayout::with_scroll(size.width, size.height, top_h, scale, self.rail_scroll)?;
+        let remain = i64::from(size.width) - rail.width;
+        (remain as f64 / scale + 0.5 >= self.chart_min_size().0).then_some(rail)
+    }
+
     /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,
     /// kein Wechsel möglich (Testdatei, Mitschnitt) oder das Fenster zu
     /// schmal, damit den Charts ihre Mindestbreite bleibt.
@@ -492,21 +650,35 @@ impl ChartWindow {
         let window = &self.gfx.as_ref()?.window;
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let l = SidebarLayout::new(size.width, size.height, scale, self.panes[0].axes.metrics)?;
-        (f64::from(l.chart_width()) / scale + 0.5 >= self.min_size().0).then_some(l)
+        let top_h = self.topbar().map_or(0, |t| t.height);
+        let rail_w = self.toolrail(top_h).map_or(0, |r| r.width);
+        let l = SidebarLayout::with_top(
+            size.width,
+            size.height,
+            top_h,
+            scale,
+            self.panes[0].axes.metrics,
+        )?;
+        let remain = i64::from(l.chart_width()) - rail_w;
+        (remain as f64 / scale + 0.5 >= self.chart_min_size().0).then_some(l)
     }
 
-    /// Fläche aller Charts neben der Leiste, physisch.
+    /// Fläche aller Charts zwischen Werkzeugleiste links, Kopfleiste oben und
+    /// Watchlist rechts, physisch.
     fn area(&self) -> Option<PlotRect> {
         let size = self.gfx.as_ref()?.window.inner_size();
-        let width = self
-            .sidebar()
-            .map_or(size.width, |l| l.chart_width().min(size.width));
+        let top_h = self.topbar().map_or(0, |t| t.height);
+        let rail_w = self.toolrail(top_h).map_or(0, |r| r.width);
+        let right = self.sidebar().map_or(i64::from(size.width), |l| {
+            i64::from(l.chart_width()).min(i64::from(size.width))
+        });
+        let width = u32::try_from((right - rail_w).max(0)).unwrap_or(0);
+        let height = u32::try_from((i64::from(size.height) - top_h).max(0)).unwrap_or(0);
         Some(PlotRect {
-            x0: 0,
-            y0: 0,
+            x0: i32::try_from(rail_w).unwrap_or(0),
+            y0: i32::try_from(top_h).unwrap_or(0),
             width,
-            height: size.height,
+            height,
         })
     }
 
@@ -521,31 +693,98 @@ impl ChartWindow {
         }
     }
 
-    /// Feld des Rasters in der Leiste der ersten Zelle.
-    fn raster_field(&self, i: usize) -> Option<RasterField> {
-        (i == 0 && self.can_switch()).then_some(RasterField {
-            grid: self.grid,
-            open: self.raster_open,
-            sync: self.same_size,
-        })
+    /// Grafisches Layout-Popover unter dem Layout-Schalter der Kopfleiste.
+    fn layout_popover(&self, topbar: Option<&TopBarLayout>) -> Option<LayoutPopoverLayout> {
+        if !self.layout_open || !self.can_switch() {
+            return None;
+        }
+        let anchor = topbar?.layout_box?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        LayoutPopoverLayout::new(
+            anchor,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            self.grid.count() > 1,
+        )
     }
 
-    /// Leiste der Kerzengrößen der Zelle `i`; in der ersten mit dem Feld
-    /// des Rasters, wenn auch die geöffneten Vorwahlen passen (sie sind
-    /// breiter), sonst ohne (Codex Raster R1). Kostet „alle“ die letzte
-    /// Zeile, bleibt die Leiste ohne Rasterfeld.
-    fn toolbar(&self, i: usize, cell: PlotRect, scale: f64) -> Option<ToolbarLayout> {
-        let pane = self.panes.get(i)?;
-        match self.raster_field(i) {
-            Some(r)
-                if pane
-                    .toolbar(cell, scale, Some(RasterField { open: true, ..r }))
-                    .is_some() =>
-            {
-                pane.toolbar(cell, scale, Some(r))
-                    .or_else(|| pane.toolbar(cell, scale, None))
-            }
-            _ => pane.toolbar(cell, scale, None),
+    /// Such-Dropdown direkt unter dem Symbolfeld der Kopfleiste.
+    fn search_dropdown(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<(SearchDropdownLayout, String, bool)> {
+        if !self.entry.is_open() || !self.can_switch() {
+            return None;
+        }
+        let tb = topbar?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let choices = self.entry.choice_texts();
+        let (header, is_err) = if self.entry.is_invalid() {
+            ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
+        } else if self.entry.text().is_empty() {
+            (
+                "Symbol, Zeitraum (5, 1h), Raster (2x2) oder #Gruppe tippen".to_owned(),
+                false,
+            )
+        } else if let Some(note) = self.entry.note() {
+            (note.to_owned(), false)
+        } else if choices.is_empty() {
+            ("Enter öffnet Eingabe – Esc bricht ab".to_owned(), false)
+        } else {
+            ("Treffer (Klick oder ↑/↓ + Enter)".to_owned(), false)
+        };
+        let dd = SearchDropdownLayout::new(
+            tb.symbol_box,
+            tb.height,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &header,
+            &choices,
+        )?;
+        Some((dd, header, is_err))
+    }
+
+    /// Schwebende Kontextleiste für die markierte Zeichnung in der aktiven Zelle.
+    fn drawing_bar(
+        &self,
+        cells: &[PlotRect],
+        drawings: &DrawingStore,
+    ) -> Option<(DrawingBarLayout, String, Drawing)> {
+        if self.drawings_hidden || self.drag_drawing.is_some() || self.draft.is_some() {
+            return None;
+        }
+        let (key, id) = self.selected_drawing.as_ref()?;
+        let active_key = self.current().drawing_key()?;
+        if &active_key != key {
+            return None;
+        }
+        let drawing = drawings.find(key, *id)?.clone();
+        let cell = *cells.get(self.active)?;
+        let scale = self.scale()?;
+        let layout = DrawingBarLayout::new(cell, scale, self.panes[0].axes.metrics)?;
+        Some((layout, key.clone(), drawing))
+    }
+
+    /// Aktueller Zustand der Werkzeugleiste links.
+    fn rail_state(&self, drawings: &DrawingStore) -> RailState {
+        let key = self.current().drawing_key();
+        let has_drawings = key.as_deref().is_some_and(|k| !drawings.get(k).is_empty());
+        let has_selection = self.selected_drawing.as_ref().is_some_and(|(k, id)| {
+            key.as_deref() == Some(k.as_str()) && drawings.find(k, *id).is_some()
+        });
+        RailState {
+            active: self.tool,
+            magnet: self.magnet,
+            stay_in_tool: self.stay_in_tool,
+            hidden: self.drawings_hidden,
+            has_selection,
+            has_drawings,
         }
     }
 
@@ -566,103 +805,672 @@ impl ChartWindow {
     /// Menü der Einstellungen auf oder zu.
     fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.layout_open = false;
+            self.entry.cancel();
+        }
         self.want_frame();
     }
 
-    /// Zelle unter der Maus mit ihrer Lage, außer über der Watchlist.
+    /// Zelle unter der Maus mit ihrer Lage (nur innerhalb der Chart-Fläche).
     fn under_mouse(&self, cells: &[PlotRect]) -> Option<(usize, PlotRect)> {
         let (x, y) = self.mouse?;
-        if self.sidebar().is_some_and(|l| l.contains(x)) {
-            return None;
-        }
         let i = raster::cell_at(cells, x, y)?;
         Some((i, cells[i]))
     }
 
     /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
+    /// Eine Auswahl aus einer anderen Symbol-Zelle wird dabei aufgehoben.
     fn activate(&mut self, i: usize) {
         if i == self.active || i >= self.panes.len() {
             return;
         }
         self.active = i;
+        let active_key = self.current().drawing_key();
+        if self
+            .selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            self.selected_drawing = None;
+        }
         self.list_reveal = true;
         self.show_title();
         self.want_frame();
     }
 
-    /// Eigene Linie unter der Maus: Zelle und Nummer.
-    fn line_hit(&mut self, lines: &ManualLines, cells: &[PlotRect]) -> Option<(usize, usize)> {
-        let (i, cell) = self.under_mouse(cells)?;
-        let scale = self.scale()?;
-        let at = pane::local_point(self.mouse?, cell);
-        let index = self.panes[i].line_hit(lines, at, cell, scale)?;
-        Some((i, index))
+    /// Bricht ein laufendes Live-Ziehen sauber ab und stellt den Stand davor
+    /// im gemeinsamen Speicher wieder her.
+    fn abort_drag(&mut self, drawings: &mut DrawingStore) -> bool {
+        let Some((_, _, before)) = self.drag_drawing.take() else {
+            return false;
+        };
+        drawings.restore_live(before);
+        self.pressed = None;
+        self.hovered_drawing = None;
+        self.want_frame();
+        true
     }
 
-    /// Eigene Linien mit der Maus: Alt + Klick setzt eine Linie oder
-    /// entfernt die getroffene, Drücken auf einer Linie beginnt das Ziehen,
-    /// Loslassen beendet es. Gezogen wird in der Zelle, in der es begann.
-    /// `Some`, wenn das Ereignis damit erledigt ist (der Chart verschiebt
-    /// sich dann nicht); darin die Änderung für alle Fenster.
-    fn line_input(
+    /// Prüft, ob die Maus in Zelle `i` innerhalb der Kerzenfläche liegt, und
+    /// liefert `(local_x, local_y, view, bar_seconds, key)`.
+    fn plot_cursor_in(
+        &mut self,
+        i: usize,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<((f64, f64), kw_core::Viewport, i64, String)> {
+        let cell = *cells.get(i)?;
+        let (x, y) = pane::local_point(self.mouse?, cell);
+        let pane = &mut self.panes[i];
+        let key = pane.drawing_key()?;
+        let bar_seconds = pane.bar_size_effective().seconds();
+        let view = pane.view(cell, scale)?;
+        let plot = view.plot;
+        let inside = x >= f64::from(plot.x0)
+            && x < f64::from(plot.x0) + f64::from(plot.width)
+            && y >= f64::from(plot.y0)
+            && y < f64::from(plot.y0) + f64::from(plot.height);
+        inside.then_some(((x, y), view, bar_seconds, key))
+    }
+
+    /// Zeichnung unter der Maus (Zelle und Treffer).
+    fn drawing_hit_at(
+        &mut self,
+        drawings: &DrawingStore,
+        cells: &[PlotRect],
+    ) -> Option<(usize, DrawingHit)> {
+        if self.drawings_hidden {
+            return None;
+        }
+        let (i, cell) = self.under_mouse(cells)?;
+        let scale = self.scale()?;
+        let (x, y) = pane::local_point(self.mouse?, cell);
+        let pane = &mut self.panes[i];
+        let key = pane.drawing_key()?;
+        let bar_seconds = pane.bar_size_effective().seconds();
+        let view = pane.view(cell, scale)?;
+        let selected = self
+            .selected_drawing
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map(|(_, id)| *id);
+        let hit = hit_test(
+            drawings.get(&key),
+            &pane.chart.bars,
+            bar_seconds,
+            &view,
+            (x, y),
+            selected,
+        )?;
+        Some((i, hit))
+    }
+
+    /// Live-Vorschau der Zeichnung in Arbeit (oder 1-Klick-Vorschau für
+    /// horizontale/vertikale Linien) samt Magnet-Fangpunkt.
+    fn draft_preview(&mut self, cells: &[PlotRect], scale: f64) -> DraftPreview {
+        let mut preview_draw = None;
+        let mut preview_measure = self.measure;
+        let mut magnet_snap = None;
+        let shift = self.modifiers.shift_key();
+        let magnet = self.magnet;
+
+        // 1. Laufender Entwurf (2-Punkt oder Kanal-Breite).
+        if let Some(draft) = self.draft.clone() {
+            match draft {
+                DraftState::TwoPoint {
+                    pane: pi, tool, a, ..
+                } => {
+                    if let Some(cell) = cells.get(pi).copied()
+                        && let Some(mouse) = self.mouse
+                    {
+                        let local = pane::local_point(mouse, cell);
+                        let p = &mut self.panes[pi];
+                        let bar_secs = p.bar_size_effective().seconds();
+                        if let Some(view) = p.view(cell, scale)
+                            && let Some((raw_b, snapped)) = anchor_at(
+                                &p.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                p.chart.min_tick,
+                                magnet,
+                            )
+                        {
+                            if snapped {
+                                magnet_snap = Some((pi, raw_b));
+                            }
+                            let b = match tool {
+                                DrawTool::Trendline | DrawTool::Ray | DrawTool::Channel => {
+                                    constrain_anchor(
+                                        &p.chart.bars,
+                                        bar_secs,
+                                        &view,
+                                        a,
+                                        raw_b,
+                                        p.chart.min_tick,
+                                        shift,
+                                        tool != DrawTool::Channel,
+                                    )
+                                }
+                                _ => raw_b,
+                            };
+                            if tool == DrawTool::Measure {
+                                preview_measure = Some((pi, MeasureOverlay { a, b }));
+                            } else if let Some(shape) = shape_for_two_points(tool, a, b) {
+                                preview_draw = Some((
+                                    pi,
+                                    Drawing {
+                                        id: 0,
+                                        shape,
+                                        color: self.draw_color,
+                                        style: self.draw_style,
+                                        width: self.draw_width,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                DraftState::ChannelWidth { pane: pi, a, b } => {
+                    if let Some(cell) = cells.get(pi).copied()
+                        && let Some(mouse) = self.mouse
+                    {
+                        let local = pane::local_point(mouse, cell);
+                        let p = &mut self.panes[pi];
+                        let bar_secs = p.bar_size_effective().seconds();
+                        if let Some(view) = p.view(cell, scale) {
+                            let offset = channel_offset_at(
+                                a,
+                                b,
+                                &p.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                p.chart.min_tick,
+                            );
+                            preview_draw = Some((
+                                pi,
+                                Drawing {
+                                    id: 0,
+                                    shape: DrawingShape::Channel {
+                                        a,
+                                        b,
+                                        price_offset: offset,
+                                    },
+                                    color: self.draw_color,
+                                    style: self.draw_style,
+                                    width: self.draw_width,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            return DraftPreview {
+                drawing: preview_draw,
+                measure: preview_measure,
+                magnet: magnet_snap,
+            };
+        }
+
+        // 2. Vorschau vor dem ersten Klick für aktive Zeichentools.
+        if self.tool != DrawTool::Crosshair
+            && let Some((pi, _)) = self.under_mouse(cells)
+            && let Some((local, view, bar_secs, _)) = self.plot_cursor_in(pi, cells, scale)
+        {
+            let p = &self.panes[pi];
+            if let Some((a, snapped)) = anchor_at(
+                &p.chart.bars,
+                bar_secs,
+                &view,
+                local,
+                p.chart.min_tick,
+                magnet,
+            ) {
+                if snapped {
+                    magnet_snap = Some((pi, a));
+                }
+                let shape = match self.tool {
+                    DrawTool::HorizontalLine => {
+                        Some(DrawingShape::HorizontalLine { price: a.price })
+                    }
+                    DrawTool::VerticalLine => Some(DrawingShape::VerticalLine { time: a.time }),
+                    _ => None,
+                };
+                if let Some(shape) = shape {
+                    preview_draw = Some((
+                        pi,
+                        Drawing {
+                            id: 0,
+                            shape,
+                            color: self.draw_color,
+                            style: self.draw_style,
+                            width: self.draw_width,
+                        },
+                    ));
+                }
+            } else if self.tool == DrawTool::HorizontalLine {
+                // Auch bei leerer Kerzenreihe geht eine horizontale Linie.
+                let price = snap(view.y_to_price(local.1), p.chart.min_tick);
+                if price.is_finite() {
+                    preview_draw = Some((
+                        pi,
+                        Drawing {
+                            id: 0,
+                            shape: DrawingShape::HorizontalLine { price },
+                            color: self.draw_color,
+                            style: self.draw_style,
+                            width: self.draw_width,
+                        },
+                    ));
+                }
+            }
+        }
+        DraftPreview {
+            drawing: preview_draw,
+            measure: preview_measure,
+            magnet: magnet_snap,
+        }
+    }
+
+    /// Beendet eine 2-Punkt-Zeichnung (entweder beim zweiten Klick oder beim
+    /// Loslassen nach Ziehen).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_two_point(
+        &mut self,
+        pane_idx: usize,
+        tool: DrawTool,
+        a: DrawAnchor,
+        local: (f64, f64),
+        cells: &[PlotRect],
+        scale: f64,
+        drawings: &mut DrawingStore,
+    ) -> Option<ListAction> {
+        let cell = *cells.get(pane_idx)?;
+        let shift = self.modifiers.shift_key();
+        let magnet = self.magnet;
+        let pane = &mut self.panes[pane_idx];
+        let key = pane.drawing_key()?;
+        let bar_secs = pane.bar_size_effective().seconds();
+        let view = pane.view(cell, scale)?;
+        let (raw_b, _) = anchor_at(
+            &pane.chart.bars,
+            bar_secs,
+            &view,
+            local,
+            pane.chart.min_tick,
+            magnet,
+        )?;
+        let b = match tool {
+            DrawTool::Trendline | DrawTool::Ray | DrawTool::Channel => constrain_anchor(
+                &pane.chart.bars,
+                bar_secs,
+                &view,
+                a,
+                raw_b,
+                pane.chart.min_tick,
+                shift,
+                tool != DrawTool::Channel,
+            ),
+            _ => raw_b,
+        };
+        let degenerate = a.time == b.time && (a.price - b.price).abs() <= 1e-12;
+        if tool == DrawTool::Channel {
+            // Ein Parallelkanal speichert den Abstand als Preisversatz; eine
+            // rein senkrechte Basislinie hätte Fläche 0.
+            if a.time == b.time {
+                if let Some(DraftState::TwoPoint { holding, .. }) = self.draft.as_mut() {
+                    *holding = false;
+                }
+                return None;
+            }
+            self.draft = Some(DraftState::ChannelWidth {
+                pane: pane_idx,
+                a,
+                b,
+            });
+            self.want_frame();
+            return None;
+        }
+        if tool == DrawTool::Ray && degenerate {
+            if let Some(DraftState::TwoPoint { holding, .. }) = self.draft.as_mut() {
+                *holding = false;
+            }
+            return None;
+        }
+        self.draft = None;
+        if tool == DrawTool::Measure {
+            self.measure = Some((pane_idx, MeasureOverlay { a, b }));
+            if !self.stay_in_tool {
+                self.tool = DrawTool::Crosshair;
+            }
+            self.want_frame();
+            return None;
+        }
+        let shape = shape_for_two_points(tool, a, b)?;
+        let id = drawings.add(
+            &key,
+            shape,
+            self.draw_color,
+            self.draw_style,
+            self.draw_width,
+        )?;
+        self.selected_drawing = Some((key, id));
+        self.drawings_hidden = false;
+        if !self.stay_in_tool {
+            self.tool = DrawTool::Crosshair;
+        }
+        self.want_frame();
+        Some(ListAction::Drawings)
+    }
+
+    /// Eingaben für Zeichnungen (Werkzeuge, Auswahl, Ziehen, Alt+Klick-Kürzel).
+    /// `Some(action)`, wenn das Ereignis erledigt ist und der Chart sich nicht
+    /// verschieben soll.
+    fn drawing_input(
         &mut self,
         event: &WindowEvent,
-        lines: &mut ManualLines,
+        drawings: &mut DrawingStore,
         cells: &[PlotRect],
     ) -> Option<Option<ListAction>> {
         let scale = self.scale()?;
         match event {
+            // Rechtsklick bricht Entwurf ab, verlässt aktives Werkzeug oder hebt
+            // Auswahl/Messung auf.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.draft.take().is_some()
+                    || self.measure.take().is_some()
+                    || self.selected_drawing.take().is_some()
+                    || self.tool != DrawTool::Crosshair
+                {
+                    self.tool = DrawTool::Crosshair;
+                    self.want_frame();
+                    return Some(None);
+                }
+                None
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
                 let (i, cell) = self.under_mouse(cells)?;
-                let (x, y) = pane::local_point(self.mouse?, cell);
-                let alt = self.modifiers.alt_key();
-                let pane = &mut self.panes[i];
-                let key = pane.line_key()?;
-                let view = pane.view(cell, scale)?;
-                let plot = view.plot;
-                let inside = x < f64::from(plot.x0) + f64::from(plot.width)
-                    && y < f64::from(plot.y0) + f64::from(plot.height);
-                if !inside {
-                    return None;
+                let (local, view, bar_secs, key) = self.plot_cursor_in(i, cells, scale)?;
+
+                // 1. Laufender Entwurf (Klick 2 oder 3).
+                if let Some(draft) = self.draft.clone() {
+                    match draft {
+                        DraftState::TwoPoint {
+                            pane: pi, tool, a, ..
+                        } if pi == i => {
+                            let action =
+                                self.finish_two_point(pi, tool, a, local, cells, scale, drawings);
+                            return Some(action);
+                        }
+                        DraftState::ChannelWidth { pane: pi, a, b } if pi == i => {
+                            let pane = &self.panes[pi];
+                            let offset = channel_offset_at(
+                                a,
+                                b,
+                                &pane.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                pane.chart.min_tick,
+                            );
+                            self.draft = None;
+                            let shape = DrawingShape::Channel {
+                                a,
+                                b,
+                                price_offset: offset,
+                            };
+                            let action = drawings
+                                .add(
+                                    &key,
+                                    shape,
+                                    self.draw_color,
+                                    self.draw_style,
+                                    self.draw_width,
+                                )
+                                .map(|id| {
+                                    self.selected_drawing = Some((key, id));
+                                    self.drawings_hidden = false;
+                                    ListAction::Drawings
+                                });
+                            if !self.stay_in_tool {
+                                self.tool = DrawTool::Crosshair;
+                            }
+                            self.want_frame();
+                            return Some(action);
+                        }
+                        _ => {
+                            self.draft = None;
+                        }
+                    }
                 }
-                let hit = line_at(lines.get(&key), &view, y, HIT_LOGICAL * scale);
-                if alt {
+
+                // 2. Aktives Zeichentool (Klick 1).
+                if self.tool != DrawTool::Crosshair {
+                    self.measure = None;
+                    let magnet = self.magnet;
+                    let pane = &self.panes[i];
+                    let min_tick = pane.chart.min_tick;
+                    match self.tool {
+                        DrawTool::HorizontalLine => {
+                            let price = anchor_at(
+                                &pane.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                min_tick,
+                                magnet,
+                            )
+                            .map(|(a, _)| a.price)
+                            .unwrap_or_else(|| snap(view.y_to_price(local.1), min_tick));
+                            let action = drawings
+                                .add(
+                                    &key,
+                                    DrawingShape::HorizontalLine { price },
+                                    self.draw_color,
+                                    self.draw_style,
+                                    self.draw_width,
+                                )
+                                .map(|id| {
+                                    self.selected_drawing = Some((key, id));
+                                    self.drawings_hidden = false;
+                                    ListAction::Drawings
+                                });
+                            if !self.stay_in_tool {
+                                self.tool = DrawTool::Crosshair;
+                            }
+                            self.want_frame();
+                            return Some(action);
+                        }
+                        DrawTool::VerticalLine => {
+                            if let Some((a, _)) =
+                                anchor_at(&pane.chart.bars, bar_secs, &view, local, min_tick, false)
+                            {
+                                let action = drawings
+                                    .add(
+                                        &key,
+                                        DrawingShape::VerticalLine { time: a.time },
+                                        self.draw_color,
+                                        self.draw_style,
+                                        self.draw_width,
+                                    )
+                                    .map(|id| {
+                                        self.selected_drawing = Some((key, id));
+                                        self.drawings_hidden = false;
+                                        ListAction::Drawings
+                                    });
+                                if !self.stay_in_tool {
+                                    self.tool = DrawTool::Crosshair;
+                                }
+                                self.want_frame();
+                                return Some(action);
+                            }
+                            return Some(None);
+                        }
+                        tool @ (DrawTool::Trendline
+                        | DrawTool::Ray
+                        | DrawTool::Rectangle
+                        | DrawTool::Channel
+                        | DrawTool::FibRetracement
+                        | DrawTool::Measure) => {
+                            if let Some((a, _)) = anchor_at(
+                                &pane.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                min_tick,
+                                magnet,
+                            ) {
+                                self.selected_drawing = None;
+                                self.draft = Some(DraftState::TwoPoint {
+                                    pane: i,
+                                    tool,
+                                    a,
+                                    press_px: local,
+                                    holding: true,
+                                });
+                                self.pressed = Some(i);
+                                self.want_frame();
+                            }
+                            return Some(None);
+                        }
+                        DrawTool::Crosshair => {}
+                    }
+                }
+
+                // 3. Fadenkreuz-Modus: Alt+Klick-Kürzel für schnelle horizontale Linie.
+                if self.modifiers.alt_key() && !self.drawings_hidden {
+                    let hit = hit_test(
+                        drawings.get(&key),
+                        &self.panes[i].chart.bars,
+                        bar_secs,
+                        &view,
+                        local,
+                        None,
+                    );
                     let changed = match hit {
-                        Some(k) => lines.remove(&key, k),
-                        None => lines.add(&key, snap(view.y_to_price(y), pane.chart.min_tick)),
+                        Some(h)
+                            if matches!(
+                                drawings.find(&key, h.id).map(|d| &d.shape),
+                                Some(DrawingShape::HorizontalLine { .. })
+                            ) =>
+                        {
+                            if self
+                                .selected_drawing
+                                .as_ref()
+                                .is_some_and(|(_, id)| *id == h.id)
+                            {
+                                self.selected_drawing = None;
+                            }
+                            drawings.remove(&key, h.id)
+                        }
+                        _ => {
+                            let price =
+                                snap(view.y_to_price(local.1), self.panes[i].chart.min_tick);
+                            drawings
+                                .add(
+                                    &key,
+                                    DrawingShape::HorizontalLine { price },
+                                    self.draw_color,
+                                    self.draw_style,
+                                    self.draw_width,
+                                )
+                                .is_some()
+                        }
                     };
-                    pane.hover_line = None;
+                    self.hovered_drawing = None;
                     if changed {
                         self.want_frame();
                     }
-                    return Some(changed.then_some(ListAction::Lines));
+                    return Some(changed.then_some(ListAction::Drawings));
                 }
-                let index = hit?;
-                let start = *lines.get(&key).get(index)?;
-                pane.drag_line = Some(Drag { key, index, start });
-                // Bewegung, Rad und Pinch bleiben bis zum Loslassen bei
-                // dieser Zelle; der Chart verschiebt sich nicht, denn sein
-                // Navigator bekommt kein Drücken (Codex Raster R1).
-                self.pressed = Some(i);
-                Some(None)
+
+                // 4. Bestehende Zeichnung anklicken / greifen zum Ziehen.
+                if !self.drawings_hidden {
+                    let selected = self
+                        .selected_drawing
+                        .as_ref()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, id)| *id);
+                    if let Some(hit) = hit_test(
+                        drawings.get(&key),
+                        &self.panes[i].chart.bars,
+                        bar_secs,
+                        &view,
+                        local,
+                        selected,
+                    ) && let Some(d) = drawings.find(&key, hit.id)
+                    {
+                        self.selected_drawing = Some((key.clone(), hit.id));
+                        self.measure = None;
+                        self.drag_drawing = Some((
+                            i,
+                            DrawingDrag {
+                                key,
+                                id: hit.id,
+                                handle: hit.handle,
+                                origin: d.shape.clone(),
+                                start_px: local,
+                            },
+                            drawings.snapshot(),
+                        ));
+                        self.pressed = Some(i);
+                        self.want_frame();
+                        let _ = cell;
+                        return Some(None);
+                    }
+                }
+
+                // Klick ins Leere: Auswahl und Messung aufheben, Chart normal verschieben.
+                if self.selected_drawing.take().is_some() || self.measure.take().is_some() {
+                    self.want_frame();
+                }
+                None
             }
             WindowEvent::CursorMoved { .. } => {
-                // Das Fadenkreuz folgt der Maus weiter: nie erledigt.
-                let i = self.panes.iter().position(|p| p.drag_line.is_some())?;
-                let cell = *cells.get(i)?;
-                let (_, y) = pane::local_point(self.mouse?, cell);
-                let pane = &mut self.panes[i];
-                let d = pane.drag_line.clone()?;
-                let view = pane.view(cell, scale)?;
-                if lines.set(
-                    &d.key,
-                    d.index,
-                    snap(view.y_to_price(y), pane.chart.min_tick),
-                ) {
+                // Laufendes Ziehen einer bestehenden Zeichnung (nur das kleine
+                // `DrawingDrag` kopieren, nie die gesamte Undo-Sicherung).
+                if let Some((pi, drag)) = self
+                    .drag_drawing
+                    .as_ref()
+                    .map(|(pi, drag, _)| (*pi, drag.clone()))
+                    && let Some(&cell) = cells.get(pi)
+                    && let Some(mouse) = self.mouse
+                {
+                    let local = pane::local_point(mouse, cell);
+                    let shift = self.modifiers.shift_key();
+                    let magnet = self.magnet;
+                    let pane = &mut self.panes[pi];
+                    let bar_secs = pane.bar_size_effective().seconds();
+                    if let Some(view) = pane.view(cell, scale) {
+                        let next = apply_drag(
+                            &drag,
+                            &pane.chart.bars,
+                            bar_secs,
+                            &view,
+                            local,
+                            pane.chart.min_tick,
+                            magnet,
+                            shift,
+                        );
+                        if drawings.update_shape_live(&drag.key, drag.id, next) {
+                            self.want_frame();
+                        }
+                    }
+                    // Fadenkreuz läuft weiter mit.
+                    return None;
+                }
+                // Live-Vorschau beim Zeichnen oder bei aktivem Werkzeug.
+                if self.draft.is_some() || self.tool != DrawTool::Crosshair {
                     self.want_frame();
                 }
                 None
@@ -673,14 +1481,63 @@ impl ChartWindow {
                 ..
             }
             | WindowEvent::Focused(false) => {
-                let d = self.panes.iter_mut().find_map(|p| p.drag_line.take())?;
-                let moved = lines
-                    .get(&d.key)
-                    .get(d.index)
-                    .is_some_and(|p| *p != d.start);
-                Some(moved.then_some(ListAction::Lines))
+                let is_release = matches!(event, WindowEvent::MouseInput { .. });
+                // Laufendes Ziehen einer Zeichnung beenden.
+                if let Some((_, drag, before)) = self.drag_drawing.take() {
+                    let changed = drawings
+                        .find(&drag.key, drag.id)
+                        .is_some_and(|d| d.shape != drag.origin);
+                    if changed {
+                        drawings.push_undo(before);
+                        return Some(Some(ListAction::Drawings));
+                    }
+                    return Some(None);
+                }
+                // Ziehen-und-Loslassen beim 2-Punkt-Entwurf.
+                if let Some(DraftState::TwoPoint {
+                    pane: pi,
+                    tool,
+                    a,
+                    press_px,
+                    holding: true,
+                }) = self.draft.clone()
+                {
+                    if !is_release {
+                        self.draft = None;
+                        self.want_frame();
+                        return Some(None);
+                    }
+                    if let Some(&cell) = cells.get(pi)
+                        && let Some(mouse) = self.mouse
+                    {
+                        let local = pane::local_point(mouse, cell);
+                        let dist = (local.0 - press_px.0).hypot(local.1 - press_px.1);
+                        if dist >= DRAG_DRAW_THRESHOLD_LOGICAL * scale {
+                            let action =
+                                self.finish_two_point(pi, tool, a, local, cells, scale, drawings);
+                            return Some(action);
+                        }
+                    }
+                    // Normaler Klick (kaum bewegt): Entwurf bleibt offen für Klick 2.
+                    if let Some(DraftState::TwoPoint { holding, .. }) = self.draft.as_mut() {
+                        *holding = false;
+                    }
+                    return Some(None);
+                }
+                None
             }
             _ => None,
+        }
+    }
+
+    /// Setzt den Mauszeiger nur bei Änderung.
+    fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == icon {
+            return;
+        }
+        self.cursor_icon = icon;
+        if let Some(g) = self.gfx.as_ref() {
+            g.window.set_cursor(icon);
         }
     }
 
@@ -855,17 +1712,17 @@ impl ChartWindow {
         changed
     }
 
-    /// Taste im Live-Chart: tippen, Enter, Escape, Rücktaste; ohne
-    /// laufende Eingabe auch ↑/↓, `+` und `-` für die Watchlist. Alles
-    /// wirkt auf die aktive Zelle; Entf auf die eigene Linie unter der Maus.
+    /// Taste im Fenster: Einstellungen, Popovers, Werkzeuge, Zeichnungen und
+    /// (bei Live-Charts) Symbol-/Zeitraum-Eingabe sowie Watchlist (`↑`/`↓`,
+    /// `+`, `-`).
     fn key(
         &mut self,
         event: &KeyEvent,
         list: &Watchlist,
-        lines: &mut ManualLines,
+        drawings: &mut DrawingStore,
     ) -> Option<ListAction> {
         // Bei offenem Menü der Einstellungen wirkt keine Taste auf Chart,
-        // Linien oder Watchlist dahinter; Esc schließt es (Codex
+        // Zeichnungen oder Watchlist dahinter; Esc schließt es (Codex
         // Einstellungen R1).
         if self.settings_open {
             if event.state == ElementState::Pressed
@@ -875,40 +1732,129 @@ impl ChartWindow {
             }
             return None;
         }
-        if event.state != ElementState::Pressed || !self.can_switch() {
+        if event.state != ElementState::Pressed {
             return None;
         }
+        // Escape schließt Popovers, Eingabe, laufende Entwürfe/Messungen,
+        // wechselt zurück zum Fadenkreuz oder hebt die Auswahl auf.
+        if event.logical_key == Key::Named(NamedKey::Escape) {
+            if self.layout_open {
+                self.layout_open = false;
+                self.hover_layout = None;
+                self.want_frame();
+                return None;
+            }
+            if self.entry.is_open() {
+                self.entry.cancel();
+                self.hover_search = None;
+                self.want_frame();
+                return Some(ListAction::Search(String::new()));
+            }
+            if self.abort_drag(drawings) {
+                return None;
+            }
+            if self.draft.take().is_some() {
+                self.pressed = None;
+                self.tool = DrawTool::Crosshair;
+                self.want_frame();
+                return None;
+            }
+            if self.measure.take().is_some() {
+                self.want_frame();
+                return None;
+            }
+            if self.tool != DrawTool::Crosshair {
+                self.tool = DrawTool::Crosshair;
+                self.want_frame();
+                return None;
+            }
+            if self.selected_drawing.take().is_some() {
+                self.want_frame();
+                return None;
+            }
+            return None;
+        }
+
+        // Während eines laufenden Ziehens einer Zeichnung lösen andere Tasten
+        // weder Symbolwechsel noch Werkzeugwechsel aus (nur Esc bricht oben ab).
+        if self.drag_drawing.is_some() {
+            return None;
+        }
+
         let m = self.modifiers;
         // `#` liegt auf manchen Tastaturen hinter Option bzw. AltGr (unter
         // Windows Strg + Alt); als Zeichen gilt es trotzdem (Codex Paket 2
         // R1).
         let hash = event.text.as_deref() == Some("#");
+
+        // Werkzeug-Kürzel: Alt + T/R/H/V/B/C/F/M (ohne Eingabe, offenes
+        // Layout-Menü und nicht `#`).
+        if self.has_chrome()
+            && !self.entry.is_open()
+            && !self.layout_open
+            && !event.repeat
+            && !hash
+            && let Some(tool) = tool_shortcut(&event.key_without_modifiers(), m)
+        {
+            self.tool = if self.tool == tool {
+                DrawTool::Crosshair
+            } else {
+                tool
+            };
+            self.draft = None;
+            self.measure = None;
+            self.hovered_drawing = None;
+            self.layout_open = false;
+            self.want_frame();
+            return None;
+        }
+
         if m.super_key() || ((m.control_key() || m.alt_key()) && !hash) {
             return None;
         }
-        // Entf oder Rücktaste entfernt die eigene Linie unter der Maus,
-        // neu getroffen (nach Alt + Klick ist noch keine markiert, und ein
-        // anderes Fenster kann die Linien geändert haben). Nicht während
-        // eines Ziehens: Die gezogene Linie würde sonst die Nummer einer
-        // anderen tragen (Codex Optionen R1).
+
+        // Entf oder Rücktaste entfernt die markierte Zeichnung oder die
+        // Zeichnung unter der Maus (nicht bei offener Eingabe, offenem
+        // Layout-Menü oder während eines Ziehens).
         let cells = self.cells();
-        if !self.entry.is_active()
-            && self.panes.iter().all(|p| p.drag_line.is_none())
+        if self.has_chrome()
+            && !self.entry.is_open()
+            && !self.layout_open
+            && !self.drawings_hidden
+            && self.drag_drawing.is_none()
+            && self.draft.is_none()
             && matches!(
                 event.logical_key,
                 Key::Named(NamedKey::Delete | NamedKey::Backspace)
             )
-            && let Some((i, index)) = self.line_hit(lines, &cells)
-            && let Some(key) = self.panes[i].line_key()
         {
-            self.panes[i].hover_line = None;
-            if lines.remove(&key, index) {
-                self.want_frame();
-                return Some(ListAction::Lines);
+            let active_key = self.current().drawing_key();
+            let active_selected = self
+                .selected_drawing
+                .as_ref()
+                .is_some_and(|(k, _)| active_key.as_deref() == Some(k.as_str()));
+            if active_selected && let Some((key, id)) = self.selected_drawing.take() {
+                self.hovered_drawing = None;
+                if drawings.remove(&key, id) {
+                    self.want_frame();
+                    return Some(ListAction::Drawings);
+                }
+            } else if let Some((i, hit)) = self.drawing_hit_at(drawings, &cells)
+                && let Some(key) = self.panes[i].drawing_key()
+            {
+                self.hovered_drawing = None;
+                if drawings.remove(&key, hit.id) {
+                    self.want_frame();
+                    return Some(ListAction::Drawings);
+                }
             }
             return None;
         }
-        if !self.entry.is_active() {
+
+        if !self.can_switch() {
+            return None;
+        }
+        if !self.entry.is_open() {
             let current = self.current().current_item();
             match &event.logical_key {
                 Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
@@ -928,19 +1874,23 @@ impl ChartWindow {
                 let was = self.entry.clone();
                 match self.entry.submit() {
                     Some(Wish::Group(name)) => {
+                        self.hover_search = None;
                         self.want_frame();
                         return Some(ListAction::Group(name));
                     }
                     Some(Wish::Raster(grid)) => {
+                        self.hover_search = None;
                         self.want_frame();
                         return Some(ListAction::Raster(grid));
                     }
-                    Some(wish) => self.switch(wish),
+                    Some(wish) => {
+                        self.hover_search = None;
+                        self.switch(wish);
+                    }
                     None => {}
                 }
                 self.entry != was
             }
-            Key::Named(NamedKey::Escape) => self.entry.cancel(),
             // ↓/↑ wählt in den Treffern der Suche.
             Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
                 if self.entry.step(*named == NamedKey::ArrowDown) {
@@ -949,10 +1899,10 @@ impl ChartWindow {
                 return None;
             }
             Key::Named(NamedKey::Backspace) => self.entry.backspace(),
-            _ => event
-                .text
-                .as_deref()
-                .is_some_and(|t| self.entry.type_text(t)),
+            _ => event.text.as_deref().is_some_and(|t| {
+                self.layout_open = false;
+                self.entry.type_text(t)
+            }),
         };
         if !changed {
             return None;
@@ -1000,11 +1950,34 @@ impl ChartWindow {
 
     /// Neuer leerer Chart für Symbol oder Kerzengröße in der Zelle `i`.
     fn switch_pane(&mut self, i: usize, wish: Wish) {
+        if self.drag_drawing.is_some() {
+            return;
+        }
         let Some(pane) = self.panes.get_mut(i) else {
             return;
         };
         if !pane.switch(wish) {
             return;
+        }
+        if matches!(
+            self.draft,
+            Some(DraftState::TwoPoint { pane: p, .. } | DraftState::ChannelWidth { pane: p, .. }) if p == i
+        ) {
+            self.draft = None;
+        }
+        if self.measure.is_some_and(|(p, _)| p == i) {
+            self.measure = None;
+        }
+        if self.hovered_drawing.is_some_and(|(p, _)| p == i) {
+            self.hovered_drawing = None;
+        }
+        let active_key = self.current().drawing_key();
+        if self
+            .selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            self.selected_drawing = None;
         }
         self.switch_seq = self.switch_seq.wrapping_add(1);
         if i == self.active {
@@ -1168,49 +2141,98 @@ impl ChartWindow {
     fn redraw(
         &mut self,
         list: &Watchlist,
-        lines: &ManualLines,
+        drawings: &DrawingStore,
         holdings: &[Holding],
         settings: Settings,
     ) -> Result<(), String> {
         let Some(scale) = self.scale() else {
             return Ok(());
         };
+        let topbar = self.topbar();
+        let top_h = topbar.as_ref().map_or(0, |t| t.height);
+        let toolrail = self.toolrail(top_h);
         let sidebar = self.sidebar();
         let area = self.area();
         let cells = self.cells();
+        let layout_pop = self.layout_popover(topbar.as_ref());
+        let search_dd = self.search_dropdown(topbar.as_ref());
+        let draw_bar = self.drawing_bar(&cells, drawings);
         let menu = if self.settings_open {
             self.settings_layout(&settings)
         } else {
             None
         };
-        let typed = self.entry.overlay_text();
-        // Im Raster trägt jede Zelle ihren Namen, und die Texte der Linien
-        // sind schlicht (Wunsch nach dem Live-Test).
+        let preview = self.draft_preview(&cells, scale);
+        let draft_preview = preview.drawing;
+        let measure_preview = preview.measure;
+        let magnet_snap = preview.magnet;
+        let fallback_typed = search_dd
+            .is_none()
+            .then(|| self.entry.overlay_text())
+            .flatten();
+        let tool_hint = match &self.draft {
+            Some(DraftState::ChannelWidth { .. }) => Some("Kanal: Breite anklicken (Esc)"),
+            _ => self.tool.hint(),
+        };
         let several = cells.len() > 1;
+        let has_chrome = self.has_chrome();
         let extras: Vec<Extras> = cells
             .iter()
             .enumerate()
-            .map(|(i, c)| {
+            .map(|(i, _)| {
                 let p = &self.panes[i];
-                Extras {
-                    toolbar: self.toolbar(i, *c, scale).zip(p.bar_size()),
-                    // Die Eingabe steht in der aktiven Zelle.
-                    status: typed
-                        .clone()
-                        .filter(|_| i == self.active)
-                        .or_else(|| p.live.as_ref().and_then(Live::overlay_text)),
-                    lines: {
-                        let mut out = p.price_lines(holdings, lines);
-                        if several {
-                            kw_core::plain_lines(&mut out);
-                        }
-                        out
-                    },
-                    name: p
-                        .live
+                let status = fallback_typed
+                    .clone()
+                    .filter(|_| i == self.active)
+                    .or_else(|| p.live.as_ref().and_then(Live::overlay_text))
+                    .or_else(|| {
+                        (has_chrome && i == self.active)
+                            .then_some(tool_hint)
+                            .flatten()
+                            .map(str::to_owned)
+                    });
+                let mut lines = p.position_lines(holdings);
+                if several {
+                    kw_core::plain_lines(&mut lines);
+                }
+                let name = if has_chrome {
+                    Some(format!(
+                        "{} · {}",
+                        p.display_name(),
+                        p.bar_size_effective().label()
+                    ))
+                } else {
+                    p.live
                         .as_ref()
                         .filter(|_| several)
-                        .map(|l| l.name().to_owned()),
+                        .map(|l| l.name().to_owned())
+                };
+                let pane_drawings = p.drawing_key().map(|key| PaneDrawings {
+                    bar_seconds: p.bar_size_effective().seconds(),
+                    drawings: drawings.get(&key).to_vec(),
+                    draft: draft_preview
+                        .as_ref()
+                        .filter(|(pi, _)| *pi == i)
+                        .map(|(_, d)| d.clone()),
+                    selected: self
+                        .selected_drawing
+                        .as_ref()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, id)| *id),
+                    hovered: self
+                        .hovered_drawing
+                        .as_ref()
+                        .filter(|(pi, _)| *pi == i)
+                        .map(|(_, h)| h.id),
+                    measure: measure_preview.filter(|(pi, _)| *pi == i).map(|(_, m)| m),
+                    magnet_snap: magnet_snap.filter(|(pi, _)| *pi == i).map(|(_, a)| a),
+                    hidden: self.drawings_hidden,
+                });
+                Extras {
+                    status,
+                    lines,
+                    name,
+                    drawings: pane_drawings,
                 }
             })
             .collect();
@@ -1224,6 +2246,46 @@ impl ChartWindow {
             self.list_reveal = false;
         }
         let list_first = self.list_first;
+        let active_sym = self.current().display_name();
+        let search_text_owned = self.entry.is_open().then(|| self.entry.text().to_owned());
+        let top_state = TopBarState {
+            symbol: &active_sym,
+            search_text: search_text_owned.as_deref(),
+            search_invalid: self.entry.is_invalid(),
+            bar_size: Some(self.current().bar_size_effective()),
+            grid: self.grid,
+            layout_open: self.layout_open,
+            same_size: self.same_size,
+            list_open: self.list && self.can_switch(),
+            settings_open: self.settings_open,
+            can_switch: self.can_switch(),
+        };
+        let rail_state = self.rail_state(drawings);
+        let metrics = self.panes[0].axes.metrics;
+        let hover_top = self.hover_top;
+        let hover_rail = self.hover_rail;
+        let hover_layout = self.hover_layout;
+        let hover_search = self.hover_search;
+        let hover_draw_bar = self.hover_draw_bar;
+        let hover_list_row = self.hover_list_row;
+        let hover_list_add = self.hover_list_add;
+        let mouse = self.mouse;
+        let show_tooltip = menu.is_none()
+            && layout_pop.is_none()
+            && search_dd.is_none()
+            && self.drag_drawing.is_none()
+            && self.draft.is_none();
+        let search_choices: Vec<String> = self
+            .entry
+            .choice_texts()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let search_selected = self.entry.selected();
+        let grid = self.grid;
+        let same_size = self.same_size;
+        let active = self.active;
+
         let Some(g) = self.gfx.as_mut() else {
             return Ok(());
         };
@@ -1268,25 +2330,97 @@ impl ChartWindow {
                     width: 0,
                     height: 0,
                 }),
-                self.active,
+                active,
                 scale,
                 &extras,
             );
+            // Einheitlicher Rahmen: Kopfleiste oben, Werkzeugleiste links,
+            // Watchlist rechts.
+            if let Some(tb) = topbar.as_ref() {
+                topbar_scene(tb, &top_state, hover_top, &mut scene);
+            }
+            if let Some(rail) = toolrail.as_ref() {
+                toolrail_scene(rail, rail_state, hover_rail, &mut scene);
+            }
             if let Some(l) = sidebar {
                 let entries = list.entries(shown.as_ref());
-                sidebar_scene(
+                sidebar_scene_hover(
                     &l,
                     watchlist::TITLE,
                     &entries,
                     list_first,
                     Some(watchlist::HINT),
+                    hover_list_row,
                     &mut scene,
                 );
-                menu_mark_scene(&l, self.settings_open, &mut scene);
+                add_mark_scene(&l, hover_list_add, &mut scene);
             }
-            // Das Menü liegt über allem.
+            // Schwebende Kontextleiste der markierten Zeichnung.
+            if let Some((ref bar_l, _, ref bar_d)) = draw_bar {
+                drawing_bar_scene(bar_l, bar_d, hover_draw_bar, &mut scene);
+            }
+            // Aufklappbare Menüs über den Charts.
+            if let Some(pop) = layout_pop.as_ref() {
+                layout_popover_scene(pop, grid, same_size, hover_layout, &mut scene);
+            }
+            if let Some((dd, ref header, is_err)) = search_dd {
+                let refs: Vec<&str> = search_choices.iter().map(String::as_str).collect();
+                search_dropdown_scene(
+                    &dd,
+                    header,
+                    is_err,
+                    &refs,
+                    search_selected,
+                    hover_search,
+                    &mut scene,
+                );
+            }
+            // Das Menü der Einstellungen liegt über allem.
             if let Some(m) = menu.as_ref() {
                 settings_scene(m, &mut scene);
+            }
+            // Schwebender Tooltip als oberste Ebene (nur ohne offenes Popover/Menü).
+            if show_tooltip && let Some((mx, my)) = mouse {
+                let tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> = draw_bar
+                    .as_ref()
+                    .and_then(|(b, _, d)| b.tooltip_at(mx, my, d))
+                    .map(|(a, t)| (a, t, TooltipSide::Below))
+                    .or_else(|| {
+                        toolrail
+                            .as_ref()
+                            .and_then(|r| r.tooltip_at(mx, my, rail_state))
+                            .map(|(a, t)| (a, t, TooltipSide::Right))
+                    })
+                    .or_else(|| {
+                        topbar
+                            .as_ref()
+                            .and_then(|t| t.tooltip_at(mx, my, &top_state))
+                            .map(|(a, t)| (a, t.to_owned(), TooltipSide::Below))
+                    })
+                    .or_else(|| {
+                        sidebar.and_then(|l| {
+                            l.add_at(mx, my).then(|| {
+                                let (ax, aw) = l.add_field();
+                                (
+                                    (ax, l.y0, aw, l.row_h),
+                                    "Aktuelles Symbol in Watchlist aufnehmen (+)".to_owned(),
+                                    TooltipSide::Below,
+                                )
+                            })
+                        })
+                    });
+                if let Some((anchor, text, side)) = tip {
+                    tooltip_scene(
+                        anchor,
+                        &text,
+                        side,
+                        g.config.width,
+                        g.config.height,
+                        scale,
+                        metrics,
+                        &mut scene,
+                    );
+                }
             }
             let mut retry = false;
             match g.renderer.prepare(
@@ -1412,12 +2546,12 @@ impl ChartWindow {
     }
 
     /// Ereignis dieses Fensters außer Schließen; `Err` beendet das
-    /// Programm, `Some` ändert die Watchlist, die Linien oder das Raster.
+    /// Programm, `Some` ändert Watchlist, Zeichnungen, Raster oder Einstellungen.
     fn window_event(
         &mut self,
         event: WindowEvent,
         list: &Watchlist,
-        lines: &mut ManualLines,
+        drawings: &mut DrawingStore,
         holdings: &[Holding],
         settings: Settings,
     ) -> Result<Option<ListAction>, String> {
@@ -1435,24 +2569,67 @@ impl ChartWindow {
             _ => {}
         }
         let scale = self.scale().unwrap_or(1.0);
-        let cells = self.cells();
+        let topbar = self.topbar();
+        let top_h = topbar.as_ref().map_or(0, |t| t.height);
+        let toolrail = self.toolrail(top_h);
         let sidebar = self.sidebar();
-        let on_list = match (sidebar, self.mouse) {
-            (Some(l), Some((x, _))) => l.contains(x),
-            _ => false,
-        };
-        let under = self.under_mouse(&cells);
-        // Menü der Einstellungen: Ein Klick darin wählt, einer daneben
-        // schließt es; Rad und Pinch darüber bewegen keinen Chart.
+        let cells = self.cells();
+        let layout_pop = self.layout_popover(topbar.as_ref());
+        let search_dd = self.search_dropdown(topbar.as_ref());
+        let draw_bar = self.drawing_bar(&cells, drawings);
         let menu = if self.settings_open {
             self.settings_layout(&settings)
         } else {
             None
         };
+
         let on_menu = menu
             .as_ref()
             .zip(self.mouse)
             .is_some_and(|(m, (x, y))| m.contains(x, y));
+        let on_layout = layout_pop
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(p, (x, y))| p.contains(x, y));
+        let on_search = search_dd
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|((d, ..), (x, y))| d.contains(x, y));
+        let on_top = topbar
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(t, (x, y))| t.contains(x, y));
+        let on_rail = toolrail
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(r, (x, y))| r.contains(x, y));
+        let on_draw_bar = draw_bar
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|((b, ..), (x, y))| b.contains(x, y));
+        let on_list = sidebar
+            .zip(self.mouse)
+            .is_some_and(|(l, (x, y))| l.contains(x) && y >= l.y0 as f64);
+
+        let press = matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            }
+        );
+        let right_press = matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            }
+        );
+
+        // 1. Modales Menü der Einstellungen: Klick darin wählt, Klick daneben
+        //    schließt; Rad und Pinch darüber bewegen keinen Chart.
         if let Some(m) = menu.as_ref() {
             match &event {
                 WindowEvent::MouseInput {
@@ -1469,118 +2646,508 @@ impl ChartWindow {
                     }
                     return Ok(None);
                 }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } if !on_menu => {
+                    self.toggle_settings();
+                    return Ok(None);
+                }
                 WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if on_menu => {
                     return Ok(None);
                 }
                 _ => {}
             }
         }
-        // Über dem Menü gibt es keine Zelle unter der Maus: kein Fadenkreuz
-        // unter dem Menü; eine Zelle, in der ein Ziehen begann, bekommt
-        // das Loslassen trotzdem ([`ChartWindow::route`], Codex
-        // Einstellungen R1).
-        let under = under.filter(|_| !on_menu);
-        // Leiste der Kerzengrößen der Zelle unter der Maus, in deren
-        // Koordinaten.
-        let bar = under.and_then(|(i, cell)| {
-            let t = self.toolbar(i, cell, scale)?;
-            let (x, y) = pane::local_point(self.mouse?, cell);
-            t.contains(x, y).then_some((i, t, x, y))
-        });
-        // Über dem Menü ein Pfeil wie über der Leiste.
-        let on_bar = bar.is_some() || on_menu;
-        let dragging = self.panes.iter().any(|p| p.drag_line.is_some());
-        match &event {
-            WindowEvent::CursorMoved { .. } if !dragging => {
-                for p in &mut self.panes {
-                    p.hover_line = None;
+
+        // 2. Layout-Popover unter der Kopfleiste.
+        if let Some(pop) = layout_pop.as_ref() {
+            let next_hl = if on_layout {
+                self.mouse.and_then(|(x, y)| pop.hit(x, y))
+            } else {
+                None
+            };
+            if next_hl != self.hover_layout {
+                self.hover_layout = next_hl;
+                self.want_frame();
+            }
+            if press {
+                if let Some(hit) = self.mouse.and_then(|(x, y)| pop.hit(x, y)) {
+                    match hit {
+                        LayoutPopoverHit::Grid(grid) => {
+                            self.layout_open = false;
+                            self.hover_layout = None;
+                            self.want_frame();
+                            return Ok(Some(ListAction::Raster(grid)));
+                        }
+                        LayoutPopoverHit::SyncToggle => {
+                            self.same_size = !self.same_size;
+                            if self.same_size
+                                && let Some(size) = self.current().bar_size()
+                            {
+                                self.switch_size(self.active, size);
+                            }
+                            self.want_frame();
+                            return Ok(Some(ListAction::SameSize));
+                        }
+                    }
                 }
-                if !on_list
-                    && !on_bar
-                    && let Some((i, index)) = self.line_hit(lines, &cells)
-                {
-                    self.panes[i].hover_line = Some(index);
+                if !on_layout {
+                    self.layout_open = false;
+                    self.hover_layout = None;
+                    self.want_frame();
+                }
+                return Ok(None);
+            }
+            if right_press {
+                self.layout_open = false;
+                self.hover_layout = None;
+                self.want_frame();
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) && on_layout
+            {
+                return Ok(None);
+            }
+        } else if self.hover_layout.take().is_some() {
+            self.want_frame();
+        }
+
+        // 3. Such-Dropdown unter dem Symbolfeld.
+        if let Some((dd, ..)) = search_dd.as_ref() {
+            let next_hs = if on_search {
+                self.mouse.and_then(|(x, y)| dd.choice_at(x, y))
+            } else {
+                None
+            };
+            if next_hs != self.hover_search {
+                self.hover_search = next_hs;
+                self.want_frame();
+            }
+            if press {
+                if let Some(idx) = self.mouse.and_then(|(x, y)| dd.choice_at(x, y)) {
+                    if let Some(wish) = self.entry.submit_choice(idx) {
+                        self.hover_search = None;
+                        self.want_frame();
+                        match wish {
+                            Wish::Group(name) => return Ok(Some(ListAction::Group(name))),
+                            Wish::Raster(grid) => return Ok(Some(ListAction::Raster(grid))),
+                            other => {
+                                self.switch(other);
+                                return Ok(Some(ListAction::Search(String::new())));
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
+                let on_sym = topbar
+                    .as_ref()
+                    .zip(self.mouse)
+                    .and_then(|(t, (x, y))| t.hit(x, y))
+                    == Some(TopBarHit::SymbolSearch);
+                if on_search || on_sym {
+                    return Ok(None);
+                }
+                self.entry.cancel();
+                self.hover_search = None;
+                self.want_frame();
+                return Ok(Some(ListAction::Search(String::new())));
+            }
+            if right_press {
+                self.entry.cancel();
+                self.hover_search = None;
+                self.want_frame();
+                return Ok(Some(ListAction::Search(String::new())));
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) && on_search
+            {
+                return Ok(None);
+            }
+        } else if self.hover_search.take().is_some() {
+            self.want_frame();
+        }
+
+        let modal_open = menu.is_some() || layout_pop.is_some() || search_dd.is_some();
+        let on_ui =
+            on_menu || on_layout || on_search || on_top || on_rail || on_draw_bar || on_list;
+        // Über Chrom oder Menüs gibt es keine Zelle unter der Maus (kein
+        // Fadenkreuz dahinter); ein laufendes Ziehen bekommt das Loslassen
+        // trotzdem über `ChartWindow::route`.
+        let under = self.under_mouse(&cells).filter(|_| !on_ui);
+
+        // Hover-Zustände der Chrom-Leisten und der Zeichnungen nachführen.
+        let dragging = self.drag_drawing.is_some();
+        let drafting = self.draft.is_some();
+        let panning = self.pressed.is_some() && !dragging && !drafting;
+        let active_hover = !modal_open && !dragging && !drafting && !panning;
+
+        let new_hover_top = if active_hover && on_top {
+            topbar
+                .as_ref()
+                .zip(self.mouse)
+                .and_then(|(t, (x, y))| t.hit(x, y))
+        } else {
+            None
+        };
+        let new_hover_rail = if active_hover && on_rail {
+            toolrail
+                .as_ref()
+                .zip(self.mouse)
+                .and_then(|(r, (x, y))| r.hit(x, y))
+        } else {
+            None
+        };
+        let new_hover_draw_bar = if active_hover && on_draw_bar {
+            draw_bar
+                .as_ref()
+                .zip(self.mouse)
+                .and_then(|((b, ..), (x, y))| b.hit(x, y))
+        } else {
+            None
+        };
+        let (new_hover_list_row, new_hover_list_add) = if active_hover && on_list {
+            match (sidebar, self.mouse) {
+                (Some(l), Some((x, y))) => {
+                    if l.add_at(x, y) {
+                        (None, true)
+                    } else {
+                        (l.row_at(x, y, list.slots().len(), self.list_first), false)
+                    }
+                }
+                _ => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        if (
+            new_hover_top,
+            new_hover_rail,
+            new_hover_draw_bar,
+            new_hover_list_row,
+            new_hover_list_add,
+        ) != (
+            self.hover_top,
+            self.hover_rail,
+            self.hover_draw_bar,
+            self.hover_list_row,
+            self.hover_list_add,
+        ) {
+            self.hover_top = new_hover_top;
+            self.hover_rail = new_hover_rail;
+            self.hover_draw_bar = new_hover_draw_bar;
+            self.hover_list_row = new_hover_list_row;
+            self.hover_list_add = new_hover_list_add;
+            self.want_frame();
+        }
+
+        // Zeichnung unter der Maus (nur im Fadenkreuz-Modus außerhalb von Chrom).
+        match &event {
+            WindowEvent::CursorMoved { .. } if !dragging && !drafting => {
+                let next_hit = if !on_ui && !panning && self.tool == DrawTool::Crosshair {
+                    self.drawing_hit_at(drawings, &cells)
+                } else {
+                    None
+                };
+                if next_hit != self.hovered_drawing {
+                    self.hovered_drawing = next_hit;
+                    self.want_frame();
                 }
             }
-            WindowEvent::CursorLeft { .. } => {
-                for p in &mut self.panes {
-                    p.hover_line = None;
-                }
+            WindowEvent::CursorLeft { .. } if self.hovered_drawing.take().is_some() => {
+                self.want_frame();
             }
             _ => {}
         }
-        let on_line = dragging || self.panes.iter().any(|p| p.hover_line.is_some());
-        if (on_list, on_bar, on_line) != (self.over_list, self.over_bar, self.over_line) {
-            self.over_list = on_list;
-            self.over_bar = on_bar;
-            self.over_line = on_line;
-            if let Some(g) = self.gfx.as_ref() {
-                g.window.set_cursor(if on_list || on_bar {
-                    CursorIcon::Default
-                } else if on_line {
-                    CursorIcon::NsResize
-                } else {
-                    CursorIcon::Crosshair
-                });
+
+        // Mauszeiger passend zum Kontext.
+        let cursor_icon = if let Some((_, ref drag, _)) = self.drag_drawing {
+            match drag.handle {
+                HandleKind::Body => match drag.origin {
+                    DrawingShape::HorizontalLine { .. } => CursorIcon::NsResize,
+                    DrawingShape::VerticalLine { .. } => CursorIcon::EwResize,
+                    _ => CursorIcon::Grabbing,
+                },
+                HandleKind::ChannelOffset => CursorIcon::NsResize,
+                HandleKind::AnchorA | HandleKind::AnchorB | HandleKind::RectCorner { .. } => {
+                    CursorIcon::Move
+                }
             }
-        }
-        let press = matches!(
-            event,
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
+        } else if on_menu || on_layout || on_search {
+            if self.hover_layout.is_some() || self.hover_search.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
             }
-        );
-        // Ein Klick in eine Zelle macht sie aktiv.
-        if press && let Some((i, _)) = under {
-            self.activate(i);
-        }
-        // Klick auf die Leiste: Kerzengröße der Zelle, Vorwahlen auf oder
-        // zu, Raster wählen. Er beginnt kein Ziehen; Rad und Pinch wirken
-        // dort weiter auf den Chart.
-        if press && let Some((i, t, x, y)) = bar {
-            match t.hit(x, y) {
-                Some(ToolbarHit::Size(size)) => self.switch_size(i, size),
-                // „alle“ an: Jede Zelle nimmt die Kerzengröße dieser.
-                Some(ToolbarHit::SyncToggle) => {
-                    self.same_size = !self.same_size;
-                    if self.same_size
-                        && let Some(size) = self.panes[i].bar_size()
-                    {
-                        self.switch_size(i, size);
+        } else if on_top {
+            match self.hover_top {
+                Some(TopBarHit::SymbolSearch) => CursorIcon::Text,
+                Some(_) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            }
+        } else if on_rail {
+            if self.hover_rail.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if on_draw_bar {
+            if self.hover_draw_bar.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if on_list {
+            if self.hover_list_row.is_some() || self.hover_list_add {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if self.tool != DrawTool::Crosshair || drafting {
+            CursorIcon::Crosshair
+        } else if let Some((pi, hit)) = self.hovered_drawing {
+            let shape = self
+                .panes
+                .get(pi)
+                .and_then(Pane::drawing_key)
+                .and_then(|k| drawings.find(&k, hit.id))
+                .map(|d| &d.shape);
+            match hit.handle {
+                HandleKind::Body => match shape {
+                    Some(DrawingShape::HorizontalLine { .. }) => CursorIcon::NsResize,
+                    Some(DrawingShape::VerticalLine { .. }) => CursorIcon::EwResize,
+                    _ => CursorIcon::Grab,
+                },
+                HandleKind::ChannelOffset => CursorIcon::NsResize,
+                HandleKind::AnchorA | HandleKind::AnchorB | HandleKind::RectCorner { .. } => {
+                    CursorIcon::Move
+                }
+            }
+        } else {
+            CursorIcon::Crosshair
+        };
+        self.set_cursor_icon(cursor_icon);
+
+        // 4. Kopfleiste (Klick / Rad / Pinch).
+        if on_top && !dragging && !panning {
+            if press {
+                if let Some(hit) = topbar
+                    .as_ref()
+                    .zip(self.mouse)
+                    .and_then(|(t, (x, y))| t.hit(x, y))
+                {
+                    match hit {
+                        TopBarHit::SymbolSearch if self.can_switch() => {
+                            self.entry.open();
+                            self.layout_open = false;
+                            self.want_frame();
+                        }
+                        TopBarHit::BarSize(size) if self.can_switch() => {
+                            self.switch_size(self.active, size);
+                        }
+                        TopBarHit::LayoutToggle if self.can_switch() => {
+                            self.layout_open = !self.layout_open;
+                            self.entry.cancel();
+                            self.want_frame();
+                        }
+                        TopBarHit::SyncToggle if self.can_switch() => {
+                            self.same_size = !self.same_size;
+                            if self.same_size
+                                && let Some(size) = self.current().bar_size()
+                            {
+                                self.switch_size(self.active, size);
+                            }
+                            self.want_frame();
+                            return Ok(Some(ListAction::SameSize));
+                        }
+                        TopBarHit::ToggleList if self.can_switch() => {
+                            self.list = !self.list;
+                            self.want_frame();
+                            return Ok(Some(ListAction::ToggleList));
+                        }
+                        TopBarHit::Settings => self.toggle_settings(),
+                        _ => {}
                     }
-                    self.want_frame();
-                    return Ok(Some(ListAction::SameSize));
                 }
-                Some(ToolbarHit::RasterToggle) => {
-                    self.raster_open = !self.raster_open;
-                    self.want_frame();
-                }
-                Some(ToolbarHit::Raster(grid)) => {
-                    self.raster_open = false;
-                    self.want_frame();
-                    return Ok(Some(ListAction::Raster(grid)));
-                }
-                _ => {}
+                return Ok(None);
             }
-            return Ok(None);
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) {
+                return Ok(None);
+            }
         }
-        if on_list {
+
+        // 5. Linke Werkzeugleiste (Klick / Rad / Pinch).
+        if on_rail && !dragging && !panning {
+            if press {
+                if let Some(hit) = toolrail
+                    .as_ref()
+                    .zip(self.mouse)
+                    .and_then(|(r, (x, y))| r.hit(x, y))
+                {
+                    match hit {
+                        RailHit::Tool(t) => {
+                            self.tool = t;
+                            self.draft = None;
+                            self.measure = None;
+                            self.hovered_drawing = None;
+                            self.want_frame();
+                        }
+                        RailHit::ToggleMagnet => {
+                            self.magnet = !self.magnet;
+                            self.want_frame();
+                        }
+                        RailHit::ToggleStay => {
+                            self.stay_in_tool = !self.stay_in_tool;
+                            self.want_frame();
+                        }
+                        RailHit::ToggleHidden => {
+                            self.drawings_hidden = !self.drawings_hidden;
+                            if self.drawings_hidden {
+                                self.selected_drawing = None;
+                                self.hovered_drawing = None;
+                                self.draft = None;
+                            }
+                            self.want_frame();
+                        }
+                        RailHit::Delete => {
+                            let active_key = self.current().drawing_key();
+                            let active_selected = self
+                                .selected_drawing
+                                .as_ref()
+                                .is_some_and(|(k, _)| active_key.as_deref() == Some(k.as_str()));
+                            if active_selected
+                                && let Some((key, id)) = self.selected_drawing.take()
+                                && drawings.remove(&key, id)
+                            {
+                                self.hovered_drawing = None;
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            } else if let Some(key) = active_key
+                                && drawings.clear_symbol(&key)
+                            {
+                                self.selected_drawing = None;
+                                self.hovered_drawing = None;
+                                self.draft = None;
+                                self.measure = None;
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            }
+                        }
+                        RailHit::ScrollUp => {
+                            let next = self.rail_scroll.saturating_sub(2);
+                            if next != self.rail_scroll {
+                                self.rail_scroll = next;
+                                self.want_frame();
+                            }
+                        }
+                        RailHit::ScrollDown => {
+                            let max_first = toolrail.as_ref().map_or(0, |r| r.max_first);
+                            let next = (self.rail_scroll + 2).min(max_first);
+                            if next != self.rail_scroll {
+                                self.rail_scroll = next;
+                                self.want_frame();
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if let WindowEvent::MouseWheel { delta, .. } = &event {
+                if let Some(rail) = toolrail.as_ref()
+                    && rail.max_first > 0
+                {
+                    let step_px = (33.0 * scale).max(16.0);
+                    let steps = match *delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -(y.round() as i64),
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            self.rail_scroll_px -= p.y;
+                            let s = (self.rail_scroll_px / step_px).trunc();
+                            self.rail_scroll_px -= s * step_px;
+                            s as i64
+                        }
+                    };
+                    let next = (rail.first as i64 + steps).clamp(0, rail.max_first as i64) as usize;
+                    if next != self.rail_scroll {
+                        self.rail_scroll = next;
+                        self.want_frame();
+                    }
+                }
+                return Ok(None);
+            }
+            if matches!(event, WindowEvent::PinchGesture { .. }) {
+                return Ok(None);
+            }
+        }
+
+        // 6. Schwebende Kontextleiste der markierten Zeichnung.
+        if on_draw_bar && !dragging && !panning {
+            if press {
+                if let Some(((bar_l, key, drawing), (x, y))) = draw_bar.as_ref().zip(self.mouse)
+                    && let Some(hit) = bar_l.hit(x, y)
+                {
+                    match hit {
+                        DrawingBarHit::Color(c) => {
+                            self.draw_color = c;
+                            if drawings.set_color(key, drawing.id, c) {
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            }
+                        }
+                        DrawingBarHit::ToggleStyle => {
+                            if let Some(st) = drawings.toggle_style(key, drawing.id) {
+                                self.draw_style = st;
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            }
+                        }
+                        DrawingBarHit::ToggleWidth => {
+                            if let Some(w) = drawings.toggle_width(key, drawing.id) {
+                                self.draw_width = w;
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            }
+                        }
+                        DrawingBarHit::Delete => {
+                            if drawings.remove(key, drawing.id) {
+                                self.selected_drawing = None;
+                                self.hovered_drawing = None;
+                                self.want_frame();
+                                return Ok(Some(ListAction::Drawings));
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) {
+                return Ok(None);
+            }
+        }
+
+        // 7. Watchlist-Leiste rechts.
+        if on_list && !dragging && !panning {
             match &event {
-                // Klick auf eine Zeile wechselt den Chart der aktiven
-                // Zelle; er beginnt kein Ziehen.
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
                 } => {
-                    // Feld des Menüs rechts im Kopf.
                     if let (Some(l), Some((x, y))) = (sidebar, self.mouse)
-                        && l.menu_at(x, y)
+                        && l.add_at(x, y)
                     {
-                        self.toggle_settings();
-                        return Ok(None);
+                        return Ok(self.current().current_item().map(ListAction::Add));
                     }
                     let slots = list.slots();
                     let slot = match (sidebar, self.mouse) {
@@ -1589,20 +3156,16 @@ impl ChartWindow {
                             .and_then(|k| slots.get(k).copied()),
                         _ => None,
                     };
-                    // Überschrift: Gruppe ein- oder ausklappen.
                     if let Some(Slot::Header(group)) = slot {
                         return Ok(Some(ListAction::Toggle(group)));
                     }
                     let item = slot.and_then(|s| list.item_at(s));
-                    // Die Zeile des eigenen Charts lädt ihn nicht neu.
                     let current = self.current().current_item();
                     if let Some(item) = item.filter(|i| Some(*i) != current.as_ref()) {
                         self.switch(item.wish());
                     }
                     return Ok(None);
                 }
-                // Rad und Touchpad blättern die Leiste; den Chart bewegen
-                // sie dort nicht, ebenso wenig Pinch.
                 WindowEvent::MouseWheel { delta, .. } => {
                     let rows = match *delta {
                         winit::event::MouseScrollDelta::LineDelta(_, y) => -(y.round() as i64),
@@ -1621,19 +3184,25 @@ impl ChartWindow {
                 _ => {}
             }
         }
-        // Ein Ziehen endet auch, wenn die Maus über der Leiste losgelassen
-        // wird.
-        if (dragging || (!on_list && !on_bar))
-            && let Some(action) = self.line_input(&event, lines, &cells)
+
+        // 8. Klick in eine Zelle macht sie aktiv.
+        if press && let Some((i, _)) = under {
+            self.activate(i);
+        }
+
+        // 9. Zeichentools, Auswahl und Ziehen von Zeichnungen (Loslassen /
+        //    Fokusverlust enden auch über den Leisten).
+        if (dragging || drafting || !on_ui)
+            && let Some(action) = self.drawing_input(&event, drawings, &cells)
         {
-            // Nach dem Ziehen einer Linie wie nach jedem Ziehen: Zelle
-            // freigeben, Fadenkreuz in die Zelle unter der Maus.
             if matches!(input::translate(&event), Some(Input::Release)) {
                 self.route(Input::Release, under.map(|(i, _)| i), &cells, scale);
                 self.want_frame();
             }
             return Ok(action);
         }
+
+        // 10. Normale Chart-Navigation (Fadenkreuz, Verschieben, Zoomen).
         if let Some(input) = input::translate(&event) {
             let changed = self.route(input, under.map(|(i, _)| i), &cells, scale);
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
@@ -1649,13 +3218,48 @@ impl ChartWindow {
             return Ok(None);
         }
         match event {
-            WindowEvent::RedrawRequested => self.redraw(list, lines, holdings, settings)?,
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::RedrawRequested => self.redraw(list, drawings, holdings, settings)?,
+            WindowEvent::ModifiersChanged(m) => {
+                let shift_changed = m.state().shift_key() != self.modifiers.shift_key();
+                self.modifiers = m.state();
+                if shift_changed {
+                    if let Some((pi, drag)) = self
+                        .drag_drawing
+                        .as_ref()
+                        .map(|(pi, drag, _)| (*pi, drag.clone()))
+                        && let Some(&cell) = cells.get(pi)
+                        && let Some(mouse) = self.mouse
+                    {
+                        let local = pane::local_point(mouse, cell);
+                        let shift = self.modifiers.shift_key();
+                        let magnet = self.magnet;
+                        let pane = &mut self.panes[pi];
+                        let bar_secs = pane.bar_size_effective().seconds();
+                        if let Some(view) = pane.view(cell, scale) {
+                            let next = apply_drag(
+                                &drag,
+                                &pane.chart.bars,
+                                bar_secs,
+                                &view,
+                                local,
+                                pane.chart.min_tick,
+                                magnet,
+                                shift,
+                            );
+                            if drawings.update_shape_live(&drag.key, drag.id, next) {
+                                self.want_frame();
+                            }
+                        }
+                    } else if self.draft.is_some() {
+                        self.want_frame();
+                    }
+                }
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } => return Ok(self.key(&event, list, lines)),
+            } => return Ok(self.key(&event, list, drawings)),
             WindowEvent::Resized(size) => {
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
@@ -1696,6 +3300,42 @@ impl ChartWindow {
     }
 }
 
+/// Erzeugt die Geometrie einer 2-Punkt-Zeichnung (bei Parallelkanal die
+/// vorläufige Basislinie für die Vorschau vor Schritt 3).
+fn shape_for_two_points(tool: DrawTool, a: DrawAnchor, b: DrawAnchor) -> Option<DrawingShape> {
+    let shape = match tool {
+        DrawTool::Trendline => DrawingShape::Trendline { a, b },
+        DrawTool::Ray => DrawingShape::Ray { a, b },
+        DrawTool::Rectangle => DrawingShape::Rectangle { a, b },
+        DrawTool::FibRetracement => DrawingShape::FibRetracement { a, b },
+        DrawTool::Channel => DrawingShape::Trendline { a, b },
+        _ => return None,
+    };
+    shape.is_valid().then_some(shape)
+}
+
+/// Werkzeug-Kürzel `Alt + T/R/H/V/B/C/F/M` (ohne Strg, Super oder Shift,
+/// damit AltGr unter Windows kein Werkzeug auslöst).
+fn tool_shortcut(key: &Key, m: ModifiersState) -> Option<DrawTool> {
+    if !m.alt_key() || m.control_key() || m.super_key() || m.shift_key() {
+        return None;
+    }
+    let Key::Character(k) = key else {
+        return None;
+    };
+    match k.to_ascii_lowercase().as_str() {
+        "t" => Some(DrawTool::Trendline),
+        "r" => Some(DrawTool::Ray),
+        "h" => Some(DrawTool::HorizontalLine),
+        "v" => Some(DrawTool::VerticalLine),
+        "b" => Some(DrawTool::Rectangle),
+        "c" => Some(DrawTool::Channel),
+        "f" => Some(DrawTool::FibRetracement),
+        "m" => Some(DrawTool::Measure),
+        _ => None,
+    }
+}
+
 /// Gemeinsames aller Live-Fenster.
 pub struct LiveSetup {
     /// Die eine TWS-Verbindung.
@@ -1705,7 +3345,7 @@ pub struct LiveSetup {
     pub port: u16,
 }
 
-/// Tastenkürzel für Fenster.
+/// Tastenkürzel für Fenster und Zeichen-Verlauf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     NewWindow,
@@ -1714,10 +3354,14 @@ pub enum Shortcut {
     ToggleList,
     /// Menü der Einstellungen auf oder zu (Befehl bzw. Strg + Komma).
     Settings,
+    /// Letzte Zeichenänderung rückgängig machen (Befehl/Strg + Z).
+    Undo,
+    /// Rückgängig gemachte Zeichenänderung wiederholen (Befehl+Shift+Z / Strg+Y / Strg+Shift+Z).
+    Redo,
 }
 
-/// Befehl + N, W, L oder Komma am Mac, sonst Strg + N, W, L oder Komma;
-/// ohne Wiederholung und ohne weitere Umschalttasten.
+/// Befehl + N, W, L, Komma, Z (und Shift+Z) am Mac, sonst Strg + N, W, L,
+/// Komma, Z, Y (und Shift+Z); ohne Wiederholung.
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
     shortcut_for(
@@ -1737,14 +3381,22 @@ fn shortcut_for(key: &Key, pressed: bool, m: ModifiersState, mac: bool) -> Optio
     } else {
         m.control_key() && !m.super_key()
     };
-    if !pressed || !command || m.alt_key() || m.shift_key() {
+    if !pressed || !command || m.alt_key() {
         return None;
+    }
+    if m.shift_key() {
+        return match key {
+            Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(Shortcut::Redo),
+            _ => None,
+        };
     }
     match key {
         Key::Character(k) if k.eq_ignore_ascii_case("n") => Some(Shortcut::NewWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("l") => Some(Shortcut::ToggleList),
         Key::Character(k) if k == "," => Some(Shortcut::Settings),
+        Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(Shortcut::Undo),
+        Key::Character(k) if !mac && k.eq_ignore_ascii_case("y") => Some(Shortcut::Redo),
         _ => None,
     }
 }
@@ -1772,8 +3424,8 @@ pub struct App {
     gpu: Option<Rc<Gpu>>,
     /// Textmaße, einmal gemessen.
     metrics: TextMetrics,
-    /// Eigene Linien aller Fenster.
-    lines: ManualLines,
+    /// Zeichnungen aller Fenster samt Rückgängig-/Wiederholen-Verlauf.
+    drawings: DrawingStore,
     /// Einstellungen aller Fenster ([`crate::einstellungen`]).
     settings: Settings,
     /// Offene Positionen, zuletzt gemeldet.
@@ -1809,7 +3461,7 @@ impl App {
             backfill: None,
             gpu: None,
             metrics: kw_render::metrics(),
-            lines: ManualLines::default(),
+            drawings: DrawingStore::default(),
             settings: Settings::default(),
             holdings: Vec::new(),
             positions: None,
@@ -1821,9 +3473,9 @@ impl App {
         }
     }
 
-    /// Eigene Linien aller Fenster.
-    pub fn with_lines(mut self, lines: ManualLines) -> App {
-        self.lines = lines;
+    /// Zeichnungen aller Fenster (aus `zeichnungen.json` bzw. `linien.txt`).
+    pub fn with_drawings(mut self, drawings: DrawingStore) -> App {
+        self.drawings = drawings;
         self
     }
 
@@ -2184,8 +3836,10 @@ impl App {
                 self.watchlist.toggle(*group);
                 true
             }
-            ListAction::Lines => {
-                self.lines.save();
+            ListAction::Drawings => {
+                if self.setup.is_some() {
+                    self.drawings.save();
+                }
                 for w in &mut self.windows {
                     w.want_frame();
                 }
@@ -2195,6 +3849,7 @@ impl App {
             // [`App::save`], [`App::set_theme`], [`App::set_weekend`]).
             ListAction::Raster(_)
             | ListAction::SameSize
+            | ListAction::ToggleList
             | ListAction::Theme(_)
             | ListAction::Weekend(_) => return,
         };
@@ -2411,12 +4066,24 @@ impl App {
         }
         let w = &mut self.windows[i];
         log::info!("Fenster {}: Raster {}", w.id, grid.label());
+        w.abort_drag(&mut self.drawings);
         w.grid = grid;
         w.active = w.active.min(n - 1);
         w.pressed = None;
         w.hover = None;
         w.left_from = None;
-        w.raster_open = false;
+        w.layout_open = false;
+        w.hover_layout = None;
+        w.draft = None;
+        w.hovered_drawing = None;
+        w.measure = None;
+        let active_key = w.current().drawing_key();
+        if w.selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            w.selected_drawing = None;
+        }
         w.list_reveal = true;
         for p in &mut w.panes {
             p.raster = grid != Grid::ONE;
@@ -2569,6 +4236,11 @@ impl App {
     /// Schließt das Fenster `i`. Das letzte beendet das Programm; es bleibt
     /// dabei in `zuletzt.txt`, gespeichert wird nach der Schleife.
     fn close_window(&mut self, event_loop: &ActiveEventLoop, i: usize) {
+        if self.windows[i].abort_drag(&mut self.drawings) {
+            for w in &mut self.windows {
+                w.want_frame();
+            }
+        }
         if self.windows.len() == 1 {
             // Nur anhalten; gespeichert wird nach der Schleife, damit das
             // Fenster sofort zugeht (Codex S5 R1).
@@ -2905,6 +4577,52 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                Some(Shortcut::Undo) => {
+                    let w = &self.windows[i];
+                    if w.has_chrome()
+                        && !w.settings_open
+                        && !w.entry.is_open()
+                        && w.drag_drawing.is_none()
+                        && self.drawings.undo()
+                    {
+                        for win in &mut self.windows {
+                            if let Some((ref k, id)) = win.selected_drawing
+                                && self.drawings.find(k, id).is_none()
+                            {
+                                win.selected_drawing = None;
+                            }
+                            win.hovered_drawing = None;
+                            win.want_frame();
+                        }
+                        if self.setup.is_some() {
+                            self.drawings.save();
+                        }
+                    }
+                    return;
+                }
+                Some(Shortcut::Redo) => {
+                    let w = &self.windows[i];
+                    if w.has_chrome()
+                        && !w.settings_open
+                        && !w.entry.is_open()
+                        && w.drag_drawing.is_none()
+                        && self.drawings.redo()
+                    {
+                        for win in &mut self.windows {
+                            if let Some((ref k, id)) = win.selected_drawing
+                                && self.drawings.find(k, id).is_none()
+                            {
+                                win.selected_drawing = None;
+                            }
+                            win.hovered_drawing = None;
+                            win.want_frame();
+                        }
+                        if self.setup.is_some() {
+                            self.drawings.save();
+                        }
+                    }
+                    return;
+                }
                 None => {}
             },
             _ => {}
@@ -2913,12 +4631,12 @@ impl ApplicationHandler<UserEvent> for App {
         match self.windows[i].window_event(
             event,
             &self.watchlist,
-            &mut self.lines,
+            &mut self.drawings,
             &self.holdings,
             self.settings,
         ) {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
-            Ok(Some(ListAction::SameSize)) => self.save(),
+            Ok(Some(ListAction::SameSize | ListAction::ToggleList)) => self.save(),
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),
             Ok(Some(action)) => self.list_action(action),
@@ -2989,14 +4707,60 @@ mod tests {
             None
         );
         // Windows: Strg. Auf AZERTY liegt Z dort, wo sonst W ist; es zählt
-        // der Buchstabe, nicht die Lage.
+        // der Buchstabe, nicht die Lage (Strg + Z ist Rückgängig, nicht Schließen).
         assert_eq!(
             shortcut_for(&key("n"), true, ctrl, false),
             Some(Shortcut::NewWindow)
         );
-        assert_eq!(shortcut_for(&key("z"), true, ctrl, false), None);
+        assert_eq!(
+            shortcut_for(&key("z"), true, ctrl, false),
+            Some(Shortcut::Undo)
+        );
+        assert_eq!(
+            shortcut_for(&key("y"), true, ctrl, false),
+            Some(Shortcut::Redo)
+        );
+        assert_eq!(
+            shortcut_for(&key("z"), true, ctrl | ModifiersState::SHIFT, false),
+            Some(Shortcut::Redo)
+        );
+        assert_eq!(
+            shortcut_for(&key("z"), true, cmd, true),
+            Some(Shortcut::Undo)
+        );
+        assert_eq!(
+            shortcut_for(&key("z"), true, cmd | ModifiersState::SHIFT, true),
+            Some(Shortcut::Redo)
+        );
+        assert_eq!(shortcut_for(&key("y"), true, cmd, true), None);
+        assert_eq!(shortcut_for(&key("q"), true, ctrl, false), None);
         assert_eq!(shortcut_for(&key("n"), true, cmd, false), None);
         assert_eq!(shortcut_for(&key("n"), true, cmd | ctrl, false), None);
+    }
+
+    #[test]
+    fn alt_shortcuts_pick_drawing_tools_without_touching_altgr() {
+        let alt = ModifiersState::ALT;
+        assert_eq!(tool_shortcut(&key("t"), alt), Some(DrawTool::Trendline));
+        assert_eq!(tool_shortcut(&key("R"), alt), Some(DrawTool::Ray));
+        assert_eq!(
+            tool_shortcut(&key("h"), alt),
+            Some(DrawTool::HorizontalLine)
+        );
+        assert_eq!(tool_shortcut(&key("v"), alt), Some(DrawTool::VerticalLine));
+        assert_eq!(tool_shortcut(&key("b"), alt), Some(DrawTool::Rectangle));
+        assert_eq!(tool_shortcut(&key("c"), alt), Some(DrawTool::Channel));
+        assert_eq!(
+            tool_shortcut(&key("f"), alt),
+            Some(DrawTool::FibRetracement)
+        );
+        assert_eq!(tool_shortcut(&key("m"), alt), Some(DrawTool::Measure));
+        // AltGr (Strg + Alt) darf kein Werkzeug auslösen.
+        assert_eq!(
+            tool_shortcut(&key("t"), alt | ModifiersState::CONTROL),
+            None
+        );
+        assert_eq!(tool_shortcut(&key("t"), ModifiersState::empty()), None);
     }
 
     const METRICS: TextMetrics = TextMetrics {

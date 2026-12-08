@@ -414,6 +414,28 @@ impl TimeIndex {
         (day, time, abbr)
     }
 
+    /// Kurze Beschriftung eines beliebigen Zeitstempels in Börsenzeit für
+    /// vertikale Linien auf der Zeitachse, etwa `30.11. 14:35` bzw. `30.11.26`.
+    pub fn short_time(&self, seconds: i64) -> String {
+        let t = self.tz.to_datetime(timestamp(seconds));
+        if self.dated {
+            format!(
+                "{:02}.{:02}.{:02}",
+                t.day(),
+                t.month(),
+                i64::from(t.year()).rem_euclid(100)
+            )
+        } else {
+            format!(
+                "{:02}.{:02}. {:02}:{:02}",
+                t.day(),
+                t.month(),
+                t.hour(),
+                t.minute()
+            )
+        }
+    }
+
     /// Zeit des Fadenkreuzes: Beginn einer Kerze, oder bei mehreren Kerzen
     /// in einer Spalte der Zeitraum vom Beginn der ersten bis zum Beginn der
     /// letzten.

@@ -96,6 +96,8 @@ pub enum SidebarEntry {
 pub struct SidebarLayout {
     /// Linker Rand mit der Trennlinie; der Chart endet davor.
     pub x0: i64,
+    /// Oberer Rand der Leiste (0 oder direkt unter der Kopfleiste).
+    pub y0: i64,
     pub width: i64,
     pub height: i64,
     /// Höhe einer Zeile.
@@ -116,15 +118,27 @@ impl SidebarLayout {
     /// Leiste am rechten Rand eines Fensters von `width × height`
     /// physischen Pixeln; `None`, wenn sie nicht ganz hineinpasst.
     pub fn new(width: u32, height: u32, scale: f64, metrics: TextMetrics) -> Option<SidebarLayout> {
+        SidebarLayout::with_top(width, height, 0, scale, metrics)
+    }
+
+    /// Wie [`Self::new`], beginnend ab `top_y` (unterhalb der Kopfleiste).
+    pub fn with_top(
+        width: u32,
+        height: u32,
+        top_y: i64,
+        scale: f64,
+        metrics: TextMetrics,
+    ) -> Option<SidebarLayout> {
         let scale = normalize_scale(scale);
         let w = (sidebar_width_logical(metrics) * scale).ceil() as i64;
-        let (width, height) = (i64::from(width), i64::from(height));
+        let (width, avail_h) = (i64::from(width), i64::from(height) - top_y);
         let box_h = i64::from(metrics.box_height(scale));
         let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        (w < width && height > 0).then_some(SidebarLayout {
+        (w < width && avail_h > 0).then_some(SidebarLayout {
             x0: width - w,
+            y0: top_y,
             width: w,
-            height,
+            height: avail_h,
             row_h: box_h + 2 * pad_y,
             box_h,
             pad_x: (PAD_X_LOGICAL * scale).round() as i64,
@@ -176,17 +190,33 @@ impl SidebarLayout {
     /// `true`, wenn `(x, y)` (physisch) auf dem Feld des Menüs liegt.
     pub fn menu_at(&self, x: f64, y: f64) -> bool {
         let (left, w) = self.menu_field();
-        (left as f64..(left + w) as f64).contains(&x) && (0.0..self.row_h as f64).contains(&y)
+        (left as f64..(left + w) as f64).contains(&x)
+            && (self.y0 as f64..(self.y0 + self.row_h) as f64).contains(&y)
+    }
+
+    /// Feld des `+`-Knopfs im Kopf der Watchlist (Symbol aufnehmen): linker
+    /// Rand und Breite, physisch.
+    pub fn add_field(&self) -> (i64, i64) {
+        let w = self.text_width("+") + 2 * self.pad_x;
+        (self.x0 + self.width - w, w)
+    }
+
+    /// `true`, wenn `(x, y)` (physisch) auf dem `+`-Knopf im Kopf liegt.
+    pub fn add_at(&self, x: f64, y: f64) -> bool {
+        let (left, w) = self.add_field();
+        (left as f64..(left + w) as f64).contains(&x)
+            && (self.y0 as f64..(self.y0 + self.row_h) as f64).contains(&y)
     }
 
     /// Nummer der Zeile unter der Maus bei `(x, y)` physisch, wenn die
     /// Leiste ab Zeile `first` zeigt; `None` außerhalb der gezeigten
     /// Zeilen.
     pub fn row_at(&self, x: f64, y: f64, rows: usize, first: usize) -> Option<usize> {
-        if !self.contains(x) || y < self.row_h as f64 {
+        let start_y = (self.y0 + self.row_h) as f64;
+        if !self.contains(x) || y < start_y {
             return None;
         }
-        let k = ((y - self.row_h as f64) / self.row_h as f64).floor();
+        let k = ((y - start_y) / self.row_h as f64).floor();
         let shown = self.visible_rows(rows.saturating_sub(first));
         (k >= 0.0 && (k as usize) < shown).then_some(first + k as usize)
     }
@@ -257,39 +287,65 @@ pub fn sidebar_scene(
     hint: Option<&str>,
     scene: &mut Scene,
 ) {
+    sidebar_scene_hover(l, title, entries, first, hint, None, scene);
+}
+
+/// Wie [`sidebar_scene`], mit ruhigem Panel-Hintergrund und optionaler
+/// Hover-Zeile (`hover` = Index in `entries`).
+pub fn sidebar_scene_hover(
+    l: &SidebarLayout,
+    title: &str,
+    entries: &[SidebarEntry],
+    first: usize,
+    hint: Option<&str>,
+    hover: Option<usize>,
+    scene: &mut Scene,
+) {
     let entries = entries.get(first..).unwrap_or_default();
-    let whole = area(l.inner_x(), 0, l.inner_w(), l.height);
+    let whole = area(l.inner_x(), l.y0, l.inner_w(), l.height);
+    scene.overlays.extend(overlay(
+        l.inner_x(),
+        l.y0,
+        l.inner_w(),
+        l.height,
+        Ink::PanelBack,
+    ));
     scene
         .overlays
-        .extend(overlay(l.x0, 0, 1, l.height, Ink::Axis));
+        .extend(overlay(l.x0, l.y0, 1, l.height, Ink::Axis));
     // Kopf mit Linie darunter.
     scene.labels.extend(label(
         title,
         l.inner_x() + l.pad_x,
-        l.pad_y,
+        l.y0 + l.pad_y,
         TextStyle::Strong,
         whole,
     ));
-    scene
-        .overlays
-        .extend(overlay(l.inner_x(), l.row_h - 1, l.inner_w(), 1, Ink::Axis));
+    scene.overlays.extend(overlay(
+        l.inner_x(),
+        l.y0 + l.row_h - 1,
+        l.inner_w(),
+        1,
+        Ink::Axis,
+    ));
     for (k, entry) in entries
         .iter()
         .take(l.visible_rows(entries.len()))
         .enumerate()
     {
-        let y = l.row_h * (1 + k as i64);
+        let y = l.y0 + l.row_h * (1 + k as i64);
+        let is_hover = hover == Some(first + k);
         match entry {
             // Über dem ersten gezeigten Eintrag liegt schon die Linie
             // unter dem Kopf.
-            SidebarEntry::Header(h) => header_scene(l, h, y, k > 0, scene),
-            SidebarEntry::Row(row) => row_scene(l, row, y, scene),
+            SidebarEntry::Header(h) => header_scene(l, h, y, k > 0, is_hover, scene),
+            SidebarEntry::Row(row) => row_scene(l, row, y, is_hover, scene),
         }
     }
     if let Some(hint) = hint
         && l.height >= 3 * l.row_h
     {
-        let y = l.height - l.row_h;
+        let y = l.y0 + l.height - l.row_h;
         scene
             .overlays
             .extend(overlay(l.inner_x(), y, l.inner_w(), 1, Ink::Axis));
@@ -315,9 +371,32 @@ pub fn menu_mark_scene(l: &SidebarLayout, open: bool, scene: &mut Scene) {
     scene.labels.extend(label(
         crate::settings::MENU_MARK,
         left + l.pad_x,
-        l.pad_y,
+        l.y0 + l.pad_y,
         style,
-        area(left, 0, w, l.row_h),
+        area(left, l.y0, w, l.row_h),
+    ));
+}
+
+/// Hängt einen `+`-Knopf rechts in den Kopf der Watchlist (Symbol in die
+/// aktive Gruppe aufnehmen), mit Hover-Hervorhebung.
+pub fn add_mark_scene(l: &SidebarLayout, hover: bool, scene: &mut Scene) {
+    let (left, w) = l.add_field();
+    if hover {
+        scene
+            .overlays
+            .extend(overlay(left, l.y0, w, l.row_h - 1, Ink::HoverBack));
+    }
+    let style = if hover {
+        TextStyle::Crosshair
+    } else {
+        TextStyle::Strong
+    };
+    scene.labels.extend(label(
+        "+",
+        left + l.pad_x,
+        l.y0 + l.pad_y,
+        style,
+        area(left, l.y0, w, l.row_h),
     ));
 }
 
@@ -331,8 +410,20 @@ pub fn menu_mark_scene(l: &SidebarLayout, open: bool, scene: &mut Scene) {
 /// Warnungen, Blau für eigene Linien, Grün und Rot für die Änderung). Er
 /// liegt im Rand vor dem Text, kostet also keine Zeichen, und braucht kein
 /// Zeichen der Schrift.
-fn header_scene(l: &SidebarLayout, h: &SidebarHeader, y: i64, separator: bool, scene: &mut Scene) {
+fn header_scene(
+    l: &SidebarLayout,
+    h: &SidebarHeader,
+    y: i64,
+    separator: bool,
+    hover: bool,
+    scene: &mut Scene,
+) {
     let (inner_x, inner_w) = (l.inner_x(), l.inner_w());
+    if hover {
+        scene
+            .overlays
+            .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::HoverBack));
+    }
     if separator {
         scene
             .overlays
@@ -371,12 +462,16 @@ fn header_scene(l: &SidebarLayout, h: &SidebarHeader, y: i64, separator: bool, s
 }
 
 /// Zeile eines Symbols mit oberer Kante `y`.
-fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, scene: &mut Scene) {
+fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &mut Scene) {
     let (inner_x, inner_w, right) = (l.inner_x(), l.inner_w(), l.right());
     if row.current {
         scene
             .overlays
             .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::LabelBack));
+    } else if hover {
+        scene
+            .overlays
+            .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::HoverBack));
     }
     let top = y + l.pad_y;
     let row_clip = area(inner_x, y, inner_w, l.row_h);

@@ -32,9 +32,49 @@
 //! [`Scene::translate`] an ihren Platz und [`Scene::append`] zu einem
 //! zusammen.
 
+use serde::{Deserialize, Serialize};
+
 use crate::bar::Bar;
 use crate::price_lines::LineKind;
+use crate::text::TextMetrics;
 use crate::view::{PlotRect, Viewport};
+
+/// Farbauswahl für Zeichnungen im Chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawingColor {
+    /// Standardblau (entspricht den bisherigen eigenen Linien).
+    #[default]
+    Blue,
+    Amber,
+    Teal,
+    Red,
+    Violet,
+    Gray,
+}
+
+impl DrawingColor {
+    pub const ALL: [DrawingColor; 6] = [
+        DrawingColor::Blue,
+        DrawingColor::Amber,
+        DrawingColor::Teal,
+        DrawingColor::Red,
+        DrawingColor::Violet,
+        DrawingColor::Gray,
+    ];
+
+    /// Name für Tooltips und Beschreibungen.
+    pub fn label(self) -> &'static str {
+        match self {
+            DrawingColor::Blue => "Blau",
+            DrawingColor::Amber => "Orange",
+            DrawingColor::Teal => "Grün",
+            DrawingColor::Red => "Rot",
+            DrawingColor::Violet => "Violett",
+            DrawingColor::Gray => "Hellgrau",
+        }
+    }
+}
 
 /// Richtung einer Kerze oder Spalte, bestimmt die Farbe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,7 +221,7 @@ pub struct Hint {
     pub clip: PlotRect,
 }
 
-/// Farbe eines Zusatzrechtecks (Achsen und Fadenkreuz).
+/// Farbe eines Zusatzrechtecks (Achsen, Fadenkreuz, Chrom und Zeichnungen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ink {
     /// Trennlinie zwischen Fläche und Achsen.
@@ -192,6 +232,18 @@ pub enum Ink {
     LabelBack,
     /// Dezenter Hintergrund der impliziten Wochenendkerzen (Hyperliquid).
     WeekendBack,
+    /// Ruhiger Chrom-Hintergrund für Kopfleiste, Werkzeugleiste und Watchlist.
+    PanelBack,
+    /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
+    HoverBack,
+    /// Hintergrund gewählter Schaltflächen, aktiver Reiter und Eingabefelder.
+    ActiveCell,
+    /// Akzentfarbe für aktive Werkzeuge, Fokusrahmen und Unterstreichungen.
+    Accent,
+    /// Hintergrundfarbe des Charts (z. B. innere Füllung von Ankerpunkten).
+    Background,
+    /// Farbe einer Zeichnung ([`DrawingColor`]).
+    Drawing(DrawingColor),
     /// Preislinie und ihr Kasten an der Achse ([`crate::price_lines`]).
     Line(LineKind),
 }
@@ -204,6 +256,40 @@ pub struct Overlay {
     pub w: u32,
     pub h: u32,
     pub ink: Ink,
+}
+
+/// Halbtransparentes konvexes Viereck in physischen Pixeln (etwa Preiszonen,
+/// Kanal-Füllungen, Fibonacci-Bänder oder Messkasten), unter den Kerzen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fill {
+    /// Vier Ecken in Umlaufrichtung (physische Pixel).
+    pub points: [(f32, f32); 4],
+    pub ink: Ink,
+    /// Deckkraft `0..=255`.
+    pub alpha: u8,
+    /// Ausschnitt in physischen Pixeln.
+    pub clip: PlotRect,
+}
+
+/// Kantengeglättete Linie (durchgezogen oder gestrichelt) in physischen
+/// Pixeln, für Zeichnungen im Chart und Vektor-Symbole in den Leisten.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// Linienstärke in physischen Pixeln.
+    pub width: f32,
+    /// Strichlänge in physischen Pixeln (`0.0` = durchgezogen).
+    pub dash: f32,
+    /// Lückenlänge in physischen Pixeln.
+    pub gap: f32,
+    pub ink: Ink,
+    /// Deckkraft `0..=255`.
+    pub alpha: u8,
+    /// Ausschnitt in physischen Pixeln.
+    pub clip: PlotRect,
 }
 
 /// Textfarbe.
@@ -224,6 +310,10 @@ pub enum TextStyle {
     /// Text auf einem Kasten in der Farbe einer Preislinie (Farbe des
     /// Hintergrunds).
     OnLine,
+    /// Text in der Farbe einer Zeichnung.
+    Drawing(DrawingColor),
+    /// Akzenttext (z. B. aktives Werkzeug oder gewählter Zeitraum).
+    Accent,
 }
 
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in
@@ -237,38 +327,60 @@ pub struct Label {
     pub clip: PlotRect,
 }
 
-/// Alles, was zu zeichnen ist: Unterlagen, darüber Kerzen, darüber
-/// Zusatzrechtecke, darüber Text (erst die Hinweise, dann die Zeilen).
+/// Alles, was zu zeichnen ist: Unterlagen, halbtransparente Füllungen,
+/// darüber Kerzen, darüber Zeichnungslinien, darüber Zusatzrechtecke,
+/// darüber UI-Vektoren, darüber Text (erst die Hinweise, dann die Zeilen).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scene {
     /// Rechtecke unter den Kerzen, etwa Lückenlinien: Sie dürfen keine
     /// Kerze verdecken (Codex S5 R1).
     pub underlays: Vec<Overlay>,
+    /// Halbtransparente Flächen unter den Kerzen (Zonen, Kanäle, Fib-Bänder).
+    pub fills: Vec<Fill>,
     pub rects: Vec<Rect>,
+    /// Kantengeglättete Linien über den Kerzen, unter Fadenkreuz und Chrom.
+    pub strokes: Vec<Stroke>,
     /// Hinweise mittig in einer Fläche ohne Kerzen; [`scene`] legt
     /// höchstens einen hinein, ein Raster einen je leerer Zelle.
     pub hints: Vec<Hint>,
     pub overlays: Vec<Overlay>,
+    /// Kantengeglättete Vektor-Symbole über den Chrom-Flächen.
+    pub ui_strokes: Vec<Stroke>,
     pub labels: Vec<Label>,
 }
 
 impl Scene {
     /// Verschiebt alles um `dx`, `dy` physische Pixel: Rechtecke, Unterlagen,
-    /// Zusatzrechtecke, Hinweise und Textzeilen samt ihren Ausschnitten.
-    /// Ganzzahlige Koordinaten bleiben am Rand von `i32` stehen, statt
-    /// überzulaufen.
+    /// Füllungen, Linien, Zusatzrechtecke, Hinweise und Textzeilen samt ihren
+    /// Ausschnitten. Ganzzahlige Koordinaten bleiben am Rand von `i32` stehen,
+    /// statt überzulaufen.
     pub fn translate(&mut self, dx: i32, dy: i32) {
         let shift = |clip: &mut PlotRect| {
             clip.x0 = clip.x0.saturating_add(dx);
             clip.y0 = clip.y0.saturating_add(dy);
         };
+        let (fdx, fdy) = (dx as f32, dy as f32);
         for o in self.underlays.iter_mut().chain(self.overlays.iter_mut()) {
             o.x = o.x.saturating_add(dx);
             o.y = o.y.saturating_add(dy);
         }
+        for f in &mut self.fills {
+            for p in &mut f.points {
+                p.0 += fdx;
+                p.1 += fdy;
+            }
+            shift(&mut f.clip);
+        }
         for r in &mut self.rects {
             r.x = r.x.saturating_add(dx);
             r.y = r.y.saturating_add(dy);
+        }
+        for s in self.strokes.iter_mut().chain(self.ui_strokes.iter_mut()) {
+            s.x0 += fdx;
+            s.y0 += fdy;
+            s.x1 += fdx;
+            s.y1 += fdy;
+            shift(&mut s.clip);
         }
         for h in &mut self.hints {
             h.center_x += f64::from(dx);
@@ -283,10 +395,10 @@ impl Scene {
     }
 
     /// Beschneidet alles auf `area` (physisch): Rechtecke werden kleiner
-    /// oder fallen weg, die Ausschnitte von Text und Hinweisen werden enger;
-    /// was ganz draußen liegt, fällt weg. So malt eine Zelle im Raster
-    /// nicht in ihre Nachbarn, etwa mit Preislinien-Kästen über dem oberen
-    /// Rand (Codex Raster R1).
+    /// oder fallen weg, die Ausschnitte von Füllungen, Linien, Text und
+    /// Hinweisen werden enger; was ganz draußen liegt, fällt weg. So malt eine
+    /// Zelle im Raster nicht in ihre Nachbarn, etwa mit Preislinien-Kästen
+    /// über dem oberen Rand (Codex Raster R1).
     pub fn clip_to(&mut self, area: PlotRect) {
         let (ax0, ay0) = (i64::from(area.x0), i64::from(area.y0));
         let (ax1, ay1) = (ax0 + i64::from(area.width), ay0 + i64::from(area.height));
@@ -322,6 +434,13 @@ impl Scene {
             });
         };
         cut_overlays(&mut self.underlays);
+        self.fills.retain_mut(|f| match cut_rect(f.clip) {
+            Some(c) => {
+                f.clip = c;
+                true
+            }
+            None => false,
+        });
         cut_overlays(&mut self.overlays);
         self.rects.retain_mut(|r| match cut(r.x, r.y, r.w, r.h) {
             Some((x, y, w, h)) => {
@@ -330,6 +449,17 @@ impl Scene {
             }
             None => false,
         });
+        let cut_strokes = |list: &mut Vec<Stroke>| {
+            list.retain_mut(|s| match cut_rect(s.clip) {
+                Some(c) => {
+                    s.clip = c;
+                    true
+                }
+                None => false,
+            });
+        };
+        cut_strokes(&mut self.strokes);
+        cut_strokes(&mut self.ui_strokes);
         self.hints.retain_mut(|h| match cut_rect(h.clip) {
             Some(c) => {
                 h.clip = c;
@@ -346,21 +476,121 @@ impl Scene {
         });
     }
 
+    /// Entfernt bereits gesetzte Texte, Hinweise und UI-Symbole unter einem
+    /// überlagernden Kasten `(x0, y0, w, h)` (physisch), etwa für Menüs,
+    /// Suchlisten, Tooltips und schwebende Leisten. Nötig, weil die Grafik
+    /// allen Text nach allen Flächen zeichnet.
+    pub fn occlude_overlay(
+        &mut self,
+        rect: (i64, i64, i64, i64),
+        metrics: TextMetrics,
+        scale: f64,
+    ) {
+        let (x0, y0, w, h) = rect;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let (x1, y1) = (x0 + w, y0 + h);
+        let box_h = i64::from(metrics.box_height(scale));
+        let width_of = |t: &str| i64::from(metrics.box_width(t, scale));
+        let under = |left: i64, top: i64, rw: i64, rh: i64| {
+            left < x1 && left + rw > x0 && top < y1 && top + rh > y0
+        };
+        self.labels.retain(|t| {
+            !under(
+                i64::from(t.left),
+                i64::from(t.top),
+                width_of(&t.text),
+                box_h,
+            )
+        });
+        self.hints.retain(|hint| {
+            let rows = hint.text.lines().count().max(1) as i64;
+            let hw = hint.text.lines().map(width_of).max().unwrap_or(0);
+            let (cx, cy) = (hint.center_x.round() as i64, hint.center_y.round() as i64);
+            !under(cx - hw / 2, cy - rows * box_h / 2, hw, rows * box_h)
+        });
+        self.ui_strokes.retain_mut(|s| {
+            let pad = s.width * 0.5 + 1.0;
+            let clip_x0 = i64::from(s.clip.x0);
+            let clip_y0 = i64::from(s.clip.y0);
+            let clip_x1 = clip_x0 + i64::from(s.clip.width);
+            let clip_y1 = clip_y0 + i64::from(s.clip.height);
+            let sx0 = ((s.x0.min(s.x1) - pad).floor() as i64).max(clip_x0);
+            let sy0 = ((s.y0.min(s.y1) - pad).floor() as i64).max(clip_y0);
+            let sx1 = ((s.x0.max(s.x1) + pad).ceil() as i64).min(clip_x1);
+            let sy1 = ((s.y0.max(s.y1) + pad).ceil() as i64).min(clip_y1);
+            if sx1 <= sx0 || sy1 <= sy0 {
+                return false;
+            }
+            if sx1 <= x0 || sx0 >= x1 || sy1 <= y0 || sy0 >= y1 {
+                return true;
+            }
+            // Vollständig verdeckt.
+            if x0 <= sx0 && x1 >= sx1 && y0 <= sy0 && y1 >= sy1 {
+                return false;
+            }
+            // Teilweise verdeckt entlang genau einer Kante: Clip-Rechteck auf
+            // den sichtbaren Rest beschneiden, damit keine halben Symbole
+            // durchscheinen oder Linien abbrechen.
+            let mut nx0 = clip_x0;
+            let mut ny0 = clip_y0;
+            let mut nx1 = clip_x1;
+            let mut ny1 = clip_y1;
+            if x0 <= sx0 && x1 >= sx1 {
+                if y0 <= sy0 && y1 < sy1 {
+                    ny0 = ny0.max(y1);
+                } else if y0 > sy0 && y1 >= sy1 {
+                    ny1 = ny1.min(y0);
+                } else {
+                    return false;
+                }
+            } else if y0 <= sy0 && y1 >= sy1 {
+                if x0 <= sx0 && x1 < sx1 {
+                    nx0 = nx0.max(x1);
+                } else if x0 > sx0 && x1 >= sx1 {
+                    nx1 = nx1.min(x0);
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            if nx1 <= nx0 || ny1 <= ny0 {
+                return false;
+            }
+            s.clip = PlotRect {
+                x0: i32::try_from(nx0).unwrap_or(i32::MAX),
+                y0: i32::try_from(ny0).unwrap_or(i32::MAX),
+                width: u32::try_from(nx1 - nx0).unwrap_or(0),
+                height: u32::try_from(ny1 - ny0).unwrap_or(0),
+            };
+            true
+        });
+    }
+
     /// Hängt `other` an. Gezeichnet wird je Ebene: alle Unterlagen vor allen
-    /// Kerzen vor allen Zusatzrechtecken vor allem Text; innerhalb einer
+    /// Füllungen vor allen Kerzen vor allen Zeichnungslinien vor allen
+    /// Zusatzrechtecken vor allen UI-Symbolen vor allem Text; innerhalb einer
     /// Ebene kommt `other` nach dem, was schon da ist.
     pub fn append(&mut self, other: Scene) {
         let Scene {
             underlays,
+            fills,
             rects,
+            strokes,
             hints,
             overlays,
+            ui_strokes,
             labels,
         } = other;
         self.underlays.extend(underlays);
+        self.fills.extend(fills);
         self.rects.extend(rects);
+        self.strokes.extend(strokes);
         self.hints.extend(hints);
         self.overlays.extend(overlays);
+        self.ui_strokes.extend(ui_strokes);
         self.labels.extend(labels);
     }
 }
@@ -637,7 +867,30 @@ mod tests {
         };
         Scene {
             underlays: vec![o(Ink::Axis)],
+            fills: vec![Fill {
+                points: [
+                    (tag as f32, tag as f32),
+                    ((tag + 4) as f32, tag as f32),
+                    ((tag + 4) as f32, (tag + 4) as f32),
+                    (tag as f32, (tag + 4) as f32),
+                ],
+                ink: Ink::Accent,
+                alpha: 40,
+                clip,
+            }],
             rects: vec![r(tag, tag + 2, 1, 5, Direction::Up, Part::Wick)],
+            strokes: vec![Stroke {
+                x0: tag as f32,
+                y0: (tag + 1) as f32,
+                x1: (tag + 5) as f32,
+                y1: (tag + 6) as f32,
+                width: 1.5,
+                dash: 0.0,
+                gap: 0.0,
+                ink: Ink::Drawing(DrawingColor::Blue),
+                alpha: 255,
+                clip,
+            }],
             hints: vec![Hint {
                 text: format!("Hinweis {tag}"),
                 center_x: f64::from(tag) + 0.5,
@@ -645,6 +898,18 @@ mod tests {
                 clip,
             }],
             overlays: vec![o(Ink::Crosshair)],
+            ui_strokes: vec![Stroke {
+                x0: (tag + 2) as f32,
+                y0: (tag + 2) as f32,
+                x1: (tag + 8) as f32,
+                y1: (tag + 8) as f32,
+                width: 1.0,
+                dash: 0.0,
+                gap: 0.0,
+                ink: Ink::Accent,
+                alpha: 255,
+                clip,
+            }],
             labels: vec![Label {
                 text: format!("Text {tag}"),
                 left: tag + 3,
@@ -755,9 +1020,12 @@ mod tests {
         s.append(every_layer(2));
         let (a, b) = (every_layer(1), every_layer(2));
         assert_eq!(s.underlays, [a.underlays[0], b.underlays[0]]);
+        assert_eq!(s.fills, [a.fills[0], b.fills[0]]);
         assert_eq!(s.rects, [a.rects[0], b.rects[0]]);
+        assert_eq!(s.strokes, [a.strokes[0], b.strokes[0]]);
         assert_eq!(s.hints, [a.hints[0].clone(), b.hints[0].clone()]);
         assert_eq!(s.overlays, [a.overlays[0], b.overlays[0]]);
+        assert_eq!(s.ui_strokes, [a.ui_strokes[0], b.ui_strokes[0]]);
         assert_eq!(s.labels, [a.labels[0].clone(), b.labels[0].clone()]);
         // An eine leere Szene angehängt bleibt die Szene gleich.
         let mut empty = Scene::default();

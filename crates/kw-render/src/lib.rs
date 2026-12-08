@@ -10,12 +10,14 @@ pub mod gpu;
 pub mod offscreen;
 pub mod rects;
 pub mod text;
+pub mod vector;
 
 pub use color::{Palette, Srgb8};
 pub use gpu::{Configured, GpuError, Headless};
 pub use offscreen::{Image, Offscreen};
 pub use rects::{ColoredRect, RectRenderer};
 pub use text::{TextError, TextLayer, metrics};
+pub use vector::VectorRenderer;
 
 use kw_core::Scene;
 
@@ -24,11 +26,17 @@ use kw_core::Scene;
 /// Pixeltests nutzt dasselbe Format wie das Fenster.
 pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
-/// Rechtecke und Text eines Charts für ein Zielformat.
+/// Rechtecke, Vektoren und Text eines Charts für ein Zielformat.
 pub struct Renderer {
     rects: RectRenderer,
+    vector: VectorRenderer,
     text: TextLayer,
     palette: Palette,
+    underlay_end: u32,
+    candle_end: u32,
+    overlay_end: u32,
+    chart_stroke_end: u32,
+    total_stroke_end: u32,
 }
 
 impl Renderer {
@@ -40,8 +48,14 @@ impl Renderer {
     ) -> Renderer {
         Renderer {
             rects: RectRenderer::new(device, format),
+            vector: VectorRenderer::new(device, format),
             text: TextLayer::new(device, queue, format),
             palette,
+            underlay_end: 0,
+            candle_end: 0,
+            overlay_end: 0,
+            chart_stroke_end: 0,
+            total_stroke_end: 0,
         }
     }
 
@@ -71,7 +85,20 @@ impl Renderer {
             h: o.h,
             color: palette.ink(o.ink),
         };
-        // Reihenfolge ist Zeichenreihenfolge: Unterlagen, Kerzen, Zusätze.
+        let underlay_len = scene.underlays.len();
+        let candle_len = scene.rects.len();
+        let overlay_len = scene.overlays.len();
+        self.underlay_end = u32::try_from(underlay_len).unwrap_or(u32::MAX);
+        self.candle_end =
+            u32::try_from(underlay_len.saturating_add(candle_len)).unwrap_or(u32::MAX);
+        self.overlay_end = u32::try_from(
+            underlay_len
+                .saturating_add(candle_len)
+                .saturating_add(overlay_len),
+        )
+        .unwrap_or(u32::MAX);
+        // Reihenfolge im Puffer: Unterlagen, Kerzen, Zusätze; beim Zeichnen
+        // liegen Füllungen dazwischen (unter Kerzen) und Linien darüber.
         let rects: Vec<ColoredRect> = scene
             .underlays
             .iter()
@@ -87,11 +114,26 @@ impl Renderer {
             .collect();
         self.rects
             .prepare_colored(device, queue, width, height, &rects);
+        self.chart_stroke_end = u32::try_from(scene.strokes.len()).unwrap_or(u32::MAX);
+        self.total_stroke_end =
+            u32::try_from(scene.strokes.len().saturating_add(scene.ui_strokes.len()))
+                .unwrap_or(u32::MAX);
+        self.vector.prepare(
+            device,
+            queue,
+            width,
+            height,
+            &scene.fills,
+            &scene.strokes,
+            &scene.ui_strokes,
+            palette,
+        );
         self.text
             .prepare(device, queue, width, height, scale, scene, palette)
     }
 
-    /// Ein Pass: Hintergrund löschen, Kerzen und Zusatzrechtecke, dann Text.
+    /// Ein Pass: Hintergrund löschen, Unterlagen, Füllungen, Kerzen,
+    /// Zeichnungslinien, Zusatzrechtecke, UI-Vektoren, dann Text.
     pub fn render(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -119,7 +161,16 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.rects.draw(&mut pass);
+        self.rects.draw_range(&mut pass, 0..self.underlay_end);
+        self.vector.draw_fills(&mut pass);
+        self.rects
+            .draw_range(&mut pass, self.underlay_end..self.candle_end);
+        self.vector
+            .draw_strokes(&mut pass, 0..self.chart_stroke_end);
+        self.rects
+            .draw_range(&mut pass, self.candle_end..self.overlay_end);
+        self.vector
+            .draw_strokes(&mut pass, self.chart_stroke_end..self.total_stroke_end);
         self.text.draw(&mut pass)
     }
 

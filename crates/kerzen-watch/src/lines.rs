@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Eigene waagrechte Linien (Funktion „Optionen im Chart“).
 //!
 //! - Je Symbol der Watchlist-Schreibweise ([`crate::watchlist::Item::key`],
@@ -134,6 +135,18 @@ impl ManualLines {
     /// Preise der Linien eines Symbols.
     pub fn get(&self, key: &str) -> &[f64] {
         self.by_symbol.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Alle Symbole samt ihren Preisen (für die Übernahme in `zeichnungen.json`).
+    pub fn all(&self) -> impl Iterator<Item = (&str, &[f64])> {
+        self.by_symbol
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+    }
+
+    /// `true`, wenn `linien.txt` vorhanden, aber nicht lesbar war.
+    pub fn keep_file(&self) -> bool {
+        self.keep_file
     }
 
     /// Neue Linie; `false`, wenn es sie schon gibt, das Symbol voll oder

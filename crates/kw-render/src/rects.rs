@@ -152,9 +152,16 @@ impl RectRenderer {
         self.count = u32::try_from(rects.len()).unwrap_or(u32::MAX);
     }
 
-    /// Zeichnet die vorbereiteten Rechtecke in den laufenden Pass.
+    /// Zeichnet alle vorbereiteten Rechtecke in den laufenden Pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.count == 0 {
+        self.draw_range(pass, 0..self.count);
+    }
+
+    /// Zeichnet einen Ausschnitt der vorbereiteten Rechtecke.
+    pub fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
+        let start = range.start.min(self.count);
+        let end = range.end.min(self.count);
+        if start >= end {
             return;
         }
         pass.set_pipeline(&self.pipeline);
@@ -164,7 +171,7 @@ impl RectRenderer {
             self.instances
                 .slice(..u64::from(self.count) * INSTANCE_SIZE),
         );
-        pass.draw(0..4, 0..self.count);
+        pass.draw(0..4, start..end);
     }
 }
 

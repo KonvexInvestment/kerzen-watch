@@ -163,6 +163,8 @@ pub fn parse(text: &str) -> Option<Wish> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Entry {
     text: String,
+    /// Per Klick auf das Symbolfeld der Kopfleiste geöffnet (auch noch leer).
+    focused: bool,
     invalid: bool,
     found: Found,
     /// Gewählter Treffer.
@@ -173,6 +175,52 @@ impl Entry {
     /// `true`, solange etwas getippt ist.
     pub fn is_active(&self) -> bool {
         !self.text.is_empty()
+    }
+
+    /// `true`, wenn das Suchfeld geöffnet oder Text getippt ist.
+    pub fn is_open(&self) -> bool {
+        self.focused || !self.text.is_empty()
+    }
+
+    /// Öffnet das Suchfeld (Klick auf das Symbolfeld in der Kopfleiste).
+    pub fn open(&mut self) {
+        self.focused = true;
+    }
+
+    /// Aktuell getippter Text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Texte der aktuellen Suchergebnisse für das Dropdown.
+    pub fn choice_texts(&self) -> Vec<&str> {
+        self.choices().iter().map(|c| c.text.as_str()).collect()
+    }
+
+    /// Hinweis zur aktuellen Suche (z. B. „keine Treffer“).
+    pub fn note(&self) -> Option<&str> {
+        self.found
+            .note
+            .as_deref()
+            .filter(|_| self.found.query.eq_ignore_ascii_case(&self.text))
+    }
+
+    /// Klick auf einen Treffer im Dropdown.
+    pub fn submit_choice(&mut self, index: usize) -> Option<Wish> {
+        let wish = self.choices().get(index)?.wish.clone();
+        self.text.clear();
+        self.focused = false;
+        self.invalid = false;
+        self.selected = None;
+        Some(wish)
     }
 
     /// Der getippte Text, wenn die Suche dazu passt: ein Symbol, keine
@@ -255,15 +303,19 @@ impl Entry {
     }
 
     pub fn cancel(&mut self) -> bool {
+        let was_open = self.is_open();
+        self.focused = false;
         self.invalid = false;
         self.selected = None;
-        !std::mem::take(&mut self.text).is_empty()
+        self.text.clear();
+        was_open
     }
 
     /// Enter: ein gewählter Treffer, sonst der Text. Gültiges leert die
     /// Eingabe und kommt zurück; Ungültiges bleibt stehen und wird markiert.
     pub fn submit(&mut self) -> Option<Wish> {
         if self.text.is_empty() {
+            self.focused = false;
             return None;
         }
         let chosen = self
@@ -273,6 +325,7 @@ impl Entry {
         match chosen.or_else(|| parse(&self.text)) {
             Some(wish) => {
                 self.text.clear();
+                self.focused = false;
                 self.invalid = false;
                 self.selected = None;
                 Some(wish)

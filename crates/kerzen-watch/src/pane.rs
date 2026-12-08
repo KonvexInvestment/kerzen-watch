@@ -11,13 +11,11 @@
 
 use kw_core::PriceFormat;
 use kw_core::holdings::position_lines;
-use kw_core::price_lines::{HIT_LOGICAL, line_at};
 use kw_core::raster;
-use kw_core::toolbar::RasterField;
 use kw_core::view::Viewport;
 use kw_core::{
-    BarSize, ChartLayout, Decor, Holding, Input, LineKind, Navigator, PlotRect, PriceLine, Scene,
-    TextMetrics, ToolbarLayout, chart_scene, crosshair, toolbar_scene,
+    BarSize, ChartLayout, Decor, DrawAnchor, Drawing, DrawingLayer, Holding, Input, MeasureOverlay,
+    Navigator, PlotRect, PriceLine, Scene, TextMetrics, chart_scene, crosshair,
 };
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -26,7 +24,6 @@ use kw_ib::worker::LiveEvent;
 use crate::chart::{Axes, Change, Chart};
 use crate::entry::Wish;
 use crate::input;
-use crate::lines::{Drag, ManualLines};
 use crate::live::Live;
 use crate::pace::AutoPan;
 use crate::watchlist::Item;
@@ -62,10 +59,6 @@ pub struct Pane {
     pub auto_pan: Option<AutoPan>,
     /// Live-Chart; `None` bei Testdatei und künstlicher Reihe.
     pub live: Option<Live>,
-    /// Eigene Linie, die gerade gezogen wird.
-    pub drag_line: Option<Drag>,
-    /// Nummer der eigenen Linie unter der Maus.
-    pub hover_line: Option<usize>,
     /// Zelle in einem Raster mit mehreren Charts: Es gilt die kleinere
     /// Mindestgröße einer Zelle ([`crate::chart::Axes::min_cell`]).
     pub raster: bool,
@@ -98,8 +91,6 @@ impl Pane {
             chart,
             auto_pan: None,
             live,
-            drag_line: None,
-            hover_line: None,
             raster: false,
         }
     }
@@ -110,11 +101,37 @@ impl Pane {
         self.live.as_ref().is_some_and(Live::can_switch)
     }
 
-    /// Schlüssel der eigenen Linien: das Symbol in der Schreibweise der
-    /// Watchlist; ohne Wechsel (Testdatei, Mitschnitt) keiner.
-    pub fn line_key(&self) -> Option<String> {
-        let live = self.live.as_ref().filter(|l| l.can_switch())?;
-        Some(Item::of(&live.chart_spec()).key())
+    /// Schlüssel der Zeichnungen: bei Live-Charts das Symbol in der
+    /// Watchlist-Schreibweise (`SPY`, `#756733`), bei Offline-Charts
+    /// (`--file`, `--synthetic` ohne `--auto-pan`) `"_OFFLINE"` nur im
+    /// Speicher, bei Mitschnitten (`--record`) `None`.
+    pub fn drawing_key(&self) -> Option<String> {
+        if let Some(live) = self.live.as_ref() {
+            live.can_switch()
+                .then(|| Item::of(&live.chart_spec()).key())
+        } else if self.auto_pan.is_none() {
+            Some("_OFFLINE".into())
+        } else {
+            None
+        }
+    }
+
+    /// Kurzer Anzeigename des Charts für Kopfleiste und Legende.
+    pub fn display_name(&self) -> String {
+        if let Some(live) = self.live.as_ref() {
+            return live.name().to_owned();
+        }
+        let raw = self
+            .chart
+            .title
+            .strip_prefix("kerzen-watch – ")
+            .unwrap_or(&self.chart.title);
+        raw.split_whitespace().next().unwrap_or(raw).to_owned()
+    }
+
+    /// Effektive Kerzengröße (Live-Anfrage oder aus der geladenen Reihe).
+    pub fn bar_size_effective(&self) -> BarSize {
+        self.bar_size().unwrap_or(self.chart.bar_size)
     }
 
     /// Aufteilung der Zelle in Fläche und Achsen.
@@ -152,69 +169,22 @@ impl Pane {
         Some(self.nav.layout(&self.chart.bars, plot, scale))
     }
 
-    /// Eigene Linie am Mausort `at` (Zelle), wenn er in der Fläche liegt.
-    pub fn line_hit(
-        &mut self,
-        lines: &ManualLines,
-        at: (f64, f64),
-        cell: PlotRect,
-        scale: f64,
-    ) -> Option<usize> {
-        let key = self.line_key()?;
-        let view = self.view(cell, scale)?;
-        if at.0 >= f64::from(view.plot.x0) + f64::from(view.plot.width) {
-            return None;
-        }
-        line_at(lines.get(&key), &view, at.1, HIT_LOGICAL * scale)
-    }
-
-    /// Preislinien des Charts: Positionen ([`position_lines`]) und eigene
-    /// Linien des Symbols.
-    pub fn price_lines(&self, holdings: &[Holding], lines: &ManualLines) -> Vec<PriceLine> {
-        let mut out = Vec::new();
-        if let Some(instrument) = self.live.as_ref().and_then(Live::instrument) {
-            let now = jiff::Timestamp::now();
-            let today = match instrument.exchange_time_zone() {
-                Some(tz) => now.to_zoned_datetime(tz).date(),
-                None => now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
-            };
-            let last = self.chart.bars.last().map(|b| b.close);
-            let format = self
-                .axes
-                .tick
-                .map_or(PriceFormat::Decimal(2), PriceFormat::of);
-            out = position_lines(instrument, holdings, last, today, format);
-        }
-        if let Some(key) = self.line_key() {
-            out.extend(lines.get(&key).iter().map(|&price| PriceLine {
-                price,
-                kind: LineKind::Manual,
-                text: String::new(),
-                dashed: false,
-            }));
-        }
-        out
-    }
-
-    /// Leiste der Kerzengrößen oben links in der Fläche, mit dem Feld des
-    /// Rasters, wenn `raster` gesetzt ist; `None` ohne Wechsel oder wenn
-    /// die Fläche zu klein ist.
-    pub fn toolbar(
-        &self,
-        cell: PlotRect,
-        scale: f64,
-        raster: Option<RasterField>,
-    ) -> Option<ToolbarLayout> {
-        if !self.can_switch() {
-            return None;
-        }
-        let plot = self.plot(cell, scale)?;
-        match raster {
-            Some(r) => {
-                ToolbarLayout::with_raster(plot.width, plot.height, scale, self.axes.metrics, r)
-            }
-            None => ToolbarLayout::new(plot.width, plot.height, scale, self.axes.metrics),
-        }
+    /// Positionslinien des Charts aus offenen IB-Positionen.
+    pub fn position_lines(&self, holdings: &[Holding]) -> Vec<PriceLine> {
+        let Some(instrument) = self.live.as_ref().and_then(Live::instrument) else {
+            return Vec::new();
+        };
+        let now = jiff::Timestamp::now();
+        let today = match instrument.exchange_time_zone() {
+            Some(tz) => now.to_zoned_datetime(tz).date(),
+            None => now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date(),
+        };
+        let last = self.chart.bars.last().map(|b| b.close);
+        let format = self
+            .axes
+            .tick
+            .map_or(PriceFormat::Decimal(2), PriceFormat::of);
+        position_lines(instrument, holdings, last, today, format)
     }
 
     /// Kerzengröße des Charts.
@@ -284,8 +254,6 @@ impl Pane {
         let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
             return false;
         };
-        self.drag_line = None;
-        self.hover_line = None;
         let cursor = self.nav.cursor();
         self.chart = chart;
         self.nav = Navigator::with_pointer(self.chart.min_tick, input::pointer());
@@ -368,17 +336,15 @@ impl Pane {
         }
     }
 
-    /// Szene der Zelle in ihren eigenen Koordinaten und das Fadenkreuz
-    /// darin. `toolbar` mit der aktuellen Kerzengröße; `status` steht oben
-    /// in der Fläche (Eingabe oder Zustand der Verbindung).
+    /// Szene der Zelle in ihren eigenen Koordinaten und das Fadenkreuz darin.
     pub fn scene(
         &mut self,
         cell: PlotRect,
         scale: f64,
-        toolbar: Option<(ToolbarLayout, BarSize)>,
         status: Option<&str>,
         lines: &[PriceLine],
         name: Option<&str>,
+        drawings: Option<&DrawingLayer<'_>>,
     ) -> (Scene, CrossKey) {
         let layout = self.layout(cell, scale);
         // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
@@ -394,31 +360,58 @@ impl Pane {
             status,
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
             weekend_from: self.live.as_ref().and_then(Live::weekend_from),
-            top: toolbar.map_or(0, |(t, _)| t.height),
+            top: 0,
             lines,
             name,
+            drawings,
             ..self.axes.decor()
         };
-        let mut scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
+        let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
         let cross = crosshair::cross_key(&self.chart.bars, &view, cursor);
-        if let Some((t, size)) = toolbar {
-            toolbar_scene(&t, size, &mut scene);
-        }
         (scene, cross)
+    }
+}
+
+/// Besitzende Zeichen-Daten einer Zelle für [`compose`].
+#[derive(Debug, Clone, Default)]
+pub struct PaneDrawings {
+    pub bar_seconds: i64,
+    pub drawings: Vec<Drawing>,
+    pub draft: Option<Drawing>,
+    pub selected: Option<u64>,
+    pub hovered: Option<u64>,
+    pub measure: Option<MeasureOverlay>,
+    pub magnet_snap: Option<DrawAnchor>,
+    pub hidden: bool,
+}
+
+impl PaneDrawings {
+    pub fn as_layer(&self) -> DrawingLayer<'_> {
+        DrawingLayer {
+            bar_seconds: self.bar_seconds,
+            drawings: &self.drawings,
+            draft: self.draft.as_ref(),
+            selected: self.selected,
+            hovered: self.hovered,
+            measure: self.measure,
+            magnet_snap: self.magnet_snap,
+            hidden: self.hidden,
+        }
     }
 }
 
 /// Was eine Zelle außer ihrem Chart zeigt.
 #[derive(Debug, Clone, Default)]
 pub struct Extras {
-    /// Leiste der Kerzengrößen mit der aktuellen Kerzengröße.
-    pub toolbar: Option<(ToolbarLayout, BarSize)>,
-    /// Oben in der Fläche: Eingabe oder Zustand der Verbindung.
+    /// Oben in der Fläche: Zustand der Verbindung oder Hinweis des aktiven
+    /// Zeichentools.
     pub status: Option<String>,
-    /// Positionen und eigene Linien.
+    /// Positionen aus IB.
     pub lines: Vec<PriceLine>,
-    /// Name des Charts links oben, nur im Raster.
+    /// Name des Charts links oben (z. B. `SPY · 5m`).
     pub name: Option<String>,
+    /// Zeichnungen, Entwurf und Messung dieser Zelle.
+    pub drawings: Option<PaneDrawings>,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet
@@ -436,13 +429,14 @@ pub fn compose(
     let mut scene = Scene::default();
     let mut crosses = Vec::with_capacity(cells.len());
     for ((pane, cell), extra) in panes.iter_mut().zip(cells).zip(extras) {
+        let layer = extra.drawings.as_ref().map(PaneDrawings::as_layer);
         let (mut part, cross) = pane.scene(
             *cell,
             scale,
-            extra.toolbar,
             extra.status.as_deref(),
             &extra.lines,
             extra.name.as_deref(),
+            layer.as_ref(),
         );
         part.translate(cell.x0, cell.y0);
         // Nichts malt in die Nachbarzellen (Codex Raster R1).

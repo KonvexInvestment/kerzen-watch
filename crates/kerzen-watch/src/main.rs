@@ -27,6 +27,7 @@ mod bench_switch;
 #[cfg(test)]
 mod beweis9;
 mod chart;
+mod drawings_store;
 mod einstellungen;
 mod entry;
 mod frame;
@@ -442,7 +443,7 @@ fn main() -> ExitCode {
             log::info!("Watchlist: {} Symbole", list.items().len());
             app = app
                 .with_watchlist(list)
-                .with_lines(lines::ManualLines::load());
+                .with_drawings(drawings_store::DrawingStore::load());
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }
