@@ -1047,6 +1047,8 @@ fn snapshot_layout_drawings() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1155,6 +1157,8 @@ fn snapshot_layout_drawings() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1249,6 +1253,8 @@ fn snapshot_layout_drawings() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1326,6 +1332,8 @@ fn snapshot_layout_drawings() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
@@ -1428,6 +1436,8 @@ fn snapshot_indikatoren() {
             settings_open: false,
             can_switch: true,
             indicators_open: menu,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1515,6 +1525,175 @@ fn snapshot_indikatoren() {
     }
 }
 
+/// Analyse: MACD in seiner Fläche (Linie, Signal, Histogramm um die
+/// Nulllinie) und Volumenprofil des sichtbaren Bereichs am rechten Rand.
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_analyse`
+/// legt Bilder unter `captures/analyse/` ab (nur künstliche Daten).
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/analyse/ ab"]
+fn snapshot_analyse() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        BarSize, Indicator, IndicatorMenuLayout, PlotRect, Theme, TopBarHit, TopBarLayout,
+        TopBarState, indicator_menu_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/analyse");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+    // Dieselben Kerzen ohne Volumen, wie bei einem Index: kein Profil.
+    let mut index = base.clone();
+    for b in &mut index.bars {
+        b.volume = 0.0;
+    }
+    let extra = |name: &str| Extras {
+        status: None,
+        lines: Vec::new(),
+        name: Some(name.into()),
+        drawings: None,
+        auto_hover: false,
+        ..Extras::default()
+    };
+    let list = [
+        Indicator::Volume,
+        Indicator::VolumeProfile(24),
+        Indicator::Sma(20),
+        Indicator::Macd(12, 26, 9),
+    ];
+
+    // 1) Ein Chart mit Profil und MACD: hell mit offenem Menü und
+    //    Fadenkreuz in der Fläche des MACD, schwarz mit Fadenkreuz in den
+    //    Kerzen, dazu weit herausgezoomt (viele Kerzen je Pixel) und ohne
+    //    Volumen.
+    for (tag, theme, menu, chart, zoom_out, cursor_in_pane) in [
+        ("1x1-standard", Theme::Standard, true, &base, 0, true),
+        ("1x1-schwarz", Theme::Black, false, &base, 0, false),
+        ("1x1-weit", Theme::Standard, false, &base, 6, true),
+        ("1x1-index", Theme::Standard, false, &index, 0, true),
+    ] {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M1),
+            extended_hours: false,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: menu,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, chart.clone(), None, metrics);
+        p.set_indicators(&list);
+        let layout = p.layout(cells[0], scale);
+        let pane_rect = layout.pane_rect(0).expect("Fläche des MACD");
+        let x = f64::from(layout.plot.width) * 0.6;
+        p.input(Input::CursorMoved { x, y: 200.0 }, cells[0], scale);
+        for _ in 0..zoom_out {
+            p.input(Input::Pinch(-0.5), cells[0], scale);
+        }
+        let y = if cursor_in_pane {
+            f64::from(pane_rect.y0) + f64::from(pane_rect.height) * 0.3
+        } else {
+            f64::from(layout.plot.height) * 0.4
+        };
+        p.input(Input::CursorMoved { x, y }, cells[0], scale);
+        let mut panes = vec![p];
+        let (mut scene, _) =
+            pane::compose(&mut panes, &cells, area, 0, scale, &[extra("DEMO · 1m")]);
+        topbar_scene(
+            &topbar,
+            &top_state,
+            menu.then_some(TopBarHit::Indicators),
+            &mut scene,
+        );
+        if menu {
+            let m = IndicatorMenuLayout::new(
+                topbar.indicators_box.unwrap(),
+                w,
+                h,
+                scale,
+                metrics,
+                &list,
+            )
+            .unwrap();
+            indicator_menu_scene(&m, Some(Indicator::VolumeProfile(24)), &mut scene);
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // 2) Raster 2×2 mit eigener Wahl je Zelle; in kleinen Zellen fallen
+    //    die Unterflächen weg, das Profil bleibt.
+    for (tag, lw, lh) in [("2x2", 1400.0, 840.0), ("2x2-klein", 900.0, 520.0)] {
+        let scale = 1.0;
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(2, 2).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: w,
+            height: h,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let choices: [&[Indicator]; 4] = [
+            &[Indicator::VolumeProfile(24)],
+            &[Indicator::Macd(12, 26, 9)],
+            &[
+                Indicator::Volume,
+                Indicator::VolumeProfile(12),
+                Indicator::Macd(5, 35, 5),
+                Indicator::Rsi(14),
+            ],
+            &[Indicator::Ema(20), Indicator::VolumeProfile(60)],
+        ];
+        let mut panes: Vec<Pane> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, list)| {
+                let mut p = Pane::new(i as u64 + 1, base.clone(), None, metrics);
+                p.raster = true;
+                p.set_indicators(list);
+                p
+            })
+            .collect();
+        let extras: Vec<Extras> = (0..4).map(|i| extra(&format!("DEMO {i}"))).collect();
+        let (scene, _) = pane::compose(&mut panes, &cells, area, 1, scale, &extras);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Standard),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+    println!("Analyse-Bilder unter {}", out.display());
+}
+
 /// P1-Bildprüfung: Live-Preislinie + Preis-Badge + Countdown, Log-Skala,
 /// Gitterlinien, ETH-Tönung, „Zum Ende“-Button sowie 2×2-Raster mit
 /// synchronisiertem Fadenkreuz und erweitertem Layout-Popover.
@@ -1597,6 +1776,8 @@ fn snapshot_p1() {
             settings_open: open_settings,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1660,6 +1841,8 @@ fn snapshot_p1() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1732,6 +1915,8 @@ fn snapshot_p1() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -1895,6 +2080,8 @@ fn snapshot_p2a() {
             settings_open: false,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2004,6 +2191,8 @@ fn snapshot_p2a() {
             settings_open: true,
             can_switch: true,
             indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
         };
         let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
         let area = PlotRect {
@@ -2265,5 +2454,226 @@ fn snapshot_optionen() {
         r.render(&mut encoder, target.view()).unwrap();
         let image = target.read(&g.device, &g.queue, encoder).unwrap();
         write_ppm(&out.join(format!("vorteil-{name}.ppm")), &image);
+    }
+}
+
+/// Darstellung (Charttypen): je Art ein Chart mit Kopfleiste und
+/// Fadenkreuz, bei Kerzen mit offenem Menü der Darstellung; Linie und
+/// Balken auch weit herausgezoomt (unter 1 px je Kerze); dazu ein Raster
+/// 2×2 mit gemischten Arten, hell und schwarz. Nur die künstliche Reihe.
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_darstellung`
+/// legt die Bilder unter `captures/darstellung/` ab.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/darstellung/ ab"]
+fn snapshot_darstellung() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        BarSize, ChartStyle, ChartStyleMenuLayout, PlotRect, Theme, TopBarHit, TopBarLayout,
+        TopBarState, chart_style_menu_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/darstellung");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+    let extra = |name: &str| Extras {
+        name: Some(name.into()),
+        show_last_price: true,
+        ..Extras::default()
+    };
+
+    // 1) Je Art ein Chart 1×1 (logisch 1200 × 720 bei Skalierung 2), dazu
+    //    ein schmales Fenster (500 logische px): Feld der Darstellung als
+    //    Kürzel, die aktive Kerzengröße bleibt.
+    let cases = ChartStyle::ALL
+        .into_iter()
+        .map(|s| (s, 0, s == ChartStyle::Candles, 1200.0))
+        .chain([
+            (ChartStyle::Line, 6, false, 1200.0),
+            (ChartStyle::Bars, 6, false, 1200.0),
+            (ChartStyle::HeikinAshi, 0, true, 500.0),
+        ]);
+    for (style, zoom_out, menu, lw) in cases {
+        let (lh, scale) = (720.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M1),
+            extended_hours: false,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+            chart_style: style,
+            chart_style_open: menu,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, base.clone(), None, metrics);
+        p.set_chart_style(style);
+        let layout = p.layout(cells[0], scale);
+        let (x, y) = (
+            f64::from(layout.plot.width) * 0.62,
+            f64::from(layout.plot.height) * 0.45,
+        );
+        p.input(Input::CursorMoved { x, y }, cells[0], scale);
+        for _ in 0..zoom_out {
+            p.input(Input::Pinch(-1.0), cells[0], scale);
+        }
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(
+            &mut panes,
+            &cells,
+            area,
+            0,
+            scale,
+            &[extra(&format!("DEMO · 1m · {}", style.label()))],
+        );
+        topbar_scene(
+            &topbar,
+            &top_state,
+            menu.then_some(TopBarHit::ChartStyle),
+            &mut scene,
+        );
+        if menu {
+            let m = ChartStyleMenuLayout::new(
+                topbar.chart_style_box.unwrap(),
+                w,
+                h,
+                scale,
+                metrics,
+                style,
+            )
+            .unwrap();
+            chart_style_menu_scene(&m, Some(ChartStyle::Area), &mut scene);
+        }
+        let tag = if zoom_out > 0 {
+            "-weit"
+        } else if lw < 1200.0 {
+            "-schmal"
+        } else {
+            ""
+        };
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Standard),
+            &scene,
+            &out.join(format!("1x1-{}{tag}.ppm", style.word())),
+        );
+    }
+
+    // 2) Kleinstes gestapeltes Live-Raster 1×2 (398 logische px) mit
+    //    getippter Eingabe: Kerzengröße bleibt, ETH und Darstellung
+    //    weichen, das Feld zeigt das Ende der Eingabe.
+    {
+        let (lw, lh, scale) = (398.0, 720.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(1, 2).unwrap();
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: Some("/macd 12 26 9"),
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: false,
+            grid,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+            chart_style: ChartStyle::Line,
+            chart_style_open: false,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let styles = [ChartStyle::Line, ChartStyle::Bars];
+        let mut panes: Vec<Pane> = styles
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let mut p = Pane::new(i as u64 + 1, base.clone(), None, metrics);
+                p.raster = true;
+                p.set_chart_style(s);
+                p
+            })
+            .collect();
+        let extras: Vec<Extras> = styles
+            .iter()
+            .map(|s| extra(&format!("DEMO · {}", s.label())))
+            .collect();
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Standard),
+            &scene,
+            &out.join("1x2-kleinst-eingabe.ppm"),
+        );
+    }
+
+    // 3) Raster 2×2 mit gemischten Arten, hell und schwarz.
+    for (tag, theme) in [("2x2", Theme::Standard), ("2x2-schwarz", Theme::Black)] {
+        let (lw, lh, scale) = (1400.0, 840.0, 1.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(2, 2).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: w,
+            height: h,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let styles = [
+            ChartStyle::Bars,
+            ChartStyle::Line,
+            ChartStyle::Area,
+            ChartStyle::HeikinAshi,
+        ];
+        let mut panes: Vec<Pane> = styles
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let mut p = Pane::new(i as u64 + 1, base.clone(), None, metrics);
+                p.raster = true;
+                p.set_chart_style(s);
+                p
+            })
+            .collect();
+        let extras: Vec<Extras> = styles
+            .iter()
+            .map(|s| extra(&format!("DEMO · {}", s.label())))
+            .collect();
+        let (scene, _) = pane::compose(&mut panes, &cells, area, 3, scale, &extras);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
     }
 }

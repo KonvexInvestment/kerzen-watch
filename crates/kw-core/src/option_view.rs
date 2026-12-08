@@ -858,6 +858,17 @@ pub(crate) fn draw_options(
 /// größte Betrag in der Ansicht füllt die halbe Breite. Dazu eine dünne
 /// Nulllinie in der Mitte. Ohne Beine, ohne Wert oder in einer Fläche, die
 /// nicht doppelt so breit wie der Streifen ist, nichts.
+/// Breite in Pixeln, die das Auszahlungsprofil rechts in der Kerzenfläche
+/// belegt; 0 ohne Beine oder wenn der Streifen nicht passt (wie
+/// [`draw_payoff`]).
+pub(crate) fn payoff_strip_width(options: &OptionDecor, layout: &ChartLayout) -> f64 {
+    let width = (PAYOFF_WIDTH_LOGICAL * layout.scale).round() as i64;
+    if options.legs.is_empty() || width < 2 || 2 * width > i64::from(layout.plot.width) {
+        return 0.0;
+    }
+    width as f64
+}
+
 fn draw_payoff(scene: &mut Scene, view: &Viewport, layout: &ChartLayout, legs: &[Holding]) {
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));

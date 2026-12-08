@@ -24,6 +24,7 @@ impl ChartWindow {
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
         let ind_menu = self.indicator_menu(topbar.as_ref());
+        let style_menu = self.chart_style_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
         let ctx_menu = self.context_menu_layout();
@@ -171,6 +172,8 @@ impl ChartWindow {
             settings_open: self.settings_open,
             can_switch: self.can_switch(),
             indicators_open: self.indicators_open,
+            chart_style: self.current().style,
+            chart_style_open: self.chart_style_open,
         };
         let rail_state = self.rail_state(drawings);
         let metrics = self.panes[0].axes.metrics;
@@ -178,6 +181,7 @@ impl ChartWindow {
         let hover_rail = self.hover_rail;
         let hover_layout = self.hover_layout;
         let hover_indicator = self.hover_indicator;
+        let hover_chart_style = self.hover_chart_style;
         let hover_context = self.hover_context;
         let hover_search = self.hover_search;
         let hover_draw_bar = self.hover_draw_bar;
@@ -247,6 +251,7 @@ impl ChartWindow {
             && ctx_menu.is_none()
             && layout_pop.is_none()
             && ind_menu.is_none()
+            && style_menu.is_none()
             && search_dd.is_none()
             && !on_toast
             && self.drag_drawing.is_none()
@@ -347,6 +352,9 @@ impl ChartWindow {
             }
             if let Some(m) = ind_menu.as_ref() {
                 indicator_menu_scene(m, hover_indicator, &mut scene);
+            }
+            if let Some(m) = style_menu.as_ref() {
+                chart_style_menu_scene(m, hover_chart_style, &mut scene);
             }
             if let Some((dd, ref header, is_err)) = search_dd {
                 let refs: Vec<&str> = search_choices.iter().map(String::as_str).collect();

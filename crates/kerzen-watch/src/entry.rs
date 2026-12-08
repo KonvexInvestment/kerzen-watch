@@ -128,8 +128,9 @@ pub enum Wish {
     /// Raster des Fensters (Paket 3), etwa `2x2`.
     Raster(Grid),
     /// Indikator der aktiven Zelle umschalten, getippt mit `/` davor, etwa
-    /// `/sma 50` oder `/bb 20 2.5` ([`Indicator::parse`]); `/` trennt sie
-    /// von Tickern wie `ATR` oder `BB`.
+    /// `/sma 50`, `/bb 20 2.5`, `/macd 12 26 9` oder `/vp 24`
+    /// ([`Indicator::parse`]); `/` trennt sie von Tickern wie `ATR` oder
+    /// `BB`.
     Indicator(Indicator),
 }
 
@@ -655,5 +656,51 @@ mod tests {
             Some(Wish::Indicator(Indicator::Bollinger(20, 25)))
         );
         assert!(!e.is_active());
+    }
+
+    #[test]
+    fn a_slash_toggles_macd_and_the_volume_profile() {
+        use kw_core::Indicator;
+        assert_eq!(
+            parse("/macd 12 26 9"),
+            Some(Wish::Indicator(Indicator::Macd(12, 26, 9)))
+        );
+        assert_eq!(
+            parse("/MACD"),
+            Some(Wish::Indicator(Indicator::Macd(12, 26, 9)))
+        );
+        assert_eq!(
+            parse("/macd 5 35"),
+            Some(Wish::Indicator(Indicator::Macd(5, 35, 9)))
+        );
+        assert_eq!(parse("/macd 26 12 9"), None);
+        assert_eq!(
+            parse("/vp 24"),
+            Some(Wish::Indicator(Indicator::VolumeProfile(24)))
+        );
+        assert_eq!(
+            parse("/vp"),
+            Some(Wish::Indicator(Indicator::VolumeProfile(24)))
+        );
+        assert_eq!(parse("/vp 1"), None);
+        // Ohne `/` bleiben MACD und VP Ticker.
+        assert_eq!(parse("MACD"), Some(Wish::Symbol("MACD".into())));
+        assert_eq!(parse("vp"), Some(Wish::Symbol("VP".into())));
+        // Getippt wie im Fenster, mit Großbuchstaben und Leerzeichen; die
+        // längste Form passt in die Eingabe.
+        let mut e = Entry::default();
+        e.type_text("/macd 120 260 90");
+        assert_eq!(e.text(), "/MACD 120 260 90");
+        assert_eq!(e.query(), None);
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Indicator(Indicator::Macd(120, 260, 90)))
+        );
+        let mut e = Entry::default();
+        e.type_text("/vp 200");
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Indicator(Indicator::VolumeProfile(200)))
+        );
     }
 }

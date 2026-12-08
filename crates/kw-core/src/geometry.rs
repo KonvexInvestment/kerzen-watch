@@ -88,6 +88,9 @@ pub enum Direction {
 pub enum Part {
     Wick,
     Body,
+    /// Waagrechter Strich eines Balkens auf Open (links) oder Close
+    /// (rechts), [`crate::chart_style`].
+    Tick,
 }
 
 /// Achsparalleles Rechteck in physischen Pixeln, `x..x+w`, `y..y+h`.
@@ -158,7 +161,7 @@ pub use crate::view::body_width;
 
 /// Zeilen `[r(oben), r(unten)]` relativ zur Fläche, geschnitten mit
 /// `0..Höhe`; `None`, wenn nichts davon in der Fläche liegt.
-fn rows(view: &Viewport, upper: f64, lower: f64) -> Option<(i64, i64)> {
+pub(crate) fn rows(view: &Viewport, upper: f64, lower: f64) -> Option<(i64, i64)> {
     let top = view.local_row(upper).max(0);
     let bottom = view.local_row(lower).min(i64::from(view.plot.height) - 1);
     (top <= bottom).then_some((top, bottom))
@@ -256,6 +259,8 @@ pub enum Ink {
     Study(u8),
     /// Volumenbalken in der Farbe ihrer Kerze ([`crate::studies`]).
     Volume(Direction),
+    /// Linie und Fläche der Schlusskurse ([`crate::chart_style`]).
+    SeriesLine,
 }
 
 /// Zusatzrechteck in physischen Pixeln, über den Kerzen gezeichnet.

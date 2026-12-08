@@ -43,6 +43,11 @@ pub(super) struct ChartWindow {
     pub(super) settings_open: bool,
     /// Rechtsklick-Kontextmenü im Chart offen ([`kw_core::context_menu`]).
     pub(super) context_menu: Option<OpenContextMenu>,
+    /// Menü der Darstellung unter der Kopfleiste offen; es wirkt auf die
+    /// aktive Zelle ([`kw_core::chart_style_menu`]).
+    pub(super) chart_style_open: bool,
+    /// Zeile des Menüs der Darstellung unter der Maus.
+    pub(super) hover_chart_style: Option<ChartStyleMenuHit>,
     /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
     /// Loslassen gehen bis zum Loslassen dorthin.
     pub(super) pressed: Option<usize>,
@@ -147,6 +152,8 @@ impl ChartWindow {
             countdown_drawn: false,
             settings_open: false,
             context_menu: None,
+            chart_style_open: false,
+            hover_chart_style: None,
             pressed: None,
             hover: None,
             left_from: None,
@@ -316,21 +323,20 @@ impl ChartWindow {
 
     /// Kopfleiste oben im Fenster.
     pub(super) fn topbar(&self) -> Option<TopBarLayout> {
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        self.topbar_at(size.width, size.height, window.scale_factor())
+    }
+
+    /// Kopfleiste bei einer Fenstergröße von `width × height` physischen
+    /// Pixeln.
+    pub(super) fn topbar_at(&self, width: u32, height: u32, scale: f64) -> Option<TopBarLayout> {
         if !self.has_chrome() {
             return None;
         }
-        let window = &self.gfx.as_ref()?.window;
-        let size = window.inner_size();
-        let scale = window.scale_factor();
         let sym = self.current().display_name();
         let state = self.topbar_state(&sym, false);
-        TopBarLayout::new(
-            size.width,
-            size.height,
-            scale,
-            self.panes[0].axes.metrics,
-            &state,
-        )
+        TopBarLayout::new(width, height, scale, self.panes[0].axes.metrics, &state)
     }
 
     pub(super) fn topbar_state<'a>(
@@ -351,6 +357,8 @@ impl ChartWindow {
             settings_open: self.settings_open,
             can_switch: self.can_switch(),
             indicators_open: self.indicators_open,
+            chart_style: self.current().style,
+            chart_style_open: self.chart_style_open,
         }
     }
 
@@ -449,17 +457,27 @@ impl ChartWindow {
         &self,
         topbar: Option<&TopBarLayout>,
     ) -> Option<IndicatorMenuLayout> {
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        self.indicator_menu_at(topbar, size.width, size.height, window.scale_factor())
+    }
+
+    /// Wie [`Self::indicator_menu`] bei einer gegebenen Fenstergröße.
+    fn indicator_menu_at(
+        &self,
+        topbar: Option<&TopBarLayout>,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Option<IndicatorMenuLayout> {
         if !self.indicators_open {
             return None;
         }
-        let anchor = topbar?.indicators_box?;
-        let window = &self.gfx.as_ref()?.window;
-        let size = window.inner_size();
         IndicatorMenuLayout::new(
-            anchor,
-            size.width,
-            size.height,
-            window.scale_factor(),
+            topbar?.indicators_box?,
+            width,
+            height,
+            scale,
             self.panes[0].axes.metrics,
             &self.current().indicators.list(),
         )
@@ -470,6 +488,76 @@ impl ChartWindow {
         let was = self.indicators_open;
         self.indicators_open = false;
         self.hover_indicator = None;
+        if was {
+            self.want_frame();
+        }
+        was
+    }
+
+    /// Menü der Darstellung unter ihrem Feld der Kopfleiste, mit der
+    /// Darstellung der aktiven Zelle.
+    pub(super) fn chart_style_menu(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<ChartStyleMenuLayout> {
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        self.chart_style_menu_at(topbar, size.width, size.height, window.scale_factor())
+    }
+
+    /// Wie [`Self::chart_style_menu`] bei einer gegebenen Fenstergröße.
+    fn chart_style_menu_at(
+        &self,
+        topbar: Option<&TopBarLayout>,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Option<ChartStyleMenuLayout> {
+        if !self.chart_style_open {
+            return None;
+        }
+        ChartStyleMenuLayout::new(
+            topbar?.chart_style_box?,
+            width,
+            height,
+            scale,
+            self.panes[0].axes.metrics,
+            self.current().style,
+        )
+    }
+
+    /// Schließt die Menüs der Darstellung und „Indikatoren“, wenn sie bei
+    /// dieser Fenstergröße keinen Platz haben oder ihr Feld fehlt (etwa
+    /// nach dem Verkleinern); sonst blieben sie unsichtbar offen, sperrten
+    /// Tasten und gingen beim Verbreitern ohne Klick wieder auf. `true`,
+    /// wenn eines zuging.
+    pub(super) fn close_hidden_menus(&mut self, width: u32, height: u32, scale: f64) -> bool {
+        if !self.chart_style_open && !self.indicators_open {
+            return false;
+        }
+        let topbar = self.topbar_at(width, height, scale);
+        let top = topbar.as_ref();
+        let style_gone = self.chart_style_open
+            && self
+                .chart_style_menu_at(top, width, height, scale)
+                .is_none();
+        let indicators_gone =
+            self.indicators_open && self.indicator_menu_at(top, width, height, scale).is_none();
+        let mut closed = false;
+        if style_gone {
+            closed |= self.close_chart_style_menu();
+        }
+        if indicators_gone {
+            closed |= self.close_indicator_menu();
+        }
+        closed
+    }
+
+    /// Menü der Darstellung schließen; `true`, wenn es offen war.
+    pub(super) fn close_chart_style_menu(&mut self) -> bool {
+        let was = self.chart_style_open;
+        self.chart_style_open = false;
+        self.hover_chart_style = None;
         if was {
             self.want_frame();
         }
@@ -577,6 +665,7 @@ impl ChartWindow {
             self.settings_open = true;
             self.layout_open = false;
             self.close_indicator_menu();
+            self.close_chart_style_menu();
             self.close_context_menu();
             self.entry.cancel();
         }
@@ -823,6 +912,7 @@ impl ChartWindow {
         self.layout_open = false;
         self.hover_layout = None;
         self.close_indicator_menu();
+        self.close_chart_style_menu();
         self.entry.cancel();
         self.hover_context = None;
         self.context_menu = Some(OpenContextMenu {
@@ -1138,6 +1228,19 @@ impl ChartWindow {
         true
     }
 
+    /// Neue Darstellung für die Zelle `i`; `true`, wenn sie sich änderte
+    /// (dann `zuletzt.txt` neu schreiben).
+    pub(super) fn set_chart_style(&mut self, i: usize, style: ChartStyle) -> bool {
+        let Some(p) = self.panes.get_mut(i) else {
+            return false;
+        };
+        if !p.set_chart_style(style) {
+            return false;
+        }
+        self.want_frame();
+        true
+    }
+
     /// Schaltet einen Indikator der aktiven Zelle um: genau diesen
     /// (`exact`, getippt) oder seine Art (Menü). `true` bei Änderung.
     pub(super) fn toggle_indicator(&mut self, indicator: Indicator, exact: bool) -> bool {
@@ -1329,6 +1432,13 @@ impl ChartWindow {
             .map(|(k, p)| (k, p.indicators.list()))
             .filter(|(_, l)| *l != kw_core::indicators::default_list())
             .collect();
+        let styles = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.style != ChartStyle::default())
+            .map(|(k, p)| (k, p.style))
+            .collect();
         let log_panes = self
             .panes
             .iter()
@@ -1347,6 +1457,7 @@ impl ChartWindow {
             sync_crosshair: self.sync_crosshair,
             log_panes,
             indicators,
+            styles,
         })
     }
 

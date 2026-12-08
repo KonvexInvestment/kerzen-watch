@@ -45,7 +45,12 @@ pub mod toolrail;
 pub mod topbar;
 pub mod tz;
 pub mod view;
+pub mod volume_profile;
 pub mod weekend;
+
+// Darstellung der Reihe (Charttypen) und ihr Menü.
+pub mod chart_style;
+pub mod chart_style_menu;
 
 pub use alerts::{
     Alert, AlertCondition, AlertGeom, AlertTarget, AlertToastHit, AlertToastLayout, TriggeredAlert,
@@ -106,3 +111,7 @@ pub use topbar::{
 };
 pub use view::{PlotRect, Viewport};
 pub use weekend::{Anchor, MarketMatch, MatchKind, WeekendWindow};
+
+pub use chart::chart_scene_styled;
+pub use chart_style::{ChartStyle, SeriesLook, heikin_ashi, update_heikin_ashi};
+pub use chart_style_menu::{ChartStyleMenuHit, ChartStyleMenuLayout, chart_style_menu_scene};

@@ -112,6 +112,7 @@ use kw_core::{
     search_dropdown_scene, settings_scene, sidebar_scene_hover, supports_drawing_alert,
     toolrail_scene, toolrail_width_logical, tooltip_scene, topbar_height_logical, topbar_scene,
 };
+use kw_core::{ChartStyle, ChartStyleMenuHit, ChartStyleMenuLayout, chart_style_menu_scene};
 use kw_core::{
     IndicatorMenuLayout, OptionGreeks, affects_chart, drawn_changes, indicator_menu_scene,
 };
@@ -240,6 +241,8 @@ enum ListAction {
     /// Auswahl der Indikatoren einer Zelle geändert: `zuletzt.txt` neu
     /// schreiben.
     Indicators,
+    /// Darstellung einer Zelle geändert: `zuletzt.txt` neu schreiben.
+    ChartStyle,
 }
 
 /// Laufender In-App-Alarm-Toast.
@@ -1220,7 +1223,8 @@ impl App {
             | ListAction::KeyLevels(_)
             | ListAction::AlertSound(_)
             | ListAction::FocusToast(_)
-            | ListAction::Indicators => return,
+            | ListAction::Indicators
+            | ListAction::ChartStyle => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -1425,6 +1429,20 @@ impl App {
         for (k, list) in chosen {
             if let Some(p) = w.panes.get_mut(*k) {
                 p.set_indicators(list);
+            }
+        }
+    }
+
+    /// Darstellung je Zelle des zuletzt angelegten Fensters aus
+    /// `zuletzt.txt`, nach [`App::restore_raster`]; Zellen ohne Angabe
+    /// behalten Kerzen.
+    pub fn restore_chart_styles(&mut self, styles: &[(usize, ChartStyle)]) {
+        let Some(w) = self.windows.last_mut() else {
+            return;
+        };
+        for &(k, style) in styles {
+            if let Some(p) = w.panes.get_mut(k) {
+                p.set_chart_style(style);
             }
         }
     }

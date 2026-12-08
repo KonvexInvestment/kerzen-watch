@@ -468,7 +468,8 @@ impl ApplicationHandler<UserEvent> for App {
                 | ListAction::GridSync
                 | ListAction::LogScale
                 | ListAction::ToggleList
-                | ListAction::Indicators,
+                | ListAction::Indicators
+                | ListAction::ChartStyle,
             )) => self.save(),
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),

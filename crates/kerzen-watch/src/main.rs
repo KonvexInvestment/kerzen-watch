@@ -450,6 +450,7 @@ fn main() -> ExitCode {
             }
             app.restore_log_panes(&w.log_panes);
             app.restore_indicators(&w.indicators);
+            app.restore_chart_styles(&w.styles);
         }
         // Watchlist mit Kursen; nicht beim Mitschnitt, der einem Chart gilt
         // und dort auch keinen Wechsel kennt.

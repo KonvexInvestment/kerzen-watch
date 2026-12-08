@@ -43,12 +43,22 @@
 //! fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m ind=0:vol,sma20,rsi14 ind=1:-
 //! ```
 //!
+//! Darstellung (Charttypen): `typ=N:WORT` je Zelle `N`, deren Darstellung
+//! nicht Kerzen ist, mit dem Speicherwort
+//! ([`kw_core::ChartStyle::word`]: `balken`, `linie`, `flaeche`, `ha`).
+//! Ohne Angabe gelten Kerzen; ältere Fassungen übergehen das Wort.
+//!
+//! ```text
+//! fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m typ=1:ha
+//! ```
+//!
 //! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
 //! `barsize=`) gilt weiter als ein Fenster.
 
 use std::path::{Path, PathBuf};
 
 use kw_core::BarSize;
+use kw_core::ChartStyle;
 use kw_core::indicators::{self, Indicator};
 use kw_core::raster::Grid;
 use kw_ib::select::parse_con_id;
@@ -70,6 +80,8 @@ const NO_SYNC_CROSS: &str = "kreuz=aus";
 const LOG_PANES: &str = "log=";
 /// Auswahl der Indikatoren einer Zelle.
 const INDICATORS: &str = "ind=";
+/// Darstellung einer Zelle.
+const STYLE: &str = "typ=";
 /// Platzhalter einer Zelle ohne speicherbaren Chart.
 const NO_CELL: &str = "-";
 
@@ -135,6 +147,9 @@ pub struct Saved {
     /// Auswahl der Indikatoren je Zelle (Nummer ab 0), nur wo sie vom
     /// Standard abweicht; aufsteigend nach Zelle.
     pub indicators: Vec<(usize, Vec<Indicator>)>,
+    /// Darstellung je Zelle (Nummer ab 0), nur wo sie nicht Kerzen ist;
+    /// aufsteigend nach Zelle.
+    pub styles: Vec<(usize, ChartStyle)>,
 }
 
 impl Default for Saved {
@@ -151,6 +166,7 @@ impl Default for Saved {
             sync_crosshair: true,
             log_panes: Vec::new(),
             indicators: Vec::new(),
+            styles: Vec::new(),
         }
     }
 }
@@ -278,6 +294,20 @@ fn parse_window(value: &str) -> Option<Saved> {
         }
     }
     chosen.sort_by_key(|(k, _)| *k);
+    let mut styles: Vec<(usize, ChartStyle)> = Vec::new();
+    for w in keyed.iter().filter_map(|w| w.strip_prefix(STYLE)) {
+        let Some((k, word)) = w.split_once(':') else {
+            continue;
+        };
+        let (Ok(k), Some(style)) = (k.parse::<usize>(), ChartStyle::from_word(word)) else {
+            continue;
+        };
+        if k < grid.count() && !styles.iter().any(|(c, _)| *c == k) {
+            styles.push((k, style));
+        }
+    }
+    styles.retain(|(_, s)| *s != ChartStyle::default());
+    styles.sort_by_key(|(k, _)| *k);
     let mut log_panes: Vec<usize> = keyed
         .iter()
         .filter_map(|w| w.strip_prefix(LOG_PANES))
@@ -289,6 +319,7 @@ fn parse_window(value: &str) -> Option<Saved> {
     log_panes.dedup();
     Some(Saved {
         indicators: chosen,
+        styles,
         list,
         chart: ChartSpec {
             symbol: symbol.to_ascii_uppercase(),
@@ -402,6 +433,11 @@ impl Zuletzt {
             for (k, list) in &w.indicators {
                 if *k < w.grid.count() && *list != indicators::default_list() {
                     text.push_str(&format!(" {INDICATORS}{k}:{}", indicators::list_word(list)));
+                }
+            }
+            for (k, style) in &w.styles {
+                if *k < w.grid.count() && *style != ChartStyle::default() {
+                    text.push_str(&format!(" {STYLE}{k}:{}", style.word()));
                 }
             }
             text.push('\n');
@@ -730,6 +766,49 @@ mod tests {
         // Ein Chart ohne Raster behält seine Auswahl.
         let w = &Zuletzt::parse("fenster=SPY 5m ind=0:bb20-2.5\n").windows[0];
         assert_eq!(w.indicators, vec![(0, vec![Indicator::Bollinger(20, 25)])]);
+    }
+
+    #[test]
+    fn chart_styles_are_kept_per_cell_and_only_when_not_candles() {
+        let line = "fenster=SPY 5m raster=2x2 aktiv=0 zelle=QQQ:5m zelle=IWM:5m zelle=DIA:5m \
+                    typ=1:ha typ=3:FLAECHE typ=1:linie typ=0:kerzen typ=2:quatsch typ=9:linie typ=x:ha\n";
+        let w = &Zuletzt::parse(line).windows[0];
+        // Die erste Angabe je Zelle gilt; Kerzen, unbekannte Wörter und
+        // Zellen außerhalb des Rasters fallen weg.
+        assert_eq!(
+            w.styles,
+            vec![(1, ChartStyle::HeikinAshi), (3, ChartStyle::Area)]
+        );
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![w.clone()],
+        };
+        let text = z.to_text();
+        assert!(text.contains(" typ=1:ha typ=3:flaeche"), "{text}");
+        assert_eq!(Zuletzt::parse(&text).windows[0], *w);
+        // Kerzen stehen nicht in der Datei; ein Chart ohne Raster behält
+        // seine Darstellung.
+        let mut plain = Saved {
+            styles: vec![(0, ChartStyle::Candles)],
+            ..Saved::default()
+        };
+        let text = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![plain.clone()],
+        }
+        .to_text();
+        assert!(!text.contains("typ="));
+        plain.styles = vec![(0, ChartStyle::Bars)];
+        let text = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![plain.clone()],
+        }
+        .to_text();
+        assert!(text.contains(" typ=0:balken"));
+        assert_eq!(Zuletzt::parse(&text).windows[0].styles, plain.styles);
     }
 
     #[test]

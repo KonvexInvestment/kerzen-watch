@@ -5,16 +5,21 @@
 //! Kerzengröße und steht je Zelle in `zuletzt.txt` ([`Indicator::word`]).
 //!
 //! - **Wo:** [`Place::Price`] im Chart auf der Preisskala (SMA, EMA, VWAP,
-//!   Bollinger), [`Place::Volume`] als halbtransparente Balken unten in der
+//!   Bollinger; das Volumenprofil als waagrechtes Histogramm am rechten
+//!   Rand), [`Place::Volume`] als halbtransparente Balken unten in der
 //!   Kerzenfläche ohne eigene Achse, [`Place::Pane`] in einer eigenen
-//!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR).
+//!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR, MACD).
 //! - **Formeln** nach den üblichen Definitionen:
 //!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit dem
 //!   ersten Schlusskurs (Codex Indikatoren R1); Bollinger als SMA ± `k` mal
 //!   Standardabweichung der Grundgesamtheit (geteilt durch `n`); RSI und
 //!   ATR nach Wilder (gleitender Mittelwert mit `α = 1 / n`, begonnen mit
 //!   der SMA der ersten `n` Werte); VWAP über `(H + L + C) / 3` mal Volumen
-//!   ab Sitzungsbeginn ([`SessionRule`]).
+//!   ab Sitzungsbeginn ([`SessionRule`]); MACD als EMA(schnell) −
+//!   EMA(langsam) der Schlusskurse, Signal als EMA dieser Linie (beide wie
+//!   die EMA mit dem ersten Wert begonnen), Histogramm als MACD − Signal.
+//!   Das Volumenprofil hängt am sichtbaren Bereich, nicht an der Kerze; es
+//!   wird beim Zeichnen gerechnet ([`crate::volume_profile`]).
 //! - **Inkrementell** ([`IndicatorSet::update`] mit [`Change`]): Bei einer
 //!   laufenden Kerze ([`Change::LastBar`]) wird nur der letzte Wert neu
 //!   gerechnet, bei einer neuen ([`Change::Appended`]) die beiden letzten.
@@ -30,6 +35,7 @@ use jiff::tz::TimeZone;
 
 use crate::bar::{Bar, BarSize, Change};
 use crate::instrument::InstrumentKind;
+use crate::volume_profile::ProfileCache;
 
 /// Höchstens so viele Indikatoren je Chart.
 pub const MAX_INDICATORS: usize = 8;
@@ -38,6 +44,13 @@ pub const MAX_PERIOD: u32 = 1000;
 /// Breite der Bollinger-Bänder in Zehnteln der Standardabweichung:
 /// 0,1 bis 10.
 pub const MAX_BAND_TENTHS: u32 = 100;
+/// Perioden des MACD im Menü: schnell, langsam, Signal.
+pub const DEFAULT_MACD: (u32, u32, u32) = (12, 26, 9);
+/// Zeilen des Volumenprofils im Menü.
+pub const DEFAULT_PROFILE_ROWS: u32 = 24;
+/// Wenigste und meiste Zeilen des Volumenprofils.
+pub const MIN_PROFILE_ROWS: u32 = 2;
+pub const MAX_PROFILE_ROWS: u32 = 200;
 
 /// Ein Indikator mit seinen Parametern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +70,12 @@ pub enum Indicator {
     Rsi(u32),
     /// Average True Range nach Wilder, in Preis.
     Atr(u32),
+    /// MACD: Perioden der schnellen und der langsamen EMA und der EMA des
+    /// Signals (`Macd(12, 26, 9)`); die schnelle ist kürzer als die
+    /// langsame.
+    Macd(u32, u32, u32),
+    /// Volumenprofil des sichtbaren Bereichs mit so vielen Zeilen.
+    VolumeProfile(u32),
 }
 
 /// Wo ein Indikator steht.
@@ -72,7 +91,7 @@ pub enum Place {
 
 impl Indicator {
     /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
-    pub const MENU: [Indicator; 7] = [
+    pub const MENU: [Indicator; 9] = [
         Indicator::Volume,
         Indicator::Sma(20),
         Indicator::Ema(20),
@@ -80,15 +99,21 @@ impl Indicator {
         Indicator::Bollinger(20, 20),
         Indicator::Rsi(14),
         Indicator::Atr(14),
+        Indicator::Macd(DEFAULT_MACD.0, DEFAULT_MACD.1, DEFAULT_MACD.2),
+        Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS),
     ];
 
+    /// Das Volumenprofil steht auf der Preisskala, gezeichnet wird es am
+    /// rechten Rand der Kerzenfläche ([`crate::studies`]).
     pub fn place(self) -> Place {
         match self {
             Indicator::Volume => Place::Volume,
-            Indicator::Sma(_) | Indicator::Ema(_) | Indicator::Vwap | Indicator::Bollinger(..) => {
-                Place::Price
-            }
-            Indicator::Rsi(_) | Indicator::Atr(_) => Place::Pane,
+            Indicator::Sma(_)
+            | Indicator::Ema(_)
+            | Indicator::Vwap
+            | Indicator::Bollinger(..)
+            | Indicator::VolumeProfile(_) => Place::Price,
+            Indicator::Rsi(_) | Indicator::Atr(_) | Indicator::Macd(..) => Place::Pane,
         }
     }
 
@@ -102,6 +127,8 @@ impl Indicator {
             Indicator::Bollinger(..) => "BB",
             Indicator::Rsi(_) => "RSI",
             Indicator::Atr(_) => "ATR",
+            Indicator::Macd(..) => "MACD",
+            Indicator::VolumeProfile(_) => "VP",
         }
     }
 
@@ -110,18 +137,23 @@ impl Indicator {
         std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 
-    /// Anzeige in Legende und Menü, etwa `SMA 20` oder `BB 20 2.5`.
+    /// Anzeige in Legende und Menü, etwa `SMA 20`, `BB 20 2.5`,
+    /// `MACD 12 26 9` oder `VP 24`.
     pub fn label(self) -> String {
         match self {
             Indicator::Volume | Indicator::Vwap => self.kind_name().to_owned(),
-            Indicator::Sma(n) | Indicator::Ema(n) | Indicator::Rsi(n) | Indicator::Atr(n) => {
-                format!("{} {n}", self.kind_name())
-            }
+            Indicator::Sma(n)
+            | Indicator::Ema(n)
+            | Indicator::Rsi(n)
+            | Indicator::Atr(n)
+            | Indicator::VolumeProfile(n) => format!("{} {n}", self.kind_name()),
             Indicator::Bollinger(n, k) => format!("BB {n} {}", tenths(k)),
+            Indicator::Macd(fast, slow, signal) => format!("MACD {fast} {slow} {signal}"),
         }
     }
 
-    /// Schreibweise in `zuletzt.txt`, etwa `sma20`, `bb20-2.5`, `vol`.
+    /// Schreibweise in `zuletzt.txt`, etwa `sma20`, `bb20-2.5`, `vol`,
+    /// `macd12-26-9`, `vp24`.
     pub fn word(self) -> String {
         match self {
             Indicator::Volume => "vol".into(),
@@ -131,6 +163,8 @@ impl Indicator {
             Indicator::Rsi(n) => format!("rsi{n}"),
             Indicator::Atr(n) => format!("atr{n}"),
             Indicator::Bollinger(n, k) => format!("bb{n}-{}", tenths(k)),
+            Indicator::Macd(fast, slow, signal) => format!("macd{fast}-{slow}-{signal}"),
+            Indicator::VolumeProfile(rows) => format!("vp{rows}"),
         }
     }
 
@@ -141,6 +175,13 @@ impl Indicator {
             let (n, k) = rest.split_once('-')?;
             return bollinger(n, Some(k));
         }
+        if let Some(rest) = word.strip_prefix("macd") {
+            let numbers: Vec<&str> = rest.split('-').collect();
+            return match numbers[..] {
+                [fast, slow, signal] => macd(fast, slow, signal),
+                _ => None,
+            };
+        }
         let split = word
             .find(|c: char| c.is_ascii_digit())
             .unwrap_or(word.len());
@@ -149,7 +190,8 @@ impl Indicator {
     }
 
     /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
-    /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`; Groß- und Kleinschreibung
+    /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`, `macd 12 26 9` (mit
+    /// zwei Zahlen ist das Signal 9), `vp 24`; Groß- und Kleinschreibung
     /// egal. Ohne Zahl gilt der Standardwert des Menüs.
     pub fn parse(text: &str) -> Option<Indicator> {
         let text = text.trim().to_ascii_lowercase();
@@ -171,6 +213,19 @@ impl Indicator {
                 }
                 let n = numbers.first().copied().unwrap_or("20");
                 bollinger(n, numbers.get(1).copied())
+            }
+            "macd" => {
+                let signal = DEFAULT_MACD.2.to_string();
+                match numbers[..] {
+                    [] => Some(Indicator::Macd(
+                        DEFAULT_MACD.0,
+                        DEFAULT_MACD.1,
+                        DEFAULT_MACD.2,
+                    )),
+                    [fast, slow] => macd(fast, slow, &signal),
+                    [fast, slow, signal] => macd(fast, slow, signal),
+                    _ => None,
+                }
             }
             _ => {
                 if numbers.len() > 1 {
@@ -230,6 +285,17 @@ fn bollinger(n: &str, k: Option<&str>) -> Option<Indicator> {
     Some(Indicator::Bollinger(n, k))
 }
 
+/// MACD aus drei Perioden; die schnelle muss kürzer sein als die langsame.
+fn macd(fast: &str, slow: &str, signal: &str) -> Option<Indicator> {
+    let (fast, slow, signal) = (period(fast, 1)?, period(slow, 2)?, period(signal, 1)?);
+    (fast < slow).then_some(Indicator::Macd(fast, slow, signal))
+}
+
+/// Zeilen des Volumenprofils, [`MIN_PROFILE_ROWS`] bis [`MAX_PROFILE_ROWS`].
+fn profile_rows(text: &str) -> Option<u32> {
+    period(text, MIN_PROFILE_ROWS).filter(|&n| n <= MAX_PROFILE_ROWS)
+}
+
 fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
     let with = |default: u32, make: fn(u32) -> Indicator| match number {
         Some(n) => period(n, 1).map(make),
@@ -242,6 +308,10 @@ fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
         "ema" => with(20, Indicator::Ema),
         "rsi" => with(14, Indicator::Rsi),
         "atr" => with(14, Indicator::Atr),
+        "vp" | "profil" | "volumenprofil" => match number {
+            Some(n) => profile_rows(n).map(Indicator::VolumeProfile),
+            None => Some(Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS)),
+        },
         _ => None,
     }
 }
@@ -367,9 +437,30 @@ impl SessionRule {
 pub struct Output {
     pub indicator: Indicator,
     /// SMA, EMA, VWAP, RSI, ATR: eine Linie; Bollinger: Mitte, oben, unten;
-    /// Volumen: keine (gezeichnet wird [`Bar::volume`]).
+    /// MACD: MACD-Linie, Signal, Histogramm ([`MACD_LINE`], [`MACD_SIGNAL`],
+    /// [`MACD_HISTOGRAM`]); Volumen und Volumenprofil: keine (gezeichnet
+    /// wird [`Bar::volume`]).
     pub lines: Vec<Vec<f64>>,
+    /// Zuletzt gezeichnetes Volumenprofil ([`Indicator::VolumeProfile`]);
+    /// [`IndicatorSet`] leert es bei jeder Änderung der Kerzen.
+    pub(crate) profile: ProfileCache,
 }
+
+impl Output {
+    /// Werte eines Indikators ohne gemerktes Profil.
+    pub fn new(indicator: Indicator, lines: Vec<Vec<f64>>) -> Output {
+        Output {
+            indicator,
+            lines,
+            profile: ProfileCache::default(),
+        }
+    }
+}
+
+/// Linien des MACD in [`Output::lines`].
+pub const MACD_LINE: usize = 0;
+pub const MACD_SIGNAL: usize = 1;
+pub const MACD_HISTOGRAM: usize = 2;
 
 /// Auswahl eines Charts mit ihren Werten.
 #[derive(Debug, Clone)]
@@ -436,6 +527,7 @@ impl IndicatorSet {
                 .and_then(Option::take)
                 .filter(|_| same_len);
             let (output, track) = kept.unwrap_or_else(|| compute(indicator, &self.rule, bars));
+            output.profile.clear();
             self.outputs.push(output);
             self.tracks.push(track);
         }
@@ -453,6 +545,7 @@ impl IndicatorSet {
         if rule == self.rule {
             return;
         }
+        self.clear_profiles();
         self.rule = rule;
         if bars.len() != self.len {
             self.compute_all(bars);
@@ -474,6 +567,21 @@ impl IndicatorSet {
     /// noch geändert haben. Ein Schritt kostet dann höchstens O(Periode) je
     /// Indikator.
     pub fn update(&mut self, bars: &[Bar], change: Change) {
+        // Ein gemerktes Volumenprofil gilt weiter, wenn sein Bereich vor
+        // den geänderten Kerzen endet (Blick in die Historie); bei vollem
+        // Ersatz gilt keines mehr (Codex Analyse R2).
+        let incremental = match change {
+            Change::LastBar => self.len > 0 && bars.len() == self.len,
+            Change::Appended => self.len > 0 && bars.len() == self.len + 1,
+            _ => false,
+        };
+        if incremental {
+            for output in &self.outputs {
+                output.profile.clear_from(self.len - 1);
+            }
+        } else {
+            self.clear_profiles();
+        }
         match change {
             Change::LastBar if self.len > 0 && bars.len() == self.len => {
                 let i = self.len - 1;
@@ -521,6 +629,12 @@ impl IndicatorSet {
         }
     }
 
+    fn clear_profiles(&self) {
+        for output in &self.outputs {
+            output.profile.clear();
+        }
+    }
+
     fn compute_all(&mut self, bars: &[Bar]) {
         for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
             (*output, *track) = compute(output.indicator, &self.rule, bars);
@@ -544,8 +658,8 @@ fn distinct(list: &[Indicator]) -> Vec<Indicator> {
 /// Zahl der Linien eines Indikators ([`Output::lines`]).
 fn line_count(indicator: Indicator) -> usize {
     match indicator {
-        Indicator::Volume => 0,
-        Indicator::Bollinger(..) => 3,
+        Indicator::Volume | Indicator::VolumeProfile(_) => 0,
+        Indicator::Bollinger(..) | Indicator::Macd(..) => 3,
         Indicator::Sma(_)
         | Indicator::Ema(_)
         | Indicator::Vwap
@@ -558,7 +672,8 @@ fn line_count(indicator: Indicator) -> usize {
 /// nicht im Fenster der Kerzen steht.
 #[derive(Debug, Clone, Copy)]
 enum Carry {
-    /// SMA, Bollinger, Volumen: nichts; jeder Wert kommt aus seinem Fenster.
+    /// SMA, Bollinger, Volumen, Volumenprofil: nichts; jeder Wert kommt aus
+    /// seinem Fenster.
     Nothing,
     /// EMA, ATR: der Wert der Kerze (`NaN` vor der Einschwingzeit).
     Value(f64),
@@ -572,13 +687,19 @@ enum Carry {
         price_volume: f64,
         volume: f64,
     },
+    /// MACD: Werte der schnellen und der langsamen EMA und des Signals
+    /// (`NaN` vor der ersten Kerze).
+    Macd { fast: f64, slow: f64, signal: f64 },
 }
 
 impl Carry {
     /// Stand vor der ersten Kerze.
     fn start(indicator: Indicator) -> Carry {
         match indicator {
-            Indicator::Volume | Indicator::Sma(_) | Indicator::Bollinger(..) => Carry::Nothing,
+            Indicator::Volume
+            | Indicator::Sma(_)
+            | Indicator::Bollinger(..)
+            | Indicator::VolumeProfile(_) => Carry::Nothing,
             Indicator::Ema(_) | Indicator::Atr(_) => Carry::Value(f64::NAN),
             Indicator::Rsi(_) => Carry::Wilder {
                 gain: f64::NAN,
@@ -588,6 +709,11 @@ impl Carry {
                 key: None,
                 price_volume: 0.0,
                 volume: 0.0,
+            },
+            Indicator::Macd(..) => Carry::Macd {
+                fast: f64::NAN,
+                slow: f64::NAN,
+                signal: f64::NAN,
             },
         }
     }
@@ -627,7 +753,7 @@ fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, T
             last: next,
         };
     }
-    (Output { indicator, lines }, track)
+    (Output::new(indicator, lines), track)
 }
 
 /// Rechnet die Werte von Kerze `i` aus dem Stand nach Kerze `i − 1`
@@ -646,7 +772,7 @@ fn step(
     lines: &mut [Vec<f64>],
 ) -> Carry {
     match indicator {
-        Indicator::Volume => Carry::Nothing,
+        Indicator::Volume | Indicator::VolumeProfile(_) => Carry::Nothing,
         Indicator::Sma(n) => {
             lines[0][i] = sma(bars, i, n);
             Carry::Nothing
@@ -681,6 +807,20 @@ fn step(
             let (carry, v) = vwap(rule, bars, i, previous);
             lines[0][i] = v;
             carry
+        }
+        Indicator::Macd(fast_n, slow_n, signal_n) => {
+            let (fast, slow, signal) = match previous {
+                Carry::Macd { fast, slow, signal } => (fast, slow, signal),
+                _ => (f64::NAN, f64::NAN, f64::NAN),
+            };
+            let fast = ema(bars, i, fast_n, fast);
+            let slow = ema(bars, i, slow_n, slow);
+            let line = fast - slow;
+            let signal = smooth(line, signal_n, if i == 0 { f64::NAN } else { signal });
+            lines[MACD_LINE][i] = line;
+            lines[MACD_SIGNAL][i] = signal;
+            lines[MACD_HISTOGRAM][i] = line - signal;
+            Carry::Macd { fast, slow, signal }
         }
     }
 }
@@ -733,14 +873,26 @@ fn bands(bars: &[Bar], i: usize, n: u32, k_tenths: u32) -> (f64, f64) {
 /// EMA(n) an `i` aus dem Wert an `i − 1`: an der ersten Kerze ihr
 /// Schlusskurs, danach `α·c + (1 − α)·vorher` mit `α = 2 / (n + 1)`.
 fn ema(bars: &[Bar], i: usize, n: u32, previous: f64) -> f64 {
+    smooth(bars[i].close, n, if i == 0 { f64::NAN } else { previous })
+}
+
+/// Ein Schritt der EMA(n) über einen Wert `x`: ohne endlichen Wert davor
+/// `x` selbst, sonst `α·x + (1 − α)·vorher` mit `α = 2 / (n + 1)`;
+/// Periode 0 ergibt `NaN`. Ist `x` gleich dem Wert davor, bleibt dieser
+/// genau: Die Formel ergäbe ihn nur bis auf Rundung, und bei flachen
+/// Kursen bliebe ein MACD von etwa 1e-14 statt 0 (Codex Analyse R1).
+fn smooth(x: f64, n: u32, previous: f64) -> f64 {
     if length(n).is_none() {
         return f64::NAN;
     }
-    if i == 0 || !previous.is_finite() {
-        return bars[i].close;
+    if !previous.is_finite() {
+        return x;
+    }
+    if x == previous {
+        return previous;
     }
     let alpha = 2.0 / (f64::from(n) + 1.0);
-    alpha * bars[i].close + (1.0 - alpha) * previous
+    alpha * x + (1.0 - alpha) * previous
 }
 
 /// Gewinn und Verlust der Änderung von Kerze `j − 1` zu `j` (`j ≥ 1`).
@@ -905,6 +1057,40 @@ mod tests {
             ("rsi", Indicator::Rsi(14), "rsi14", "RSI 14"),
             ("rsi 9", Indicator::Rsi(9), "rsi9", "RSI 9"),
             ("atr 14", Indicator::Atr(14), "atr14", "ATR 14"),
+            (
+                "macd 12 26 9",
+                Indicator::Macd(12, 26, 9),
+                "macd12-26-9",
+                "MACD 12 26 9",
+            ),
+            (
+                "MACD",
+                Indicator::Macd(12, 26, 9),
+                "macd12-26-9",
+                "MACD 12 26 9",
+            ),
+            (
+                "macd5 35",
+                Indicator::Macd(5, 35, 9),
+                "macd5-35-9",
+                "MACD 5 35 9",
+            ),
+            (
+                "macd 1 2 1",
+                Indicator::Macd(1, 2, 1),
+                "macd1-2-1",
+                "MACD 1 2 1",
+            ),
+            ("vp 24", Indicator::VolumeProfile(24), "vp24", "VP 24"),
+            ("VP", Indicator::VolumeProfile(24), "vp24", "VP 24"),
+            ("vp50", Indicator::VolumeProfile(50), "vp50", "VP 50"),
+            ("profil 2", Indicator::VolumeProfile(2), "vp2", "VP 2"),
+            (
+                "volumenprofil 200",
+                Indicator::VolumeProfile(200),
+                "vp200",
+                "VP 200",
+            ),
         ];
         for (typed, indicator, word, label) in cases {
             assert_eq!(Indicator::parse(typed), Some(indicator), "{typed}");
@@ -933,12 +1119,69 @@ mod tests {
             "foo",
             "spy",
             "sma 2.5",
+            // MACD: die schnelle EMA kürzer als die langsame, eine Zahl ist
+            // mehrdeutig, höchstens drei.
+            "macd 26 12 9",
+            "macd 12 12 9",
+            "macd 12",
+            "macd 12 26 9 3",
+            "macd 0 26 9",
+            "macd 12 26 0",
+            "macd 12 1001 9",
+            "macd 12 26 x",
+            // Volumenprofil: 2 bis 200 Zeilen, eine Zahl.
+            "vp 0",
+            "vp 1",
+            "vp 201",
+            "vp 24 2",
+            "vp -3",
         ] {
             assert_eq!(Indicator::parse(typed), None, "{typed}");
         }
-        for word in ["", "bb20", "bb-2", "rsi0", "xyz9", "vol5"] {
+        for word in [
+            "",
+            "bb20",
+            "bb-2",
+            "rsi0",
+            "xyz9",
+            "vol5",
+            "macd12-26",
+            "macd26-12-9",
+            "macd12-26-9-1",
+            "macd",
+            "macd12--9",
+            "vp1",
+            "vp201",
+        ] {
             assert_eq!(Indicator::from_word(word), None, "{word}");
         }
+    }
+
+    #[test]
+    fn new_kinds_have_their_places_and_menu_entries() {
+        assert_eq!(Indicator::Macd(12, 26, 9).place(), Place::Pane);
+        assert_eq!(Indicator::VolumeProfile(24).place(), Place::Price);
+        assert!(Indicator::MENU.contains(&Indicator::Macd(12, 26, 9)));
+        assert!(Indicator::MENU.contains(&Indicator::VolumeProfile(24)));
+        // Die neuen Einträge stehen hinten im Menü.
+        assert_eq!(
+            Indicator::MENU[Indicator::MENU.len() - 2..],
+            [Indicator::Macd(12, 26, 9), Indicator::VolumeProfile(24)]
+        );
+        assert!(Indicator::Macd(5, 35, 5).same_kind(Indicator::Macd(12, 26, 9)));
+        assert!(!Indicator::VolumeProfile(24).same_kind(Indicator::Volume));
+        // In einer Liste aus `zuletzt.txt`.
+        let list = parse_list("vol,macd12-26-9,vp24,macd5-35-5");
+        assert_eq!(
+            list,
+            [
+                Indicator::Volume,
+                Indicator::Macd(12, 26, 9),
+                Indicator::VolumeProfile(24),
+                Indicator::Macd(5, 35, 5)
+            ]
+        );
+        assert_eq!(list_word(&list), "vol,macd12-26-9,vp24,macd5-35-5");
     }
 
     #[test]
@@ -1250,6 +1493,180 @@ mod tests {
     }
 
     #[test]
+    fn macd_follows_the_hand_calculation() {
+        // MACD 1 3 2 über 10, 12, 11, 15, 14:
+        // EMA 1 ist der Schluss; EMA 3 (α = 0,5) 10, 11, 11, 13, 13,5.
+        // MACD = Schluss − EMA 3: 0, 1, 0, 2, 0,5.
+        // Signal = EMA 2 (α = 2/3) der MACD-Linie, begonnen mit ihrem
+        // ersten Wert: 0; 2/3·1 = 2/3; 2/3·0 + 1/3·2/3 = 2/9;
+        // 2/3·2 + 1/3·2/9 = 38/27; 2/3·0,5 + 1/3·38/27 = 65/81.
+        // Histogramm = MACD − Signal: 0, 1/3, −2/9, 16/27, −49/162.
+        let bars = closes(&[10.0, 12.0, 11.0, 15.0, 14.0]);
+        let lines = lines_of(Indicator::Macd(1, 3, 2), stock_rule(), &bars);
+        assert_eq!(lines.len(), 3);
+        assert_close(&lines[MACD_LINE], &[0.0, 1.0, 0.0, 2.0, 0.5]);
+        assert_close(
+            &lines[MACD_SIGNAL],
+            &[0.0, 2.0 / 3.0, 2.0 / 9.0, 38.0 / 27.0, 65.0 / 81.0],
+        );
+        assert_close(
+            &lines[MACD_HISTOGRAM],
+            &[0.0, 1.0 / 3.0, -2.0 / 9.0, 16.0 / 27.0, -49.0 / 162.0],
+        );
+        // MACD 2 3 1: EMA 2 (α = 2/3) 10, 34/3, 100/9, 370/27, 1126/81;
+        // MACD 0, 1/3, 1/9, 19/27, 65/162. Signal 1 ist die Linie selbst,
+        // das Histogramm 0.
+        let lines = lines_of(Indicator::Macd(2, 3, 1), stock_rule(), &bars);
+        assert_close(
+            &lines[MACD_LINE],
+            &[0.0, 1.0 / 3.0, 1.0 / 9.0, 19.0 / 27.0, 65.0 / 162.0],
+        );
+        assert_close(&lines[MACD_SIGNAL], &lines[MACD_LINE]);
+        assert_close(&lines[MACD_HISTOGRAM], &[0.0; 5]);
+    }
+
+    #[test]
+    fn flat_closes_give_an_exact_zero_macd() {
+        // Konstante Dezimalkurse 100,20: Die EMA bleibt genau 100,20, MACD,
+        // Signal und Histogramm genau 0 (Codex Analyse R1).
+        let bars = closes(&[100.2; 60]);
+        for n in [3, 12, 26] {
+            assert!(
+                line(Indicator::Ema(n), &bars).iter().all(|&v| v == 100.2),
+                "EMA {n}"
+            );
+        }
+        let lines = lines_of(Indicator::Macd(12, 26, 9), stock_rule(), &bars);
+        for line in &lines {
+            assert!(line.iter().all(|&v| v == 0.0), "{line:?}");
+        }
+        // Nach einer Bewegung wieder flach: weiter endliche Werte.
+        let mut moved = vec![100.2; 30];
+        moved.extend([100.5; 30]);
+        let lines = lines_of(Indicator::Macd(12, 26, 9), stock_rule(), &closes(&moved));
+        assert!(lines.iter().flatten().all(|v| v.is_finite()));
+        assert!(lines[MACD_LINE][..30].iter().all(|&v| v == 0.0));
+        assert!(lines[MACD_LINE][30] > 0.0);
+    }
+
+    #[test]
+    fn changes_of_the_bars_clear_the_profiles_they_reach() {
+        use crate::volume_profile::{ProfileKey, volume_profile};
+        let bars = mixed_bars(41);
+        let mut set = full(
+            &[Indicator::VolumeProfile(24), Indicator::Sma(3)],
+            stock_rule(),
+            &bars[..40],
+        );
+        let fill_range = |set: &IndicatorSet, range: std::ops::Range<usize>| {
+            for o in set.outputs() {
+                o.profile
+                    .get_or_compute(ProfileKey::of(&bars, range.clone(), 24), || {
+                        volume_profile(&bars[range.clone()], 24)
+                    });
+            }
+        };
+        let fill = |set: &IndicatorSet| fill_range(set, 0..40);
+        let filled = |set: &IndicatorSet| set.outputs().iter().all(|o| o.profile.is_filled());
+        let cleared = |set: &IndicatorSet| !set.outputs().iter().any(|o| o.profile.is_filled());
+        // Bereich bis zur laufenden Kerze: jede Änderung trifft ihn.
+        fill(&set);
+        assert!(filled(&set));
+        set.update(&bars[..40], Change::LastBar);
+        assert!(cleared(&set));
+        fill(&set);
+        set.update(&bars, Change::Appended);
+        assert!(cleared(&set));
+        // Blick in die Historie (Kerzen 10 bis 29): Die laufende und eine
+        // neue Kerze ändern sein Profil nicht, es bleibt gemerkt (Codex
+        // Analyse R2). Ebenso ein Bereich, der direkt vor der laufenden
+        // Kerze endet; einer mit ihr nicht, denn sie darf sich auch bei
+        // `Appended` noch geändert haben.
+        let mut set = full(
+            &[Indicator::VolumeProfile(24), Indicator::Sma(3)],
+            stock_rule(),
+            &bars[..40],
+        );
+        fill_range(&set, 10..30);
+        set.update(&bars[..40], Change::LastBar);
+        assert!(filled(&set));
+        set.update(&bars, Change::Appended);
+        assert!(filled(&set));
+        set.update(&bars, Change::Full);
+        assert!(cleared(&set));
+        fill_range(&set, 0..40);
+        set.update(&bars, Change::LastBar);
+        let mut more = bars.clone();
+        more.push(Bar {
+            time: bars[40].time + 300,
+            ..bars[40]
+        });
+        set.update(&more, Change::Appended);
+        assert!(filled(&set));
+        // Ein Bereich mit der laufenden Kerze 41 geht bei ihrer Änderung.
+        for o in set.outputs() {
+            o.profile
+                .get_or_compute(ProfileKey::of(&more, 0..42, 24), || {
+                    volume_profile(&more, 24)
+                });
+        }
+        set.update(&more, Change::LastBar);
+        assert!(cleared(&set));
+        // Passt die Länge nicht, wird alles neu gerechnet und vergessen.
+        fill_range(&set, 10..30);
+        set.update(&bars, Change::LastBar);
+        assert!(cleared(&set));
+        // Andere Auswahl oder Sitzungsregel: alles vergessen.
+        fill(&set);
+        set.set_list(
+            &[Indicator::Sma(3), Indicator::VolumeProfile(24)],
+            &mixed_bars(41),
+        );
+        assert!(cleared(&set));
+        fill(&set);
+        set.set_rule(future_rule(), &mixed_bars(41));
+        assert!(cleared(&set));
+    }
+
+    #[test]
+    fn macd_is_the_difference_of_the_emas() {
+        // Bitgleich EMA(schnell) − EMA(langsam), wie die Linien der EMA im
+        // Chart; Histogramm bitgleich Linie − Signal.
+        let bars = mixed_bars(120);
+        let set = full(
+            &[
+                Indicator::Macd(12, 26, 9),
+                Indicator::Ema(12),
+                Indicator::Ema(26),
+            ],
+            stock_rule(),
+            &bars,
+        );
+        let [macd, fast, slow] = set.outputs() else {
+            panic!("drei Ausgaben");
+        };
+        for i in 0..bars.len() {
+            let line = macd.lines[MACD_LINE][i];
+            assert!(same_value(line, fast.lines[0][i] - slow.lines[0][i]), "{i}");
+            assert!(same_value(
+                macd.lines[MACD_HISTOGRAM][i],
+                line - macd.lines[MACD_SIGNAL][i]
+            ));
+        }
+        // Die Signallinie ist die EMA 9 der MACD-Linie.
+        let mut signal = f64::NAN;
+        for (i, &line) in macd.lines[MACD_LINE].iter().enumerate() {
+            signal = if i == 0 {
+                line
+            } else {
+                0.2 * line + 0.8 * signal
+            };
+            let got = macd.lines[MACD_SIGNAL][i];
+            assert!((got - signal).abs() <= 1e-12, "{i}: {got} statt {signal}");
+        }
+    }
+
+    #[test]
     fn atr_follows_wilder_with_gaps() {
         let t0 = at(&ny(), 7, 10, 0);
         // (Hoch, Tief, Schluss) und True Range:
@@ -1413,6 +1830,16 @@ mod tests {
                 .iter()
                 .all(|o| o.lines.iter().all(Vec::is_empty))
         );
+        // MACD hat drei Linien, das Volumenprofil keine (es hängt am
+        // sichtbaren Bereich).
+        let set = full(
+            &[Indicator::Macd(2, 3, 2), Indicator::VolumeProfile(24)],
+            stock_rule(),
+            &bars,
+        );
+        assert_eq!(set.outputs()[0].lines.len(), 3);
+        assert!(set.outputs()[0].lines.iter().all(|l| l.len() == 3));
+        assert!(set.outputs()[1].lines.is_empty());
     }
 
     #[test]
@@ -1425,16 +1852,24 @@ mod tests {
             Indicator::Bollinger(0, 20),
             Indicator::Rsi(0),
             Indicator::Atr(0),
+            Indicator::Macd(0, 0, 0),
+            Indicator::Macd(0, 3, 2),
         ] {
             for l in lines_of(indicator, stock_rule(), &bars) {
                 assert_close(&l, &[NAN; 3]);
             }
         }
+        // Signal mit Periode 0: die Linie bleibt, Signal und Histogramm
+        // fehlen.
+        let lines = lines_of(Indicator::Macd(1, 3, 0), stock_rule(), &bars);
+        assert_close(&lines[MACD_LINE], &[0.0, 0.5, 0.75]);
+        assert_close(&lines[MACD_SIGNAL], &[NAN; 3]);
+        assert_close(&lines[MACD_HISTOGRAM], &[NAN; 3]);
     }
 
     /// Alle Arten, auch Perioden 1 und 2, verteilt auf Auswahlen zu je
     /// höchstens [`MAX_INDICATORS`].
-    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 3] = [
+    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 4] = [
         [
             Indicator::Volume,
             Indicator::Sma(1),
@@ -1464,6 +1899,16 @@ mod tests {
             Indicator::Vwap,
             Indicator::Volume,
             Indicator::Rsi(3),
+        ],
+        [
+            Indicator::Macd(12, 26, 9),
+            Indicator::Macd(1, 2, 1),
+            Indicator::Macd(2, 5, 3),
+            Indicator::Macd(3, 4, 20),
+            Indicator::VolumeProfile(24),
+            Indicator::VolumeProfile(2),
+            Indicator::Ema(3),
+            Indicator::Sma(3),
         ],
     ];
 

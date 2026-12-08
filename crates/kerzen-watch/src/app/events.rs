@@ -37,6 +37,7 @@ impl ChartWindow {
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
         let ind_menu = self.indicator_menu(topbar.as_ref());
+        let style_menu = self.chart_style_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
         let ctx_menu = self.context_menu_layout();
@@ -68,6 +69,10 @@ impl ChartWindow {
             .zip(self.mouse)
             .is_some_and(|(p, (x, y))| p.contains(x, y));
         let on_ind_menu = ind_menu
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(m, (x, y))| m.contains(x, y));
+        let on_style_menu = style_menu
             .as_ref()
             .zip(self.mouse)
             .is_some_and(|(m, (x, y))| m.contains(x, y));
@@ -220,6 +225,7 @@ impl ChartWindow {
                     && !on_menu
                     && !on_layout
                     && !on_ind_menu
+                    && !on_style_menu
                     && !on_search
                     && !on_top
                     && !on_rail
@@ -315,6 +321,16 @@ impl ChartWindow {
             self.want_frame();
         }
 
+        // Die markierte Zeile der Menüs „Indikatoren“ und Darstellung folgt
+        // nur Mausbewegungen, damit eine mit ↑/↓ gewählte Zeile bei Tasten
+        // stehen bleibt.
+        let pointer = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        );
+
         // 2b. Menü „Indikatoren“: Klick auf eine Zeile schaltet die Art in
         //     der aktiven Zelle um, das Menü bleibt offen; Klick daneben
         //     schließt.
@@ -324,7 +340,7 @@ impl ChartWindow {
             } else {
                 None
             };
-            if next != self.hover_indicator {
+            if pointer && next != self.hover_indicator {
                 self.hover_indicator = next;
                 self.want_frame();
             }
@@ -352,6 +368,46 @@ impl ChartWindow {
                 return Ok(None);
             }
         } else if self.hover_indicator.take().is_some() {
+            self.want_frame();
+        }
+
+        // 2c. Menü der Darstellung: Klick auf eine Zeile wählt die Art für
+        //     die aktive Zelle und schließt das Menü; Klick daneben schließt.
+        if let Some(m) = style_menu.as_ref() {
+            let next = if on_style_menu {
+                self.mouse.and_then(|(x, y)| m.hit(x, y))
+            } else {
+                None
+            };
+            if pointer && next != self.hover_chart_style {
+                self.hover_chart_style = next;
+                self.want_frame();
+            }
+            if press {
+                self.price_axis_click = None;
+                if let Some(style) = self.mouse.and_then(|(x, y)| m.hit(x, y)) {
+                    self.close_chart_style_menu();
+                    return Ok(self
+                        .set_chart_style(self.active, style)
+                        .then_some(ListAction::ChartStyle));
+                }
+                if !on_style_menu {
+                    self.close_chart_style_menu();
+                }
+                return Ok(None);
+            }
+            if right_press {
+                self.close_chart_style_menu();
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) && on_style_menu
+            {
+                return Ok(None);
+            }
+        } else if self.hover_chart_style.take().is_some() {
             self.want_frame();
         }
 
@@ -417,12 +473,14 @@ impl ChartWindow {
             || ctx_menu.is_some()
             || layout_pop.is_some()
             || ind_menu.is_some()
+            || style_menu.is_some()
             || search_dd.is_some();
         let on_ui = on_toast
             || on_ctx
             || on_menu
             || on_layout
             || on_ind_menu
+            || on_style_menu
             || on_search
             || on_top
             || on_rail
@@ -573,9 +631,10 @@ impl ChartWindow {
             } else {
                 CursorIcon::Default
             }
-        } else if on_menu || on_layout || on_ind_menu || on_search {
+        } else if on_menu || on_layout || on_ind_menu || on_style_menu || on_search {
             if self.hover_layout.is_some()
                 || self.hover_indicator.is_some()
+                || self.hover_chart_style.is_some()
                 || self.hover_search.is_some()
             {
                 CursorIcon::Pointer
@@ -652,6 +711,7 @@ impl ChartWindow {
                             self.entry.open();
                             self.layout_open = false;
                             self.close_indicator_menu();
+                            self.close_chart_style_menu();
                             self.want_frame();
                         }
                         TopBarHit::BarSize(size) if self.can_switch() => {
@@ -670,6 +730,7 @@ impl ChartWindow {
                                 }
                             }
                             self.close_indicator_menu();
+                            self.close_chart_style_menu();
                             self.entry.cancel();
                             self.want_frame();
                         }
@@ -696,6 +757,15 @@ impl ChartWindow {
                             self.indicators_open = !self.indicators_open;
                             self.hover_indicator = None;
                             self.layout_open = false;
+                            self.close_chart_style_menu();
+                            self.entry.cancel();
+                            self.want_frame();
+                        }
+                        TopBarHit::ChartStyle => {
+                            self.chart_style_open = !self.chart_style_open;
+                            self.hover_chart_style = None;
+                            self.layout_open = false;
+                            self.close_indicator_menu();
                             self.entry.cancel();
                             self.want_frame();
                         }
@@ -1159,6 +1229,9 @@ impl ChartWindow {
                 if self.layout_open && self.layout_popover(self.topbar().as_ref()).is_none() {
                     self.layout_open = false;
                     self.hover_layout = None;
+                }
+                if let Some(scale) = self.scale() {
+                    self.close_hidden_menus(size.width, size.height, scale);
                 }
                 self.track_frame();
                 if self.pressed.is_none() {

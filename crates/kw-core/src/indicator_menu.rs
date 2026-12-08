@@ -4,7 +4,9 @@
 //! aktiven Zelle um ([`crate::indicators::toggle_kind`]): ist sie gewählt,
 //! fallen alle ihrer Art weg, sonst kommt sie mit den Standardwerten dazu.
 //! Gewählte Zeilen nennen ihre Werte (`SMA 50, SMA 200`). Unten steht, wie
-//! eigene Werte getippt werden (`/sma 50`).
+//! eigene Werte getippt werden (`/sma 50`). In schmalen Fenstern fallen
+//! Beschreibungen und Hinweis weg; in niedrigen erst der Hinweis, dann
+//! rücken die Zeilen zusammen, bevor es kein Menü gibt (Codex Analyse R1).
 //!
 //! ```text
 //! ┌──────────────────────────────────────────────┐
@@ -13,7 +15,8 @@
 //! │ ✓ Vol      Volumen                           │
 //! │   SMA 20   Gleitender Durchschnitt           │
 //! │ ✓ RSI 14   Relative Stärke (Fläche unten)    │
-//! │ Eigene Werte tippen: /sma 50, /bb 20 2.5     │
+//! │   VP 24    Volumenprofil (sichtbarer Bereich)│
+//! │ Eigene Werte tippen: /sma 50, /macd 5 35 5   │
 //! └──────────────────────────────────────────────┘
 //! ```
 
@@ -27,7 +30,7 @@ use crate::topbar::{UiBox, area, label, overlay, push_frame, push_ui_line};
 /// Beschriftung des Felds in der Kopfleiste.
 pub const INDICATORS_LABEL: &str = "Indikatoren";
 /// Hinweis unten im Menü.
-pub const MENU_HINT: &str = "Eigene Werte tippen: /sma 50, /bb 20 2.5";
+pub const MENU_HINT: &str = "Eigene Werte tippen: /sma 50, /macd 5 35 5";
 /// Höchstens so viele Zeichen für die gewählten Werte einer Zeile.
 const MAX_NAME_CHARS: usize = 24;
 
@@ -41,6 +44,8 @@ pub fn description(indicator: Indicator) -> &'static str {
         Indicator::Bollinger(..) => "Bollinger-Bänder",
         Indicator::Rsi(_) => "Relative Stärke (Fläche unten)",
         Indicator::Atr(_) => "Average True Range (Fläche unten)",
+        Indicator::Macd(..) => "MACD mit Signal (Fläche unten)",
+        Indicator::VolumeProfile(_) => "Volumenprofil (sichtbarer Bereich)",
     }
 }
 
@@ -68,8 +73,12 @@ pub struct IndicatorMenuLayout {
     /// Abstand des Namens vom linken Rand der Zeile und der Beschreibung.
     name_x: i64,
     desc_x: i64,
-    /// Mit Beschreibungen und Hinweis (sonst zu schmal).
+    /// Mit Beschreibungen (sonst zu schmal).
     with_desc: bool,
+    /// Mit Hinweis unten (nur mit Beschreibungen und genug Höhe).
+    with_hint: bool,
+    /// Abstand des Textes vom oberen und unteren Rand einer Zeile.
+    row_pad: i64,
 }
 
 /// Name einer Zeile: die gewählten Werte der Art, sonst die Standardwerte.
@@ -137,8 +146,22 @@ impl IndicatorMenuLayout {
         let with_desc = width_with(true) <= ww;
         let w = width_with(with_desc);
         let rows_n = named.len() as i64;
-        let hint_h = if with_desc { row_h } else { 0 };
-        let h = header_h + sep + rows_n * row_h + hint_h + pad_y;
+        // In niedrigen Fenstern erst ohne Hinweis, dann mit halbem und
+        // ohne Innenabstand der Zeilen (Codex Analyse R1).
+        let height_of = |hint: bool, pad: i64| {
+            let hint_h = if hint { row_h } else { 0 };
+            header_h + sep + rows_n * (box_h + 2 * pad) + hint_h + pad_y
+        };
+        let (with_hint, row_pad) = [
+            (with_desc, pad_y),
+            (false, pad_y),
+            (false, pad_y / 2),
+            (false, 0),
+        ]
+        .into_iter()
+        .find(|&(hint, pad)| height_of(hint, pad) <= wh)?;
+        let row_h = box_h + 2 * row_pad;
+        let h = height_of(with_hint, row_pad);
         if w > ww || h > wh {
             return None;
         }
@@ -170,6 +193,8 @@ impl IndicatorMenuLayout {
             name_x: pad + check_w,
             desc_x: pad + check_w + name_w + col_gap,
             with_desc,
+            with_hint,
+            row_pad,
         })
     }
 
@@ -226,7 +251,7 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
                 .overlays
                 .extend(overlay(rx, ry, rw, rh, Ink::HoverBack));
         }
-        let text_top = ry + pad_y;
+        let text_top = ry + l.row_pad;
         if r.chosen {
             // Haken links in der Zeile.
             let cx = (l.x0 + pad) as f64;
@@ -272,7 +297,7 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
             ));
         }
     }
-    if !l.with_desc {
+    if !l.with_hint {
         return;
     }
     let hint_top = l
@@ -335,6 +360,66 @@ mod tests {
             IndicatorMenuLayout::new((300, 4, 90, 24), 360, 600, 1.0, METRICS, &chosen).unwrap();
         assert!(!narrow.with_desc && narrow.width <= 360);
         assert!(narrow.height < wide.height);
+    }
+
+    #[test]
+    fn low_windows_drop_the_hint_and_pack_the_rows() {
+        // Physische Pixel: ein breites Fenster in Mindesthöhe, logisch
+        // `MIN_WINDOW_LOGICAL.1`, bei üblichen Skalierungen; dazu 314 px bei
+        // 115 % (Codex Analyse R1). Das Menü kommt, passt ganz ins Fenster,
+        // und jeder Eintrag ist zu treffen.
+        let min_h = crate::chart::MIN_WINDOW_LOGICAL.1;
+        let mut cases: Vec<(f64, u32)> = [1.0, 1.15, 1.25, 1.5, 2.0]
+            .iter()
+            .map(|&s| (s, (min_h * s).floor() as u32))
+            .collect();
+        cases.push((1.15, 314));
+        for (scale, win_h) in cases {
+            let win_w = (1600.0 * scale) as u32;
+            let anchor = (win_w as i64 - 300, 4, 120, (28.0 * scale) as i64);
+            let l = IndicatorMenuLayout::new(anchor, win_w, win_h, scale, METRICS, &[])
+                .unwrap_or_else(|| panic!("kein Menü bei {scale} und {win_h} px"));
+            assert!(l.y0 >= 0 && l.y0 + l.height <= i64::from(win_h), "{scale}");
+            assert!(!l.with_hint, "{scale}: zu niedrig für den Hinweis");
+            for r in &l.rows {
+                let (x, y, w, h) = r.rect;
+                assert!(y + h <= l.y0 + l.height);
+                assert_eq!(l.hit((x + w / 2) as f64, (y + h / 2) as f64), Some(r.entry));
+            }
+        }
+        // Bei 115 % braucht das volle Menü 325 px: Bei 314 fällt nur der
+        // Hinweis weg, bei 276 rücken auch die Zeilen zusammen.
+        let menu = |h: u32| {
+            IndicatorMenuLayout::new((1500, 4, 120, 32), 1840, h, 1.15, METRICS, &[]).unwrap()
+        };
+        let full = menu(325);
+        assert!(full.with_hint && full.row_pad == 5 && full.height == 325);
+        let no_hint = menu(314);
+        assert!(!no_hint.with_hint && no_hint.row_pad == 5);
+        let packed = menu(276);
+        assert!(!packed.with_hint && packed.row_pad < 5);
+        assert!(packed.height <= 276);
+        // Darunter kein Menü.
+        assert!(
+            IndicatorMenuLayout::new((1500, 4, 120, 32), 1840, 200, 1.15, METRICS, &[]).is_none()
+        );
+        // Im Bild: mit Hinweis eine Zeile mehr Text als ohne.
+        let count = |l: &IndicatorMenuLayout| {
+            let mut scene = Scene::default();
+            indicator_menu_scene(l, None, &mut scene);
+            scene.layers[0].labels.len()
+        };
+        assert_eq!(count(&full), count(&no_hint) + 1);
+        assert!(
+            scene_texts(&packed).iter().all(|t| t != MENU_HINT),
+            "ohne Hinweis"
+        );
+    }
+
+    fn scene_texts(l: &IndicatorMenuLayout) -> Vec<String> {
+        let mut scene = Scene::default();
+        indicator_menu_scene(l, None, &mut scene);
+        scene.all_labels().map(|l| l.text.clone()).collect()
     }
 
     #[test]

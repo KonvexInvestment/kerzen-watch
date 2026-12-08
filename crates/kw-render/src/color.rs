@@ -88,6 +88,8 @@ pub struct Palette {
     pub expected_move: Srgb8,
     /// Indikatoren in der Reihenfolge ihrer Auswahl ([`Ink::Study`]).
     pub study: [Srgb8; kw_core::studies::STUDY_COLORS as usize],
+    /// Linie und Fläche der Schlusskurse ([`Ink::SeriesLine`]): ruhiges Blau.
+    pub series_line: Srgb8,
 }
 
 impl Default for Palette {
@@ -127,6 +129,7 @@ impl Default for Palette {
                 Srgb8::new(0xf0, 0x62, 0x92),
                 Srgb8::new(0xbd, 0xbd, 0xbd),
             ],
+            series_line: Srgb8::new(0x5b, 0x9b, 0xd5),
         }
     }
 }
@@ -157,6 +160,7 @@ impl Palette {
             active_cell: Srgb8::new(0x20, 0x24, 0x2f),
             accent: Srgb8::new(0x4f, 0x86, 0xff),
             expected_move: Srgb8::new(0xa3, 0x93, 0xd6),
+            series_line: Srgb8::new(0x5b, 0x9b, 0xd5),
             ..Palette::default()
         }
     }
@@ -189,6 +193,7 @@ impl Palette {
             Ink::Line(kind) => self.line(kind),
             Ink::Study(n) => self.study_color(n),
             Ink::Volume(direction) => self.of(direction),
+            Ink::SeriesLine => self.series_line,
         }
     }
 
@@ -358,6 +363,21 @@ mod tests {
             for b in &chrome[i + 1..] {
                 assert_ne!(a, b);
             }
+        }
+        // Die Schlusskurslinie hebt sich von Kerzen, Achsen, Fadenkreuz,
+        // Akzent und eigenen Linien ab.
+        for other in [
+            p.background,
+            p.up,
+            p.down,
+            p.flat,
+            p.axis,
+            p.crosshair,
+            p.grid,
+            p.accent,
+            p.manual,
+        ] {
+            assert_ne!(p.ink(Ink::SeriesLine), other);
         }
         // Jede Zeichenfarbe hat einen eigenen Ton.
         let mut draw_seen = Vec::new();

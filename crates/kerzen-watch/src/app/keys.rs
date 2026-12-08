@@ -33,6 +33,13 @@ impl ChartWindow {
         if event.state != ElementState::Pressed {
             return None;
         }
+        // Menüs der Kopfleiste ohne Platz (Fenster verkleinert): zu, statt
+        // Tasten unsichtbar zu sperren.
+        if let Some(g) = self.gfx.as_ref() {
+            let size = g.window.inner_size();
+            let scale = g.window.scale_factor();
+            self.close_hidden_menus(size.width, size.height, scale);
+        }
         // Escape schließt Kontextmenü, Popovers, Eingabe, laufende
         // Entwürfe/Messungen, wechselt zurück zum Fadenkreuz oder hebt die Auswahl auf.
         if event.logical_key == Key::Named(NamedKey::Escape) {
@@ -40,6 +47,9 @@ impl ChartWindow {
                 return None;
             }
             if self.close_indicator_menu() {
+                return None;
+            }
+            if self.close_chart_style_menu() {
                 return None;
             }
             if self.layout_open {
@@ -97,6 +107,7 @@ impl ChartWindow {
             && !self.entry.is_open()
             && !self.layout_open
             && !self.indicators_open
+            && !self.chart_style_open
             && self.context_menu.is_none()
             && !event.repeat
             && !hash
@@ -138,6 +149,7 @@ impl ChartWindow {
             && !self.entry.is_open()
             && !self.layout_open
             && !self.indicators_open
+            && !self.chart_style_open
             && self.context_menu.is_none()
             && !self.drawings_hidden
             && self.drag_drawing.is_none()
@@ -174,6 +186,7 @@ impl ChartWindow {
         if !self.entry.is_open()
             && !self.layout_open
             && !self.indicators_open
+            && !self.chart_style_open
             && self.context_menu.is_none()
             && self.drag_drawing.is_none()
             && self.draft.is_none()
@@ -186,6 +199,10 @@ impl ChartWindow {
                 self.want_frame();
             }
             return None;
+        }
+
+        if let Some(action) = self.open_menu_key(&event.logical_key, event.repeat) {
+            return action;
         }
 
         // Testdatei und künstliche Reihe: kein Wechsel, aber Indikatoren
@@ -256,6 +273,7 @@ impl ChartWindow {
             _ => event.text.as_deref().is_some_and(|t| {
                 self.layout_open = false;
                 self.close_indicator_menu();
+                self.close_chart_style_menu();
                 self.close_context_menu();
                 self.entry.type_text(t)
             }),
@@ -270,6 +288,103 @@ impl ChartWindow {
         Some(ListAction::Search(
             self.entry.query().unwrap_or_default().to_owned(),
         ))
+    }
+}
+
+/// Folge einer Taste in einem offenen Menü ([`step_menu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuKey<T> {
+    /// Taste verbraucht; die markierte Zeile kann sich geändert haben.
+    Used,
+    /// Enter auf dieser Zeile.
+    Chosen(T),
+}
+
+/// Taste in einem offenen Menü mit den Zeilen `rows`: ↑/↓ verschiebt die
+/// Markierung `mark` um eine Zeile und bleibt an den Enden stehen (ohne
+/// Markierung ab `from`, sonst ab der ersten bzw. letzten Zeile); Enter
+/// wählt die markierte Zeile, ohne Markierung `from`. `+` und `-` werden
+/// verschluckt, damit die Watchlist dahinter unberührt bleibt. `None`: Die
+/// Taste geht ihren üblichen Weg (andere Zeichen schließen das Menü und
+/// beginnen die Eingabe).
+pub(super) fn step_menu<T: Copy + PartialEq>(
+    key: &Key,
+    rows: &[T],
+    mark: &mut Option<T>,
+    from: Option<T>,
+) -> Option<MenuKey<T>> {
+    match key {
+        Key::Named(named @ (NamedKey::ArrowDown | NamedKey::ArrowUp)) => {
+            let down = *named == NamedKey::ArrowDown;
+            let last = rows.len().saturating_sub(1);
+            let at = mark
+                .or(from)
+                .and_then(|m| rows.iter().position(|&r| r == m));
+            let next = match at {
+                Some(i) if down => (i + 1).min(last),
+                Some(i) => i.saturating_sub(1),
+                None if down => 0,
+                None => last,
+            };
+            if let Some(&row) = rows.get(next) {
+                *mark = Some(row);
+            }
+            Some(MenuKey::Used)
+        }
+        Key::Named(NamedKey::Enter) => Some(mark.or(from).map_or(MenuKey::Used, MenuKey::Chosen)),
+        Key::Character(c) if c == "+" || c == "-" => Some(MenuKey::Used),
+        _ => None,
+    }
+}
+
+impl ChartWindow {
+    /// Taste bei offenem Menü der Darstellung oder „Indikatoren“
+    /// ([`step_menu`]). Darstellung: Enter übernimmt die Art für die aktive
+    /// Zelle und schließt. Indikatoren: Enter schaltet die Art um, das Menü
+    /// bleibt offen, weil oft mehrere gewählt werden. `Some`, wenn die
+    /// Taste verbraucht ist, mit der Folge für die App.
+    ///
+    /// `repeat`: Die Taste wird gehalten. Ein wiederholtes Enter wird
+    /// verschluckt, sonst schaltete gehaltenes Enter dieselbe Art im Takt
+    /// der Wiederholung an und aus und speicherte jedes Mal (Codex Analyse
+    /// R2); Pfeile dürfen wiederholen.
+    pub(super) fn open_menu_key(&mut self, key: &Key, repeat: bool) -> Option<Option<ListAction>> {
+        if self.entry.is_open() {
+            return None;
+        }
+        if repeat
+            && (self.chart_style_open || self.indicators_open)
+            && *key == Key::Named(NamedKey::Enter)
+        {
+            return Some(None);
+        }
+        if self.chart_style_open {
+            let mut mark = self.hover_chart_style;
+            let used = step_menu(key, &ChartStyle::ALL, &mut mark, Some(self.current().style))?;
+            self.hover_chart_style = mark;
+            self.want_frame();
+            return Some(match used {
+                MenuKey::Used => None,
+                MenuKey::Chosen(style) => {
+                    self.close_chart_style_menu();
+                    self.set_chart_style(self.active, style)
+                        .then_some(ListAction::ChartStyle)
+                }
+            });
+        }
+        if self.indicators_open {
+            let mut mark = self.hover_indicator;
+            let used = step_menu(key, &Indicator::MENU, &mut mark, None)?;
+            self.hover_indicator = mark;
+            self.want_frame();
+            return Some(match used {
+                MenuKey::Used => None,
+                MenuKey::Chosen(indicator) => self
+                    .toggle_indicator(indicator, false)
+                    .then_some(ListAction::Indicators),
+            });
+        }
+        None
     }
 }
 

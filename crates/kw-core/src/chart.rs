@@ -28,11 +28,12 @@ use jiff::civil::{Date, Weekday};
 use jiff::tz::TimeZone;
 
 use crate::bar::{Bar, BarSize};
+use crate::chart_style::{self, SeriesLook};
 use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
 use crate::drawings::{self, DrawingLayer};
 use crate::geometry::{
-    self, Column, Direction, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
+    Column, Direction, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
 };
 use crate::instrument::InstrumentKind;
 use crate::nav::normalize_scale;
@@ -1177,7 +1178,22 @@ pub fn chart_scene(
     decor: Decor<'_>,
     cursor: Option<(f64, f64)>,
 ) -> Scene {
-    let mut scene = geometry::scene(bars, view);
+    chart_scene_styled(bars, SeriesLook::default(), view, layout, decor, cursor)
+}
+
+/// Wie [`chart_scene`], die Reihe in der Darstellung `look`
+/// ([`crate::chart_style`]). Nur das Bild der Reihe folgt der Darstellung;
+/// Fadenkreuz, Preislinie, Countdown, Indikatoren und Zeichnungen rechnen
+/// mit den echten Kerzen `bars`.
+pub fn chart_scene_styled(
+    bars: &[Bar],
+    look: SeriesLook<'_>,
+    view: &Viewport,
+    layout: &ChartLayout,
+    decor: Decor<'_>,
+    cursor: Option<(f64, f64)>,
+) -> Scene {
+    let mut scene = chart_style::series_scene(look.style, &look.drawn(bars), view);
     if let Some(status) = decor.status {
         for hint in &mut scene.hints {
             hint.text = status.to_owned();
@@ -1353,7 +1369,11 @@ pub fn chart_scene(
     }
     // Volumen unter die Kerzen, Linien der Indikatoren darüber.
     if let Some(layer) = decor.studies {
-        studies::draw_plot(&mut scene, bars, view, layer);
+        // Neben dem Auszahlungsprofil der Optionen, nicht darunter.
+        let inset = decor
+            .options
+            .map_or(0.0, |o| crate::option_view::payoff_strip_width(o, layout));
+        studies::draw_plot_beside(&mut scene, bars, view, layer, inset);
     }
     let mut legend_right = 0;
     let mut legend_bottom = decor.top;
@@ -1823,7 +1843,7 @@ pub fn chart_scene(
         let span = column
             .map(|c| (c.first, c.last))
             .or(bars.len().checked_sub(1).map(|l| (l, l)));
-        let tick_decimals = decor.tick.map_or(2, |t| t.decimals() as usize);
+        let (tick_decimals, _) = studies::tick_parts(decor.tick);
         let top = if legend_bottom > decor.top {
             legend_bottom
         } else {
@@ -1852,7 +1872,7 @@ pub fn chart_scene(
             layer,
             metrics,
             &axis.format,
-            tick_decimals,
+            decor.tick,
             span,
             // Fadenkreuz in den Unterflächen nur über Kerzen, wie der
             // Schlüssel des Bildes ([`crosshair::column_at`], Codex
@@ -2133,6 +2153,7 @@ pub fn chart_scene(
 mod tests {
     use super::*;
     use crate::decimal::format_fixed;
+    use crate::geometry;
     use crate::nav::{Input, Navigator};
     use jiff::tz::TimeZone;
 
@@ -3673,9 +3694,16 @@ mod tests {
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let right = layout.plot.x0 + layout.plot.width as i32;
-        // Die Zeile der Bänder ist breiter als die Fläche: ihr × fehlt,
-        // das des Volumens bleibt.
-        assert_eq!(scene.targets.len(), 1);
+        // Die Zeile der Bänder mit allen drei Werten wäre breiter als die
+        // Fläche: Sie zeigt nur so viele, dass ihr × bleibt (Codex Analyse
+        // R2); beide × liegen in der Fläche.
+        assert_eq!(scene.targets.len(), 2);
+        let bands = scene
+            .labels
+            .iter()
+            .find(|l| l.text.starts_with(&Indicator::Bollinger(20, 25).label()))
+            .expect("Zeile der Bänder");
+        assert!(bands.text.matches("  ").count() < 3, "{}", bands.text);
         assert!(
             scene
                 .targets

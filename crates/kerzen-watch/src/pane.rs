@@ -22,8 +22,9 @@ use kw_core::{
     AlertGeom, AutoButton, BarContext, BarSize, ChartLayout, Decor, DrawAnchor, Drawing,
     DrawingLayer, Holding, Input, JumpButton, LastPrice, LogButton, MeasureOverlay, Navigator,
     PlotRect, PriceLine, Scene, SyncPoint, Target, TargetTag, TextMetrics, TextStyle, Tick,
-    bar_countdown_session, chart_scene, countdown_min_chars, crosshair, sync_column_at,
+    bar_countdown_session, countdown_min_chars, crosshair, sync_column_at,
 };
+use kw_core::{Bar, ChartStyle, SeriesLook, chart_scene_styled, heikin_ashi, update_heikin_ashi};
 use kw_core::{OptionDecor, OptionGreeks, expected_move_lines, option_decor, option_overlay};
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -82,6 +83,12 @@ pub struct Pane {
     pub last_countdown_drawn: bool,
     /// Nutzbare Innenbreite der Preisachse im letzten Bild (`None` vor erstem Bild).
     last_axis_inner_w: Option<i64>,
+    /// Darstellung der Reihe ([`kw_core::chart_style`]); bleibt wie die
+    /// Indikatoren beim Wechsel von Symbol und Kerzengröße.
+    pub style: ChartStyle,
+    /// Bei Heikin-Ashi die umgerechneten Kerzen der Reihe, sonst leer;
+    /// nachgeführt wie die Indikatoren ([`Self::data_changed`]).
+    heikin_ashi: Vec<Bar>,
 }
 
 /// `input` in Koordinaten der Zelle `cell`.
@@ -132,6 +139,8 @@ impl Pane {
             auto_pan: None,
             live,
             raster: false,
+            style: ChartStyle::default(),
+            heikin_ashi: Vec::new(),
         }
     }
 
@@ -306,6 +315,39 @@ impl Pane {
         true
     }
 
+    /// Neue Darstellung der Reihe; `true`, wenn sie sich geändert hat. Bei
+    /// Heikin-Ashi passt sich die Preisskala (Automatik) an die
+    /// umgerechneten Kerzen an.
+    pub fn set_chart_style(&mut self, style: ChartStyle) -> bool {
+        if self.style == style {
+            return false;
+        }
+        self.style = style;
+        self.heikin_ashi = if style == ChartStyle::HeikinAshi {
+            heikin_ashi(&self.chart.bars)
+        } else {
+            Vec::new()
+        };
+        let (nav, fit) = self.nav_fit();
+        nav.bars_changed(fit);
+        self.drawn_cross = None;
+        true
+    }
+
+    /// Der Navigator und die Kerzen, an die er den Preisbereich anpasst:
+    /// bei Heikin-Ashi die gezeichneten, sonst die Reihe. Beide sind gleich
+    /// lang und haben dieselben Zeiten; Lage und Zoom bleiben also gleich.
+    fn nav_fit(&mut self) -> (&mut Navigator, &[Bar]) {
+        let fit = if self.style == ChartStyle::HeikinAshi
+            && self.heikin_ashi.len() == self.chart.bars.len()
+        {
+            &self.heikin_ashi
+        } else {
+            &self.chart.bars
+        };
+        (&mut self.nav, fit)
+    }
+
     /// Fläche der Kerzen in der Zelle; `None`, wenn sie leer ist.
     pub fn plot(&self, cell: PlotRect, scale: f64) -> Option<PlotRect> {
         let plot = self.layout(cell, scale).plot;
@@ -322,10 +364,20 @@ impl Pane {
             && f64::from(cell.height) / scale + 0.5 >= min_h
     }
 
+    /// Ansicht auf die aktuelle Fläche der Zelle bringen (nach Änderungen,
+    /// die die Breite der Preisachse ändern können).
+    fn relayout(&mut self, cell: PlotRect, scale: f64) {
+        if let Some(plot) = self.plot(cell, scale) {
+            let (nav, fit) = self.nav_fit();
+            nav.layout(fit, plot, scale);
+        }
+    }
+
     /// Ansicht der Fläche bei der Größe der Zelle.
     pub fn view(&mut self, cell: PlotRect, scale: f64) -> Option<Viewport> {
         let plot = self.plot(cell, scale)?;
-        Some(self.nav.layout(&self.chart.bars, plot, scale))
+        let (nav, fit) = self.nav_fit();
+        Some(nav.layout(fit, plot, scale))
     }
 
     /// Positionslinien des Charts aus offenen IB-Positionen, bei Optionen
@@ -406,9 +458,10 @@ impl Pane {
     /// Schaltet die Preisskala zurück auf die automatische Anpassung an die
     /// sichtbaren Kerzen. `true`, wenn zuvor die manuelle Skalierung aktiv war.
     pub fn reset_price_scale(&mut self, cell: PlotRect, scale: f64) -> bool {
-        let changed = self.nav.reset_price_scale(&self.chart.bars);
-        if changed && let Some(plot) = self.plot(cell, scale) {
-            self.nav.layout(&self.chart.bars, plot, scale);
+        let (nav, fit) = self.nav_fit();
+        let changed = nav.reset_price_scale(fit);
+        if changed {
+            self.relayout(cell, scale);
         }
         changed
     }
@@ -421,9 +474,10 @@ impl Pane {
     /// Schaltet die logarithmische Preisskala ein oder aus und passt die
     /// Ansicht an. `true`, wenn sich der Zustand änderte.
     pub fn set_log_scale(&mut self, cell: PlotRect, scale: f64, on: bool) -> bool {
-        let changed = self.nav.set_log_scale(&self.chart.bars, on);
-        if changed && let Some(plot) = self.plot(cell, scale) {
-            self.nav.layout(&self.chart.bars, plot, scale);
+        let (nav, fit) = self.nav_fit();
+        let changed = nav.set_log_scale(fit, on);
+        if changed {
+            self.relayout(cell, scale);
         }
         changed
     }
@@ -431,7 +485,8 @@ impl Pane {
     /// Setzt die logarithmische Preisskala beim Laden aus `zuletzt.txt`
     /// (noch ohne Fenstergröße).
     pub fn set_log_scale_initial(&mut self, on: bool) {
-        self.nav.set_log_scale(&self.chart.bars, on);
+        let (nav, fit) = self.nav_fit();
+        nav.set_log_scale(fit, on);
     }
 
     /// `true`, wenn die letzte Kerze aktuell sichtbar ist (kein Sprung-Button).
@@ -442,9 +497,10 @@ impl Pane {
 
     /// Springt zurück an das rechte Ende der Reihe (`»` / Taste `Ende`).
     pub fn jump_to_latest(&mut self, cell: PlotRect, scale: f64) -> bool {
-        let changed = self.nav.jump_to_latest(&self.chart.bars);
-        if changed && let Some(plot) = self.plot(cell, scale) {
-            self.nav.layout(&self.chart.bars, plot, scale);
+        let (nav, fit) = self.nav_fit();
+        let changed = nav.jump_to_latest(fit);
+        if changed {
+            self.relayout(cell, scale);
         }
         changed
     }
@@ -627,9 +683,11 @@ impl Pane {
     /// Nutzer gerade sieht. Bei leerer Fläche wirken nur Loslassen,
     /// Verlassen und Betreten. `true`, wenn sich die Ansicht änderte.
     pub fn input(&mut self, input: Input, cell: PlotRect, scale: f64) -> bool {
-        match self.plot(cell, scale) {
+        let plot = self.plot(cell, scale);
+        let (nav, fit) = self.nav_fit();
+        match plot {
             Some(plot) => {
-                self.nav.layout(&self.chart.bars, plot, scale);
+                nav.layout(fit, plot, scale);
             }
             None if !matches!(
                 input,
@@ -640,9 +698,9 @@ impl Pane {
             }
             None => {}
         }
-        let changed = self.nav.input(&self.chart.bars, input);
-        if changed && let Some(plot) = self.plot(cell, scale) {
-            self.nav.layout(&self.chart.bars, plot, scale);
+        let changed = nav.input(fit, input);
+        if changed {
+            self.relayout(cell, scale);
         }
         changed
     }
@@ -662,6 +720,13 @@ impl Pane {
             self.indicators.update(&self.chart.bars, Change::Full);
         } else {
             self.indicators.update(&self.chart.bars, change);
+        }
+        // Heikin-Ashi ebenso; die Ansicht wurde an die echten Kerzen
+        // angepasst und passt sich jetzt an die gezeichneten an.
+        if self.style == ChartStyle::HeikinAshi {
+            update_heikin_ashi(&mut self.heikin_ashi, &self.chart.bars, change);
+            let (nav, fit) = self.nav_fit();
+            nav.bars_changed(fit);
         }
         (self.axes.min_window, self.axes.min_cell) != before
     }
@@ -827,7 +892,8 @@ impl Pane {
         }
         // Erst die Ansicht: Ein Skalierungswechsel rechnet die Maus dort um
         // (Codex Raster R1).
-        let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
+        let (nav, fit) = self.nav_fit();
+        let view = nav.layout(fit, layout.plot, scale);
         let cursor = self.cursor(cell, scale);
         let auto_button = self.nav.manual_price().then_some(if extra.auto_hover {
             AutoButton::Hovered
@@ -886,7 +952,11 @@ impl Pane {
             options: extra.options.as_ref(),
             ..self.axes.decor()
         };
-        let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
+        let look = SeriesLook {
+            style: self.style,
+            heikin_ashi: &self.heikin_ashi,
+        };
+        let scene = chart_scene_styled(&self.chart.bars, look, &view, &layout, decor, cursor);
         let cross = self
             .key_at(&layout, &view, cursor)
             .or_else(|| sync_col.map(|c| (c.first, c.last, i64::MIN)));
@@ -1022,6 +1092,113 @@ mod tests {
             Input::Lines { x: 1.0, y: -2.0 }
         );
         assert_eq!(local_point((300.0, 200.0), cell), (0.0, 0.0));
+    }
+
+    /// Erfundene Reihe: `n` Kerzen um 200, ab `drop` um 100.
+    fn dropping_chart(n: usize, drop: usize) -> Chart {
+        let bars: Vec<kw_core::Bar> = (0..n)
+            .map(|i| {
+                let p = if i < drop { 200.0 } else { 100.0 };
+                kw_core::Bar {
+                    time: 1_700_000_000 + 300 * i as i64,
+                    open: p,
+                    high: p + 0.5,
+                    low: p - 0.5,
+                    close: p + if i % 2 == 0 { 0.25 } else { -0.25 },
+                    volume: 10.0,
+                }
+            })
+            .collect();
+        Chart {
+            title: "kerzen-watch – DEMO 5m".into(),
+            bars,
+            min_tick: 0.01,
+            time_zone: jiff::tz::TimeZone::UTC,
+            bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
+        }
+    }
+
+    #[test]
+    fn heikin_ashi_is_drawn_fitted_and_follows_new_bars() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        // Erste gezeichnete Kerze der Startansicht (hängt nur von der Länge ab).
+        let n = 300;
+        let mut probe = Pane::new(1, dropping_chart(n, 0), None, metrics);
+        let first = probe.view(cell, 1.0).unwrap().drawn_range(n).start;
+        assert!(first > 10);
+        // Der Sturz liegt drei Kerzen vor dem Bild: Heikin-Ashi-Open der
+        // ersten gezeichneten Kerze ist 100 + 100/8 = 112,5, weit über
+        // jedem echten High im Bild (100,5).
+        let mut pane = Pane::new(1, dropping_chart(n, first - 3), None, metrics);
+        let real = pane.view(cell, 1.0).unwrap();
+        assert!(real.price_hi < 101.0, "{}", real.price_hi);
+        assert!(pane.set_chart_style(ChartStyle::HeikinAshi));
+        assert!(!pane.set_chart_style(ChartStyle::HeikinAshi));
+        let view = pane.view(cell, 1.0).unwrap();
+        assert_eq!(view.drawn_range(n), real.drawn_range(n), "Lage bleibt");
+        assert!(view.price_hi >= 112.5, "{}", view.price_hi);
+        let (scene, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        let ha = heikin_ashi(&pane.chart.bars);
+        assert_eq!(scene.rects, kw_core::geometry::rects(&ha, &view));
+        // Eine neue und eine geänderte letzte Kerze: nachgeführt wie die
+        // Indikatoren.
+        let mut next = *pane.chart.bars.last().unwrap();
+        next.time += 300;
+        next.close = 101.0;
+        next.high = 101.0;
+        pane.chart.bars.push(next);
+        pane.data_changed(Change::Appended);
+        assert_eq!(pane.heikin_ashi, heikin_ashi(&pane.chart.bars));
+        pane.chart.bars.last_mut().unwrap().close = 99.75;
+        pane.data_changed(Change::LastBar);
+        assert_eq!(pane.heikin_ashi, heikin_ashi(&pane.chart.bars));
+        // Zurück zu Kerzen: Preisskala wieder an den echten Kerzen.
+        assert!(pane.set_chart_style(ChartStyle::Candles));
+        assert!(pane.heikin_ashi.is_empty());
+        let back = pane.view(cell, 1.0).unwrap();
+        assert!(back.price_hi < 102.0, "{}", back.price_hi);
+    }
+
+    #[test]
+    fn line_and_bars_draw_without_bodies_and_keep_the_real_crosshair_values() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let mut pane = Pane::new(1, Chart::synthetic(), None, metrics);
+        let view = pane.view(cell, 1.0).unwrap();
+        let x = view.column_of(view.drawn_range(pane.chart.bars.len()).end - 5) as f64 + 0.5;
+        pane.input(Input::CursorMoved { x, y: 200.0 }, cell, 1.0);
+        let (candles, cross) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        for style in [ChartStyle::Bars, ChartStyle::Line, ChartStyle::Area] {
+            pane.set_chart_style(style);
+            let (scene, c) = pane.scene(cell, 1.0, None, &[], None, None, false);
+            assert_eq!(c, cross, "{style:?}");
+            assert_eq!(scene.labels, candles.labels, "{style:?}");
+            assert!(scene.rects.iter().all(|r| r.part != kw_core::Part::Body));
+            let lines = scene
+                .strokes
+                .iter()
+                .filter(|k| k.ink == kw_core::Ink::SeriesLine)
+                .count();
+            assert_eq!(lines > 0, style != ChartStyle::Bars, "{style:?}");
+        }
     }
 
     #[test]

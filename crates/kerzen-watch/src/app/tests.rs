@@ -162,6 +162,203 @@ fn only_live_windows_are_saved_with_their_frame() {
 }
 
 #[test]
+fn chart_styles_are_chosen_per_cell_shown_in_the_top_bar_and_saved() {
+    let spy = ChartSpec {
+        symbol: "SPY".into(),
+        exchange: None,
+        bar_size: BarSize::M5,
+    };
+    let live = Live::new("SPY", BarSize::M5, None).with_kept(Some(spy));
+    let mut w = ChartWindow::new(
+        105,
+        Pane::new(5, live.empty_chart(), Some(live), METRICS),
+        None,
+    );
+    let rty = Live::new("RTY", BarSize::H1, None);
+    w.panes
+        .push(Pane::new(6, rty.empty_chart(), Some(rty), METRICS));
+    w.grid = Grid::new(2, 1).unwrap();
+    w.active = 1;
+    w.chart_style_open = true;
+    assert!(w.set_chart_style(1, ChartStyle::HeikinAshi));
+    assert!(!w.set_chart_style(1, ChartStyle::HeikinAshi));
+    assert!(!w.set_chart_style(7, ChartStyle::Line));
+    let state = w.topbar_state("RTY", false);
+    assert_eq!(state.chart_style, ChartStyle::HeikinAshi);
+    assert!(state.chart_style_open);
+    // Andere Menüs schließen das der Darstellung.
+    w.toggle_settings(&Settings::default());
+    assert!(!w.chart_style_open);
+    assert!(!w.close_chart_style_menu());
+    let saved = w.saved().unwrap();
+    assert_eq!(saved.styles, vec![(1, ChartStyle::HeikinAshi)]);
+    assert!(w.set_chart_style(1, ChartStyle::Candles));
+    assert!(w.saved().unwrap().styles.is_empty());
+}
+
+#[test]
+fn the_open_chart_style_menu_takes_arrows_enter_and_list_keys() {
+    let live = Live::new("SPY", BarSize::M5, None);
+    let mut w = ChartWindow::new(
+        106,
+        Pane::new(7, live.empty_chart(), Some(live), METRICS),
+        None,
+    );
+    let down = Key::Named(NamedKey::ArrowDown);
+    let up = Key::Named(NamedKey::ArrowUp);
+    let enter = Key::Named(NamedKey::Enter);
+    // Zu: Tasten gehen wie sonst an Watchlist und Eingabe.
+    assert_eq!(w.open_menu_key(&down, false), None);
+    w.chart_style_open = true;
+    // ↓ ab der aktiven Art (Kerzen), ↑ zurück; die Watchlist bleibt.
+    assert_eq!(w.open_menu_key(&down, false), Some(None));
+    assert_eq!(w.hover_chart_style, Some(ChartStyle::Bars));
+    assert_eq!(w.open_menu_key(&down, false), Some(None));
+    assert_eq!(w.open_menu_key(&down, false), Some(None));
+    assert_eq!(w.open_menu_key(&up, false), Some(None));
+    assert_eq!(w.hover_chart_style, Some(ChartStyle::Line));
+    // `+` und `-` nehmen nichts auf und entfernen nichts.
+    assert_eq!(w.open_menu_key(&key("-"), false), Some(None));
+    assert_eq!(w.open_menu_key(&key("+"), false), Some(None));
+    // Andere Zeichen bleiben für die Eingabe.
+    assert_eq!(w.open_menu_key(&key("q"), false), None);
+    // Enter übernimmt und schließt.
+    assert_eq!(
+        w.open_menu_key(&enter, false),
+        Some(Some(ListAction::ChartStyle))
+    );
+    assert!(!w.chart_style_open);
+    assert_eq!(w.current().style, ChartStyle::Line);
+    // Gehaltenes Enter wählt nicht noch einmal; Pfeile wiederholen.
+    w.chart_style_open = true;
+    w.hover_chart_style = Some(ChartStyle::Bars);
+    assert_eq!(w.open_menu_key(&enter, true), Some(None));
+    assert!(w.chart_style_open);
+    assert_eq!(w.current().style, ChartStyle::Line);
+    assert_eq!(w.open_menu_key(&up, true), Some(None));
+    assert_eq!(w.hover_chart_style, Some(ChartStyle::Candles));
+    w.hover_chart_style = None;
+    // Enter ohne Wahl auf der aktiven Art ändert nichts.
+    assert_eq!(w.open_menu_key(&enter, false), Some(None));
+    assert!(!w.chart_style_open);
+}
+
+#[test]
+fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
+    let mut w = ChartWindow::new(108, Pane::new(10, Chart::synthetic(), None, METRICS), None);
+    let down = Key::Named(NamedKey::ArrowDown);
+    let up = Key::Named(NamedKey::ArrowUp);
+    let enter = Key::Named(NamedKey::Enter);
+    assert_eq!(w.open_menu_key(&down, false), None);
+    w.indicators_open = true;
+    // Ohne Markierung: Enter tut nichts, ↓ beginnt oben, ↑ unten.
+    assert_eq!(w.open_menu_key(&enter, false), Some(None));
+    assert_eq!(w.open_menu_key(&up, false), Some(None));
+    assert_eq!(w.hover_indicator, Indicator::MENU.last().copied());
+    w.hover_indicator = None;
+    assert_eq!(w.open_menu_key(&down, false), Some(None));
+    assert_eq!(w.hover_indicator, Some(Indicator::MENU[0]));
+    assert_eq!(w.open_menu_key(&down, false), Some(None));
+    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
+    // Watchlist-Tasten bleiben im Menü.
+    assert_eq!(w.open_menu_key(&key("-"), false), Some(None));
+    assert_eq!(w.open_menu_key(&key("+"), false), Some(None));
+    assert_eq!(w.open_menu_key(&key("s"), false), None);
+    // Enter schaltet die Art um, das Menü bleibt offen; noch einmal
+    // schaltet sie wieder ab.
+    let before = w.current().indicators.list();
+    assert_eq!(
+        w.open_menu_key(&enter, false),
+        Some(Some(ListAction::Indicators))
+    );
+    assert!(w.indicators_open);
+    assert_ne!(w.current().indicators.list(), before);
+    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
+    assert_eq!(
+        w.open_menu_key(&enter, false),
+        Some(Some(ListAction::Indicators))
+    );
+    assert_eq!(w.current().indicators.list(), before);
+    // Gehaltenes Enter schaltet nicht im Takt der Wiederholung hin und her
+    // und speichert nicht; gehaltene Pfeile laufen weiter (Codex Analyse
+    // R2).
+    assert_eq!(w.open_menu_key(&enter, true), Some(None));
+    assert_eq!(w.open_menu_key(&enter, true), Some(None));
+    assert_eq!(w.current().indicators.list(), before);
+    assert!(w.indicators_open);
+    assert_eq!(w.open_menu_key(&down, true), Some(None));
+    assert_eq!(w.hover_indicator, Some(Indicator::MENU[2]));
+    // Nach Escape gehen die Tasten wieder an die Watchlist.
+    assert!(w.close_indicator_menu());
+    assert_eq!(w.open_menu_key(&down, false), None);
+}
+
+#[test]
+fn a_hidden_indicator_menu_closes_when_the_window_shrinks() {
+    let mut w = ChartWindow::new(109, Pane::new(11, Chart::synthetic(), None, METRICS), None);
+    w.indicators_open = true;
+    w.hover_indicator = Some(Indicator::MENU[2]);
+    assert!(!w.close_hidden_menus(1200, 800, 1.0));
+    assert!(w.indicators_open);
+    // Ohne Feld „Indikatoren“ (zu schmal) geht das Menü zu.
+    let narrow = (1..1200)
+        .rev()
+        .find(|&lw| {
+            w.topbar_at(lw, 800, 1.0)
+                .is_some_and(|t| t.indicators_box.is_none())
+        })
+        .unwrap();
+    assert!(w.close_hidden_menus(narrow, 800, 1.0));
+    assert!(!w.indicators_open);
+    assert_eq!(w.hover_indicator, None);
+    assert!(!w.close_hidden_menus(1200, 800, 1.0));
+    assert!(!w.indicators_open);
+    // Zu niedrig für das Menü, obwohl das Feld da ist: ebenfalls zu.
+    w.indicators_open = true;
+    let low = (60..800)
+        .find(|&h| {
+            w.topbar_at(1200, h, 1.0)
+                .is_some_and(|t| t.indicators_box.is_some())
+        })
+        .unwrap();
+    assert!(w.close_hidden_menus(1200, low, 1.0));
+    assert!(!w.indicators_open);
+}
+
+#[test]
+fn a_hidden_chart_style_menu_closes_when_the_window_shrinks() {
+    // Künstliche Reihe: Kopfleiste mit Indikatoren und Darstellung auch
+    // ohne Verbindung.
+    let mut w = ChartWindow::new(107, Pane::new(8, Chart::synthetic(), None, METRICS), None);
+    w.panes
+        .push(Pane::new(9, Chart::synthetic(), None, METRICS));
+    w.grid = Grid::new(1, 2).unwrap();
+    w.chart_style_open = true;
+    // Breit genug: Feld und Menü passen, das Menü bleibt offen.
+    assert!(!w.close_hidden_menus(1200, 800, 1.0));
+    assert!(w.chart_style_open);
+    assert!(
+        w.topbar_at(1200, 800, 1.0)
+            .is_some_and(|t| t.chart_style_box.is_some())
+    );
+    // So schmal, dass das Feld fehlt: zu, und es geht beim Verbreitern
+    // nicht von selbst wieder auf.
+    let narrow = (200..1200)
+        .rev()
+        .find(|&lw| {
+            w.topbar_at(lw, 800, 2.0)
+                .is_some_and(|t| t.chart_style_box.is_none())
+        })
+        .unwrap();
+    w.hover_chart_style = Some(ChartStyle::Area);
+    assert!(w.close_hidden_menus(narrow, 800, 2.0));
+    assert!(!w.chart_style_open);
+    assert_eq!(w.hover_chart_style, None);
+    assert!(!w.close_hidden_menus(1200, 800, 1.0));
+    assert!(!w.chart_style_open);
+}
+
+#[test]
 fn double_click_distance_tolerates_jitter_and_rejects_drags() {
     // 1–2 px Wackler beim Klicken bleiben innerhalb des Doppelklick-Radius.
     assert!(within_double_click_dist(
