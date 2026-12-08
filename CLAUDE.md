@@ -6,7 +6,7 @@ Native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Plan: `docs/plans/2
 
 - **IB nur lesend.** Keine Order-Funktionen, keine Einstellungen über die API. Der Test `crates/kw-ib/tests/read_only.rs` sucht nach den verbotenen Namen. An der Live-TWS ist „Read-Only API“ gesetzt.
 - **Nichts Privates im Repo.** Marktdaten, Mitschnitte, Berichte, Kontonummern, IPs, IDs anderer Programme und Hardwaremarken kommen nie ins Repo. Sie liegen nur in den ignorierten Ordnern `fixtures/real/`, `recordings/`, `captures/`, `reports/`, `.ki-lab-rohdaten/` und `lokal/`. Neue Texte nennen solche Angaben nur als Platzhalter (`<Mac-IP>`, `<Windows-IP>`).
-- **Eigenständig.** kerzen-watch nennt keine fremden Chart-Produkte als Maßstab oder Vorbild; Formeln und Verhalten werden sachlich beschrieben. `check-public` findet solche Namen.
+- **Eigenständig.** Formeln und Verhalten werden sachlich beschrieben, nicht als „wie bei“ einem fremden Produkt. Eine Erwähnung anderer Programme ist kein Problem.
 - **`check-public` vor jedem Push:** `cargo run -p check-public` muss grün sein. Es prüft den Stand und jeden Commit, der noch auf keinem Remote liegt.
 - **Kern ohne GPU und TWS.** `kw-core` hat keine Abhängigkeit zu `ibapi`, `wgpu` oder `winit` und ist vollständig mit `cargo test` prüfbar.
 - **Client-IDs:** 81 am Mac, 82 unter Windows. Andere IDs sind von anderen Programmen belegt.
