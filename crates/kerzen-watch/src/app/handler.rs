@@ -266,7 +266,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.settings,
         ) {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
-            Ok(Some(ListAction::SameSize | ListAction::ToggleList)) => self.save(),
+            Ok(Some(ListAction::SameSize | ListAction::ToggleList | ListAction::Indicators)) => {
+                self.save()
+            }
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),
             Ok(Some(action)) => self.list_action(action),

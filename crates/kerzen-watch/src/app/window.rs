@@ -18,6 +18,9 @@ pub(super) struct ChartWindow {
     pub(super) layout_open: bool,
     /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen.
     pub(super) same_size: bool,
+    /// Menü „Indikatoren“ unter der Kopfleiste offen; es wirkt auf die
+    /// aktive Zelle.
+    pub(super) indicators_open: bool,
     /// Menü der Einstellungen offen ([`kw_core::settings`]).
     pub(super) settings_open: bool,
     /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
@@ -87,6 +90,7 @@ pub(super) struct ChartWindow {
     pub(super) hover_top: Option<TopBarHit>,
     pub(super) hover_rail: Option<RailHit>,
     pub(super) hover_layout: Option<LayoutPopoverHit>,
+    pub(super) hover_indicator: Option<Indicator>,
     pub(super) hover_search: Option<usize>,
     pub(super) hover_draw_bar: Option<DrawingBarHit>,
     pub(super) hover_list_row: Option<usize>,
@@ -109,6 +113,7 @@ impl ChartWindow {
             grid: Grid::ONE,
             active: 0,
             layout_open: false,
+            indicators_open: false,
             same_size: false,
             settings_open: false,
             pressed: None,
@@ -146,6 +151,7 @@ impl ChartWindow {
             hover_top: None,
             hover_rail: None,
             hover_layout: None,
+            hover_indicator: None,
             hover_search: None,
             hover_draw_bar: None,
             hover_list_row: None,
@@ -305,6 +311,7 @@ impl ChartWindow {
             list_open: self.list && self.can_switch(),
             settings_open: self.settings_open,
             can_switch: self.can_switch(),
+            indicators_open: self.indicators_open,
         }
     }
 
@@ -397,6 +404,39 @@ impl ChartWindow {
         )
     }
 
+    /// Menü „Indikatoren“ unter dem gleichnamigen Feld der Kopfleiste, mit
+    /// der Auswahl der aktiven Zelle.
+    pub(super) fn indicator_menu(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<IndicatorMenuLayout> {
+        if !self.indicators_open {
+            return None;
+        }
+        let anchor = topbar?.indicators_box?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        IndicatorMenuLayout::new(
+            anchor,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &self.current().indicators.list(),
+        )
+    }
+
+    /// Menü „Indikatoren“ schließen; `true`, wenn es offen war.
+    pub(super) fn close_indicator_menu(&mut self) -> bool {
+        let was = self.indicators_open;
+        self.indicators_open = false;
+        self.hover_indicator = None;
+        if was {
+            self.want_frame();
+        }
+        was
+    }
+
     /// Such-Dropdown direkt unter dem Symbolfeld der Kopfleiste.
     pub(super) fn search_dropdown(
         &self,
@@ -413,7 +453,7 @@ impl ChartWindow {
             ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
         } else if self.entry.text().is_empty() {
             (
-                "Symbol, Zeitraum (5, 1h), Raster (2x2) oder #Gruppe tippen".to_owned(),
+                "Symbol, Zeitraum (5, 1h), Raster (2x2), #Gruppe oder /sma 50 tippen".to_owned(),
                 false,
             )
         } else if let Some(note) = self.entry.note() {
@@ -493,6 +533,7 @@ impl ChartWindow {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.layout_open = false;
+            self.close_indicator_menu();
             self.entry.cancel();
         }
         self.want_frame();
@@ -544,6 +585,39 @@ impl ChartWindow {
             cell,
             (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
         ))
+    }
+
+    /// Klickfläche (× in der Legende) unter der Maus mit ihrer Zelle.
+    pub(super) fn target_at(&self, cells: &[PlotRect]) -> Option<(usize, TargetTag)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        let tag = self.panes[i].target_at(pane::local_point(self.mouse?, cell))?;
+        Some((i, tag))
+    }
+
+    /// Neue Auswahl der Indikatoren für die Zelle `i`; `true`, wenn sie
+    /// sich änderte (dann `zuletzt.txt` neu schreiben).
+    pub(super) fn set_indicators(&mut self, i: usize, list: &[Indicator]) -> bool {
+        let Some(p) = self.panes.get_mut(i) else {
+            return false;
+        };
+        if !p.set_indicators(list) {
+            return false;
+        }
+        p.drawn_cross = None;
+        self.want_frame();
+        true
+    }
+
+    /// Schaltet einen Indikator der aktiven Zelle um: genau diesen
+    /// (`exact`, getippt) oder seine Art (Menü). `true` bei Änderung.
+    pub(super) fn toggle_indicator(&mut self, indicator: Indicator, exact: bool) -> bool {
+        let mut list = self.current().indicators.list();
+        if exact {
+            indicators::toggle(&mut list, indicator);
+        } else {
+            indicators::toggle_kind(&mut list, indicator);
+        }
+        self.set_indicators(self.active, &list)
     }
 
     /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
@@ -690,6 +764,13 @@ impl ChartWindow {
             None => return None,
         };
         let cells = self.panes[1..].iter().map(spec).collect();
+        let indicators = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (k, p.indicators.list()))
+            .filter(|(_, l)| *l != kw_core::indicators::default_list())
+            .collect();
         Some(Saved {
             list: self.list,
             chart,
@@ -698,6 +779,7 @@ impl ChartWindow {
             active: self.active,
             cells,
             same_size: self.same_size,
+            indicators,
         })
     }
 
@@ -859,6 +941,9 @@ impl ChartWindow {
     pub(super) fn switch(&mut self, wish: Wish) {
         match wish {
             Wish::BarSize(size) => self.switch_size(self.active, size),
+            Wish::Indicator(indicator) => {
+                self.toggle_indicator(indicator, true);
+            }
             wish => self.switch_pane(self.active, wish),
         }
     }

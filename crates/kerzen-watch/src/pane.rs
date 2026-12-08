@@ -12,11 +12,14 @@
 use kw_core::PriceFormat;
 use kw_core::chart::{MAX_PRICE_CHARS, price_chars_for_range};
 use kw_core::holdings::position_lines;
+use kw_core::indicators::{self, Indicator, IndicatorSet};
 use kw_core::raster;
+use kw_core::studies::{self, StudyLayer};
 use kw_core::view::Viewport;
 use kw_core::{
     AutoButton, BarSize, ChartLayout, Decor, DrawAnchor, Drawing, DrawingLayer, Holding, Input,
-    MeasureOverlay, Navigator, PlotRect, PriceLine, Scene, TextMetrics, chart_scene, crosshair,
+    MeasureOverlay, Navigator, PlotRect, PriceLine, Scene, Target, TargetTag, TextMetrics,
+    chart_scene, crosshair,
 };
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -63,6 +66,12 @@ pub struct Pane {
     /// Zelle in einem Raster mit mehreren Charts: Es gilt die kleinere
     /// Mindestgröße einer Zelle ([`crate::chart::Axes::min_cell`]).
     pub raster: bool,
+    /// Volumen und Indikatoren der Zelle ([`kw_core::indicators`]); die
+    /// Auswahl bleibt beim Wechsel von Symbol und Kerzengröße.
+    pub indicators: IndicatorSet,
+    /// Klickflächen des zuletzt gezeigten Bildes (× in der Legende), in
+    /// Koordinaten der Zelle.
+    pub targets: Vec<Target>,
 }
 
 /// `input` in Koordinaten der Zelle `cell`.
@@ -84,7 +93,11 @@ pub fn local_point((x, y): (f64, f64), cell: PlotRect) -> (f64, f64) {
 impl Pane {
     pub fn new(id: u64, chart: Chart, live: Option<Live>, metrics: TextMetrics) -> Pane {
         let axes = Axes::new(&chart, metrics);
+        let mut indicators = IndicatorSet::new(&indicators::default_list(), chart.session_rule());
+        indicators.update(&chart.bars, Change::Full);
         Pane {
+            indicators,
+            targets: Vec::new(),
             id,
             nav: Navigator::with_pointer(chart.min_tick, input::pointer()),
             axes,
@@ -185,15 +198,45 @@ impl Pane {
         lo
     }
 
-    /// Aufteilung der Zelle in Fläche und Achsen.
+    /// Aufteilung der Zelle in Fläche, Unterflächen der Indikatoren und
+    /// Achsen. Die Unterflächen lassen der Kerzenfläche so viel Höhe, wie
+    /// die Mindestgröße für die Texte des Fadenkreuzes verlangt.
     pub fn layout(&self, cell: PlotRect, scale: f64) -> ChartLayout {
-        ChartLayout::new(
-            cell.width,
-            cell.height,
-            scale,
-            self.axes.metrics,
-            self.price_chars(cell, scale),
-        )
+        let chars = self.price_chars(cell, scale);
+        let base = ChartLayout::new(cell.width, cell.height, scale, self.axes.metrics, chars);
+        let groups = studies::pane_groups(&self.indicators.list()).len();
+        if groups == 0 {
+            return base;
+        }
+        let (_, min_h) = self.axes.min_size_for(chars, self.raster);
+        let axis_h = base.box_h + 2 * base.pad_y + 1;
+        let keep = ((min_h * base.scale).ceil().max(0.0) as u32).saturating_sub(axis_h);
+        base.with_panes(groups, keep)
+    }
+
+    /// Klickfläche des letzten Bildes unter `point` (Koordinaten der Zelle).
+    pub fn target_at(&self, point: (f64, f64)) -> Option<TargetTag> {
+        let (x, y) = point;
+        self.targets
+            .iter()
+            .find(|t| {
+                let r = t.rect;
+                x >= f64::from(r.x0)
+                    && x < f64::from(r.x0) + f64::from(r.width)
+                    && y >= f64::from(r.y0)
+                    && y < f64::from(r.y0) + f64::from(r.height)
+            })
+            .map(|t| t.tag)
+    }
+
+    /// Neue Auswahl der Indikatoren; neue werden über die ganze Reihe
+    /// gerechnet. `true`, wenn sie sich geändert hat.
+    pub fn set_indicators(&mut self, list: &[Indicator]) -> bool {
+        if self.indicators.list() == list {
+            return false;
+        }
+        self.indicators.set_list(list, &self.chart.bars);
+        true
     }
 
     /// Fläche der Kerzen in der Zelle; `None`, wenn sie leer ist.
@@ -275,7 +318,30 @@ impl Pane {
     /// Fadenkreuz der aktuellen Ansicht am aktuellen Mausort.
     pub fn cross_key(&self, cell: PlotRect, scale: f64) -> CrossKey {
         let view = self.nav.view()?;
-        crosshair::cross_key(&self.chart.bars, view, self.cursor(cell, scale))
+        let layout = self.layout(cell, scale);
+        self.key_at(&layout, view, self.cursor(cell, scale))
+    }
+
+    /// Fadenkreuz in der Kerzenfläche, sonst in einer Unterfläche der
+    /// Indikatoren (Zeile dann in Koordinaten der Zelle, unter der
+    /// Kerzenfläche, also nie gleich einer Zeile darin).
+    fn key_at(
+        &self,
+        layout: &ChartLayout,
+        view: &Viewport,
+        cursor: Option<(f64, f64)>,
+    ) -> CrossKey {
+        if let Some(key) = crosshair::cross_key(&self.chart.bars, view, cursor) {
+            return Some(key);
+        }
+        let (x, y) = cursor?;
+        let plot_end = i64::from(layout.plot.y0) + i64::from(layout.plot.height);
+        let row = (y.is_finite() && y.abs() < 1e9).then(|| y.floor() as i64)?;
+        if layout.panes == 0 || row <= plot_end || row >= layout.time_top() {
+            return None;
+        }
+        let (first, last) = crosshair::hit_range(&self.chart.bars, view, x)?;
+        Some((first, last, row))
     }
 
     /// Eingabe in Koordinaten der Zelle. Erst die Ansicht auf die aktuelle
@@ -309,6 +375,16 @@ impl Pane {
     pub fn data_changed(&mut self, change: Change) -> bool {
         let before = (self.axes.min_window, self.axes.min_cell);
         self.axes.update(&self.chart, change);
+        // Indikatoren: bei der laufenden oder einer neuen Kerze nur die
+        // letzten Werte; ein anderes Instrument oder eine andere
+        // Kerzengröße ändert die Sitzungsgrenze für VWAP.
+        let rule = self.chart.session_rule();
+        if *self.indicators.rule() != rule {
+            self.indicators = IndicatorSet::new(&self.indicators.list(), rule);
+            self.indicators.update(&self.chart.bars, Change::Full);
+        } else {
+            self.indicators.update(&self.chart.bars, change);
+        }
         (self.axes.min_window, self.axes.min_cell) != before
     }
 
@@ -416,6 +492,7 @@ impl Pane {
         // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
         // anpassen, sonst stünde sie danach woanders (Codex S4 R1).
         if !layout.plot.is_drawable() {
+            self.targets.clear();
             return (Scene::default(), None);
         }
         // Erst die Ansicht: Ein Skalierungswechsel rechnet die Maus dort um
@@ -427,7 +504,11 @@ impl Pane {
         } else {
             AutoButton::Shown
         });
+        let layer = StudyLayer {
+            outputs: self.indicators.outputs(),
+        };
         let decor = Decor {
+            studies: Some(&layer),
             status,
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
             weekend_from: self.live.as_ref().and_then(Live::weekend_from),
@@ -439,7 +520,8 @@ impl Pane {
             ..self.axes.decor()
         };
         let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
-        let cross = crosshair::cross_key(&self.chart.bars, &view, cursor);
+        let cross = self.key_at(&layout, &view, cursor);
+        self.targets.clone_from(&scene.targets);
         (scene, cross)
     }
 }
@@ -628,6 +710,7 @@ mod tests {
             min_tick: 0.01,
             time_zone: jiff::tz::TimeZone::UTC,
             bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
         };
         let mut pane = Pane::new(1, chart, None, metrics);
         let cell = PlotRect {
@@ -723,6 +806,7 @@ mod tests {
             min_tick: 1e-8,
             time_zone: jiff::tz::TimeZone::UTC,
             bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
         };
         let mut pane = Pane::new(1, chart, None, metrics);
         pane.raster = true;
@@ -794,6 +878,7 @@ mod tests {
             min_tick: 1e-16,
             time_zone: jiff::tz::TimeZone::UTC,
             bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
         };
         let mut pane = Pane::new(1, chart, None, metrics);
         assert_eq!(pane.axes.price_chars, MAX_PRICE_CHARS);
@@ -884,6 +969,7 @@ mod tests {
             min_tick: 0.01,
             time_zone: jiff::tz::TimeZone::UTC,
             bar_size: BarSize::M5,
+            kind: kw_core::InstrumentKind::Stock,
         };
         let mut pane = Pane::new(1, chart, None, metrics);
         let cell = PlotRect {
@@ -946,5 +1032,84 @@ mod tests {
         pane.nav.end_gesture();
         assert!(pane.input(Input::Pinch(0.6), cell, 1.0));
         assert!(pane.nav.view().unwrap().spacing > spacing_before);
+    }
+
+    #[test]
+    fn indicators_take_room_below_follow_new_bars_and_can_be_removed() {
+        use kw_core::{Indicator, IndicatorSet, TargetTag};
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 1200,
+            height: 700,
+        };
+        let mut pane = Pane::new(1, Chart::synthetic(), None, metrics);
+        assert_eq!(pane.indicators.list(), [Indicator::Volume]);
+        let plain = pane.layout(cell, 1.0);
+        assert_eq!(plain.panes, 0);
+        let list = [
+            Indicator::Volume,
+            Indicator::Sma(20),
+            Indicator::Rsi(14),
+            Indicator::Atr(14),
+            Indicator::Rsi(2),
+        ];
+        assert!(pane.set_indicators(&list));
+        assert!(!pane.set_indicators(&list));
+        let l = pane.layout(cell, 1.0);
+        assert_eq!(l.panes, 2);
+        assert!(l.plot.height < plain.plot.height);
+        assert_eq!(l.time_top(), plain.time_top());
+        assert!(pane.fits(cell, 1.0));
+
+        // Neue Kerze: nur die letzten Werte, gleich einer vollen Rechnung.
+        let mut bar = *pane.chart.bars.last().unwrap();
+        bar.time += 60;
+        bar.close += 1.0;
+        bar.high = bar.high.max(bar.close);
+        bar.volume = 1234.0;
+        pane.chart.bars.push(bar);
+        pane.data_changed(Change::Appended);
+        let mut full = IndicatorSet::new(&list, pane.chart.session_rule());
+        full.update(&pane.chart.bars, Change::Full);
+        let bits = |s: &IndicatorSet| -> Vec<Vec<Vec<u64>>> {
+            s.outputs()
+                .iter()
+                .map(|o| {
+                    o.lines
+                        .iter()
+                        .map(|l| l.iter().map(|v| v.to_bits()).collect())
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(bits(&pane.indicators), bits(&full));
+
+        // Bild: je Indikator ein ×, das ihn trifft.
+        let (scene, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert_eq!(scene.targets.len(), list.len());
+        let t = scene.targets[1];
+        let center = (
+            f64::from(t.rect.x0) + f64::from(t.rect.width) / 2.0,
+            f64::from(t.rect.y0) + f64::from(t.rect.height) / 2.0,
+        );
+        assert_eq!(pane.target_at(center), Some(t.tag));
+        assert_eq!(pane.target_at((-5.0, -5.0)), None);
+
+        // Fadenkreuz in der Fläche des RSI: Zeile in der Zelle.
+        let rsi = l.pane_rect(0).unwrap();
+        let y = f64::from(rsi.y0) + 10.5;
+        pane.input(Input::CursorMoved { x: 300.5, y }, cell, 1.0);
+        let key = pane.cross_key(cell, 1.0).expect("Fadenkreuz");
+        assert_eq!(key.2, y.floor() as i64);
+        // Auf der Trennlinie unter der Kerzenfläche keins.
+        let line = f64::from(l.plot.y0) + f64::from(l.plot.height);
+        pane.input(Input::CursorMoved { x: 300.5, y: line }, cell, 1.0);
+        assert_eq!(pane.cross_key(cell, 1.0), None);
+        assert!(matches!(t.tag, TargetTag::RemoveIndicator(_)));
     }
 }

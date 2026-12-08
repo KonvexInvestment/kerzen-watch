@@ -20,6 +20,7 @@ pub mod fixture;
 pub mod geometry;
 pub mod holdings;
 pub mod hours;
+pub mod indicator_menu;
 pub mod indicators;
 pub mod instrument;
 pub mod live;
@@ -31,6 +32,7 @@ pub mod raster;
 pub mod schedule;
 pub mod settings;
 pub mod sidebar;
+pub mod studies;
 pub mod text;
 pub mod time_axis;
 pub mod toolbar;
@@ -52,10 +54,11 @@ pub use drawings::{
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{
     Column, Direction, DrawingColor, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene, Stroke,
-    TextStyle,
+    Target, TargetTag, TextStyle,
 };
 pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};
+pub use indicator_menu::{IndicatorMenuLayout, indicator_menu_scene};
 pub use indicators::{Indicator, IndicatorSet, Output, Place, SessionRule};
 pub use instrument::{Instrument, InstrumentKind};
 pub use live::{Edit, LiveSeries, Refused, Span};

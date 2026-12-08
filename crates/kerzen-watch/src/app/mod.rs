@@ -95,6 +95,7 @@ use jiff::tz::TimeZone;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
 use kw_core::holdings::{depot_targets, held_symbols};
+use kw_core::indicators::{self, Indicator};
 use kw_core::price_lines::snap;
 use kw_core::raster::{self, Grid};
 use kw_core::sidebar::sidebar_width_logical;
@@ -104,11 +105,12 @@ use kw_core::{
     DrawingDrag, DrawingHit, DrawingShape, HandleKind, Holding, Input, LayoutPopoverHit,
     LayoutPopoverLayout, LineStyle, MeasureOverlay, PlotRect, Pointer, RailHit, RailState,
     SearchDropdownLayout, Settings, SettingsHit, SettingsLayout, SidebarLayout, StrokeWidth,
-    TextMetrics, Theme, ToolRailLayout, TooltipSide, TopBarHit, TopBarLayout, TopBarState,
-    add_mark_scene, drawing_bar_scene, layout_popover_scene, search_dropdown_scene, settings_scene,
-    sidebar_scene_hover, toolrail_scene, toolrail_width_logical, tooltip_scene,
+    TargetTag, TextMetrics, Theme, ToolRailLayout, TooltipSide, TopBarHit, TopBarLayout,
+    TopBarState, add_mark_scene, drawing_bar_scene, layout_popover_scene, search_dropdown_scene,
+    settings_scene, sidebar_scene_hover, toolrail_scene, toolrail_width_logical, tooltip_scene,
     topbar_height_logical, topbar_scene,
 };
+use kw_core::{IndicatorMenuLayout, indicator_menu_scene};
 use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
 use kw_ib::backfill::{Backfill, OlderBars};
 use kw_ib::hub::Hub;
@@ -205,6 +207,9 @@ enum ListAction {
     Theme(Theme),
     /// Wochenendhandel im Menü der Einstellungen umgeschaltet.
     Weekend(bool),
+    /// Auswahl der Indikatoren einer Zelle geändert: `zuletzt.txt` neu
+    /// schreiben.
+    Indicators,
 }
 
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
@@ -696,7 +701,8 @@ impl App {
             | ListAction::SameSize
             | ListAction::ToggleList
             | ListAction::Theme(_)
-            | ListAction::Weekend(_) => return,
+            | ListAction::Weekend(_)
+            | ListAction::Indicators => return,
         };
         log::info!(
             "Watchlist: {action:?}{}",
@@ -855,6 +861,20 @@ impl App {
             p.raster = true;
         }
         Ok(())
+    }
+
+    /// Auswahl der Indikatoren je Zelle des zuletzt angelegten Fensters aus
+    /// `zuletzt.txt`, nach [`App::restore_raster`]; Zellen ohne Angabe
+    /// behalten den Standard.
+    pub fn restore_indicators(&mut self, chosen: &[(usize, Vec<Indicator>)]) {
+        let Some(w) = self.windows.last_mut() else {
+            return;
+        };
+        for (k, list) in chosen {
+            if let Some(p) = w.panes.get_mut(*k) {
+                p.set_indicators(list);
+            }
+        }
     }
 
     /// Neues Raster für das Fenster `i`. Neue Zellen nehmen die nächsten

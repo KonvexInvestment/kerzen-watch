@@ -29,6 +29,9 @@ impl ChartWindow {
         // Escape schließt Popovers, Eingabe, laufende Entwürfe/Messungen,
         // wechselt zurück zum Fadenkreuz oder hebt die Auswahl auf.
         if event.logical_key == Key::Named(NamedKey::Escape) {
+            if self.close_indicator_menu() {
+                return None;
+            }
             if self.layout_open {
                 self.layout_open = false;
                 self.hover_layout = None;
@@ -174,6 +177,13 @@ impl ChartWindow {
                         self.want_frame();
                         return Some(ListAction::Raster(grid));
                     }
+                    Some(Wish::Indicator(indicator)) => {
+                        self.hover_search = None;
+                        self.want_frame();
+                        return self
+                            .toggle_indicator(indicator, true)
+                            .then_some(ListAction::Indicators);
+                    }
                     Some(wish) => {
                         self.hover_search = None;
                         self.switch(wish);
@@ -192,6 +202,7 @@ impl ChartWindow {
             Key::Named(NamedKey::Backspace) => self.entry.backspace(),
             _ => event.text.as_deref().is_some_and(|t| {
                 self.layout_open = false;
+                self.close_indicator_menu();
                 self.entry.type_text(t)
             }),
         };

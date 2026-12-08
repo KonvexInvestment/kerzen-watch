@@ -21,6 +21,7 @@ impl ChartWindow {
         let area = self.area();
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
+        let ind_menu = self.indicator_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
         let menu = if self.settings_open {
@@ -126,12 +127,14 @@ impl ChartWindow {
             list_open: self.list && self.can_switch(),
             settings_open: self.settings_open,
             can_switch: self.can_switch(),
+            indicators_open: self.indicators_open,
         };
         let rail_state = self.rail_state(drawings);
         let metrics = self.panes[0].axes.metrics;
         let hover_top = self.hover_top;
         let hover_rail = self.hover_rail;
         let hover_layout = self.hover_layout;
+        let hover_indicator = self.hover_indicator;
         let hover_search = self.hover_search;
         let hover_draw_bar = self.hover_draw_bar;
         let hover_list_row = self.hover_list_row;
@@ -244,6 +247,9 @@ impl ChartWindow {
             // Aufklappbare Menüs über den Charts.
             if let Some(pop) = layout_pop.as_ref() {
                 layout_popover_scene(pop, grid, same_size, hover_layout, &mut scene);
+            }
+            if let Some(m) = ind_menu.as_ref() {
+                indicator_menu_scene(m, hover_indicator, &mut scene);
             }
             if let Some((dd, ref header, is_err)) = search_dd {
                 let refs: Vec<&str> = search_choices.iter().map(String::as_str).collect();

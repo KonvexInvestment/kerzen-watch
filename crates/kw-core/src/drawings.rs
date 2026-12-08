@@ -1297,7 +1297,8 @@ pub fn draw_layer(
     let box_h = i64::from(layout.box_h);
     let scale = layout.scale;
     let price_clip = area(pw + 1, 0, w - pw - 1, ph);
-    let time_clip = area(0, ph + 1, w, h - ph - 1);
+    let tt = layout.time_top();
+    let time_clip = area(0, tt + 1, w, h - tt - 1);
 
     let visible = if layer.hidden { &[] } else { layer.drawings };
     let iter = visible.iter().chain(layer.draft);
@@ -1383,7 +1384,7 @@ pub fn draw_layer(
                     if let Some(lab) = make_label(
                         text,
                         left + pad_x,
-                        ph + 1 + pad_y,
+                        tt + 1 + pad_y,
                         TextStyle::OnLine,
                         time_clip,
                     ) {

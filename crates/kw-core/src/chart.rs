@@ -32,6 +32,7 @@ use crate::nav::normalize_scale;
 use crate::price_axis::price_axis;
 use crate::price_format::PriceFormat;
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
+use crate::studies::{self, StudyLayer};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
 use crate::view::{PRICE_PADDING, PlotRect, Viewport};
@@ -65,7 +66,17 @@ pub struct ChartLayout {
     pub box_h: u32,
     pub pad_x: u32,
     pub pad_y: u32,
+    /// Zahl der Unterflächen (RSI, ATR) zwischen Kerzenfläche und
+    /// Zeitachse ([`Self::with_panes`]); jede mit einer Trennlinie darüber.
+    pub panes: u32,
+    /// Höhe einer Unterfläche ohne Trennlinie.
+    pub pane_h: u32,
 }
+
+/// Anteil einer Unterfläche an der Höhe über der Zeitachse.
+pub const PANE_SHARE: f64 = 0.2;
+/// Eine Unterfläche ist mindestens so viele Textzeilen hoch, sonst fehlt sie.
+pub const PANE_MIN_ROWS: u32 = 3;
 
 impl ChartLayout {
     /// Aufteilung für ein Fenster; die Skalierung wird wie im Navigator
@@ -102,7 +113,55 @@ impl ChartLayout {
             box_h,
             pad_x,
             pad_y,
+            panes: 0,
+            pane_h: 0,
         }
+    }
+
+    /// Mit `count` Unterflächen unter der Kerzenfläche. Jede nimmt
+    /// [`PANE_SHARE`] der Höhe über der Zeitachse, aber die Kerzenfläche
+    /// behält mindestens `keep_plot` Pixel, damit die Texte des
+    /// Fadenkreuzes passen ([`min_window_logical`]). Wird eine Unterfläche
+    /// so niedriger als [`PANE_MIN_ROWS`] Textzeilen, fehlen alle.
+    pub fn with_panes(mut self, count: usize, keep_plot: u32) -> ChartLayout {
+        let count = u32::try_from(count).unwrap_or(0);
+        if count == 0 || !self.plot.is_drawable() {
+            return self;
+        }
+        let avail = self.plot.height;
+        let share = (f64::from(avail) * PANE_SHARE).round() as u32;
+        let room = avail.saturating_sub(keep_plot) / count;
+        let pane_h = share.min(room.saturating_sub(1));
+        if pane_h < PANE_MIN_ROWS * self.box_h {
+            return self;
+        }
+        self.panes = count;
+        self.pane_h = pane_h;
+        self.plot.height = avail - count * (pane_h + 1);
+        self
+    }
+
+    /// Höhe aller Unterflächen samt ihren Trennlinien.
+    pub fn strip(&self) -> u32 {
+        self.panes * (self.pane_h + 1)
+    }
+
+    /// Zeile der Trennlinie über der Zeitachse: unter der Kerzenfläche und
+    /// den Unterflächen.
+    pub fn time_top(&self) -> i64 {
+        i64::from(self.plot.y0) + i64::from(self.plot.height) + i64::from(self.strip())
+    }
+
+    /// Unterfläche `k` (ohne Trennlinie), so breit wie die Kerzenfläche.
+    pub fn pane_rect(&self, k: u32) -> Option<PlotRect> {
+        (k < self.panes).then(|| PlotRect {
+            x0: self.plot.x0,
+            y0: self.plot.y0.saturating_add(
+                i32::try_from(self.plot.height + 1 + k * (self.pane_h + 1)).unwrap_or(i32::MAX),
+            ),
+            width: self.plot.width,
+            height: self.pane_h,
+        })
     }
 
     /// `true`, wenn `(x, y)` (physisch, lokal in der Zelle) auf der Preisachse
@@ -125,7 +184,7 @@ impl ChartLayout {
             return None;
         }
         let x = i64::from(self.plot.x0) + i64::from(self.plot.width) + 1;
-        let y = i64::from(self.plot.y0) + i64::from(self.plot.height) + 1;
+        let y = self.time_top() + 1;
         let w = i64::from(self.width) - x;
         let h = i64::from(self.height) - y;
         (w > 0 && h > 0).then_some((x, y, w, h))
@@ -269,6 +328,9 @@ pub struct Decor<'a> {
     pub drawings: Option<&'a DrawingLayer<'a>>,
     /// Schaltfläche „Auto“ unter der Preisachse bei manueller Preisskala.
     pub auto_button: Option<AutoButton>,
+    /// Volumen und Indikatoren ([`crate::studies`]); die Unterflächen
+    /// dafür kommen aus [`ChartLayout::with_panes`].
+    pub studies: Option<&'a StudyLayer<'a>>,
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -540,10 +602,17 @@ pub fn chart_scene(
     let metrics = decor.metrics;
     let width_of = |text: &str| i64::from(metrics.box_width(text, scale));
     let price_clip = area(pw + 1, 0, w - pw - 1, ph);
-    let time_clip = area(0, ph + 1, w, h - ph - 1);
-    // Trennlinien; die senkrechte endet an der Zeitachse.
-    scene.overlays.extend(overlay(pw, 0, 1, ph, Ink::Axis));
+    // Zeitachse unter der Kerzenfläche und den Unterflächen (Indikatoren).
+    let tt = layout.time_top();
+    let time_clip = area(0, tt + 1, w, h - tt - 1);
+    // Trennlinien; die senkrechte endet an der Zeitachse. Über jeder
+    // Unterfläche und über der Zeitachse eine waagrechte.
+    scene.overlays.extend(overlay(pw, 0, 1, tt, Ink::Axis));
     scene.overlays.extend(overlay(0, ph, w, 1, Ink::Axis));
+    for k in 1..=i64::from(layout.panes) {
+        let y = ph + k * (i64::from(layout.pane_h) + 1);
+        scene.overlays.extend(overlay(0, y, w, 1, Ink::Axis));
+    }
     // Wochenendbereich: dezente Unterlage ab der Grenze zur ersten
     // Hyperliquid-Kerze, darunter keine Kerze verdeckend.
     if let Some(from) = decor.weekend_from {
@@ -581,13 +650,17 @@ pub fn chart_scene(
                 .extend(overlay(x as i64, 0, 1, ph, Ink::Axis));
         }
     }
+    // Volumen unter die Kerzen, Linien der Indikatoren darüber.
+    if let Some(layer) = decor.studies {
+        studies::draw_plot(&mut scene, bars, view, layer);
+    }
     let mut legend_right = 0;
     let mut legend_bottom = decor.top;
     let name = decor.name.filter(|n| !n.is_empty());
 
     let axis = price_axis(view, decor.tick, layout.box_h);
     let price_x = pw + 1 + pad_x;
-    let time_y = ph + 1 + pad_y;
+    let time_y = tt + 1 + pad_y;
     let mut prices: Vec<(i64, Label)> = axis
         .labels
         .into_iter()
@@ -691,16 +764,28 @@ pub fn chart_scene(
         times.retain(|(l, r, _)| *r + pad_x <= dl || *l >= dl + dw + pad_x);
     }
 
-    if let Some(c) = crosshair::crosshair(bars, view, cursor) {
-        let cx = c.column.x - i64::from(p.x0);
-        scene.overlays.extend(overlay(cx, 0, 1, ph, Ink::Crosshair));
-        scene
-            .overlays
-            .extend(overlay(0, c.row, pw, 1, Ink::Crosshair));
+    let cross = crosshair::crosshair(bars, view, cursor);
+    // Steht die Maus in einer Unterfläche, gibt es Spalte, Zeit und Werte,
+    // aber keinen Preis; Linie und Wert dort zeichnet [`studies`].
+    let column = cross.as_ref().map(|c| c.column).or_else(|| {
+        let (x, y) = cursor?;
+        let row = (y.is_finite() && y.abs() < 1e9).then(|| y.floor() as i64 - i64::from(p.y0))?;
+        (layout.panes > 0 && row > ph && row < tt)
+            .then(|| crosshair::column_at(bars, view, x))
+            .flatten()
+    });
+    if let Some(column) = column {
+        let cx = column.x - i64::from(p.x0);
+        scene.overlays.extend(overlay(cx, 0, 1, tt, Ink::Crosshair));
+        if let Some(c) = &cross {
+            scene
+                .overlays
+                .extend(overlay(0, c.row, pw, 1, Ink::Crosshair));
+        }
 
         // Zeit der Spalte im Kasten auf der Zeitachse; passt sie nicht in
         // die Breite des Fensters, in zwei Zeilen nach oben über die Fläche.
-        let (first, last) = (c.column.first, c.column.last);
+        let (first, last) = (column.first, column.last);
         let one = decor.index.crosshair_text(bars, first, last);
         let lines: Vec<String> = if width_of(&one) + 2 * pad_x <= w {
             vec![one]
@@ -738,28 +823,30 @@ pub fn chart_scene(
 
         // Preis an der Maus im Kasten auf der Preisachse, nie unter die
         // Fläche oder in den Zeitkasten hinein.
-        let top = (c.row - (box_h - 1) / 2).clamp(0, (gutter_end - box_h).max(0));
-        scene.overlays.extend(overlay(
-            pw + 1,
-            top,
-            w - pw - 1,
-            box_h.min(gutter_end - top),
-            Ink::LabelBack,
-        ));
-        let text = axis.format.text(c.price);
-        scene
-            .labels
-            .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
-        // Achsenbeschriftungen weichen dem Kasten samt Rand, Texte der
-        // Preislinien dem Kasten selbst.
-        prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
-        stacked_price_axis.retain(|(t, _, _)| *t + box_h <= top || *t >= top + box_h);
+        if let Some(c) = &cross {
+            let top = (c.row - (box_h - 1) / 2).clamp(0, (gutter_end - box_h).max(0));
+            scene.overlays.extend(overlay(
+                pw + 1,
+                top,
+                w - pw - 1,
+                box_h.min(gutter_end - top),
+                Ink::LabelBack,
+            ));
+            let text = axis.format.text(c.price);
+            scene
+                .labels
+                .extend(label(text, price_x, top, TextStyle::Crosshair, price_clip));
+            // Achsenbeschriftungen weichen dem Kasten samt Rand, Texte der
+            // Preislinien dem Kasten selbst.
+            prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
+            stacked_price_axis.retain(|(t, _, _)| *t + box_h <= top || *t >= top + box_h);
+        }
 
         // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
         // eine, zwei oder vier. Mit Namen steht er vorn oder in einer
         // eigenen ersten Zeile, aber nur, wo das Ganze hinpasst; sonst gehen
         // die vier Werte vor (Codex Raster R2).
-        let parts = legend_parts(&c.column, decor.tick);
+        let parts = legend_parts(&column, decor.tick);
         let avail = pw - 2 * pad_x;
         let wide = |ls: &Vec<String>| ls.iter().all(|t| width_of(t) <= avail);
         let tall = |ls: &Vec<String>| ls.len() as i64 * box_h + 2 * pad_y <= ph - decor.top;
@@ -847,6 +934,45 @@ pub fn chart_scene(
                 p,
             ));
         }
+    }
+    // Indikatoren: Zeilen unter den Werten des Fadenkreuzes bzw. dem Namen,
+    // Unterflächen samt ihrem Fadenkreuz. Werte an der Spalte der Maus,
+    // sonst an der letzten Kerze.
+    if let Some(layer) = decor.studies {
+        let index = column.map(|c| c.last).or(bars.len().checked_sub(1));
+        let tick_decimals = decor.tick.map_or(2, |t| t.decimals() as usize);
+        let top = if legend_bottom > decor.top {
+            legend_bottom
+        } else {
+            decor.top
+        };
+        if let Some((right, bottom)) = studies::legend(
+            &mut scene,
+            bars,
+            layer,
+            index,
+            layout,
+            metrics,
+            &axis.format,
+            tick_decimals,
+            top,
+        ) {
+            cross_boxes.push((0, top, right, bottom - top));
+            legend_right = legend_right.max(right);
+            legend_bottom = bottom;
+        }
+        studies::draw_panes(
+            &mut scene,
+            bars,
+            view,
+            layout,
+            layer,
+            metrics,
+            &axis.format,
+            tick_decimals,
+            index,
+            cursor,
+        );
     }
     // Zustand oben rechts in der Fläche, mit kleinem Abstand unter der
     // Leiste der Kerzengrößen. Mehrere Zeilen (Eingabe und Treffer der
@@ -961,7 +1087,7 @@ pub fn chart_scene(
         draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= ax || dl >= ax + aw);
     }
     for &(left, box_w, ink, _) in &draw_time_axis {
-        axis_backs.extend(overlay(left, ph + 1, box_w, h - ph - 1, ink));
+        axis_backs.extend(overlay(left, tt + 1, box_w, h - tt - 1, ink));
     }
     if let Some((auto_state, (ax, ay, aw, ah))) = show_auto {
         axis_backs.extend(overlay(pw, ay, 1, ah, Ink::Axis));
@@ -1217,6 +1343,7 @@ mod tests {
                 weekend_from: None,
                 drawings: None,
                 auto_button: None,
+                studies: None,
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
             // und mit eingeblendeter „Auto“-Schaltfläche.
@@ -1361,6 +1488,7 @@ mod tests {
                 weekend_from: None,
                 drawings: None,
                 auto_button: None,
+                studies: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -1425,6 +1553,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1458,6 +1587,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1526,6 +1656,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -1565,6 +1696,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1612,6 +1744,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1719,6 +1852,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -1794,6 +1928,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1872,6 +2007,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1950,6 +2086,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2053,6 +2190,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2095,6 +2233,7 @@ mod tests {
             weekend_from: Some(data[30].time),
             drawings: None,
             auto_button: None,
+            studies: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -2170,6 +2309,7 @@ mod tests {
             weekend_from: None,
             drawings: Some(&layer),
             auto_button: None,
+            studies: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -2220,6 +2360,7 @@ mod tests {
             weekend_from: None,
             drawings: None,
             auto_button: Some(AutoButton::Shown),
+            studies: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let auto = scene
@@ -2284,5 +2425,101 @@ mod tests {
         let wide_layout = ChartLayout::new(1200, 600, 1.0, METRICS, 27);
         let cap_layout = ChartLayout::new(1200, 600, 1.0, METRICS, MAX_PRICE_CHARS);
         assert!(wide_layout.plot.width < cap_layout.plot.width);
+    }
+
+    #[test]
+    fn studies_draw_volume_lines_panes_and_their_removal_marks() {
+        use crate::geometry::{Stroke, TargetTag};
+        use crate::indicators::{Indicator, IndicatorSet, SessionRule};
+        use crate::{BarSize, Change, InstrumentKind};
+        let mut data = bars(300);
+        for (i, b) in data.iter_mut().enumerate() {
+            b.volume = 1000.0 + (i % 17) as f64 * 100.0;
+        }
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let list = [
+            Indicator::Volume,
+            Indicator::Sma(20),
+            Indicator::Bollinger(20, 20),
+            Indicator::Rsi(14),
+            Indicator::Atr(14),
+        ];
+        let rule = SessionRule::new(InstrumentKind::Future, chicago(), BarSize::M5);
+        let mut set = IndicatorSet::new(&list, rule);
+        set.update(&data, Change::Full);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let base = ChartLayout::new(1200, 700, 1.0, METRICS, 7);
+        let layout = base.with_panes(2, 300);
+        assert_eq!(layout.panes, 2);
+        // Die Zeitachse bleibt unten, die Kerzenfläche gibt die Höhe ab.
+        assert_eq!(layout.time_top(), base.time_top());
+        assert!(layout.plot.height >= 300);
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let decor = Decor {
+            index: &index,
+            tick: Tick::of(0.25),
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &[],
+            name: None,
+            weekend_from: None,
+            drawings: None,
+            auto_button: None,
+            studies: Some(&layer),
+        };
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        // Volumen im unteren Fünftel der Kerzenfläche.
+        let bottom = (layout.plot.y0 + layout.plot.height as i32) as f32;
+        let top = bottom - layout.plot.height as f32 * studies::VOLUME_SHARE as f32 - 0.01;
+        let volume: Vec<_> = scene
+            .fills
+            .iter()
+            .filter(|f| matches!(f.ink, Ink::Volume(_)))
+            .collect();
+        assert!(!volume.is_empty());
+        assert!(volume.iter().all(|f| {
+            f.points
+                .iter()
+                .all(|&(_, y)| y >= top && y <= bottom + 0.01)
+        }));
+        // SMA 0, Bollinger 1 im Chart; RSI 2 und ATR 3 je in ihrer Fläche.
+        let study = |c: u8| -> Vec<&Stroke> {
+            scene
+                .strokes
+                .iter()
+                .filter(|s| s.ink == Ink::Study(c))
+                .collect()
+        };
+        assert!(study(0).iter().all(|s| s.clip == layout.plot));
+        assert!(study(0).len() > 50);
+        assert!(!study(1).is_empty());
+        let rsi = layout.pane_rect(0).unwrap();
+        let atr = layout.pane_rect(1).unwrap();
+        assert!(!study(2).is_empty() && study(2).iter().all(|s| s.clip == rsi));
+        assert!(!study(3).is_empty() && study(3).iter().all(|s| s.clip == atr));
+        assert!(rsi.y0 > layout.plot.y0 + layout.plot.height as i32);
+        assert_eq!(i64::from(atr.y0) + i64::from(atr.height), layout.time_top());
+        // Je Indikator ein ×.
+        let mut tags: Vec<usize> = scene
+            .targets
+            .iter()
+            .map(|t| match t.tag {
+                TargetTag::RemoveIndicator(k) => k,
+            })
+            .collect();
+        tags.sort_unstable();
+        assert_eq!(tags, [0, 1, 2, 3, 4]);
+        // Werte der letzten Kerze in der Legende.
+        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.starts_with("SMA 20  ")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("RSI 14  ")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("Vol  ")), "{texts:?}");
+        // Zu wenig Höhe: keine Flächen.
+        let low = ChartLayout::new(600, 160, 1.0, METRICS, 7).with_panes(2, 100);
+        assert_eq!(low.panes, 0);
     }
 }

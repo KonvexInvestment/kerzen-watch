@@ -33,6 +33,7 @@ impl ChartWindow {
         let sidebar = self.sidebar();
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
+        let ind_menu = self.indicator_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
         let menu = if self.settings_open {
@@ -49,6 +50,10 @@ impl ChartWindow {
             .as_ref()
             .zip(self.mouse)
             .is_some_and(|(p, (x, y))| p.contains(x, y));
+        let on_ind_menu = ind_menu
+            .as_ref()
+            .zip(self.mouse)
+            .is_some_and(|(m, (x, y))| m.contains(x, y));
         let on_search = search_dd
             .as_ref()
             .zip(self.mouse)
@@ -177,6 +182,46 @@ impl ChartWindow {
             self.want_frame();
         }
 
+        // 2b. Menü „Indikatoren“: Klick auf eine Zeile schaltet die Art in
+        //     der aktiven Zelle um, das Menü bleibt offen; Klick daneben
+        //     schließt.
+        if let Some(m) = ind_menu.as_ref() {
+            let next = if on_ind_menu {
+                self.mouse.and_then(|(x, y)| m.hit(x, y))
+            } else {
+                None
+            };
+            if next != self.hover_indicator {
+                self.hover_indicator = next;
+                self.want_frame();
+            }
+            if press {
+                self.price_axis_click = None;
+                if let Some(entry) = self.mouse.and_then(|(x, y)| m.hit(x, y)) {
+                    return Ok(self
+                        .toggle_indicator(entry, false)
+                        .then_some(ListAction::Indicators));
+                }
+                if !on_ind_menu {
+                    self.close_indicator_menu();
+                }
+                return Ok(None);
+            }
+            if right_press {
+                self.close_indicator_menu();
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) && on_ind_menu
+            {
+                return Ok(None);
+            }
+        } else if self.hover_indicator.take().is_some() {
+            self.want_frame();
+        }
+
         // 3. Such-Dropdown unter dem Symbolfeld.
         if let Some((dd, ..)) = search_dd.as_ref() {
             let next_hs = if on_search {
@@ -235,9 +280,16 @@ impl ChartWindow {
             self.want_frame();
         }
 
-        let modal_open = menu.is_some() || layout_pop.is_some() || search_dd.is_some();
-        let on_ui =
-            on_menu || on_layout || on_search || on_top || on_rail || on_draw_bar || on_list;
+        let modal_open =
+            menu.is_some() || layout_pop.is_some() || ind_menu.is_some() || search_dd.is_some();
+        let on_ui = on_menu
+            || on_layout
+            || on_ind_menu
+            || on_search
+            || on_top
+            || on_rail
+            || on_draw_bar
+            || on_list;
         // Über Chrom oder Menüs gibt es keine Zelle unter der Maus (kein
         // Fadenkreuz dahinter); ein laufendes Ziehen bekommt das Loslassen
         // trotzdem über `ChartWindow::route`.
@@ -248,6 +300,7 @@ impl ChartWindow {
         let price_axis_hit = (!on_ui)
             .then(|| self.price_axis_at(&cells, scale))
             .flatten();
+        let target_hit = (!on_ui).then(|| self.target_at(&cells)).flatten();
 
         // Hover-Zustände der Chrom-Leisten und der Zeichnungen nachführen.
         let dragging = self.drag_drawing.is_some();
@@ -340,7 +393,8 @@ impl ChartWindow {
         // Mauszeiger passend zum Kontext.
         let release = matches!(input::translate(&event), Some(Input::Release));
         let price_dragging = !release && self.is_price_dragging();
-        let over_auto = auto_hit.is_some() && !drafting && (!panning || release);
+        let over_auto =
+            (auto_hit.is_some() || target_hit.is_some()) && !drafting && (!panning || release);
         let over_price = price_axis_hit.is_some() && !drafting && (!panning || release);
         let cursor_icon = if let Some((_, ref drag, _)) = self.drag_drawing {
             match drag.handle {
@@ -356,8 +410,11 @@ impl ChartWindow {
             }
         } else if price_dragging {
             CursorIcon::NsResize
-        } else if on_menu || on_layout || on_search {
-            if self.hover_layout.is_some() || self.hover_search.is_some() {
+        } else if on_menu || on_layout || on_ind_menu || on_search {
+            if self.hover_layout.is_some()
+                || self.hover_indicator.is_some()
+                || self.hover_search.is_some()
+            {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Default
@@ -431,6 +488,7 @@ impl ChartWindow {
                         TopBarHit::SymbolSearch if self.can_switch() => {
                             self.entry.open();
                             self.layout_open = false;
+                            self.close_indicator_menu();
                             self.want_frame();
                         }
                         TopBarHit::BarSize(size) if self.can_switch() => {
@@ -438,6 +496,7 @@ impl ChartWindow {
                         }
                         TopBarHit::LayoutToggle if self.can_switch() => {
                             self.layout_open = !self.layout_open;
+                            self.close_indicator_menu();
                             self.entry.cancel();
                             self.want_frame();
                         }
@@ -460,6 +519,13 @@ impl ChartWindow {
                             return Ok(Some(ListAction::ToggleList));
                         }
                         TopBarHit::Settings => self.toggle_settings(),
+                        TopBarHit::Indicators => {
+                            self.indicators_open = !self.indicators_open;
+                            self.hover_indicator = None;
+                            self.layout_open = false;
+                            self.entry.cancel();
+                            self.want_frame();
+                        }
                         _ => {}
                     }
                 }
@@ -671,6 +737,24 @@ impl ChartWindow {
                 WindowEvent::PinchGesture { .. } => return Ok(None),
                 _ => {}
             }
+        }
+
+        // 7a. × in der Legende entfernt einen Indikator der Zelle.
+        if press
+            && !dragging
+            && !drafting
+            && !panning
+            && let Some((i, TargetTag::RemoveIndicator(k))) = target_hit
+        {
+            self.activate(i);
+            self.price_axis_click = None;
+            let mut list = self.panes[i].indicators.list();
+            if k < list.len() {
+                list.remove(k);
+            }
+            return Ok(self
+                .set_indicators(i, &list)
+                .then_some(ListAction::Indicators));
         }
 
         // 7b. Schaltfläche „Auto“ in der Ecke unter der Preisachse.

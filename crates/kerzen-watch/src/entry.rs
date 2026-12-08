@@ -19,13 +19,15 @@
 //! - Escape bricht ab, die Rücktaste löscht ein Zeichen. Eine ungültige
 //!   Eingabe bleibt stehen und ist als ungültig markiert.
 
-use kw_core::BarSize;
 use kw_core::raster::Grid;
+use kw_core::{BarSize, Indicator};
 use kw_ib::ib::SymbolMatch;
 use kw_ib::select::InstrumentSpec;
 
 /// Höchstens so viele Zeichen.
 pub const MAX_LEN: usize = 12;
+/// Zeichen vor einem getippten Indikator.
+pub const INDICATOR_MARK: char = '/';
 /// Höchstens so viele Treffer der Suche unter der Eingabe.
 pub const MAX_CHOICES: usize = 8;
 
@@ -122,6 +124,10 @@ pub enum Wish {
     Group(String),
     /// Raster des Fensters (Paket 3), etwa `2x2`.
     Raster(Grid),
+    /// Indikator der aktiven Zelle umschalten, getippt mit `/` davor, etwa
+    /// `/sma 50` oder `/bb 20 2.5` ([`Indicator::parse`]); `/` trennt sie
+    /// von Tickern wie `ATR` oder `BB`.
+    Indicator(Indicator),
 }
 
 /// Liest eine fertige Eingabe; `None`, wenn sie nichts davon ist.
@@ -134,6 +140,9 @@ pub fn parse(text: &str) -> Option<Wish> {
     }
     if let Some(name) = text.trim().strip_prefix('#') {
         return crate::watchlist::group_name(name).map(Wish::Group);
+    }
+    if let Some(rest) = text.trim().strip_prefix(INDICATOR_MARK) {
+        return Indicator::parse(rest).map(Wish::Indicator);
     }
     let text = text.trim().to_ascii_lowercase();
     let first = text.chars().next()?;
@@ -271,17 +280,19 @@ impl Entry {
     /// nicht still zu `15` wird (Codex Alltag R1); Enter weist es dann ab.
     /// `true`, wenn sich etwas geändert hat.
     /// Nach `#` sind Leerzeichen und ein längerer Name erlaubt, wie in der
-    /// Datei ([`crate::watchlist::group_name`]; Codex Paket 2 R1).
+    /// Datei ([`crate::watchlist::group_name`]; Codex Paket 2 R1); nach `/`
+    /// (Indikator) Leerzeichen zwischen Name und Zahlen.
     pub fn type_text(&mut self, typed: &str) -> bool {
         let mut changed = false;
         for c in typed.chars() {
             let group = self.text.starts_with('#');
+            let indicator = self.text.starts_with(INDICATOR_MARK);
             let limit = if group {
                 1 + crate::watchlist::MAX_GROUP_NAME
             } else {
                 MAX_LEN
             };
-            let space_ok = group && c == ' ' && !self.text.ends_with(' ');
+            let space_ok = (group || indicator) && c == ' ' && !self.text.ends_with(' ');
             if c.is_control()
                 || (c.is_whitespace() && !space_ok)
                 || self.text.chars().count() >= limit
@@ -613,5 +624,25 @@ mod tests {
             e.overlay_text().unwrap(),
             format!("Eingabe: {}", "A".repeat(MAX_LEN))
         );
+    }
+
+    #[test]
+    fn a_slash_toggles_an_indicator_and_allows_spaces() {
+        use kw_core::Indicator;
+        assert_eq!(parse("/sma 50"), Some(Wish::Indicator(Indicator::Sma(50))));
+        assert_eq!(parse("/RSI"), Some(Wish::Indicator(Indicator::Rsi(14))));
+        assert_eq!(parse("/quatsch"), None);
+        // Ohne `/` bleiben ATR und BB Ticker.
+        assert_eq!(parse("ATR"), Some(Wish::Symbol("ATR".into())));
+        let mut e = Entry::default();
+        e.type_text("/bb 20  2.5");
+        assert_eq!(e.text(), "/BB 20 2.5");
+        // Keine Tickersuche für Indikatoren.
+        assert_eq!(e.query(), None);
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Indicator(Indicator::Bollinger(20, 25)))
+        );
+        assert!(!e.is_active());
     }
 }

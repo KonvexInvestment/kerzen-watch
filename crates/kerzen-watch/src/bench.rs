@@ -130,7 +130,8 @@ pub fn synthetic_bars(n: usize) -> Vec<Bar> {
                 high,
                 low,
                 close,
-                volume: 0.0,
+                // Ohne eigene Zufallszahl, damit die Preise gleich bleiben.
+                volume: (800.0 + ((i * 7919) % 2400) as f64 + (close - open).abs() * 300.0).round(),
             }
         })
         .collect()

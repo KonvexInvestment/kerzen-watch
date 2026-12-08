@@ -435,6 +435,7 @@ fn main() -> ExitCode {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
+            app.restore_indicators(&w.indicators);
         }
         // Watchlist mit Kursen; nicht beim Mitschnitt, der einem Chart gilt
         // und dort auch keinen Wechsel kennt.
