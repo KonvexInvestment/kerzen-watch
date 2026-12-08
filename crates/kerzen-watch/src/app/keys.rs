@@ -86,6 +86,7 @@ impl ChartWindow {
         if self.has_chrome()
             && !self.entry.is_open()
             && !self.layout_open
+            && !self.indicators_open
             && !event.repeat
             && !hash
             && let Some(tool) = tool_shortcut(&event.key_without_modifiers(), m)
@@ -114,6 +115,7 @@ impl ChartWindow {
         if self.has_chrome()
             && !self.entry.is_open()
             && !self.layout_open
+            && !self.indicators_open
             && !self.drawings_hidden
             && self.drag_drawing.is_none()
             && self.draft.is_none()
@@ -145,8 +147,18 @@ impl ChartWindow {
             return None;
         }
 
+        // Testdatei und künstliche Reihe: kein Wechsel, aber Indikatoren
+        // lassen sich tippen (`/sma 50`, Codex Indikatoren R1).
         if !self.can_switch() {
-            return None;
+            let typed_mark = event
+                .text
+                .as_deref()
+                .is_some_and(|t| t.starts_with(INDICATOR_MARK));
+            let indicator = self.entry.text().starts_with(INDICATOR_MARK)
+                || (!self.entry.is_open() && typed_mark);
+            if !indicator {
+                return None;
+            }
         }
         if !self.entry.is_open() {
             let current = self.current().current_item();

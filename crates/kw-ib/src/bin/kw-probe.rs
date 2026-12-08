@@ -44,7 +44,8 @@ use kw_ib::ib::{
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
 use kw_ib::replay::{
-    CLOSING_FILE, Closing, Deviation, Message, Outcome, Stream, compare, deviations, read_run,
+    CLOSING_FILE, Closing, Deviation, Message, Outcome, Stream, compare_with, deviations_with,
+    read_run, records_volume,
 };
 use kw_ib::select::{FutureRoot, InstrumentSpec, expires_at, future_filter, select_stock};
 use kw_ib::stream_check::{StreamCheck, StreamEvent, StreamLimits, Verdict};
@@ -1474,9 +1475,11 @@ fn bar_text(b: Option<Bar>) -> String {
     }
 }
 
-fn load_fixture(path: &Path) -> Result<Fixture, String> {
+/// Datei und ob sie Volumen enthält ([`records_volume`]).
+fn load_fixture(path: &Path) -> Result<(Fixture, bool), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Fixture::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let fixture = Fixture::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((fixture, records_volume(&text)))
 }
 
 /// Die Abweichungen mit Kursen stehen nur im Bericht.
@@ -1525,7 +1528,7 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
     report.line(format!("- Lauf: {}", name.as_deref().unwrap_or("?")));
     let report_path = root.join("reports").join(format!("{run}-replay.md"));
-    let chart = match load_fixture(&dir.join("chart.json")) {
+    let (chart, chart_volume) = match load_fixture(&dir.join("chart.json")) {
         Ok(c) => c,
         Err(e) => {
             report.fail(format!("Reihe des Charts nicht lesbar: {e}"));
@@ -1587,9 +1590,10 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
                     run.streams.len()
                 )),
             }
-            let (verdict, replayed) = compare(
+            let (verdict, replayed) = compare_with(
                 chart.bar_size,
                 &chart.bars,
+                !chart_volume,
                 &run.streams,
                 &messages,
                 closed_at,
@@ -1678,9 +1682,16 @@ fn run_replay(root: &Path, run: &str, dir: &Path, against: Option<&Path>) -> Exi
         report.heading("Chart gegen frische Historie");
         match load_fixture(path) {
             Err(e) => report.fail(format!("Historie nicht lesbar: {e}")),
-            Ok(fresh) => match fresh_mismatch(&chart, &fresh) {
+            Ok((fresh, fresh_volume)) => match fresh_mismatch(&chart, &fresh) {
                 Some(why) => report.fail(format!("Historie passt nicht: {why}")),
-                None => compare_fresh(&mut report, &chart, &fresh, &source, path),
+                None => compare_fresh(
+                    &mut report,
+                    &chart,
+                    &fresh,
+                    !(chart_volume && fresh_volume),
+                    &source,
+                    path,
+                ),
             },
         }
     }
@@ -1828,6 +1839,7 @@ fn compare_fresh(
     report: &mut Report,
     chart: &Fixture,
     fresh: &Fixture,
+    prices_only: bool,
     source: &std::collections::HashMap<i64, (u64, u64)>,
     path: &Path,
 ) {
@@ -1875,7 +1887,7 @@ fn compare_fresh(
         a.len(),
         b.len()
     ));
-    let devs = deviations(&a, &b);
+    let devs = deviations_with(&a, &b, prices_only);
     if devs.is_empty() {
         report.line("- keine Abweichung");
         return;
@@ -1987,6 +1999,7 @@ mod tests {
             &mut report,
             &fixture(&[], close),
             &fresh,
+            false,
             &Default::default(),
             Path::new("frisch.json"),
         );
@@ -2006,6 +2019,7 @@ mod tests {
             &mut report,
             &chart,
             &fresh,
+            false,
             &Default::default(),
             Path::new("frisch.json"),
         );
@@ -2103,6 +2117,7 @@ mod tests {
             &mut report,
             &chart,
             &fixture(&[OPEN], close + 60),
+            false,
             &Default::default(),
             Path::new("frisch.json"),
         );

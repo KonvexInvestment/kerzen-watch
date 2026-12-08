@@ -182,6 +182,32 @@ fn decimal(text: Option<&str>, what: &str) -> Result<(), String> {
     }
 }
 
+/// Platzhalter der TWS für „kein Wert“ in einem Dezimalfeld; wörtlich
+/// verglichen wie in `ibapi` (`UNSET_DECIMAL_WIRE`), denn `2147483647.0`
+/// ist ein echter Wert.
+const UNSET_DECIMAL_WIRE: [&str; 3] = ["9223372036854775807", "2147483647", "-9223372036854775808"];
+
+/// Volumen einer Kerze aus dem Mitschnitt, wie `ibapi` es liest: leer,
+/// Platzhalter, `f64::MAX` oder nicht endlich ergibt 0 (Codex Indikatoren
+/// R1), danach wie in der App ([`clean_volume`]).
+fn wire_volume(text: Option<&str>) -> f64 {
+    let Some(t) = text.filter(|t| !t.is_empty() && !UNSET_DECIMAL_WIRE.contains(t)) else {
+        return 0.0;
+    };
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() && v != f64::MAX => clean_volume(v),
+        _ => 0.0,
+    }
+}
+
+/// `true`, wenn der Text einer `chart.json` oder Historie Volumen enthält.
+/// Dateien von vor dem Paket „Volumen und Indikatoren“ haben das Feld
+/// nicht; dort zählen beim Vergleich nur Zeit und Preise (Codex
+/// Indikatoren R1).
+pub fn records_volume(json: &str) -> bool {
+    json.contains("\"volume\"")
+}
+
 /// `JJJJMMTT` und `HH:MM:SS` als Ortszeit; streng wie die Formate in `ibapi`.
 fn civil(date: &str, time: &str) -> Result<DateTime, String> {
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -235,11 +261,7 @@ fn bar_of(p: &ProtoBar) -> Result<Option<Bar>, String> {
         high: p.high.unwrap_or_default(),
         low: p.low.unwrap_or_default(),
         close: p.close.unwrap_or_default(),
-        volume: p
-            .volume
-            .as_deref()
-            .and_then(|t| t.parse::<f64>().ok())
-            .map_or(0.0, clean_volume),
+        volume: wire_volume(p.volume.as_deref()),
     };
     Ok(bar.validate().is_ok().then_some(bar))
 }
@@ -710,13 +732,24 @@ pub struct Deviation {
 
 /// Jede Zeit, an der sich zwei Reihen unterscheiden, aufsteigend.
 pub fn deviations(left: &[Bar], right: &[Bar]) -> Vec<Deviation> {
+    deviations_with(left, right, false)
+}
+
+/// Wie [`deviations`]; mit `prices_only` zählen nur Zeit und Preise
+/// (eine Seite ohne Volumen, [`records_volume`]).
+pub fn deviations_with(left: &[Bar], right: &[Bar], prices_only: bool) -> Vec<Deviation> {
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
     while i < left.len() || j < right.len() {
         let (l, r) = (left.get(i), right.get(j));
         match (l, r) {
             (Some(a), Some(b)) if a.time == b.time => {
-                if a != b {
+                let differ = if prices_only {
+                    !a.same_prices(b)
+                } else {
+                    a != b
+                };
+                if differ {
                     out.push(Deviation {
                         time: a.time,
                         left: Some(*a),
@@ -805,11 +838,21 @@ pub fn compare(
     messages: &[Recorded],
     closed_at: f64,
 ) -> (Outcome, Replay) {
+    compare_with(bar_size, chart, false, streams, messages, closed_at)
+}
+
+/// Wie [`compare`]; mit `prices_only` zählen nur Zeit und Preise, für
+/// `chart.json` von vor dem Volumen ([`records_volume`]).
+pub fn compare_with(
+    bar_size: BarSize,
+    chart: &[Bar],
+    prices_only: bool,
+    streams: &[Stream],
+    messages: &[Recorded],
+    closed_at: f64,
+) -> (Outcome, Replay) {
     let mut last_equal: Option<(usize, Sources)> = None;
     let mut changes = Vec::new();
-    // Mitschnitte vor dem Volumen (Paket „Volumen und Indikatoren“) haben in
-    // `chart.json` kein Volumen; dort zählen nur Zeit und Preise.
-    let prices_only = chart.iter().all(|b| b.volume == 0.0);
     let equal = |bars: &[Bar]| {
         if prices_only {
             bars.len() == chart.len() && bars.iter().zip(chart).all(|(a, b)| a.same_prices(b))
@@ -843,7 +886,7 @@ pub fn compare(
             None => Outcome::Undecided { after, tail },
         }
     } else {
-        Outcome::Differs(deviations(chart, replay.series.bars()))
+        Outcome::Differs(deviations_with(chart, replay.series.bars(), prices_only))
     };
     (verdict, replay)
 }
@@ -1383,12 +1426,34 @@ mod tests {
             compare(BarSize::M5, &full, &subs(&run), &run, f64::from(0)).0,
             Outcome::Exact
         );
-        // Ältere chart.json ohne Volumen: Es zählen nur die Preise.
+        // Ältere chart.json ohne Volumen: Es zählen nur die Preise; eine
+        // neue mit Volumen 0 weicht ab (Codex Indikatoren R1).
         let old = full.map(|b| Bar { volume: 0.0, ..b });
         assert_eq!(
+            compare_with(BarSize::M5, &old, true, &subs(&run), &run, f64::from(0)).0,
+            Outcome::Exact
+        );
+        assert_ne!(
             compare(BarSize::M5, &old, &subs(&run), &run, f64::from(0)).0,
             Outcome::Exact
         );
+        assert!(deviations_with(&old, &full, true).is_empty());
+        assert_eq!(deviations(&old, &full).len(), 3);
+        assert!(records_volume(r#"{"bars":[{"time":1,"volume":0.0}]}"#));
+        // Platzhalter der TWS wie in `ibapi`.
+        for unset in [
+            None,
+            Some(""),
+            Some("2147483647"),
+            Some("9223372036854775807"),
+        ] {
+            assert_eq!(wire_volume(unset), 0.0, "{unset:?}");
+        }
+        assert_eq!(wire_volume(Some("1.7976931348623157E308")), 0.0);
+        assert_eq!(wire_volume(Some("2147483647.0")), 2_147_483_647.0);
+        assert_eq!(wire_volume(Some("12.5")), 12.5);
+        assert_eq!(wire_volume(Some("-1")), 0.0);
+        assert!(!records_volume(r#"{"bars":[{"time":1}]}"#));
         // Mit Volumen zählt es mit.
         let mut other = full;
         other[2].volume = 7.0;

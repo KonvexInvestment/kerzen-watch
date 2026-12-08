@@ -28,6 +28,9 @@ use kw_ib::select::InstrumentSpec;
 pub const MAX_LEN: usize = 12;
 /// Zeichen vor einem getippten Indikator.
 pub const INDICATOR_MARK: char = '/';
+/// Längste Eingabe eines Indikators, etwa `/bollinger 200 2.5` (Codex
+/// Indikatoren R1).
+pub const MAX_INDICATOR_LEN: usize = 24;
 /// Höchstens so viele Treffer der Suche unter der Eingabe.
 pub const MAX_CHOICES: usize = 8;
 
@@ -289,6 +292,8 @@ impl Entry {
             let indicator = self.text.starts_with(INDICATOR_MARK);
             let limit = if group {
                 1 + crate::watchlist::MAX_GROUP_NAME
+            } else if indicator {
+                MAX_INDICATOR_LEN
             } else {
                 MAX_LEN
             };
@@ -634,6 +639,12 @@ mod tests {
         assert_eq!(parse("/quatsch"), None);
         // Ohne `/` bleiben ATR und BB Ticker.
         assert_eq!(parse("ATR"), Some(Wish::Symbol("ATR".into())));
+        let mut e = Entry::default();
+        e.type_text("/bollinger 200 2.5");
+        assert_eq!(
+            e.submit(),
+            Some(Wish::Indicator(Indicator::Bollinger(200, 25)))
+        );
         let mut e = Entry::default();
         e.type_text("/bb 20  2.5");
         assert_eq!(e.text(), "/BB 20 2.5");

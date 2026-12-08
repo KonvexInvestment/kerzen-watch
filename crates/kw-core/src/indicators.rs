@@ -9,8 +9,8 @@
 //!   Kerzenfläche ohne eigene Achse, [`Place::Pane`] in einer eigenen
 //!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR).
 //! - **Formeln wie bei TradingView**, damit die Werte vergleichbar sind:
-//!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit der
-//!   SMA der ersten `n` Schlusskurse; Bollinger als SMA ± `k` mal
+//!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit dem
+//!   ersten Schlusskurs (wie `ta.ema`, Codex Indikatoren R1); Bollinger als SMA ± `k` mal
 //!   Standardabweichung der Grundgesamtheit (geteilt durch `n`); RSI und
 //!   ATR nach Wilder (gleitender Mittelwert mit `α = 1 / n`, begonnen mit
 //!   der SMA der ersten `n` Werte); VWAP über `(H + L + C) / 3` mal Volumen
@@ -341,12 +341,21 @@ impl SessionRule {
     }
 
     /// Nummer der Sitzung, zu der eine Kerze mit Beginn `time` gehört: der
-    /// Tag (seit 1970) des Ortsdatums von `time − start` in der Zone. Zwei
-    /// Kerzen gehören zur selben Sitzung, wenn ihre Nummern gleich sind.
-    /// `None` bei einer Zeit außerhalb des Bereichs von `jiff`.
+    /// Tag (seit 1970) ihres Ortsdatums in der Zone, bei einer Uhrzeit ab
+    /// `start` (über 0) der Folgetag. Verglichen wird die Uhrzeit vor Ort,
+    /// nicht eine abgezogene Dauer, damit die Zeitumstellung keine zweite
+    /// Grenze schafft (Codex Indikatoren R1). Zwei Kerzen gehören zur
+    /// selben Sitzung, wenn ihre Nummern gleich sind. `None` bei einer Zeit
+    /// außerhalb des Bereichs von `jiff`.
     pub fn session_key(&self, time: i64) -> Option<i64> {
-        let t = Timestamp::from_second(time.checked_sub(i64::from(self.start))?).ok()?;
-        let date = self.zone.to_datetime(t).date();
+        let local = self.zone.to_datetime(Timestamp::from_second(time).ok()?);
+        let clock = i32::from(local.hour()) * 3600
+            + i32::from(local.minute()) * 60
+            + i32::from(local.second());
+        let mut date = local.date();
+        if self.start > 0 && clock >= self.start {
+            date = date.tomorrow().ok()?;
+        }
         let epoch = jiff::civil::date(1970, 1, 1);
         Some(i64::from((date - epoch).get_days()))
     }
@@ -721,18 +730,15 @@ fn bands(bars: &[Bar], i: usize, n: u32, k_tenths: u32) -> (f64, f64) {
     (mid, f64::from(k_tenths) / 10.0 * deviation)
 }
 
-/// EMA(n) an `i` aus dem Wert an `i − 1`: bei `i = n − 1` die SMA der
-/// ersten `n` Schlusskurse, danach `α·c + (1 − α)·vorher` mit
-/// `α = 2 / (n + 1)`.
+/// EMA(n) an `i` aus dem Wert an `i − 1`: an der ersten Kerze ihr
+/// Schlusskurs, danach `α·c + (1 − α)·vorher` mit `α = 2 / (n + 1)`, wie
+/// `ta.ema` bei TradingView (`na(vorher) ? c : …`).
 fn ema(bars: &[Bar], i: usize, n: u32, previous: f64) -> f64 {
-    let Some(len) = length(n) else {
-        return f64::NAN;
-    };
-    if i + 1 < len {
+    if length(n).is_none() {
         return f64::NAN;
     }
-    if i + 1 == len {
-        return sma(bars, i, n);
+    if i == 0 || !previous.is_finite() {
+        return bars[i].close;
     }
     let alpha = 2.0 / (f64::from(n) + 1.0);
     alpha * bars[i].close + (1.0 - alpha) * previous
@@ -994,6 +1000,14 @@ mod tests {
             rule.session_key(at(2026, 12, 7, 17, 0)),
             rule.session_key(at(2026, 12, 8, 8, 30))
         );
+        // Zeitumstellung am Sonntag, 8. März und 1. November 2026: Die
+        // Sitzung ab 17:00 bleibt eine (Codex Indikatoren R1).
+        for (m, d) in [(3, 8), (11, 1)] {
+            let open = rule.session_key(at(2026, m, d, 17, 0));
+            assert_eq!(rule.session_key(at(2026, m, d, 18, 0)), open);
+            assert_eq!(rule.session_key(at(2026, m, d, 23, 55)), open);
+            assert_ne!(rule.session_key(at(2026, m, d, 16, 55)), open);
+        }
         // Aktien: Kalendertag in New York.
         let ny = crate::tz::exchange_zone("US/Eastern").unwrap();
         let stock = SessionRule::new(InstrumentKind::Stock, ny.clone(), BarSize::M1);
@@ -1142,19 +1156,26 @@ mod tests {
     }
 
     #[test]
-    fn ema_starts_with_the_sma_and_then_smooths() {
-        // EMA 3: α = 2 / (3 + 1) = 0,5. i=2: SMA der ersten drei = 11;
-        // i=3: 0,5·15 + 0,5·11 = 13; i=4: 0,5·14 + 0,5·13 = 13,5.
+    fn ema_starts_with_the_first_close_and_then_smooths() {
+        // EMA 3: α = 2 / (3 + 1) = 0,5. i=0: 10; i=1: 0,5·12 + 0,5·10 = 11;
+        // i=2: 0,5·11 + 0,5·11 = 11; i=3: 0,5·15 + 0,5·11 = 13;
+        // i=4: 0,5·14 + 0,5·13 = 13,5.
         let bars = closes(&[10.0, 12.0, 11.0, 15.0, 14.0]);
         assert_close(
             &line(Indicator::Ema(3), &bars),
-            &[NAN, NAN, 11.0, 13.0, 13.5],
+            &[10.0, 11.0, 11.0, 13.0, 13.5],
         );
-        // EMA 4: α = 0,4. i=3: (10 + 12 + 11 + 15) / 4 = 12;
-        // i=4: 0,4·14 + 0,6·12 = 5,6 + 7,2 = 12,8.
+        // EMA 4: α = 0,4. 10; 0,4·12 + 0,6·10 = 10,8;
+        // 0,4·11 + 0,6·10,8 = 10,88; 0,4·15 + 0,6·10,88 = 12,528;
+        // 0,4·14 + 0,6·12,528 = 13,1168.
         assert_close(
             &line(Indicator::Ema(4), &bars),
-            &[NAN, NAN, NAN, 12.0, 12.8],
+            &[10.0, 10.8, 10.88, 12.528, 13.1168],
+        );
+        // Beispiel aus der Prüfung: 10, 10, 16 ergibt bei EMA 3 10, 10, 13.
+        assert_close(
+            &line(Indicator::Ema(3), &closes(&[10.0, 10.0, 16.0])),
+            &[10.0, 10.0, 13.0],
         );
         // EMA 1: α = 1, also der Schluss.
         assert_close(
@@ -1548,7 +1569,7 @@ mod tests {
         );
         assert_eq!(difference(&set.outputs()[..1], &[rsi]), None);
         assert_eq!(difference(&set.outputs()[2..], &[sma]), None);
-        assert_close(&set.outputs()[1].lines[0], &[NAN, NAN, 21.0, 23.0, 23.5]);
+        assert_close(&set.outputs()[1].lines[0], &[20.0, 21.0, 21.0, 23.0, 23.5]);
 
         // Weggefallene sind weg; Zustände bleiben, sodass es inkrementell
         // weitergeht wie bei einer vollen Rechnung.

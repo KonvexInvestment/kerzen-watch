@@ -255,6 +255,14 @@ pub(crate) fn draw_plot(scene: &mut Scene, bars: &[Bar], view: &Viewport, layer:
     {
         draw_volume(scene, bars, view);
     }
+    // Ohne Linien im Chart (etwa nur Volumen) keine Abtastung.
+    if !layer
+        .outputs
+        .iter()
+        .any(|o| o.indicator.place() == Place::Price)
+    {
+        return;
+    }
     let points = sample(view, bars.len());
     if points.is_empty() {
         return;
@@ -354,10 +362,11 @@ pub fn volume_text(v: f64) -> String {
 fn value_text(
     o: &Output,
     bars: &[Bar],
-    i: usize,
+    span: (usize, usize),
     format: &PriceFormat,
     decimals: usize,
 ) -> Option<String> {
+    let (first, i) = span;
     let at = |k: usize| {
         o.lines
             .get(k)
@@ -366,15 +375,22 @@ fn value_text(
             .filter(|v| v.is_finite())
     };
     match o.indicator {
-        Indicator::Volume => bars.get(i).map(|b| volume_text(b.volume)),
-        Indicator::Sma(_) | Indicator::Ema(_) | Indicator::Vwap => at(0).map(|v| format.text(v)),
+        // Das größte Volumen der Spalte, wie [`draw_volume`] es zeichnet.
+        Indicator::Volume => bars
+            .get(first.min(i)..=i)
+            .map(|b| volume_text(b.iter().map(|b| b.volume).fold(0.0, f64::max))),
+        // Gerechnete Preise liegen selten auf einem Tick: bei Anleihen dann
+        // dezimal ([`PriceFormat::exact_text`], Codex Indikatoren R1).
+        Indicator::Sma(_) | Indicator::Ema(_) | Indicator::Vwap => {
+            at(0).map(|v| format.exact_text(v))
+        }
         Indicator::Bollinger(..) => {
             let (m, u, l) = (at(0)?, at(1)?, at(2)?);
             Some(format!(
                 "{}  {}  {}",
-                format.text(m),
-                format.text(u),
-                format.text(l)
+                format.exact_text(m),
+                format.exact_text(u),
+                format.exact_text(l)
             ))
         }
         Indicator::Rsi(_) => at(0).map(|v| format!("{v:.2}")),
@@ -410,6 +426,7 @@ fn legend_row(
         TextStyle::Normal,
         clip,
     ));
+    // Die Klickfläche nur, soweit das × zu sehen ist (Codex Indikatoren R1).
     let pad = i64::from(layout.pad_x) / 2;
     let rect = area(
         mark_left - pad,
@@ -417,23 +434,42 @@ fn legend_row(
         mark_w + 2 * pad,
         i64::from(layout.box_h),
     );
-    scene.targets.push(Target {
-        rect,
-        tag: TargetTag::RemoveIndicator(k),
-    });
+    if let Some(rect) = intersection(rect, clip)
+        && mark_left + mark_w <= i64::from(clip.x0) + i64::from(clip.width)
+    {
+        scene.targets.push(Target {
+            rect,
+            tag: TargetTag::RemoveIndicator(k),
+        });
+    }
     text_w + gap + mark_w
+}
+
+/// Schnitt zweier Rechtecke; `None`, wenn er leer ist.
+fn intersection(a: PlotRect, b: PlotRect) -> Option<PlotRect> {
+    let x0 = i64::from(a.x0).max(i64::from(b.x0));
+    let y0 = i64::from(a.y0).max(i64::from(b.y0));
+    let x1 = (i64::from(a.x0) + i64::from(a.width)).min(i64::from(b.x0) + i64::from(b.width));
+    let y1 = (i64::from(a.y0) + i64::from(a.height)).min(i64::from(b.y0) + i64::from(b.height));
+    (x1 > x0 && y1 > y0).then(|| area(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Stellen des ATR: eine mehr als der Tick, höchstens vier, damit der
+/// Wert in die Achse passt (Codex Indikatoren R1).
+fn atr_decimals(tick_decimals: usize) -> usize {
+    (tick_decimals + 1).min(4)
 }
 
 /// Zeilen der Indikatoren im Chart (Volumen, SMA, EMA, VWAP, Bollinger) ab
 /// `top` in der Kerzenfläche, in einem Kasten wie die Werte des
-/// Fadenkreuzes. `index`: Kerze der Werte. Gibt Breite und untere Kante
+/// Fadenkreuzes. `span`: erste und letzte Kerze der Spalte der Werte. Gibt Breite und untere Kante
 /// des Kastens zurück, `None` ohne Zeilen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     scene: &mut Scene,
     bars: &[Bar],
     layer: &StudyLayer<'_>,
-    index: Option<usize>,
+    span: Option<(usize, usize)>,
     layout: &ChartLayout,
     metrics: TextMetrics,
     format: &PriceFormat,
@@ -462,8 +498,8 @@ pub(crate) fn legend(
         .enumerate()
         .filter(|(_, o)| shown(o.indicator))
         .map(|(k, o)| {
-            let value = index
-                .and_then(|i| value_text(o, bars, i, format, tick_decimals + 1))
+            let value = span
+                .and_then(|i| value_text(o, bars, i, format, atr_decimals(tick_decimals)))
                 .unwrap_or_default();
             let text = if value.is_empty() {
                 o.indicator.label()
@@ -535,7 +571,7 @@ fn pane_range(
 }
 
 /// Unterflächen: Linien, Hilfslinien, Werteachse, Zeilen mit Namen und
-/// Wert, und das Fadenkreuz, wenn die Maus in einer steht. `index`: Kerze
+/// Wert, und das Fadenkreuz, wenn die Maus in einer steht. `span`: Kerzen
 /// der Werte; `cursor`: Mausposition in der Zelle; `tick_decimals`:
 /// Stellen des Ticks für den ATR.
 #[allow(clippy::too_many_arguments)]
@@ -548,7 +584,7 @@ pub(crate) fn draw_panes(
     metrics: TextMetrics,
     format: &PriceFormat,
     tick_decimals: usize,
-    index: Option<usize>,
+    span: Option<(usize, usize)>,
     cursor: Option<(f64, f64)>,
 ) {
     if layout.panes == 0 {
@@ -565,7 +601,7 @@ pub(crate) fn draw_panes(
     let pw = i64::from(layout.plot.width);
     let w = i64::from(layout.width);
     let line_w = (LINE_LOGICAL * scale) as f32;
-    let atr_decimals = tick_decimals + 1;
+    let atr_decimals = atr_decimals(tick_decimals);
     for (g, group) in groups.iter().enumerate() {
         let Some(rect) = layout.pane_rect(g as u32) else {
             break;
@@ -618,12 +654,7 @@ pub(crate) fn draw_panes(
                 axis.push((y_of(v).round() as i64, text_of(v)));
             }
         }
-        for (_, o) in &members {
-            let k = layer
-                .outputs
-                .iter()
-                .position(|x| std::ptr::eq(x, *o))
-                .unwrap_or(0);
+        for &(k, o) in &members {
             for line in &o.lines {
                 polyline(
                     scene,
@@ -688,7 +719,7 @@ pub(crate) fn draw_panes(
         let mut right = 0;
         let mut rows = 0;
         for (n, (k, o)) in members.iter().enumerate().take(rows_fit) {
-            let value = index
+            let value = span
                 .and_then(|i| value_text(o, bars, i, format, atr_decimals))
                 .unwrap_or_default();
             let text = if value.is_empty() {
@@ -766,5 +797,39 @@ mod tests {
         assert_eq!(volume_text(123_400_000.0), "123M");
         assert_eq!(volume_text(1_200_000_000.0), "1.20B");
         assert_eq!(volume_text(0.0), "0");
+    }
+
+    #[test]
+    fn legend_values_follow_the_drawing() {
+        let bar = |volume| Bar {
+            time: 0,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume,
+        };
+        let bars = [bar(1000.0), bar(10.0), bar(50.0)];
+        let volume = Output {
+            indicator: Indicator::Volume,
+            lines: Vec::new(),
+        };
+        let f = PriceFormat::Decimal(2);
+        // Teilen sich Kerzen eine Spalte, zählt das größte Volumen.
+        assert_eq!(value_text(&volume, &bars, (0, 1), &f, 2).unwrap(), "1.00K");
+        assert_eq!(value_text(&volume, &bars, (1, 1), &f, 2).unwrap(), "10");
+        // Ein gerechneter Preis neben dem Raster der Zweiunddreißigstel
+        // steht dezimal, einer darauf in Zweiunddreißigsteln.
+        let bond = PriceFormat::ThirtySeconds { parts: 1 };
+        let sma = |v: f64| Output {
+            indicator: Indicator::Sma(3),
+            lines: vec![vec![v; 3]],
+        };
+        let off = value_text(&sma(112.0 + 16.5 / 32.0), &bars, (2, 2), &bond, 2).unwrap();
+        assert!(!off.contains('\''), "{off}");
+        let on = value_text(&sma(112.5), &bars, (2, 2), &bond, 2).unwrap();
+        assert!(on.contains('\''), "{on}");
+        assert_eq!(atr_decimals(2), 3);
+        assert_eq!(atr_decimals(5), 4);
     }
 }

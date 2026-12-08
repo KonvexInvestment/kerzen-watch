@@ -939,7 +939,11 @@ pub fn chart_scene(
     // Unterflächen samt ihrem Fadenkreuz. Werte an der Spalte der Maus,
     // sonst an der letzten Kerze.
     if let Some(layer) = decor.studies {
-        let index = column.map(|c| c.last).or(bars.len().checked_sub(1));
+        // Erste und letzte Kerze der Spalte: Linien zeigen die letzte, das
+        // Volumen das größte, wie gezeichnet (Codex Indikatoren R1).
+        let span = column
+            .map(|c| (c.first, c.last))
+            .or(bars.len().checked_sub(1).map(|l| (l, l)));
         let tick_decimals = decor.tick.map_or(2, |t| t.decimals() as usize);
         let top = if legend_bottom > decor.top {
             legend_bottom
@@ -950,7 +954,7 @@ pub fn chart_scene(
             &mut scene,
             bars,
             layer,
-            index,
+            span,
             layout,
             metrics,
             &axis.format,
@@ -970,8 +974,11 @@ pub fn chart_scene(
             metrics,
             &axis.format,
             tick_decimals,
-            index,
-            cursor,
+            span,
+            // Fadenkreuz in den Unterflächen nur über Kerzen, wie der
+            // Schlüssel des Bildes ([`crosshair::column_at`], Codex
+            // Indikatoren R1).
+            cursor.filter(|_| column.is_some()),
         );
     }
     // Zustand oben rechts in der Fläche, mit kleinem Abstand unter der
@@ -2521,5 +2528,47 @@ mod tests {
         // Zu wenig Höhe: keine Flächen.
         let low = ChartLayout::new(600, 160, 1.0, METRICS, 7).with_panes(2, 100);
         assert_eq!(low.panes, 0);
+    }
+
+    #[test]
+    fn removal_marks_stay_inside_a_narrow_plot() {
+        use crate::indicators::{Indicator, IndicatorSet, SessionRule};
+        use crate::{BarSize, Change, InstrumentKind};
+        let data = bars(80);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let list = [Indicator::Volume, Indicator::Bollinger(20, 25)];
+        let rule = SessionRule::new(InstrumentKind::Future, chicago(), BarSize::M5);
+        let mut set = IndicatorSet::new(&list, rule);
+        set.update(&data, Change::Full);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let layout = ChartLayout::new(300, 400, 1.0, METRICS, 7);
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let decor = Decor {
+            index: &index,
+            tick: Tick::of(0.25),
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &[],
+            name: None,
+            weekend_from: None,
+            drawings: None,
+            auto_button: None,
+            studies: Some(&layer),
+        };
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let right = layout.plot.x0 + layout.plot.width as i32;
+        // Die Zeile der Bänder ist breiter als die Fläche: ihr × fehlt,
+        // das des Volumens bleibt.
+        assert_eq!(scene.targets.len(), 1);
+        assert!(
+            scene
+                .targets
+                .iter()
+                .all(|t| t.rect.x0 + t.rect.width as i32 <= right)
+        );
     }
 }

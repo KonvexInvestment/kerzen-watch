@@ -132,7 +132,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::chart::Chart;
 use crate::drawings_store::DrawingStore;
-use crate::entry::{Entry, Wish, choice_of};
+use crate::entry::{Entry, INDICATOR_MARK, Wish, choice_of};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::{Live, spec_symbol};

@@ -156,6 +156,7 @@ impl ChartWindow {
         let mouse = self.mouse;
         let show_tooltip = menu.is_none()
             && layout_pop.is_none()
+            && ind_menu.is_none()
             && search_dd.is_none()
             && self.drag_drawing.is_none()
             && self.draft.is_none()

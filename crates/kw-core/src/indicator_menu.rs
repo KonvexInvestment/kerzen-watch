@@ -68,6 +68,8 @@ pub struct IndicatorMenuLayout {
     /// Abstand des Namens vom linken Rand der Zeile und der Beschreibung.
     name_x: i64,
     desc_x: i64,
+    /// Mit Beschreibungen und Hinweis (sonst zu schmal).
+    with_desc: bool,
 }
 
 /// Name einer Zeile: die gewählten Werte der Art, sonst die Standardwerte.
@@ -122,11 +124,21 @@ impl IndicatorMenuLayout {
             .map(|(e, ..)| text_w(description(*e)))
             .max()
             .unwrap_or(0);
-        let rows_w = check_w + name_w + col_gap + desc_w;
-        let w = rows_w.max(text_w(MENU_HINT)).max(text_w(INDICATORS_LABEL)) + 2 * pad;
-        let rows_n = named.len() as i64;
-        let h = header_h + sep + rows_n * row_h + row_h + pad_y;
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
+        let width_with = |desc: bool| {
+            let rows_w = check_w + name_w + if desc { col_gap + desc_w } else { 0 };
+            rows_w
+                .max(text_w(INDICATORS_LABEL))
+                .max(if desc { text_w(MENU_HINT) } else { 0 })
+                + 2 * pad
+        };
+        // In schmalen Fenstern ohne Beschreibung und Hinweis (Codex
+        // Indikatoren R1).
+        let with_desc = width_with(true) <= ww;
+        let w = width_with(with_desc);
+        let rows_n = named.len() as i64;
+        let hint_h = if with_desc { row_h } else { 0 };
+        let h = header_h + sep + rows_n * row_h + hint_h + pad_y;
         if w > ww || h > wh {
             return None;
         }
@@ -157,6 +169,7 @@ impl IndicatorMenuLayout {
             rows,
             name_x: pad + check_w,
             desc_x: pad + check_w + name_w + col_gap,
+            with_desc,
         })
     }
 
@@ -248,13 +261,18 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
         scene
             .labels
             .extend(label(&r.name, l.x0 + l.name_x, text_top, style, row_clip));
-        scene.labels.extend(label(
-            description(r.entry),
-            l.x0 + l.desc_x,
-            text_top,
-            TextStyle::Normal,
-            row_clip,
-        ));
+        if l.with_desc {
+            scene.labels.extend(label(
+                description(r.entry),
+                l.x0 + l.desc_x,
+                text_top,
+                TextStyle::Normal,
+                row_clip,
+            ));
+        }
+    }
+    if !l.with_desc {
+        return;
     }
     let hint_top = l
         .rows
@@ -304,6 +322,18 @@ mod tests {
     #[test]
     fn too_small_windows_get_no_menu() {
         assert!(IndicatorMenuLayout::new((0, 0, 50, 20), 200, 120, 1.0, METRICS, &[]).is_none());
+    }
+
+    #[test]
+    fn narrow_windows_drop_the_descriptions() {
+        let chosen = [Indicator::Sma(50), Indicator::Sma(100), Indicator::Sma(200)];
+        let wide =
+            IndicatorMenuLayout::new((300, 4, 90, 24), 1200, 600, 1.0, METRICS, &chosen).unwrap();
+        assert!(wide.with_desc);
+        let narrow =
+            IndicatorMenuLayout::new((300, 4, 90, 24), 360, 600, 1.0, METRICS, &chosen).unwrap();
+        assert!(!narrow.with_desc && narrow.width <= 360);
+        assert!(narrow.height < wide.height);
     }
 
     #[test]

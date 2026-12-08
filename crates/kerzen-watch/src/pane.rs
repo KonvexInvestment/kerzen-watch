@@ -1106,6 +1106,21 @@ mod tests {
         pane.input(Input::CursorMoved { x: 300.5, y }, cell, 1.0);
         let key = pane.cross_key(cell, 1.0).expect("Fadenkreuz");
         assert_eq!(key.2, y.floor() as i64);
+        // Im Abstand rechts der letzten Kerze keins, auch nicht gezeichnet
+        // (Codex Indikatoren R1).
+        let margin_x = f64::from(l.plot.width) - 3.5;
+        pane.input(Input::CursorMoved { x: margin_x, y }, cell, 1.0);
+        assert_eq!(pane.cross_key(cell, 1.0), None);
+        let (scene, cross) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert_eq!(cross, None);
+        let row = y.floor() as i32;
+        assert!(
+            !scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == kw_core::Ink::Crosshair && o.y == row && o.h == 1),
+            "keine Linie des Fadenkreuzes in der Unterfläche"
+        );
         // Auf der Trennlinie unter der Kerzenfläche keins.
         let line = f64::from(l.plot.y0) + f64::from(l.plot.height);
         pane.input(Input::CursorMoved { x: 300.5, y: line }, cell, 1.0);
