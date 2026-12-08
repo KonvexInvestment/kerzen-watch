@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use jiff::tz::TimeZone;
-use kw_core::chart::{min_cell_logical, min_window_logical, price_chars_of};
+use kw_core::chart::{MAX_PRICE_CHARS, min_cell_logical, min_window_logical, price_chars_of};
 use kw_core::crosshair::PriceStats;
 use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
 
@@ -88,6 +88,8 @@ pub struct Axes {
     pub min_window: (f64, f64),
     /// Dasselbe für eine Zelle im Raster ([`min_cell_logical`]).
     pub min_cell: (f64, f64),
+    /// Zeichen des längsten OHLC-Werts der Reihe (für [`Self::min_size_for`]).
+    legend_part_chars: usize,
     /// Preis-Kennzahlen aller Kerzen außer der letzten.
     closed: PriceStats,
 }
@@ -108,6 +110,7 @@ impl Axes {
             metrics,
             min_window: (0.0, 0.0),
             min_cell: (0.0, 0.0),
+            legend_part_chars: 0,
             closed: PriceStats::of(&chart.bars[..n], tick),
         };
         axes.measure(&chart.bars);
@@ -141,13 +144,32 @@ impl Axes {
             .map_or(self.closed, |b| self.closed.with(b, self.tick));
         self.price_chars = price_chars_of(&stats, self.tick);
         let (legend, time) = (stats.legend_part_chars(), self.index.crosshair_line_chars());
-        self.min_window = min_window_logical(self.price_chars, legend, time, self.metrics);
-        self.min_cell = min_cell_logical(self.price_chars, legend, time, self.metrics);
+        self.legend_part_chars = legend;
+        let base_chars = self.price_chars.min(MAX_PRICE_CHARS);
+        self.min_window = min_window_logical(base_chars, legend, time, self.metrics);
+        self.min_cell = min_cell_logical(base_chars, legend, time, self.metrics);
+    }
+
+    /// Mindestgröße in logischen Pixeln bei einer abweichenden Zeichenzahl der
+    /// Preisachse (z. B. im manuellen Modus).
+    pub fn min_size_for(&self, price_chars: usize, raster: bool) -> (f64, f64) {
+        let time = self.index.crosshair_line_chars();
+        if raster {
+            min_cell_logical(price_chars, self.legend_part_chars, time, self.metrics)
+        } else {
+            min_window_logical(price_chars, self.legend_part_chars, time, self.metrics)
+        }
     }
 
     /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
     pub fn layout(&self, width: u32, height: u32, scale: f64) -> ChartLayout {
-        ChartLayout::new(width, height, scale, self.metrics, self.price_chars)
+        ChartLayout::new(
+            width,
+            height,
+            scale,
+            self.metrics,
+            self.price_chars.min(MAX_PRICE_CHARS),
+        )
     }
 
     pub fn decor(&self) -> Decor<'_> {
@@ -162,6 +184,7 @@ impl Axes {
             name: None,
             weekend_from: None,
             drawings: None,
+            auto_button: None,
         }
     }
 }

@@ -10,12 +10,13 @@
 //! Achsen und Fadenkreuz genau wie beim Fenster mit einem Chart.
 
 use kw_core::PriceFormat;
+use kw_core::chart::{MAX_PRICE_CHARS, price_chars_for_range};
 use kw_core::holdings::position_lines;
 use kw_core::raster;
 use kw_core::view::Viewport;
 use kw_core::{
-    BarSize, ChartLayout, Decor, DrawAnchor, Drawing, DrawingLayer, Holding, Input, MeasureOverlay,
-    Navigator, PlotRect, PriceLine, Scene, TextMetrics, chart_scene, crosshair,
+    AutoButton, BarSize, ChartLayout, Decor, DrawAnchor, Drawing, DrawingLayer, Holding, Input,
+    MeasureOverlay, Navigator, PlotRect, PriceLine, Scene, TextMetrics, chart_scene, crosshair,
 };
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -134,9 +135,65 @@ impl Pane {
         self.bar_size().unwrap_or(self.chart.bar_size)
     }
 
+    /// Zeichenzahl der Preisachse: mindestens die der Reihe, bei manueller
+    /// Preisskala so breit wie der sichtbare Bereich (auch über
+    /// [`MAX_PRICE_CHARS`] hinaus), solange die Kerzenfläche darstellbar bleibt.
+    fn price_chars(&self, cell: PlotRect, scale: f64) -> usize {
+        let base = self.axes.price_chars.min(MAX_PRICE_CHARS);
+        let Some(v) = self.nav.view().filter(|_| self.nav.manual_price()) else {
+            return base;
+        };
+        let wanted = base.max(price_chars_for_range(
+            v.price_lo,
+            v.price_hi,
+            self.axes.tick,
+        ));
+        if wanted <= base {
+            return base;
+        }
+        if !self
+            .axes
+            .layout(cell.width, cell.height, scale)
+            .plot
+            .is_drawable()
+        {
+            return base;
+        }
+        if ChartLayout::new(cell.width, cell.height, scale, self.axes.metrics, wanted)
+            .plot
+            .is_drawable()
+        {
+            return wanted;
+        }
+        // Größte Zeichenzahl zwischen `base` und `wanted`, die noch eine
+        // darstellbare Kerzenfläche lässt.
+        let max_by_width =
+            (f64::from(cell.width) / (self.axes.metrics.advance * scale).max(1e-6)).ceil() as usize;
+        let mut lo = base;
+        let mut hi = wanted.min(max_by_width.max(base));
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if ChartLayout::new(cell.width, cell.height, scale, self.axes.metrics, mid)
+                .plot
+                .is_drawable()
+            {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
     /// Aufteilung der Zelle in Fläche und Achsen.
     pub fn layout(&self, cell: PlotRect, scale: f64) -> ChartLayout {
-        self.axes.layout(cell.width, cell.height, scale)
+        ChartLayout::new(
+            cell.width,
+            cell.height,
+            scale,
+            self.axes.metrics,
+            self.price_chars(cell, scale),
+        )
     }
 
     /// Fläche der Kerzen in der Zelle; `None`, wenn sie leer ist.
@@ -145,20 +202,12 @@ impl Pane {
         plot.is_drawable().then_some(plot)
     }
 
-    /// Mindestgröße in logischen Pixeln: allein die eines Fensters, im
-    /// Raster die einer Zelle.
-    pub fn min_size(&self) -> (f64, f64) {
-        if self.raster {
-            self.axes.min_cell
-        } else {
-            self.axes.min_window
-        }
-    }
-
-    /// `true`, wenn die Zelle mindestens die Mindestgröße des Charts hat;
-    /// ein halbes logisches Pixel Spiel deckt die Rundung.
+    /// `true`, wenn die Zelle mindestens die Mindestgröße des Charts mit der
+    /// aktuellen Preisachsenbreite hat; ein halbes logisches Pixel Spiel deckt
+    /// die Rundung.
     pub fn fits(&self, cell: PlotRect, scale: f64) -> bool {
-        let (min_w, min_h) = self.min_size();
+        let chars = self.price_chars(cell, scale);
+        let (min_w, min_h) = self.axes.min_size_for(chars, self.raster);
         f64::from(cell.width) / scale + 0.5 >= min_w
             && f64::from(cell.height) / scale + 0.5 >= min_h
     }
@@ -203,13 +252,24 @@ impl Pane {
         Item::parse(&Item::of(&live.chart_spec()).key())
     }
 
-    /// Mausort für das Fadenkreuz; `None` unter der Mindestgröße.
+    /// Mausort für das Fadenkreuz; `None` unter der Mindestgröße oder beim
+    /// Ziehen an der Preisachse.
     pub fn cursor(&self, cell: PlotRect, scale: f64) -> Option<(f64, f64)> {
-        if self.fits(cell, scale) {
+        if self.fits(cell, scale) && !self.nav.is_price_dragging() {
             self.nav.cursor()
         } else {
             None
         }
+    }
+
+    /// Schaltet die Preisskala zurück auf die automatische Anpassung an die
+    /// sichtbaren Kerzen. `true`, wenn zuvor die manuelle Skalierung aktiv war.
+    pub fn reset_price_scale(&mut self, cell: PlotRect, scale: f64) -> bool {
+        let changed = self.nav.reset_price_scale(&self.chart.bars);
+        if changed && let Some(plot) = self.plot(cell, scale) {
+            self.nav.layout(&self.chart.bars, plot, scale);
+        }
+        changed
     }
 
     /// Fadenkreuz der aktuellen Ansicht am aktuellen Mausort.
@@ -236,7 +296,11 @@ impl Pane {
             }
             None => {}
         }
-        self.nav.input(&self.chart.bars, input)
+        let changed = self.nav.input(&self.chart.bars, input);
+        if changed && let Some(plot) = self.plot(cell, scale) {
+            self.nav.layout(&self.chart.bars, plot, scale);
+        }
+        changed
     }
 
     /// Achsen nach neuen Daten, Tick oder Zeitzone. Die Schriftmaße bleiben
@@ -337,6 +401,7 @@ impl Pane {
     }
 
     /// Szene der Zelle in ihren eigenen Koordinaten und das Fadenkreuz darin.
+    #[allow(clippy::too_many_arguments)]
     pub fn scene(
         &mut self,
         cell: PlotRect,
@@ -345,6 +410,7 @@ impl Pane {
         lines: &[PriceLine],
         name: Option<&str>,
         drawings: Option<&DrawingLayer<'_>>,
+        auto_hover: bool,
     ) -> (Scene, CrossKey) {
         let layout = self.layout(cell, scale);
         // Leere Fläche: Ansicht nicht an eine Fläche der Breite 0
@@ -356,6 +422,11 @@ impl Pane {
         // (Codex Raster R1).
         let view = self.nav.layout(&self.chart.bars, layout.plot, scale);
         let cursor = self.cursor(cell, scale);
+        let auto_button = self.nav.manual_price().then_some(if auto_hover {
+            AutoButton::Hovered
+        } else {
+            AutoButton::Shown
+        });
         let decor = Decor {
             status,
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
@@ -364,6 +435,7 @@ impl Pane {
             lines,
             name,
             drawings,
+            auto_button,
             ..self.axes.decor()
         };
         let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
@@ -412,6 +484,8 @@ pub struct Extras {
     pub name: Option<String>,
     /// Zeichnungen, Entwurf und Messung dieser Zelle.
     pub drawings: Option<PaneDrawings>,
+    /// Maus steht über der Schaltfläche „Auto“ dieser Zelle.
+    pub auto_hover: bool,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet
@@ -437,6 +511,7 @@ pub fn compose(
             &extra.lines,
             extra.name.as_deref(),
             layer.as_ref(),
+            extra.auto_hover,
         );
         part.translate(cell.x0, cell.y0);
         // Nichts malt in die Nachbarzellen (Codex Raster R1).
@@ -474,5 +549,398 @@ mod tests {
             Input::Lines { x: 1.0, y: -2.0 }
         );
         assert_eq!(local_point((300.0, 200.0), cell), (0.0, 0.0));
+    }
+
+    #[test]
+    fn price_axis_drag_hides_crosshair_and_shows_auto_button_until_reset() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let mut pane = Pane::new(1, Chart::synthetic(), None, metrics);
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let layout = pane.layout(cell, 1.0);
+        let axis_x = f64::from(layout.plot.width) + 12.0;
+        let (scene0, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert!(scene0.labels.iter().all(|l| l.text != "Auto"));
+
+        // Auf der Preisachse drücken und nach unten ziehen (auch leicht links in die Fläche).
+        assert!(!pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 200.0
+            },
+            cell,
+            1.0
+        ));
+        assert!(!pane.input(Input::Press, cell, 1.0));
+        assert!(pane.input(
+            Input::CursorMoved {
+                x: f64::from(layout.plot.width) - 20.0,
+                y: 350.0,
+            },
+            cell,
+            1.0
+        ));
+        assert!(pane.nav.manual_price());
+        assert!(pane.nav.is_price_dragging());
+        // Während des Ziehens an der Preisachse kein Fadenkreuz.
+        assert_eq!(pane.cursor(cell, 1.0), None);
+        assert!(!pane.input(Input::Release, cell, 1.0));
+        assert!(!pane.nav.is_price_dragging());
+        assert!(pane.cursor(cell, 1.0).is_some());
+
+        // Im manuellen Modus erscheint die „Auto“-Schaltfläche.
+        let (scene1, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert!(scene1.labels.iter().any(|l| l.text == "Auto"));
+
+        // Zurücksetzen stellt die Automatik wieder her und blendet „Auto“ aus.
+        assert!(pane.reset_price_scale(cell, 1.0));
+        assert!(!pane.nav.manual_price());
+        let (scene2, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert!(scene2.labels.iter().all(|l| l.text != "Auto"));
+    }
+
+    #[test]
+    fn manual_price_zoom_widens_axis_so_labels_and_crosshair_never_clip() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let bars: Vec<kw_core::Bar> = (0..60)
+            .map(|i| kw_core::Bar {
+                time: 1_700_000_000 + i * 300,
+                open: 2.0,
+                high: 6.0,
+                low: 1.0,
+                close: 3.5,
+            })
+            .collect();
+        let chart = Chart {
+            title: "kerzen-watch – LOW 5m".into(),
+            bars,
+            min_tick: 0.01,
+            time_zone: jiff::tz::TimeZone::UTC,
+            bar_size: BarSize::M5,
+        };
+        let mut pane = Pane::new(1, chart, None, metrics);
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let base_layout = pane.layout(cell, 1.0);
+        let axis_x = f64::from(base_layout.plot.width) + 10.0;
+        pane.scene(cell, 1.0, None, &[], None, None, false);
+
+        // Weit herauszoomen bis zu negativen Tausender-Preisen (`-1000.00`).
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 100.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Press, cell, 1.0);
+        assert!(pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 1500.0,
+            },
+            cell,
+            1.0,
+        ));
+        pane.input(Input::Release, cell, 1.0);
+        let v = pane.nav.view().unwrap();
+        assert!(v.price_lo < -500.0, "price_lo = {}", v.price_lo);
+
+        let wide_layout = pane.layout(cell, 1.0);
+        assert!(
+            wide_layout.plot.width < base_layout.plot.width,
+            "Preisachse muss im manuellen Modus breiter werden"
+        );
+        // Maus in die Fläche für das Fadenkreuz nahe dem unteren Ende (-1000.00).
+        pane.input(
+            Input::CursorMoved {
+                x: 200.0,
+                y: f64::from(wide_layout.plot.height) - 5.0,
+            },
+            cell,
+            1.0,
+        );
+        let (scene, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert!(
+            scene.labels.iter().any(|l| l.text.starts_with('-')),
+            "erwarte negative Preisbeschriftung"
+        );
+        for l in &scene.labels {
+            let w = metrics.box_width(&l.text, 1.0) as i32;
+            let right = l.left + w;
+            let clip_right = l.clip.x0 + l.clip.width as i32;
+            assert!(
+                l.left >= l.clip.x0 && right <= clip_right,
+                "Text {:?} ragt über Clip hinaus: {}..{} vs {}..{}",
+                l.text,
+                l.left,
+                right,
+                l.clip.x0,
+                clip_right
+            );
+        }
+
+        // Nach dem Zurücksetzen hat die Preisachse wieder ihre Ausgangsbreite.
+        assert!(pane.reset_price_scale(cell, 1.0));
+        assert_eq!(pane.layout(cell, 1.0), base_layout);
+    }
+
+    #[test]
+    fn narrow_cell_fits_tracks_widened_manual_axis_so_ohlc_never_clips() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let bars: Vec<kw_core::Bar> = (0..60)
+            .map(|i| kw_core::Bar {
+                time: 1_700_000_000 + i * 300,
+                open: 1.0,
+                high: 99_999.0,
+                low: 1.0,
+                close: 50_000.0,
+            })
+            .collect();
+        let chart = Chart {
+            title: "kerzen-watch – FINE 5m".into(),
+            bars,
+            min_tick: 1e-8,
+            time_zone: jiff::tz::TimeZone::UTC,
+            bar_size: BarSize::M5,
+        };
+        let mut pane = Pane::new(1, chart, None, metrics);
+        pane.raster = true;
+        let (min_w, min_h) = pane.axes.min_cell;
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: min_w.ceil() as u32,
+            height: min_h.ceil() as u32,
+        };
+        assert!(pane.fits(cell, 1.0));
+        let base_layout = pane.layout(cell, 1.0);
+        pane.scene(cell, 1.0, None, &[], None, None, false);
+
+        // Weit herauszoomen: die verbreiterte Preisachse drückt die Fläche
+        // unter die Breite der OHLC-Legende → `fits` wird `false` statt zu clippen.
+        let axis_x = f64::from(base_layout.plot.width) + 10.0;
+        pane.input(Input::CursorMoved { x: axis_x, y: 80.0 }, cell, 1.0);
+        pane.input(Input::Press, cell, 1.0);
+        assert!(pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 800.0,
+            },
+            cell,
+            1.0,
+        ));
+        pane.input(Input::Release, cell, 1.0);
+        assert!(pane.layout(cell, 1.0).plot.width < base_layout.plot.width);
+        assert!(!pane.fits(cell, 1.0));
+        pane.input(Input::CursorMoved { x: 60.0, y: 80.0 }, cell, 1.0);
+        assert_eq!(pane.cursor(cell, 1.0), None);
+        let (scene, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        for l in &scene.labels {
+            let w = metrics.box_width(&l.text, 1.0) as i32;
+            let right = l.left + w;
+            let clip_right = l.clip.x0 + l.clip.width as i32;
+            assert!(
+                l.left >= l.clip.x0 && right <= clip_right,
+                "Text {:?} ragt über Clip hinaus: {}..{} vs {}..{}",
+                l.text,
+                l.left,
+                right,
+                l.clip.x0,
+                clip_right
+            );
+        }
+    }
+
+    #[test]
+    fn manual_price_axis_exceeds_24_char_series_cap_without_clipping() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let bars: Vec<kw_core::Bar> = (0..40)
+            .map(|i| kw_core::Bar {
+                time: 1_700_000_000 + i * 300,
+                open: 1_000_000.0,
+                high: 2_000_000.0,
+                low: 1_000_000.0,
+                close: 1_500_000.0,
+            })
+            .collect();
+        let chart = Chart {
+            title: "kerzen-watch – WIDE16 5m".into(),
+            bars,
+            min_tick: 1e-16,
+            time_zone: jiff::tz::TimeZone::UTC,
+            bar_size: BarSize::M5,
+        };
+        let mut pane = Pane::new(1, chart, None, metrics);
+        assert_eq!(pane.axes.price_chars, MAX_PRICE_CHARS);
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 1400,
+            height: 600,
+        };
+        let base_layout = pane.layout(cell, 1.0);
+        pane.scene(cell, 1.0, None, &[], None, None, false);
+
+        // Weit herauszoomen bis zu 27-stelligen Preisen (`-100000000.0000000000000000`).
+        let axis_x = f64::from(base_layout.plot.width) + 10.0;
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 100.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Press, cell, 1.0);
+        assert!(pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 1500.0,
+            },
+            cell,
+            1.0,
+        ));
+        pane.input(Input::Release, cell, 1.0);
+
+        let wide_layout = pane.layout(cell, 1.0);
+        assert!(
+            wide_layout.plot.width < base_layout.plot.width,
+            "manuelle Preisachse muss über 24 Zeichen hinaus wachsen"
+        );
+        assert!(pane.fits(cell, 1.0));
+        pane.input(
+            Input::CursorMoved {
+                x: 300.0,
+                y: f64::from(wide_layout.plot.height) - 5.0,
+            },
+            cell,
+            1.0,
+        );
+        let (scene, _) = pane.scene(cell, 1.0, None, &[], None, None, false);
+        assert!(
+            scene.labels.iter().any(|l| l.text.len() > MAX_PRICE_CHARS),
+            "erwarte Preisbeschriftung mit > 24 Zeichen"
+        );
+        for l in &scene.labels {
+            let w = metrics.box_width(&l.text, 1.0) as i32;
+            let right = l.left + w;
+            let clip_right = l.clip.x0 + l.clip.width as i32;
+            assert!(
+                l.left >= l.clip.x0 && right <= clip_right,
+                "Text {:?} ragt über Clip hinaus: {}..{} vs {}..{}",
+                l.text,
+                l.left,
+                right,
+                l.clip.x0,
+                clip_right
+            );
+        }
+    }
+
+    #[test]
+    fn pinch_on_price_axis_stays_on_price_axis_even_when_axis_narrows() {
+        let metrics = TextMetrics {
+            advance: 7.8,
+            line_height: 16.0,
+        };
+        let bars: Vec<kw_core::Bar> = (0..100)
+            .map(|i| kw_core::Bar {
+                time: 1_700_000_000 + i * 300,
+                open: 2.0,
+                high: 6.0,
+                low: 1.0,
+                close: 3.5,
+            })
+            .collect();
+        let chart = Chart {
+            title: "kerzen-watch – PINCH 5m".into(),
+            bars,
+            min_tick: 0.01,
+            time_zone: jiff::tz::TimeZone::UTC,
+            bar_size: BarSize::M5,
+        };
+        let mut pane = Pane::new(1, chart, None, metrics);
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let base_layout = pane.layout(cell, 1.0);
+        pane.scene(cell, 1.0, None, &[], None, None, false);
+
+        // Zuerst weit herauszoomen, sodass die Preisachse breiter wird.
+        let axis_x = f64::from(base_layout.plot.width) + 10.0;
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 100.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Press, cell, 1.0);
+        pane.input(
+            Input::CursorMoved {
+                x: axis_x,
+                y: 1500.0,
+            },
+            cell,
+            1.0,
+        );
+        pane.input(Input::Release, cell, 1.0);
+
+        let wide_pw = pane.layout(cell, 1.0).plot.width;
+        assert!(wide_pw < base_layout.plot.width);
+        let spacing_before = pane.nav.view().unwrap().spacing;
+
+        // Maus genau 1 px rechts der Trennlinie parken und durch fortlaufenden
+        // Pinch wieder hineinzoomen, bis die Preisachse schmaler wird und der
+        // Mausort nun links der neuen Trennlinie liegt.
+        let edge_x = f64::from(wide_pw) + 1.0;
+        pane.input(
+            Input::CursorMoved {
+                x: edge_x,
+                y: 250.0,
+            },
+            cell,
+            1.0,
+        );
+        for _ in 0..12 {
+            assert!(pane.input(Input::Pinch(0.6), cell, 1.0));
+        }
+        assert!(
+            f64::from(pane.layout(cell, 1.0).plot.width) > edge_x,
+            "Trennlinie muss am stehenden Zeiger vorbeigezogen sein"
+        );
+        // Der Kerzenabstand darf während der gesamten Geste nicht verändert worden sein.
+        assert_eq!(pane.nav.view().unwrap().spacing, spacing_before);
+
+        // Nach Gestenende prüft der nächste Pinch neu und zoomt nun die Zeitachse.
+        pane.nav.end_gesture();
+        assert!(pane.input(Input::Pinch(0.6), cell, 1.0));
+        assert!(pane.nav.view().unwrap().spacing > spacing_before);
     }
 }

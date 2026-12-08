@@ -58,10 +58,15 @@
 //! (höchstens der Startabstand) und [`MAX_SPACING_LOGICAL`]; ein Zoom läuft
 //! nie in die falsche Richtung.
 //!
-//! Nach jeder Änderung passt sich der Preisbereich den gezeichneten Kerzen
-//! an. Größen- und Skalierungswechsel halten die Kerze am rechten Rand fest
-//! ([`Navigator::layout`]); ändert sich die Reihe, ruft der Aufrufer
-//! [`Navigator::bars_changed`].
+//! Nach jeder Änderung passt sich der Preisbereich im Automatikmodus den
+//! gezeichneten Kerzen an. Durch Ziehen (oder Mausrad/Touchpad/Pinch) auf
+//! der Preisachse wechselt die Ansicht in die manuelle Preisskalierung:
+//! Ziehen nach oben streckt die Kerzen (kleinere Preisspanne), Ziehen nach
+//! unten staucht sie (größere Preisspanne); im manuellen Modus verschiebt
+//! das Ziehen in der Fläche zusätzlich senkrecht. [`Navigator::reset_price_scale`]
+//! schaltet zurück auf die Automatik. Größen- und Skalierungswechsel halten
+//! die Kerze am rechten Rand fest ([`Navigator::layout`]); ändert sich die
+//! Reihe, ruft der Aufrufer [`Navigator::bars_changed`].
 //!
 //! Ungültige Eingaben (nicht endlich) bewirken nichts; sehr große endliche
 //! werden begrenzt und wirken bis zum Anschlag.
@@ -71,7 +76,11 @@
 
 use crate::bar::Bar;
 use crate::crosshair;
-use crate::view::{PlotRect, START_SPACING_LOGICAL, SUBPIXEL, Viewport, spacing_from_px};
+use crate::view::{
+    PlotRect, START_SPACING_LOGICAL, SUBPIXEL, Viewport, ensure_span, right_margin,
+    spacing_from_px, start_last_center,
+};
+pub use crate::view::{SCALE_RANGE, normalize_scale};
 
 /// Waagrechte Verschiebung je Zeile des Mausrads in logischen Pixeln.
 pub const LINE_PX_LOGICAL: f64 = 40.0;
@@ -82,12 +91,15 @@ pub const ZOOM_PER_LINE: f64 = 1.2;
 /// Senkrechte Touchpad-Strecke in logischen Pixeln, die den Abstand verdoppelt.
 pub const ZOOM_DOUBLING_PX_LOGICAL: f64 = 200.0;
 
+/// Senkrechte Ziehstrecke an der Preisachse in logischen Pixeln, die die
+/// Preisspanne verdoppelt bzw. halbiert.
+pub const PRICE_ZOOM_DOUBLING_PX_LOGICAL: f64 = 150.0;
+
+/// Größter Faktor der manuellen Preisspanne bezogen auf die Ausgangsspanne.
+const MAX_PRICE_SPAN_FACTOR: f64 = 1000.0;
+
 /// Größter Abstand je Kerze in logischen Pixeln.
 pub const MAX_SPACING_LOGICAL: f64 = 64.0;
-
-/// Bereich der Skalierung, mit dem gerechnet wird; außerhalb wird begrenzt,
-/// nicht endlich oder nicht positiv gilt als 1.
-pub const SCALE_RANGE: (f64, f64) = (0.125, 32.0);
 
 /// Größter Zoom je Eingabe als natürlicher Logarithmus (e⁶⁴ ist weit
 /// jenseits jeder Abstandsgrenze).
@@ -160,6 +172,39 @@ pub enum ViewMark {
     Keep { time: i64, center: i128 },
 }
 
+/// Laufendes Ziehen mit gedrückter linker Maustaste.
+#[derive(Debug, Clone, Copy)]
+enum Drag {
+    /// Ziehen außerhalb der Preisachse: letzte Mausposition `(x, y)` (physisch)
+    /// und ob im manuellen Modus auch senkrecht verschoben wird (nur bei Start
+    /// in der Kerzenfläche, nicht auf der Zeitachse).
+    Plot { x: f64, y: f64, pan_y: bool },
+    /// Ziehen an der Preisachse: Ausgangs-y und Preisbereich zu Beginn des
+    /// Ziehens (vermeidet Rundungsdrift; am Anschlag neu verankert).
+    PriceAxis {
+        start_y: f64,
+        start_lo: f64,
+        start_hi: f64,
+        moved: bool,
+    },
+}
+
+/// Referenzwerte beim Wechsel in die manuelle Preisskala (für sinnvolle
+/// Zoom- und Verschiebegrenzen).
+#[derive(Debug, Clone, Copy)]
+struct ManualPrice {
+    ref_half: f64,
+    ref_mid: f64,
+}
+
+/// Ziel einer laufenden Rad-/Touchpad-/Pinch-Geste, damit ein Breitenwechsel
+/// der Preisachse während der Geste nicht auf die andere Achse umschaltet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelTarget {
+    Plot,
+    PriceAxis,
+}
+
 /// Ansicht samt Maus- und Ziehzustand.
 #[derive(Debug, Clone)]
 pub struct Navigator {
@@ -175,11 +220,17 @@ pub struct Navigator {
     zoom_anchor: Option<ZoomAnchor>,
     /// Linke Taste gedrückt (seit `Press`, bis `Release`).
     held: bool,
-    /// Letzte x-Position beim Ziehen; `None`, solange sie unbekannt ist.
-    drag: Option<f64>,
+    /// Laufender Ziehvorgang; `None`, solange die Ausgangsposition unbekannt ist.
+    drag: Option<Drag>,
+    /// Gesperrtes Ziel einer laufenden Rad-/Pinch-Geste bis Mausbewegung oder
+    /// Gestenende ([`Self::end_gesture`]).
+    wheel_target: Option<WheelTarget>,
     /// Ungerundeter Abstand in Teilpixeln; gilt nur, solange er auf den
     /// gespeicherten Abstand rundet.
     exact: Option<f64>,
+    /// Manuelle Preisskala aktiv; `None` = automatische Anpassung an die
+    /// sichtbaren Kerzen.
+    manual_price: Option<ManualPrice>,
     min_tick: f64,
 }
 
@@ -211,13 +262,116 @@ fn round_to_i128(x: f64) -> i128 {
     }
 }
 
-/// Skalierung, mit der gerechnet wird, siehe [`SCALE_RANGE`].
-pub fn normalize_scale(scale: f64) -> f64 {
-    if scale.is_finite() && scale > 0.0 {
-        scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
-    } else {
-        1.0
+/// `true`, wenn `(x, y)` (physisch, lokal in der Zelle) rechts neben der
+/// Kerzenfläche auf Höhe der Preisachse liegt.
+fn is_on_price_axis(v: &Viewport, x: f64, y: f64) -> bool {
+    if !v.plot.is_drawable() || !(x.is_finite() && y.is_finite()) {
+        return false;
     }
+    let px1 = f64::from(v.plot.x0) + f64::from(v.plot.width);
+    let py0 = f64::from(v.plot.y0);
+    let py1 = py0 + f64::from(v.plot.height);
+    x >= px1 && y >= py0 && y < py1
+}
+
+/// `true`, wenn `(x, y)` (physisch, lokal in der Zelle) in der Kerzenfläche liegt.
+fn is_in_plot(v: &Viewport, x: f64, y: f64) -> bool {
+    if !v.plot.is_drawable() || !(x.is_finite() && y.is_finite()) {
+        return false;
+    }
+    let px0 = f64::from(v.plot.x0);
+    let py0 = f64::from(v.plot.y0);
+    let px1 = px0 + f64::from(v.plot.width);
+    let py1 = py0 + f64::from(v.plot.height);
+    x >= px0 && x < px1 && y >= py0 && y < py1
+}
+
+/// Halbe Preisspanne `(hi − lo) / 2` ohne Überlauf.
+fn half_span(lo: f64, hi: f64) -> f64 {
+    let span = hi - lo;
+    if span.is_finite() {
+        span * 0.5
+    } else {
+        hi / 2.0 - lo / 2.0
+    }
+}
+
+/// Erlaubte halbe Preisspanne `[min_half, max_half]` bei manueller Skalierung.
+fn price_half_limits(ref_half: f64, mid: f64, min_tick: f64) -> (f64, f64) {
+    let tick = if min_tick.is_finite() && min_tick > 0.0 {
+        min_tick
+    } else {
+        0.0
+    };
+    let min_half = (2.0 * tick)
+        .max(mid.abs() * 1e-12)
+        .max(ref_half * 1e-9)
+        .clamp(f64::MIN_POSITIVE * 4.0, f64::MAX / 4.0);
+    let max_room = (f64::MAX - mid.abs()).min(f64::MAX / 4.0);
+    let wanted_max = (ref_half * MAX_PRICE_SPAN_FACTOR)
+        .max(mid.abs() * 10.0)
+        .max(min_half);
+    let max_half = if wanted_max.is_finite() {
+        wanted_max.min(max_room)
+    } else {
+        max_room
+    }
+    .max(min_half);
+    (min_half, max_half)
+}
+
+/// Skaliert `(lo, hi)` um den Faktor `e^(-ln_zoom)` um seine Mitte
+/// (`ln_zoom > 0` = hineinzoomen / größere Kerzen / kleinere Preisspanne).
+/// Gibt `(new_lo, new_hi, clamped)` zurück; bewegt nie in die falsche Richtung.
+fn scale_price_range(
+    lo: f64,
+    hi: f64,
+    ln_zoom: f64,
+    ref_half: f64,
+    min_tick: f64,
+) -> (f64, f64, bool) {
+    let tick = if min_tick.is_finite() && min_tick > 0.0 {
+        min_tick
+    } else {
+        0.0
+    };
+    if ln_zoom == 0.0 || ln_zoom.is_nan() {
+        return (lo, hi, false);
+    }
+    let ln = ln_zoom.clamp(-MAX_LN_ZOOM, MAX_LN_ZOOM);
+    let mid = lo / 2.0 + hi / 2.0;
+    let cur_half = half_span(lo, hi);
+    let (min_half, max_half) = price_half_limits(ref_half, mid, min_tick);
+    let target_half = cur_half * (-ln).exp();
+    let (clamped_half, mut clamped) = if ln > 0.0 {
+        let lo_bound = min_half.min(cur_half);
+        if target_half <= lo_bound {
+            (lo_bound, true)
+        } else {
+            (target_half, false)
+        }
+    } else {
+        let hi_bound = max_half.max(cur_half);
+        if !target_half.is_finite() || target_half >= hi_bound {
+            (hi_bound, true)
+        } else {
+            (target_half, false)
+        }
+    };
+    let raw_lo = (mid - clamped_half).max(f64::MIN);
+    let raw_hi = (mid + clamped_half).min(f64::MAX);
+    let (new_lo, new_hi) = ensure_span(raw_lo, raw_hi, tick);
+    let new_half = half_span(new_lo, new_hi);
+    // Nie in die falsche Richtung durch Rundung oder ensure_span.
+    if ln > 0.0 && new_half >= cur_half {
+        clamped = true;
+        return (lo, hi, clamped);
+    }
+    if ln < 0.0 && new_half <= cur_half {
+        clamped = true;
+        return (lo, hi, clamped);
+    }
+    (new_lo, new_hi, clamped)
 }
 
 /// Abstand aus einem ungerundeten Wert in Teilpixeln, mindestens 1.
@@ -269,17 +423,6 @@ fn place(v: &mut Viewport, anchor: i128, center: i128) {
     v.anchor_center = c as i64;
 }
 
-/// Mitte der letzten Kerze in der Startlage beim Abstand `s`, wie in
-/// [`Viewport::start`]: eine einzelne Kerze und eine Fläche schmaler als
-/// ein Platz mittig, sonst mittig im letzten Platz.
-fn start_last(width: i128, s: i128, len: usize) -> i128 {
-    if len <= 1 || width < s {
-        width / 2
-    } else {
-        width - s / 2
-    }
-}
-
 /// Grenzen für die Mitten `(höchstens erste, mindestens letzte)`: die
 /// letzte nicht links der Mitte, die erste nicht rechts von
 /// `max(Mitte, Startlage)` beim aktuellen Abstand.
@@ -287,7 +430,8 @@ pub fn bounds(v: &Viewport, len: usize) -> (i128, i128) {
     let s = i128::from(v.spacing);
     let width = sub_width(v.plot);
     let mid = width / 2;
-    let start_first = start_last(width, s, len) - (len as i128 - 1).saturating_mul(s);
+    let start_first =
+        start_last_center(width, s, v.scale, len) - (len as i128 - 1).saturating_mul(s);
     (mid.max(start_first), mid)
 }
 
@@ -320,8 +464,10 @@ pub fn spacing_limits(plot: PlotRect, scale: f64, len: usize) -> (i64, i64) {
     let fit = if len == 0 {
         start
     } else {
-        // len · s ≤ Breite: alle Kerzen passen.
-        let f = sub_width(plot) / len as i128;
+        // len · s ≤ Breite − rechter Rand: alle Kerzen passen vor den Rand.
+        let width = sub_width(plot);
+        let avail = width - right_margin(width, 0, scale);
+        let f = avail / len as i128;
         f.clamp(1, i128::from(i64::MAX)) as i64
     };
     let min = fit.min(start).max(1);
@@ -343,7 +489,9 @@ impl Navigator {
             pointer,
             held: false,
             drag: None,
+            wheel_target: None,
             exact: None,
+            manual_price: None,
             min_tick,
         }
     }
@@ -358,11 +506,51 @@ impl Navigator {
         if self.outside { None } else { self.pos }
     }
 
+    /// `true`, wenn die Preisskala manuell skaliert wurde (Automatik aus).
+    pub fn manual_price(&self) -> bool {
+        self.manual_price.is_some()
+    }
+
+    /// `true`, solange die linke Maustaste beim Ziehen an der Preisachse
+    /// gedrückt ist.
+    pub fn is_price_dragging(&self) -> bool {
+        matches!(self.drag, Some(Drag::PriceAxis { .. }))
+    }
+
+    /// Beendet eine laufende Rad-, Touchpad- oder Pinch-Geste, sodass die
+    /// nächste Geste die Achse erneut an der aktuellen Position prüft.
+    pub fn end_gesture(&mut self) {
+        self.wheel_target = None;
+    }
+
+    /// Schaltet die Preisskala zurück auf die automatische Anpassung an die
+    /// sichtbaren Kerzen. `true`, wenn zuvor die manuelle Skalierung aktiv war.
+    pub fn reset_price_scale(&mut self, bars: &[Bar]) -> bool {
+        if self.manual_price.take().is_none() {
+            return false;
+        }
+        self.wheel_target = None;
+        if matches!(self.drag, Some(Drag::PriceAxis { .. })) {
+            self.drag = None;
+        }
+        if let Some(mut v) = self.view {
+            v.fit_prices(bars, self.min_tick);
+            self.view = Some(v);
+        }
+        true
+    }
+
+    /// Verschiebt die Ansicht unabhängig von Mausposition und Ziehzustand
+    /// waagrecht um `dx` physische Pixel (etwa für `--auto-pan`).
+    pub fn pan_px(&mut self, bars: &[Bar], dx: f64) -> bool {
+        dx.is_finite() && self.pan(bars, dx)
+    }
+
     /// Ansicht für diese Fläche und Skalierung. Beim ersten Aufruf die
     /// Startansicht; danach bleibt die Kerze am rechten Rand stehen, und der
     /// Abstand wächst mit der Skalierung, in den Grenzen der neuen Fläche.
-    /// Der Preisbereich passt sich an. Die Skalierung wird mit
-    /// [`normalize_scale`] begrenzt.
+    /// Im Automatikmodus passt sich der Preisbereich an; im manuellen Modus
+    /// bleibt er erhalten. Die Skalierung wird mit [`normalize_scale`] begrenzt.
     pub fn layout(&mut self, bars: &[Bar], plot: PlotRect, scale: f64) -> Viewport {
         let scale = normalize_scale(scale);
         let next = match self.view {
@@ -374,9 +562,41 @@ impl Navigator {
                     let r = scale / v.scale;
                     let grow = |(x, y): (f64, f64)| (x * r, y * r);
                     self.pos = self.pos.map(grow);
-                    self.drag = self.drag.map(|d| d * r);
+                    self.drag = self.drag.map(|d| match d {
+                        Drag::Plot { x, y, pan_y } => Drag::Plot {
+                            x: x * r,
+                            y: y * r,
+                            pan_y,
+                        },
+                        Drag::PriceAxis {
+                            start_y,
+                            start_lo,
+                            start_hi,
+                            moved,
+                        } => Drag::PriceAxis {
+                            start_y: start_y * r,
+                            start_lo,
+                            start_hi,
+                            moved,
+                        },
+                    });
                 }
-                self.refit(bars, &v, plot, scale)
+                let next = self.refit(bars, &v, plot, scale);
+                if v.scale != scale
+                    && self.pointer == Pointer::Physical
+                    && let Some(Drag::PriceAxis { start_y, moved, .. }) = self.drag
+                {
+                    // Unter Windows bleibt die physische Mausposition; neuer
+                    // Ausgangspunkt, damit die bisherige Skalierung beim nächsten
+                    // Schritt nicht springt.
+                    self.drag = Some(Drag::PriceAxis {
+                        start_y: self.pos.map_or(start_y, |(_, y)| y),
+                        start_lo: next.price_lo,
+                        start_hi: next.price_hi,
+                        moved,
+                    });
+                }
+                next
             }
         };
         self.view = Some(next);
@@ -442,6 +662,11 @@ impl Navigator {
         }
         match mark {
             ViewMark::Fresh => {
+                self.manual_price = None;
+                self.wheel_target = None;
+                if matches!(self.drag, Some(Drag::PriceAxis { .. })) {
+                    self.drag = None;
+                }
                 self.view = Some(self.start_view(bars, v.plot, v.scale));
                 self.exact = None;
                 return;
@@ -469,7 +694,8 @@ impl Navigator {
         v
     }
 
-    /// [`relayout`], dann in die Grenzen und Preisbereich neu. Der
+    /// [`relayout`], dann in die Grenzen und Preisbereich neu (im Automatikmodus)
+    /// bzw. erhalten mit gültiger Mindestspanne (im manuellen Modus). Der
     /// ungerundete Abstand bleibt nur bei gleicher Skalierung und wird in
     /// die neuen Grenzen gelegt; rundet er dann nicht mehr auf den Abstand,
     /// verfällt er.
@@ -483,9 +709,109 @@ impl Navigator {
             .filter(|&e| to_spacing(e) == n.spacing);
         if !bars.is_empty() {
             keep_inside(&mut n, bars.len());
+        } else {
+            self.manual_price = None;
+            self.wheel_target = None;
+            if matches!(self.drag, Some(Drag::PriceAxis { .. })) {
+                self.drag = None;
+            }
         }
-        n.fit_prices(bars, self.min_tick);
+        if self.manual_price.is_some() {
+            let tick = if self.min_tick.is_finite() && self.min_tick > 0.0 {
+                self.min_tick
+            } else {
+                0.0
+            };
+            let before = (n.price_lo, n.price_hi);
+            (n.price_lo, n.price_hi) = ensure_span(n.price_lo, n.price_hi, tick);
+            let range_changed = (n.price_lo, n.price_hi) != before;
+            if range_changed && let Some(m) = self.manual_price.as_mut() {
+                m.ref_half = m.ref_half.max(half_span(n.price_lo, n.price_hi));
+            }
+            // Hat eine größere Mindestspanne (z. B. neuer min_tick) den Bereich
+            // aufgeweitet oder liegt der gemerkte Ausgangsbereich eines laufenden
+            // Ziehens darunter, am aktuellen Punkt neu verankern.
+            if let Some(Drag::PriceAxis {
+                start_y,
+                start_lo,
+                start_hi,
+                moved: true,
+            }) = self.drag
+            {
+                let start_widened = ensure_span(start_lo, start_hi, tick) != (start_lo, start_hi);
+                if range_changed || start_widened {
+                    self.drag = Some(Drag::PriceAxis {
+                        start_y: self.pos.map_or(start_y, |(_, y)| y),
+                        start_lo: n.price_lo,
+                        start_hi: n.price_hi,
+                        moved: true,
+                    });
+                }
+            }
+        } else {
+            n.fit_prices(bars, self.min_tick);
+        }
+        // Noch nicht bewegtes Preisachsen-Ziehen auf den aktuellen Preisbereich
+        // nachführen, falls Live-Daten oder Größenänderung ihn angepasst haben.
+        if let Some(Drag::PriceAxis {
+            start_lo,
+            start_hi,
+            moved: false,
+            ..
+        }) = &mut self.drag
+        {
+            *start_lo = n.price_lo;
+            *start_hi = n.price_hi;
+        }
         n
+    }
+
+    /// Legt die Ziehart anhand der Startposition fest.
+    fn start_drag(&self, bars: &[Bar], x: f64, y: f64) -> Drag {
+        if let Some(v) = self.active(bars) {
+            if is_on_price_axis(&v, x, y) {
+                return Drag::PriceAxis {
+                    start_y: y,
+                    start_lo: v.price_lo,
+                    start_hi: v.price_hi,
+                    moved: false,
+                };
+            }
+            return Drag::Plot {
+                x,
+                y,
+                pan_y: is_in_plot(&v, x, y),
+            };
+        }
+        Drag::Plot { x, y, pan_y: false }
+    }
+
+    /// `true`, wenn Rad, Touchpad oder Pinch gerade die Preisachse treffen.
+    /// Hält das anfängliche Ziel der Geste, bis die Maus bewegt wird oder
+    /// [`Self::end_gesture`] aufgerufen wird.
+    fn wheel_on_price_axis(&mut self) -> bool {
+        match self.drag {
+            Some(Drag::PriceAxis { .. }) => true,
+            Some(Drag::Plot { .. }) => false,
+            None => {
+                let target = match self.wheel_target {
+                    Some(t) => t,
+                    None => {
+                        let t = if matches!(
+                            (self.cursor(), self.view),
+                            (Some((x, y)), Some(v)) if is_on_price_axis(&v, x, y)
+                        ) {
+                            WheelTarget::PriceAxis
+                        } else {
+                            WheelTarget::Plot
+                        };
+                        self.wheel_target = Some(t);
+                        t
+                    }
+                };
+                target == WheelTarget::PriceAxis
+            }
+        }
     }
 
     /// Wendet eine Eingabe an; `true`, wenn sich die Ansicht geändert hat.
@@ -496,35 +822,69 @@ impl Navigator {
         let ok = |a: f64| a.is_finite();
         match input {
             Input::Lines { x, y } => {
+                if self.wheel_on_price_axis() {
+                    return ok(y) && self.zoom_price(bars, y * ZOOM_PER_LINE.ln());
+                }
                 let panned = ok(x) && self.pan(bars, x * LINE_PX_LOGICAL * scale);
                 let zoomed = ok(y) && self.zoom(bars, y * ZOOM_PER_LINE.ln());
                 panned || zoomed
             }
             Input::Pixels { x, y } => {
+                if self.wheel_on_price_axis() {
+                    let per = ZOOM_DOUBLING_PX_LOGICAL * scale;
+                    return ok(y) && self.zoom_price(bars, y / per * std::f64::consts::LN_2);
+                }
                 let panned = ok(x) && self.pan(bars, x);
                 let per = ZOOM_DOUBLING_PX_LOGICAL * scale;
                 let zoomed = ok(y) && self.zoom(bars, y / per * std::f64::consts::LN_2);
                 panned || zoomed
             }
-            Input::Pinch(d) => ok(d) && self.zoom(bars, d),
+            Input::Pinch(d) => {
+                if self.wheel_on_price_axis() {
+                    return ok(d) && self.zoom_price(bars, d);
+                }
+                ok(d) && self.zoom(bars, d)
+            }
             Input::CursorMoved { x, y } => {
                 if !(ok(x) && ok(y)) {
                     return false;
                 }
+                self.wheel_target = None;
                 self.pos = Some((x, y));
                 if !self.held {
                     // Ohne gedrückte Taste meldet winit nur Bewegung im Fenster.
                     self.outside = false;
                     return false;
                 }
-                match self.drag.replace(x) {
-                    Some(last) => self.pan(bars, x - last),
+                match self.drag {
+                    Some(Drag::Plot {
+                        x: last_x,
+                        y: last_y,
+                        pan_y,
+                    }) => {
+                        self.drag = Some(Drag::Plot { x, y, pan_y });
+                        let panned_x = self.pan(bars, x - last_x);
+                        let panned_y = pan_y
+                            && self.manual_price.is_some()
+                            && self.pan_price(bars, y - last_y);
+                        panned_x || panned_y
+                    }
+                    Some(Drag::PriceAxis {
+                        start_y,
+                        start_lo,
+                        start_hi,
+                        moved,
+                    }) => self.drag_price(bars, y, start_y, start_lo, start_hi, moved, scale),
                     // Erste bekannte Position beim Ziehen: Ausgangspunkt.
-                    None => false,
+                    None => {
+                        self.drag = Some(self.start_drag(bars, x, y));
+                        false
+                    }
                 }
             }
             Input::CursorEntered => {
                 self.outside = false;
+                self.wheel_target = None;
                 // macOS: Der Eintritt kommt ohne Position; erst die nächste
                 // Bewegung zeigt, wo die Maus ist. Windows: Die gemerkte
                 // Position gilt, bis winit eine andere meldet.
@@ -535,15 +895,18 @@ impl Navigator {
             }
             Input::CursorLeft => {
                 self.outside = true;
+                self.wheel_target = None;
                 false
             }
             Input::Press => {
                 self.held = true;
-                self.drag = self.cursor().map(|(x, _)| x);
+                self.wheel_target = None;
+                self.drag = self.cursor().map(|(x, y)| self.start_drag(bars, x, y));
                 false
             }
             Input::Release => {
                 self.held = false;
+                self.wheel_target = None;
                 self.drag = None;
                 false
             }
@@ -583,10 +946,189 @@ impl Navigator {
         keep_inside(&mut v, bars.len());
         let changed = ends(&v, bars.len()) != before;
         if changed {
-            v.fit_prices(bars, self.min_tick);
+            if self.manual_price.is_none() {
+                v.fit_prices(bars, self.min_tick);
+                if let Some(Drag::PriceAxis {
+                    start_lo,
+                    start_hi,
+                    moved: false,
+                    ..
+                }) = &mut self.drag
+                {
+                    *start_lo = v.price_lo;
+                    *start_hi = v.price_hi;
+                }
+            }
             self.view = Some(v);
         }
         changed
+    }
+
+    /// Referenzwerte der manuellen Preisskala liefern (beim Eintritt aus
+    /// `(lo, hi)` gebildet).
+    fn manual_ref(&mut self, lo: f64, hi: f64) -> ManualPrice {
+        *self.manual_price.get_or_insert_with(|| ManualPrice {
+            ref_half: half_span(lo, hi),
+            ref_mid: lo / 2.0 + hi / 2.0,
+        })
+    }
+
+    /// Ziehen an der Preisachse: `y < start_y` (nach oben) zoomt senkrecht
+    /// hinein (größere Kerzen), `y > start_y` (nach unten) heraus (kleinere Kerzen).
+    #[allow(clippy::too_many_arguments)]
+    fn drag_price(
+        &mut self,
+        bars: &[Bar],
+        y: f64,
+        start_y: f64,
+        start_lo: f64,
+        start_hi: f64,
+        moved: bool,
+        scale: f64,
+    ) -> bool {
+        let Some(mut v) = self.active(bars) else {
+            return false;
+        };
+        let dy = y - start_y;
+        if dy.is_nan() {
+            return false;
+        }
+        if dy == 0.0 {
+            if !moved {
+                return false;
+            }
+            let changed = v.price_lo != start_lo || v.price_hi != start_hi;
+            if changed {
+                v.price_lo = start_lo;
+                v.price_hi = start_hi;
+                self.view = Some(v);
+            }
+            return changed;
+        }
+        let (start_lo, start_hi) = if !moved && self.manual_price.is_none() {
+            (v.price_lo, v.price_hi)
+        } else {
+            (start_lo, start_hi)
+        };
+        let ref_half = self
+            .manual_price
+            .map_or_else(|| half_span(start_lo, start_hi), |m| m.ref_half);
+        let ln_zoom = -dy / (PRICE_ZOOM_DOUBLING_PX_LOGICAL * scale) * std::f64::consts::LN_2;
+        let (new_lo, new_hi, clamped) =
+            scale_price_range(start_lo, start_hi, ln_zoom, ref_half, self.min_tick);
+        let changed = new_lo != v.price_lo || new_hi != v.price_hi;
+        let did_move = moved || new_lo != start_lo || new_hi != start_hi;
+        if clamped {
+            // Am Anschlag neu verankern, damit Zurückziehen sofort wirkt.
+            self.drag = Some(Drag::PriceAxis {
+                start_y: y,
+                start_lo: new_lo,
+                start_hi: new_hi,
+                moved: did_move,
+            });
+        } else if did_move != moved {
+            self.drag = Some(Drag::PriceAxis {
+                start_y,
+                start_lo,
+                start_hi,
+                moved: true,
+            });
+        }
+        if changed {
+            self.manual_ref(start_lo, start_hi);
+            v.price_lo = new_lo;
+            v.price_hi = new_hi;
+            self.view = Some(v);
+        }
+        changed
+    }
+
+    /// Senkrechter Zoom der Preisskala (`ln_zoom > 0` = hinein / größere Kerzen).
+    fn zoom_price(&mut self, bars: &[Bar], ln_zoom: f64) -> bool {
+        let Some(mut v) = self.active(bars) else {
+            return false;
+        };
+        if ln_zoom == 0.0 || ln_zoom.is_nan() {
+            return false;
+        }
+        let ref_half = self
+            .manual_price
+            .map_or_else(|| half_span(v.price_lo, v.price_hi), |m| m.ref_half);
+        let (new_lo, new_hi, _) =
+            scale_price_range(v.price_lo, v.price_hi, ln_zoom, ref_half, self.min_tick);
+        if new_lo == v.price_lo && new_hi == v.price_hi {
+            return false;
+        }
+        self.manual_ref(v.price_lo, v.price_hi);
+        v.price_lo = new_lo;
+        v.price_hi = new_hi;
+        self.view = Some(v);
+        // Laufendes Preisachsen-Ziehen neu verankern, falls gleichzeitig gescrollt wird.
+        if let Some(Drag::PriceAxis { start_y, .. }) = self.drag {
+            self.drag = Some(Drag::PriceAxis {
+                start_y: self.pos.map_or(start_y, |(_, y)| y),
+                start_lo: new_lo,
+                start_hi: new_hi,
+                moved: true,
+            });
+        }
+        true
+    }
+
+    /// Verschiebt den Preisbereich im manuellen Modus senkrecht um `dy`
+    /// physische Pixel (positiv = Inhalt nach unten → Preise steigen).
+    fn pan_price(&mut self, bars: &[Bar], dy: f64) -> bool {
+        let Some(manual) = self.manual_price else {
+            return false;
+        };
+        let Some(mut v) = self.active(bars) else {
+            return false;
+        };
+        if dy.is_nan() || dy == 0.0 {
+            return false;
+        }
+        let h = f64::from(v.plot.height);
+        let half = half_span(v.price_lo, v.price_hi);
+        let delta = (dy / h) * half * 2.0;
+        if delta.is_nan() || delta == 0.0 {
+            return false;
+        }
+        let old_mid = v.price_lo / 2.0 + v.price_hi / 2.0;
+        let (_, max_half) = price_half_limits(manual.ref_half, manual.ref_mid, self.min_tick);
+        let max_shift = (max_half * 2.0).min(f64::MAX / 4.0);
+        let min_mid = (manual.ref_mid - max_shift).max(f64::MIN / 2.0);
+        let max_mid = (manual.ref_mid + max_shift).min(f64::MAX / 2.0);
+        let target_mid = old_mid + delta;
+        let new_mid = if delta > 0.0 {
+            target_mid.min(max_mid.max(old_mid))
+        } else {
+            target_mid.max(min_mid.min(old_mid))
+        };
+        let shift = new_mid - old_mid;
+        if !shift.is_finite() || shift == 0.0 {
+            return false;
+        }
+        let new_lo = v.price_lo + shift;
+        let new_hi = v.price_hi + shift;
+        let tick = if self.min_tick.is_finite() && self.min_tick > 0.0 {
+            self.min_tick
+        } else {
+            0.0
+        };
+        if !(new_lo.is_finite() && new_hi.is_finite() && new_lo < new_hi) {
+            return false;
+        }
+        let new_half = half_span(new_lo, new_hi);
+        if new_half < half * 0.5 || (tick > 0.0 && new_half < 2.0 * tick * (1.0 - 1e-12)) {
+            return false;
+        }
+        if new_lo == v.price_lo && new_hi == v.price_hi {
+            return false;
+        }
+        v.price_lo = new_lo;
+        v.price_hi = new_hi;
+        self.view = Some(v);
+        true
     }
 
     /// Zoomt um den Faktor `e^ln_factor` (> 0 hinein) um die Kerze unter
@@ -621,10 +1163,12 @@ impl Navigator {
         }
         let width = sub_width(v.plot);
         let cursor = self.cursor();
-        // Maus in Teilpixeln, auf die Fläche begrenzt; ohne Maus die letzte Spalte.
+        // Maus in Teilpixeln, auf die Fläche begrenzt; ohne Maus die rechte
+        // Kante vor dem freien Rand (damit der Abstand rechts erhalten bleibt).
+        let margin = right_margin(width, i128::from(v.spacing), v.scale);
         let m = match cursor {
             Some((x, _)) => round_to_i128((x - f64::from(v.plot.x0)) * SUBPIXEL as f64),
-            None => width - 1,
+            None => (width - margin - 1).max(0),
         }
         .clamp(0, width - 1);
         // Lage zu Beginn der Folge: Kerze k im Platz unter der Maus, ihr
@@ -670,7 +1214,9 @@ impl Navigator {
         }
         let free = v;
         keep_inside(&mut v, bars.len());
-        v.fit_prices(bars, self.min_tick);
+        if self.manual_price.is_none() {
+            v.fit_prices(bars, self.min_tick);
+        }
         // Hat eine Grenze geschoben, beginnt der nächste Schritt neu.
         self.zoom_anchor = (ends(&free, bars.len()) == ends(&v, bars.len()))
             .then_some(ZoomAnchor { after: v, ..anchor });
@@ -696,9 +1242,24 @@ fn relayout(v: &Viewport, plot: PlotRect, scale: f64, len: usize) -> Viewport {
     n.scale = scale;
     n.spacing = spacing.clamp(lo, hi);
     // Letzter Teilpixel der alten Fläche und die Kerze in seinem Platz.
-    let (k, offset) = slot_at(v, sub_width(v.plot) - 1);
+    // Wurde der Abstand geklemmt (etwa beim Verbreitern einer voll
+    // herausgezoomten Ansicht) und lag der rechte Rand im leeren Freiraum
+    // hinter der letzten Kerze, an der Kante vor dem rechten Rand verankern,
+    // damit der Freiraum konstant bleibt und links keine Historie verschwindet.
+    let old_w = sub_width(v.plot);
+    let new_w = sub_width(plot);
+    let clamped_spacing = n.spacing != spacing;
+    let (old_anchor, new_anchor) =
+        if clamped_spacing && len > 0 && slot_at(v, old_w - 1).0 >= len as i128 {
+            let old_m = right_margin(old_w, i128::from(v.spacing), v.scale);
+            let new_m = right_margin(new_w, i128::from(n.spacing), scale);
+            ((old_w - old_m - 1).max(0), (new_w - new_m - 1).max(0))
+        } else {
+            (old_w - 1, new_w - 1)
+        };
+    let (k, offset) = slot_at(v, old_anchor);
     let offset2 = scale_offset(offset, v.spacing, n.spacing);
-    place(&mut n, k, sub_width(plot) - 1 - offset2);
+    place(&mut n, k, new_anchor - offset2);
     n
 }
 
@@ -880,9 +1441,10 @@ mod tests {
     fn start_view_is_kept_and_stored_canonically() {
         let b = bars(1000);
         let (_, v) = nav(&b, 1200, 1.5);
-        // Startabstand 8 · 1,5 = 12 px, letzte Kerze mittig im letzten Platz.
+        // Startabstand 8 · 1,5 = 12 px, rechter Rand 40 · 1,5 = 60 px,
+        // letzte Kerze mittig im Platz vor dem Rand: 1200 − 60 − 6 = 1134.
         assert_eq!(v.spacing, 12 * SUBPIXEL);
-        assert_eq!(center_of(&v, 999), 1194 * SUB);
+        assert_eq!(center_of(&v, 999), 1134 * SUB);
         assert!((0..i128::from(v.spacing)).contains(&i128::from(v.anchor_center)));
         let s = Viewport::start(&b, plot(1200, 600), 1.5, 0.01);
         assert_eq!(v.column_of(500), s.column_of(500));
@@ -1021,12 +1583,15 @@ mod tests {
         for _ in 0..100 {
             n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
         }
-        // 1000 Kerzen auf 1200 px: alle passen ab 1,2 px je Kerze.
+        // 1000 Kerzen auf 1200 px mit 80 px Rand: alle passen in 1120 px ab 1,12 px je Kerze.
         let v = *n.view().unwrap();
-        assert_eq!(i128::from(v.spacing), 1200 * SUB / 1000);
+        assert_eq!(i128::from(v.spacing), (1200 - 80) * SUB / 1000);
         assert!(!n.input(&b, Input::Pinch(-1.0)));
-        // Dann passen alle Kerzen in die Fläche, bis auf die Lage der
-        // ersten: Anker war die letzte Spalte.
+        assert!(
+            ((center_of(&v, 999) + i128::from(v.spacing) / 2) - (1200 - 80) * SUB).abs() <= 1,
+            "{}",
+            center_of(&v, 999)
+        );
         assert!(v.drawn_range(b.len()).len() >= 999);
     }
 
@@ -1034,10 +1599,11 @@ mod tests {
     fn few_bars_keep_the_start_view_and_move_only_back() {
         let b = bars(10);
         let (mut n, v0) = nav(&b, 1200, 2.0);
-        // Startansicht: rechts ausgerichtet, die erste Kerze weit rechts der Mitte.
+        // Startansicht: rechts ausgerichtet vor dem freien Rand (80 px),
+        // die erste Kerze weit rechts der Mitte.
         let (first, last) = ends(&v0, 10);
         assert!(first > 600 * SUB);
-        assert_eq!(last, 1200 * SUB - 8 * SUB);
+        assert_eq!(last, (1200 - 80 - 8) * SUB);
         // Weiter nach rechts geht nicht; nach links und wieder zurück.
         assert!(!n.input(&b, Input::Pixels { x: 50.0, y: 0.0 }));
         assert!(n.input(&b, Input::Pixels { x: -50.0, y: 0.0 }));
@@ -1069,7 +1635,7 @@ mod tests {
         let (mut n, v0) = nav(&b, 1200, 2.0);
         let v1 = n.layout(&b, plot(800, 600), 2.0);
         assert_eq!(v1.spacing, v0.spacing);
-        assert_eq!(center_of(&v1, 999), 800 * SUB - 8 * SUB);
+        assert_eq!(center_of(&v1, 999), (800 - 80 - 8) * SUB);
         // gleiche Fläche: unverändert
         assert_eq!(n.layout(&b, plot(800, 600), 2.0), v1);
     }
@@ -1079,11 +1645,14 @@ mod tests {
         let b = bars(1000);
         let (mut n, _) = nav(&b, 2400, 2.0);
         n.input(&b, Input::Pixels { x: -160.0, y: 0.0 });
-        // letzte Kerze 160 px + halber Platz vor dem rechten Rand
-        assert_eq!(center_of(n.view().unwrap(), 999), (2400 - 8 - 160) * SUB);
+        // letzte Kerze 160 px + 80 px Rand + halber Platz vor dem rechten Rand
+        assert_eq!(
+            center_of(n.view().unwrap(), 999),
+            (2400 - 80 - 8 - 160) * SUB
+        );
         let v = n.layout(&b, plot(1800, 600), 1.5);
         assert_eq!(v.spacing, 12 * SUBPIXEL);
-        assert_eq!(center_of(&v, 999), (1800 - 6 - 120) * SUB);
+        assert_eq!(center_of(&v, 999), (1800 - 60 - 6 - 120) * SUB);
     }
 
     /// Codex R1: Breiter werden hebt den kleinsten Abstand; der bleibt
@@ -1095,13 +1664,17 @@ mod tests {
         for _ in 0..40 {
             n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
         }
-        assert_eq!(i128::from(n.view().unwrap().spacing), 400 * SUB / 1000);
-        let right = slot_at(n.view().unwrap(), 400 * SUB - 1).0;
+        assert_eq!(
+            i128::from(n.view().unwrap().spacing),
+            (400 - 40) * SUB / 1000
+        );
+        let right = slot_at(n.view().unwrap(), (400 - 40) * SUB - 1).0;
         let v = n.layout(&b, plot(1200, 600), 1.0);
         let (lo, _) = spacing_limits(v.plot, 1.0, 1000);
-        assert_eq!(i128::from(lo), 1200 * SUB / 1000);
+        assert_eq!(i128::from(lo), (1200 - 40) * SUB / 1000);
         assert_eq!(v.spacing, lo);
-        assert_eq!(slot_at(&v, 1200 * SUB - 1).0, right);
+        assert_eq!(slot_at(&v, (1200 - 40) * SUB - 1).0, right);
+        assert_eq!(v.drawn_range(1000), 0..1000);
         assert!(!n.input(&b, Input::Lines { x: 0.0, y: -1.0 }));
         assert_eq!(n.view().unwrap().spacing, lo);
     }
@@ -1117,11 +1690,14 @@ mod tests {
         }
         let v0 = *n.view().unwrap();
         assert_eq!(v0.spacing, spacing_limits(v0.plot, 2.0, 100_000).0);
-        assert_eq!(slot_at(&v0, 2880 * SUB - 1).0, 99_999);
+        let right = slot_at(&v0, 2880 * SUB - 1).0;
         let v1 = n.layout(&b, plot(2160, 600), 1.5);
-        assert_eq!(slot_at(&v1, 2160 * SUB - 1).0, 99_999);
+        assert_eq!(slot_at(&v1, 2160 * SUB - 1).0, right);
         let v2 = n.layout(&b, plot(2880, 600), 2.0);
-        assert_eq!(slot_at(&v2, 2880 * SUB - 1).0, 99_999);
+        assert_eq!(slot_at(&v2, 2880 * SUB - 1).0, right);
+        // Auch ganz herausgezoomt bleibt der freie Rand von 40 logischen px erhalten.
+        assert!((2160.0 - v1.index_to_x(100_000.0) - 60.0).abs() <= 1.0);
+        assert!((2880.0 - v2.index_to_x(100_000.0) - 80.0).abs() <= 1.0);
     }
 
     /// Codex S4 R1: Nach einem Wechsel der Skalierung steht die Maus an
@@ -1295,7 +1871,7 @@ mod tests {
             n.input(&b, Input::Lines { x: 0.0, y: -3.0 });
         }
         let min = n.view().unwrap().spacing;
-        assert_eq!(i128::from(min), 300 * SUB / 100_000);
+        assert_eq!(i128::from(min), (300 - 40) * SUB / 100_000);
         let mut one = n.clone();
         assert!(one.input(&b, Input::Lines { x: 0.0, y: 1.0 }));
         for _ in 0..120 {
@@ -1426,16 +2002,16 @@ mod tests {
         assert_eq!(
             after_widening(
                 &|n| {
-                    n.layout(&b, plot(4, 600), 1.0);
+                    n.layout(&b, plot(5, 600), 1.0);
                 },
                 &b
             ),
             3
         );
-        // Gleiche Prüfung über bars_changed: 2 px · 65536 / 60 000 = 2 Teilpixel;
+        // Gleiche Prüfung über bars_changed: nutzbare Breite 1,5 px · 65536 / 45 000 = 2 Teilpixel;
         // danach wirken die Eingaben auf die kürzere Reihe (Codex R3).
-        let shorter = bars(60_000);
-        assert_eq!(spacing_limits(plot(2, 600), 1.0, 60_000).0, 2);
+        let shorter = bars(45_000);
+        assert_eq!(spacing_limits(plot(2, 600), 1.0, 45_000).0, 2);
         assert_eq!(
             after_widening(
                 &|n| {
@@ -1496,6 +2072,489 @@ mod tests {
         let (max_first, min_last) = bounds(&v, 10);
         assert!(first <= max_first && last >= min_last);
         assert!(v.price_lo > 500.0 && v.price_hi > 600.0);
+    }
+
+    #[test]
+    fn right_margin_stays_constant_as_new_bars_arrive() {
+        let b = bars(100);
+        let (mut n, v0) = nav(&b, 1200, 2.0);
+        // 80 px Rand bei Skalierung 2,0: rechte Kante der letzten Kerze bei 1120.
+        let margin0 = 1200.0 - v0.index_to_x(100.0);
+        assert!((margin0 - 80.0).abs() < 1e-9, "{margin0}");
+        let last_col0 = v0.column_of(99);
+        for extra in 1..=10 {
+            let cur = bars(100 + extra - 1);
+            let next = bars(100 + extra);
+            let mark = n.mark(&cur);
+            assert!(matches!(mark, ViewMark::Follow { .. }));
+            n.restore(&next, mark);
+            let v = *n.view().unwrap();
+            assert_eq!(v.column_of(100 + extra - 1), last_col0);
+            let margin = 1200.0 - v.index_to_x((100 + extra) as f64);
+            assert!((margin - 80.0).abs() < 1e-9, "nach +{extra}: {margin}");
+        }
+    }
+
+    #[test]
+    fn price_axis_drag_scales_symmetrically_and_reverses_without_drift() {
+        let b = bars(200);
+        let (mut n, v0) = nav(&b, 1200, 2.0);
+        let mid0 = (v0.price_lo + v0.price_hi) / 2.0;
+        let span0 = v0.price_hi - v0.price_lo;
+        assert!(!n.manual_price());
+        assert!(!n.is_price_dragging());
+
+        // Klick auf Preisachse (x >= 1200) ohne senkrechte Bewegung bleibt Automatik.
+        assert!(!n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: 300.0
+            }
+        ));
+        assert!(!n.input(&b, Input::Press));
+        assert!(n.is_price_dragging());
+        assert!(!n.manual_price());
+        assert!(!n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1245.0,
+                y: 300.0
+            }
+        ));
+        assert!(!n.manual_price());
+        assert!(!n.input(&b, Input::Release));
+        assert!(!n.is_price_dragging());
+        assert!(!n.manual_price());
+
+        // Nach unten ziehen um eine Verdopplungsstrecke (150 · 2 = 300 px) → Spanne verdoppelt.
+        assert!(!n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: 200.0
+            }
+        ));
+        assert!(!n.input(&b, Input::Press));
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: 500.0
+            }
+        ));
+        assert!(n.manual_price());
+        let v1 = *n.view().unwrap();
+        let mid1 = (v1.price_lo + v1.price_hi) / 2.0;
+        let span1 = v1.price_hi - v1.price_lo;
+        assert!((mid1 - mid0).abs() < 1e-9, "{mid1} vs {mid0}");
+        assert!(
+            (span1 - span0 * 2.0).abs() < 1e-9,
+            "{span1} vs {}",
+            span0 * 2.0
+        );
+
+        // Zurück zum Ausgangspunkt: exakt die Ausgangsspanne ohne Drift.
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: 200.0
+            }
+        ));
+        let v_back = *n.view().unwrap();
+        assert_eq!(
+            (v_back.price_lo, v_back.price_hi),
+            (v0.price_lo, v0.price_hi)
+        );
+
+        // Nach oben ziehen um eine Verdopplungsstrecke → Spanne halbiert (Kerzen doppelt so groß).
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: -100.0
+            }
+        ));
+        let v2 = *n.view().unwrap();
+        let span2 = v2.price_hi - v2.price_lo;
+        assert!(
+            (span2 - span0 * 0.5).abs() < 1e-9,
+            "{span2} vs {}",
+            span0 * 0.5
+        );
+        assert!((v2.price_lo + v2.price_hi - 2.0 * mid0).abs() < 1e-9);
+        assert!(!n.input(&b, Input::Release));
+    }
+
+    #[test]
+    fn manual_price_scale_survives_pan_zoom_resize_and_live_updates_until_reset() {
+        let b = bars(500);
+        let (mut n, v0) = nav(&b, 1200, 1.0);
+        // Preisachse nach unten ziehen (Spanne vergrößern).
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 200.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 350.0
+            }
+        ));
+        n.input(&b, Input::Release);
+        let manual_range = {
+            let v = n.view().unwrap();
+            (v.price_lo, v.price_hi)
+        };
+        assert!(n.manual_price());
+        assert!(manual_range.1 - manual_range.0 > (v0.price_hi - v0.price_lo) * 1.9);
+
+        // Waagrechtes Verschieben, Zoomen, Größenänderung und Live-Folgen halten den Bereich.
+        n.input(&b, Input::CursorMoved { x: 600.0, y: 300.0 });
+        assert!(n.input(&b, Input::Pixels { x: 120.0, y: 0.0 }));
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            manual_range
+        );
+        assert!(n.input(&b, Input::Lines { x: 0.0, y: 2.0 }));
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            manual_range
+        );
+        let v_resized = n.layout(&b, plot(900, 500), 1.0);
+        assert_eq!((v_resized.price_lo, v_resized.price_hi), manual_range);
+
+        let mark = n.mark(&b);
+        let b2 = bars(501);
+        n.restore(&b2, mark);
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            manual_range
+        );
+        assert!(n.manual_price());
+
+        // Im manuellen Modus verschiebt Ziehen in der Fläche auch senkrecht (1:1 in Pixeln).
+        let before_mid = (manual_range.0 + manual_range.1) / 2.0;
+        let span = manual_range.1 - manual_range.0;
+        n.input(&b2, Input::CursorMoved { x: 400.0, y: 250.0 });
+        n.input(&b2, Input::Press);
+        assert!(n.input(&b2, Input::CursorMoved { x: 400.0, y: 300.0 }));
+        n.input(&b2, Input::Release);
+        let v_pan = *n.view().unwrap();
+        let after_mid = (v_pan.price_lo + v_pan.price_hi) / 2.0;
+        // 50 px nach unten bei 500 px Höhe → Preise steigen um 10 % der Spanne.
+        assert!((after_mid - before_mid - 0.1 * span).abs() < 1e-9);
+        assert!(((v_pan.price_hi - v_pan.price_lo) - span).abs() < 1e-9);
+
+        // Zurücksetzen stellt die Automatik wieder her.
+        assert!(n.reset_price_scale(&b2));
+        assert!(!n.manual_price());
+        assert!(!n.reset_price_scale(&b2));
+        let mut expected = *n.view().unwrap();
+        expected.fit_prices(&b2, 0.01);
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            (expected.price_lo, expected.price_hi)
+        );
+    }
+
+    #[test]
+    fn price_axis_wheel_and_limits_reanchor_cleanly() {
+        let b = bars(200);
+        let (mut n, v0) = nav(&b, 1200, 1.0);
+        let span0 = v0.price_hi - v0.price_lo;
+        // Maus über Preisachse: Rad nach oben zoomt senkrecht hinein (kleinere Spanne).
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 300.0,
+            },
+        );
+        assert!(n.input(&b, Input::Lines { x: 5.0, y: 1.0 }));
+        assert!(n.manual_price());
+        let v1 = *n.view().unwrap();
+        assert!(((v1.price_hi - v1.price_lo) - span0 / ZOOM_PER_LINE).abs() < 1e-9);
+        // Waagrechte Lage wurde beim Scrollen auf der Preisachse nicht verschoben.
+        assert_eq!(center_of(&v1, 199), center_of(&v0, 199));
+
+        // Ziehen bis zum oberen Anschlag (4 · min_tick = 0,04) und sofortiges Zurückziehen
+        // ohne Totzone.
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: -50_000.0
+            }
+        ));
+        let v_min = *n.view().unwrap();
+        assert!((v_min.price_hi - v_min.price_lo) >= 0.04 - 1e-12);
+        // Direkt 30 px nach unten muss die Spanne sofort wieder wachsen.
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: -49_970.0
+            }
+        ));
+        let v_rebound = *n.view().unwrap();
+        assert!(v_rebound.price_hi - v_rebound.price_lo > v_min.price_hi - v_min.price_lo);
+        n.input(&b, Input::Release);
+
+        // Fresh (erste Kerzen nach leerer Reihe) setzt die manuelle Preisskala zurück.
+        n.restore(&b, ViewMark::Fresh);
+        assert!(!n.manual_price());
+    }
+
+    #[test]
+    fn scale_change_during_price_drag_keeps_logical_anchor() {
+        let b = bars(200);
+        let (mut n, _) = nav(&b, 1200, 1.5);
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 150.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.is_price_dragging());
+        let before = *n.view().unwrap();
+        // Skalierung 1,5 → 2,0: logisches y = 100 wird zu physischem y = 200.
+        n.layout(&b, plot(1600, 800), 2.0);
+        assert!(!n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1620.0,
+                y: 200.0
+            }
+        ));
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            (before.price_lo, before.price_hi)
+        );
+    }
+
+    #[test]
+    fn pending_price_drag_refreshes_baseline_after_live_refit() {
+        let mut b = bars(200);
+        let (mut n, _) = nav(&b, 1200, 1.0);
+        // Auf Preisachse drücken, noch nicht ziehen.
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 250.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.is_price_dragging());
+        assert!(!n.manual_price());
+
+        // Live-Kerze erweitert den automatischen Bereich deutlich nach oben.
+        let mark = n.mark(&b);
+        b.last_mut().unwrap().high = 250.0;
+        n.restore(&b, mark);
+        let refit = *n.view().unwrap();
+        assert!(refit.price_hi > 250.0);
+        let refit_span = refit.price_hi - refit.price_lo;
+
+        // 1 px nach unten ziehen (Herauszoomen) skaliert vom aktualisierten
+        // Bereich und darf das neue Hoch nicht verstecken.
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 251.0,
+            }
+        ));
+        let after = *n.view().unwrap();
+        assert!(after.price_hi - after.price_lo > refit_span);
+        assert!(after.price_hi >= refit.price_hi);
+        assert!(after.price_lo <= refit.price_lo);
+    }
+
+    #[test]
+    fn pan_px_ignores_cursor_on_price_axis() {
+        let b = bars(500);
+        let (mut n, v0) = nav(&b, 1200, 1.0);
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1230.0,
+                y: 300.0,
+            },
+        );
+        // Normales waagrechtes Scrollen über der Preisachse wird ignoriert,
+        // `pan_px` (z. B. `--auto-pan`) verschiebt trotzdem waagrecht.
+        assert!(!n.input(&b, Input::Pixels { x: 40.0, y: 0.0 }));
+        assert!(n.pan_px(&b, 40.0));
+        assert!(center_of(n.view().unwrap(), 499) > center_of(&v0, 499));
+        assert!(!n.manual_price());
+        assert!(!n.pan_px(&b, f64::NAN));
+    }
+
+    #[test]
+    fn time_axis_drag_stays_horizontal_in_manual_price_mode() {
+        let b = bars(500);
+        let (mut n, _) = nav(&b, 1200, 1.0);
+        // In den manuellen Modus wechseln.
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 200.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 350.0,
+            }
+        ));
+        n.input(&b, Input::Release);
+        let manual = (n.view().unwrap().price_lo, n.view().unwrap().price_hi);
+        let before_last = center_of(n.view().unwrap(), 499);
+
+        // Ziehen auf der Zeitachse (y >= plot.height = 600): nur waagrecht.
+        n.input(&b, Input::CursorMoved { x: 500.0, y: 612.0 });
+        n.input(&b, Input::Press);
+        assert!(n.input(&b, Input::CursorMoved { x: 580.0, y: 520.0 }));
+        n.input(&b, Input::Release);
+        assert!(center_of(n.view().unwrap(), 499) > before_last);
+        assert_eq!(
+            (n.view().unwrap().price_lo, n.view().unwrap().price_hi),
+            manual
+        );
+    }
+
+    #[test]
+    fn physical_pointer_scale_change_mid_price_drag_keeps_continuity() {
+        let b = bars(200);
+        let mut n = Navigator::with_pointer(0.01, Pointer::Physical);
+        let v0 = n.layout(&b, plot(1200, 600), 1.0);
+        let span0 = v0.price_hi - v0.price_lo;
+
+        // Bei 1× um 150 px nach unten ziehen → Spanne verdoppelt.
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 100.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 250.0,
+            }
+        ));
+        let span1 = n.view().unwrap().price_hi - n.view().unwrap().price_lo;
+        assert!((span1 - span0 * 2.0).abs() < 1e-9);
+
+        // Skalierung wechselt auf 2×; physische Mausposition bleibt bei y = 250.
+        n.layout(&b, plot(1200, 600), 2.0);
+        // 1 px weiter nach unten muss die Spanne leicht weiter vergrößern,
+        // statt auf ~1,42× zurückzuspringen.
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 251.0,
+            }
+        ));
+        let span2 = n.view().unwrap().price_hi - n.view().unwrap().price_lo;
+        assert!(span2 > span1, "{span2} <= {span1}");
+        let expected =
+            span1 * (1.0 / (PRICE_ZOOM_DOUBLING_PX_LOGICAL * 2.0) * std::f64::consts::LN_2).exp();
+        assert!((span2 - expected).abs() < 1e-9, "{span2} vs {expected}");
+    }
+
+    #[test]
+    fn widening_fully_zoomed_out_chart_keeps_right_margin_and_full_history() {
+        let b = bars(1000);
+        let (mut n, _) = nav(&b, 400, 1.0);
+        // Voll herauszoomen: alle 1000 Kerzen sichtbar, 40 px Rand rechts.
+        assert!(n.input(&b, Input::Pinch(-100.0)));
+        let v_small = *n.view().unwrap();
+        assert_eq!(v_small.drawn_range(b.len()), 0..1000);
+
+        // Fenster auf 1200 px verbreitern: der rechte Rand darf nicht
+        // mitwachsen und links keine Historie verdecken.
+        let v_wide = n.layout(&b, plot(1200, 600), 1.0);
+        assert_eq!(v_wide.drawn_range(b.len()), 0..1000);
+        let margin_px =
+            1200.0 - (center_of(&v_wide, 999) + i128::from(v_wide.spacing) / 2) as f64 / SUB as f64;
+        assert!(
+            (margin_px - 40.0).abs() <= 1.0,
+            "rechter Rand {margin_px} px statt 40 px"
+        );
+    }
+
+    #[test]
+    fn set_min_tick_mid_price_drag_reanchors_so_return_never_violates_min_span() {
+        let b = vec![
+            Bar {
+                time: 60,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                close: 100.0,
+            };
+            20
+        ];
+        let mut n = Navigator::new(0.01);
+        let v0 = n.layout(&b, plot(1200, 600), 1.0);
+        assert!(((v0.price_hi - v0.price_lo) - 0.04).abs() < 1e-12);
+
+        // Ziehen beginnen und leicht nach unten ziehen (Spanne ~ 0,06).
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 200.0,
+            },
+        );
+        n.input(&b, Input::Press);
+        assert!(n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 280.0,
+            }
+        ));
+        assert!(n.manual_price());
+
+        // Während des Ziehens steigt min_tick auf 0,25 → Mindestspanne 1,0.
+        n.set_min_tick(&b, 0.25);
+        let after_tick = *n.view().unwrap();
+        assert!(after_tick.price_hi - after_tick.price_lo >= 1.0 - 1e-12);
+
+        // Zurückziehen zum Ausgangs-y darf die alte 0,04-Spanne nicht wiederherstellen.
+        n.input(
+            &b,
+            Input::CursorMoved {
+                x: 1220.0,
+                y: 200.0,
+            },
+        );
+        let after_return = *n.view().unwrap();
+        assert!(
+            after_return.price_hi - after_return.price_lo >= 1.0 - 1e-12,
+            "Spanne fiel auf {} unter 4 * min_tick (1.0)",
+            after_return.price_hi - after_return.price_lo
+        );
     }
 
     fn input_strategy() -> impl Strategy<Value = Input> {

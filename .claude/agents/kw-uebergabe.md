@@ -15,7 +15,7 @@ Du schreibst Doku für kerzen-watch. Lies zuerst `CLAUDE.md` im Arbeitsordner, d
   - Kopf: Status; Tabelle mit PR, Merge-SHA, Zeiten in UTC, Commits und Tests je System.
   - 1 Was gebaut wurde
   - 2 Sitzung: ID, Zeitfenster in UTC, Endpunkt (`message.id` der letzten Assistent-Nachricht der Kopie)
-  - 3 Modelle und Tokens je Werkzeug, Codex-Zahlen aus dem Rollout unter `~/.codex/sessions/…`
+  - 3 Modelle und Tokens je Werkzeug, Codex-Zahlen aus dem Rollout unter `~/.codex/sessions/…`. Bei Antigravity-Protokollen tragen Zeilen vom Typ `CHECKPOINT` (Zusammenfassungen des Kontexts) eigene Tokens (`input_tokens`, `cache_read_tokens`, `output_tokens`) und zählen in der Summe mit.
   - 4 Bennetts Eingaben **wörtlich** und nummeriert, mit Zeit, je „tragend“ oder „kurze Antwort“; Karten kurz, vollständig in `entscheidungen.md`
   - 5 Ergebnis je tragendem Prompt
   - 6 Prüfbilanz je Runde mit Lehren

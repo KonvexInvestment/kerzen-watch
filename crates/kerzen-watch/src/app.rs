@@ -116,7 +116,7 @@ use kw_render::gpu::{self, Configured};
 use kw_render::{Palette, Renderer, TARGET_FORMAT};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -300,6 +300,14 @@ const SEP_LOGICAL: f64 = 2.0;
 /// direkt abschließt (unterstützt sowohl Klick-Klick als auch Ziehen-Loslassen).
 const DRAG_DRAW_THRESHOLD_LOGICAL: f64 = 6.0;
 
+/// Zeitfenster und Abstand für einen Doppelklick auf die Preisachse.
+const DOUBLE_CLICK_TIME: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_DIST_LOGICAL: f64 = 6.0;
+
+fn within_double_click_dist(a: (f64, f64), b: (f64, f64), scale: f64) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= DOUBLE_CLICK_DIST_LOGICAL * scale
+}
+
 /// Vorschau eines laufenden Entwurfs, einer Messung und eines Magnet-Fangpunkts.
 #[derive(Default)]
 struct DraftPreview {
@@ -415,6 +423,11 @@ struct ChartWindow {
     hover_draw_bar: Option<DrawingBarHit>,
     hover_list_row: Option<usize>,
     hover_list_add: bool,
+    /// Zelle, deren Schaltfläche „Auto“ unter der Preisachse überfahren wird.
+    hover_auto: Option<usize>,
+    /// Letzter Klick auf eine Preisachse (Zelle, Zeitpunkt, Fensterposition)
+    /// zur Erkennung eines Doppelklicks (Zurücksetzen auf Automatik).
+    price_axis_click: Option<(usize, Instant, (f64, f64))>,
     /// Zählt jeden Symbol- oder Kerzengrößenwechsel einer Zelle (vermeidet
     /// Watch-Scans bei bloßer Mausbewegung oder Neuzeichnen).
     switch_seq: u64,
@@ -469,6 +482,8 @@ impl ChartWindow {
             hover_draw_bar: None,
             hover_list_row: None,
             hover_list_add: false,
+            hover_auto: None,
+            price_axis_click: None,
             switch_seq: 0,
         }
     }
@@ -817,6 +832,43 @@ impl ChartWindow {
         let (x, y) = self.mouse?;
         let i = raster::cell_at(cells, x, y)?;
         Some((i, cells[i]))
+    }
+
+    /// `true`, solange eine Zelle an ihrer Preisachse gezogen wird.
+    fn is_price_dragging(&self) -> bool {
+        self.pressed
+            .is_some_and(|i| self.panes.get(i).is_some_and(|p| p.nav.is_price_dragging()))
+    }
+
+    /// Zelle und Lage, wenn die Maus über der Preisachse einer Zelle steht.
+    fn price_axis_at(&self, cells: &[PlotRect], scale: f64) -> Option<(usize, PlotRect)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        let (lx, ly) = pane::local_point(self.mouse?, cell);
+        let layout = self.panes[i].layout(cell, scale);
+        layout.on_price_axis(lx, ly).then_some((i, cell))
+    }
+
+    /// Zelle, Lage und Fenster-Rechteck der Schaltfläche „Auto“, wenn die Maus
+    /// darüber steht und die Zelle im manuellen Preisskala-Modus ist.
+    fn auto_button_at(
+        &self,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(usize, PlotRect, kw_core::topbar::UiBox)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        if !self.panes[i].nav.manual_price() {
+            return None;
+        }
+        let (lx, ly) = pane::local_point(self.mouse?, cell);
+        let layout = self.panes[i].layout(cell, scale);
+        let (bx, by, bw, bh) = layout.auto_button()?;
+        let hit =
+            lx >= bx as f64 && lx < (bx + bw) as f64 && ly >= by as f64 && ly < (by + bh) as f64;
+        hit.then_some((
+            i,
+            cell,
+            (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+        ))
     }
 
     /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
@@ -1636,10 +1688,32 @@ impl ChartWindow {
         }
         self.hover = None;
         self.left_from = None;
+        self.hover_auto = None;
+        self.price_axis_click = None;
         if let Some((x, y)) = self.mouse {
             let under = self.under_mouse(&cells).map(|(i, _)| i);
             self.route(Input::CursorMoved { x, y }, under, &cells, scale);
         }
+    }
+
+    /// Synchronisiert die lokale Mausposition der Zielzelle, falls sich ihr
+    /// Ursprung ohne `CursorMoved` verschoben hat (z. B. Watchlist-Toggle oder
+    /// Rasterwechsel bei stehender Maus).
+    fn sync_cursor_for(&mut self, target: usize, cells: &[PlotRect], scale: f64) -> bool {
+        let (Some((x, y)), Some(&cell)) = (self.mouse, cells.get(target)) else {
+            return false;
+        };
+        let want = pane::local_point((x, y), cell);
+        if self.panes[target].nav.cursor() == Some(want) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(h) = self.hover.filter(|&h| h != target) {
+            changed |= self.send(h, Input::CursorLeft, cells, scale);
+        }
+        changed |= self.send(target, Input::CursorMoved { x, y }, cells, scale);
+        self.hover = Some(target);
+        changed
     }
 
     /// Verteilt eine Eingabe auf die Zellen (Modulkopf von [`crate::pane`]):
@@ -1681,6 +1755,7 @@ impl ChartWindow {
             Input::Press => {
                 self.pressed = under;
                 if let Some(i) = under {
+                    changed |= self.sync_cursor_for(i, cells, scale);
                     changed |= self.send(i, Input::Press, cells, scale);
                 }
             }
@@ -1705,6 +1780,9 @@ impl ChartWindow {
             }
             Input::Lines { .. } | Input::Pixels { .. } | Input::Pinch(_) => {
                 if let Some(t) = self.pressed.or(under) {
+                    if self.pressed.is_none() {
+                        changed |= self.sync_cursor_for(t, cells, scale);
+                    }
                     changed |= self.send(t, input, cells, scale);
                 }
             }
@@ -1971,6 +2049,12 @@ impl ChartWindow {
         if self.hovered_drawing.is_some_and(|(p, _)| p == i) {
             self.hovered_drawing = None;
         }
+        if self.hover_auto == Some(i) {
+            self.hover_auto = None;
+        }
+        if self.price_axis_click.is_some_and(|(p, ..)| p == i) {
+            self.price_axis_click = None;
+        }
         let active_key = self.current().drawing_key();
         if self
             .selected_drawing
@@ -2233,6 +2317,7 @@ impl ChartWindow {
                     lines,
                     name,
                     drawings: pane_drawings,
+                    auto_hover: self.hover_auto == Some(i),
                 }
             })
             .collect();
@@ -2269,12 +2354,27 @@ impl ChartWindow {
         let hover_draw_bar = self.hover_draw_bar;
         let hover_list_row = self.hover_list_row;
         let hover_list_add = self.hover_list_add;
+        let auto_tip: Option<(kw_core::topbar::UiBox, String, TooltipSide)> =
+            self.hover_auto.and_then(|i| {
+                let cell = *cells.get(i)?;
+                let pane = self.panes.get(i)?;
+                if !pane.nav.manual_price() {
+                    return None;
+                }
+                let (bx, by, bw, bh) = pane.layout(cell, scale).auto_button()?;
+                Some((
+                    (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+                    "Preisskala automatisch (Doppelklick auf Achse)".to_owned(),
+                    TooltipSide::Above,
+                ))
+            });
         let mouse = self.mouse;
         let show_tooltip = menu.is_none()
             && layout_pop.is_none()
             && search_dd.is_none()
             && self.drag_drawing.is_none()
-            && self.draft.is_none();
+            && self.draft.is_none()
+            && !self.is_price_dragging();
         let search_choices: Vec<String> = self
             .entry
             .choice_texts()
@@ -2408,7 +2508,8 @@ impl ChartWindow {
                                 )
                             })
                         })
-                    });
+                    })
+                    .or(auto_tip);
                 if let Some((anchor, text, side)) = tip {
                     tooltip_scene(
                         anchor,
@@ -2489,9 +2590,9 @@ impl ChartWindow {
                     // Dauerndes Verschieben; an einer Grenze dreht die Richtung.
                     let step = pace::STEP_LOGICAL * scale * auto.direction();
                     let bars = &pane.chart.bars;
-                    let moved = pane.nav.input(bars, Input::Pixels { x: step, y: 0.0 }) || {
+                    let moved = pane.nav.pan_px(bars, step) || {
                         auto.turn();
-                        pane.nav.input(bars, Input::Pixels { x: -step, y: 0.0 })
+                        pane.nav.pan_px(bars, -step)
                     };
                     if moved {
                         g.want_frame();
@@ -2637,6 +2738,7 @@ impl ChartWindow {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    self.price_axis_click = None;
                     match self.mouse.and_then(|(x, y)| m.hit(x, y)) {
                         Some(SettingsHit::Theme(t)) => return Ok(Some(ListAction::Theme(t))),
                         Some(SettingsHit::Weekend(on)) => return Ok(Some(ListAction::Weekend(on))),
@@ -2673,6 +2775,7 @@ impl ChartWindow {
                 self.want_frame();
             }
             if press {
+                self.price_axis_click = None;
                 if let Some(hit) = self.mouse.and_then(|(x, y)| pop.hit(x, y)) {
                     match hit {
                         LayoutPopoverHit::Grid(grid) => {
@@ -2729,6 +2832,7 @@ impl ChartWindow {
                 self.want_frame();
             }
             if press {
+                self.price_axis_click = None;
                 if let Some(idx) = self.mouse.and_then(|(x, y)| dd.choice_at(x, y)) {
                     if let Some(wish) = self.entry.submit_choice(idx) {
                         self.hover_search = None;
@@ -2781,6 +2885,12 @@ impl ChartWindow {
         // Fadenkreuz dahinter); ein laufendes Ziehen bekommt das Loslassen
         // trotzdem über `ChartWindow::route`.
         let under = self.under_mouse(&cells).filter(|_| !on_ui);
+        let auto_hit = (!on_ui)
+            .then(|| self.auto_button_at(&cells, scale))
+            .flatten();
+        let price_axis_hit = (!on_ui)
+            .then(|| self.price_axis_at(&cells, scale))
+            .flatten();
 
         // Hover-Zustände der Chrom-Leisten und der Zeichnungen nachführen.
         let dragging = self.drag_drawing.is_some();
@@ -2826,24 +2936,28 @@ impl ChartWindow {
         } else {
             (None, false)
         };
+        let new_hover_auto = active_hover.then(|| auto_hit.map(|(i, ..)| i)).flatten();
         if (
             new_hover_top,
             new_hover_rail,
             new_hover_draw_bar,
             new_hover_list_row,
             new_hover_list_add,
+            new_hover_auto,
         ) != (
             self.hover_top,
             self.hover_rail,
             self.hover_draw_bar,
             self.hover_list_row,
             self.hover_list_add,
+            self.hover_auto,
         ) {
             self.hover_top = new_hover_top;
             self.hover_rail = new_hover_rail;
             self.hover_draw_bar = new_hover_draw_bar;
             self.hover_list_row = new_hover_list_row;
             self.hover_list_add = new_hover_list_add;
+            self.hover_auto = new_hover_auto;
             self.want_frame();
         }
 
@@ -2867,6 +2981,10 @@ impl ChartWindow {
         }
 
         // Mauszeiger passend zum Kontext.
+        let release = matches!(input::translate(&event), Some(Input::Release));
+        let price_dragging = !release && self.is_price_dragging();
+        let over_auto = auto_hit.is_some() && !drafting && (!panning || release);
+        let over_price = price_axis_hit.is_some() && !drafting && (!panning || release);
         let cursor_icon = if let Some((_, ref drag, _)) = self.drag_drawing {
             match drag.handle {
                 HandleKind::Body => match drag.origin {
@@ -2879,6 +2997,8 @@ impl ChartWindow {
                     CursorIcon::Move
                 }
             }
+        } else if price_dragging {
+            CursorIcon::NsResize
         } else if on_menu || on_layout || on_search {
             if self.hover_layout.is_some() || self.hover_search.is_some() {
                 CursorIcon::Pointer
@@ -2909,6 +3029,10 @@ impl ChartWindow {
             } else {
                 CursorIcon::Default
             }
+        } else if over_auto {
+            CursorIcon::Pointer
+        } else if over_price {
+            CursorIcon::NsResize
         } else if self.tool != DrawTool::Crosshair || drafting {
             CursorIcon::Crosshair
         } else if let Some((pi, hit)) = self.hovered_drawing {
@@ -2933,6 +3057,10 @@ impl ChartWindow {
             CursorIcon::Crosshair
         };
         self.set_cursor_icon(cursor_icon);
+
+        if (press || right_press) && on_ui {
+            self.price_axis_click = None;
+        }
 
         // 4. Kopfleiste (Klick / Rad / Pinch).
         if on_top && !dragging && !panning {
@@ -2968,6 +3096,9 @@ impl ChartWindow {
                         }
                         TopBarHit::ToggleList if self.can_switch() => {
                             self.list = !self.list;
+                            if self.pressed.is_none() {
+                                self.rehit();
+                            }
                             self.want_frame();
                             return Ok(Some(ListAction::ToggleList));
                         }
@@ -3185,6 +3316,57 @@ impl ChartWindow {
             }
         }
 
+        // 7b. Schaltfläche „Auto“ in der Ecke unter der Preisachse.
+        if let Some((i, cell, _)) = auto_hit
+            && !dragging
+            && !drafting
+            && !panning
+        {
+            if press {
+                self.activate(i);
+                self.price_axis_click = None;
+                if self.panes[i].reset_price_scale(cell, scale) {
+                    self.hover_auto = None;
+                    self.set_cursor_icon(CursorIcon::Crosshair);
+                    self.want_frame();
+                }
+                return Ok(None);
+            }
+            if matches!(
+                event,
+                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
+            ) {
+                return Ok(None);
+            }
+        }
+
+        // 7c. Doppelklick auf die Preisachse setzt auf automatische Skalierung zurück.
+        if press && !dragging && !drafting && !panning {
+            if let Some((i, cell)) = price_axis_hit {
+                let is_double = self.price_axis_click.is_some_and(|(pi, at, pos)| {
+                    pi == i
+                        && at.elapsed() <= DOUBLE_CLICK_TIME
+                        && self
+                            .mouse
+                            .is_some_and(|m| within_double_click_dist(m, pos, scale))
+                });
+                if is_double {
+                    self.price_axis_click = None;
+                    self.activate(i);
+                    if self.panes[i].reset_price_scale(cell, scale) {
+                        self.hover_auto = None;
+                        self.want_frame();
+                    }
+                    return Ok(None);
+                }
+                self.price_axis_click = self.mouse.map(|pos| (i, Instant::now(), pos));
+            } else {
+                self.price_axis_click = None;
+            }
+        } else if right_press {
+            self.price_axis_click = None;
+        }
+
         // 8. Klick in eine Zelle macht sie aktiv.
         if press && let Some((i, _)) = under {
             self.activate(i);
@@ -3204,7 +3386,35 @@ impl ChartWindow {
 
         // 10. Normale Chart-Navigation (Fadenkreuz, Verschieben, Zoomen).
         if let Some(input) = input::translate(&event) {
+            let gesture_target = self.pressed.or(under.map(|(i, _)| i));
             let changed = self.route(input, under.map(|(i, _)| i), &cells, scale);
+            if matches!(
+                event,
+                WindowEvent::PinchGesture {
+                    phase: TouchPhase::Ended | TouchPhase::Cancelled,
+                    ..
+                } | WindowEvent::MouseWheel {
+                    phase: TouchPhase::Ended | TouchPhase::Cancelled,
+                    ..
+                }
+            ) && let Some(t) = gesture_target
+                && let Some(pane) = self.panes.get_mut(t)
+            {
+                pane.nav.end_gesture();
+            }
+            // Ein echtes Ziehen über den Doppelklick-Radius hinaus oder Scrollen
+            // hebt den gemerkten ersten Klick auf; 1–2 px Wackler bleiben erlaubt.
+            if matches!(
+                input,
+                Input::Lines { .. } | Input::Pixels { .. } | Input::Pinch(_)
+            ) || (self.pressed.is_some()
+                && self
+                    .price_axis_click
+                    .zip(self.mouse)
+                    .is_some_and(|((_, _, pos), m)| !within_double_click_dist(m, pos, scale)))
+            {
+                self.price_axis_click = None;
+            }
             // Das Fadenkreuz folgt der Maus, auch ohne Änderung der Ansicht.
             let cross_moved = !self.crosses_drawn(&cells, scale);
             let Some(g) = self.gfx.as_mut() else {
@@ -3261,6 +3471,7 @@ impl ChartWindow {
                 ..
             } => return Ok(self.key(&event, list, drawings)),
             WindowEvent::Resized(size) => {
+                self.price_axis_click = None;
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
                 };
@@ -3272,9 +3483,13 @@ impl ChartWindow {
                     g.window.request_redraw();
                 }
                 self.track_frame();
+                if self.pressed.is_none() {
+                    self.rehit();
+                }
             }
             WindowEvent::Moved(_) => self.track_frame(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.price_axis_click = None;
                 let Some(g) = self.gfx.as_mut() else {
                     return Ok(None);
                 };
@@ -4570,6 +4785,9 @@ impl ApplicationHandler<UserEvent> for App {
                     // der nächste normale Start soll sie zeigen.
                     if w.can_switch() {
                         w.list = !w.list;
+                        if w.pressed.is_none() {
+                            w.rehit();
+                        }
                         if let Some(g) = w.gfx.as_mut() {
                             g.want_frame();
                         }
@@ -4816,5 +5034,114 @@ mod tests {
             saved.cells[0].as_ref().map(|c| c.bar_size),
             Some(BarSize::H1)
         );
+    }
+
+    #[test]
+    fn double_click_distance_tolerates_jitter_and_rejects_drags() {
+        // 1–2 px Wackler beim Klicken bleiben innerhalb des Doppelklick-Radius.
+        assert!(within_double_click_dist(
+            (770.0, 200.0),
+            (770.0, 201.0),
+            1.0
+        ));
+        assert!(within_double_click_dist(
+            (770.0, 200.0),
+            (773.0, 204.0),
+            1.0
+        ));
+        assert!(!within_double_click_dist(
+            (770.0, 200.0),
+            (770.0, 207.0),
+            1.0
+        ));
+        // Bei 2× Skalierung skaliert der physische Radius mit.
+        assert!(within_double_click_dist(
+            (770.0, 200.0),
+            (770.0, 212.0),
+            2.0
+        ));
+        assert!(!within_double_click_dist(
+            (770.0, 200.0),
+            (770.0, 213.0),
+            2.0
+        ));
+    }
+
+    #[test]
+    fn axis_input_uses_current_pane_origin_after_layout_shift_without_cursor_moved() {
+        let mut w = ChartWindow::new(100, Pane::new(1, Chart::synthetic(), None, METRICS), None);
+        w.panes
+            .push(Pane::new(2, Chart::synthetic(), None, METRICS));
+        w.grid = Grid::new(2, 1).unwrap();
+
+        // Vor Watchlist-Toggle: zwei breite Spalten; Maus steht bei x = 900 in
+        // der Kerzenfläche der rechten Zelle (lokal 398 < plot.width ~430).
+        let before_cells = [
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 500,
+                height: 500,
+            },
+            PlotRect {
+                x0: 502,
+                y0: 0,
+                width: 500,
+                height: 500,
+            },
+        ];
+        w.mouse = Some((900.0, 200.0));
+        w.route(
+            Input::CursorMoved { x: 900.0, y: 200.0 },
+            Some(1),
+            &before_cells,
+            1.0,
+        );
+        assert!(
+            !w.panes[1]
+                .layout(before_cells[1], 1.0)
+                .on_price_axis(900.0 - 502.0, 200.0)
+        );
+
+        // Nach Watchlist-Toggle ohne neues CursorMoved: rechte Zelle ist
+        // verschoben/schmaler, sodass dieselbe Fensterposition (900, 200) nun
+        // auf der Preisachse der rechten Zelle liegt.
+        let after_cells = [
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 460,
+                height: 500,
+            },
+            PlotRect {
+                x0: 462,
+                y0: 0,
+                width: 460,
+                height: 500,
+            },
+        ];
+        assert!(
+            w.panes[1]
+                .layout(after_cells[1], 1.0)
+                .on_price_axis(900.0 - 462.0, 200.0)
+        );
+
+        // Scrollen bei stehender Maus muss die Preisskala zoomen, nicht die Zeit.
+        let spacing_before = w.panes[1].nav.view().unwrap().spacing;
+        assert!(w.route(Input::Lines { x: 0.0, y: 1.0 }, Some(1), &after_cells, 1.0));
+        assert!(w.panes[1].nav.manual_price());
+        assert_eq!(w.panes[1].nav.view().unwrap().spacing, spacing_before);
+
+        // Auch Drücken bei stehender Maus startet ein Preisachsen-Ziehen.
+        w.panes[1].reset_price_scale(after_cells[1], 1.0);
+        w.route(
+            Input::CursorMoved { x: 900.0, y: 200.0 },
+            Some(1),
+            &before_cells,
+            1.0,
+        );
+        w.route(Input::Press, Some(1), &after_cells, 1.0);
+        assert!(w.panes[1].nav.is_price_dragging());
+        w.route(Input::Release, Some(1), &after_cells, 1.0);
     }
 }

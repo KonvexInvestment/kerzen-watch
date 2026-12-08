@@ -35,7 +35,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - `#` und eine Kontraktnummer (conId) öffnet genau diesen Kontrakt, etwa `#756733`. So gehen auch spätere Futures-Monate und Futures außerhalb der Liste oben.
   - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
   - Escape bricht eine Eingabe ab.
-  - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen.
+  - Verschieben und Zoomen gehen mit Touchpad, Mausrad und Ziehen. Zwischen der letzten Kerze und der Preisachse bleibt ein fester kleiner Abstand, der mit jeder neuen Kerze automatisch mitwandert.
+  - **Preisskala:** Ziehen (oder Mausrad, Touchpad und Pinch) auf der Preisachse streckt oder staucht die Kerzen vertikal (nach oben größer, nach unten kleiner). Im manuellen Modus verschiebt Ziehen in der Kerzenfläche zusätzlich senkrecht; ein Doppelklick auf die Preisachse oder ein Klick auf „Auto“ unten rechts stellt die automatische Anpassung wieder her.
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart (im Raster dem aktiven). Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
   - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
 - **Raster:** Ein Fenster zeigt bis zu 4 × 4 Charts nebeneinander.
