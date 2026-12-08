@@ -145,6 +145,14 @@ pub fn cross_key(
     Some((first, last, row))
 }
 
+/// Spalte unter der Pixelspalte `x` (physisch), auch wenn die Maus nicht
+/// über der Kerzenfläche steht (etwa in einer Unterfläche der
+/// Indikatoren).
+pub fn column_at(bars: &[Bar], view: &Viewport, x: f64) -> Option<Column> {
+    let (first, last) = hit_range(bars, view, x)?;
+    Some(column(bars, view, first, last))
+}
+
 /// Fadenkreuz für die Mausposition (physische Pixel im Fenster), wenn die
 /// Maus über der Fläche steht und eine Spalte trifft.
 pub fn crosshair(bars: &[Bar], view: &Viewport, cursor: Option<(f64, f64)>) -> Option<Crosshair> {
@@ -325,6 +333,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 

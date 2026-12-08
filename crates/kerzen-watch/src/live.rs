@@ -244,7 +244,7 @@ impl Live {
                 self.series.bar_size(),
             ),
             // Betrifft die Watchlist, nicht den Chart.
-            Wish::Group(_) | Wish::Raster(_) => return None,
+            Wish::Group(_) | Wish::Raster(_) | Wish::Indicator(_) => return None,
         };
         self.generation += 1;
         self.worker.as_ref()?.switch(Switch {
@@ -698,6 +698,7 @@ impl Live {
             min_tick: 0.01,
             time_zone: TimeZone::UTC,
             bar_size: self.series.bar_size(),
+            kind: kw_core::InstrumentKind::Stock,
         }
     }
 
@@ -826,6 +827,7 @@ impl Live {
                     self.epoch = None;
                 }
                 chart.min_tick = instrument.min_tick;
+                chart.kind = instrument.kind;
                 chart.time_zone = instrument.exchange_time_zone().unwrap_or_else(|| {
                     log::warn!(
                         "Zeitzone {:?} unbekannt, Zeitachse in UTC",
@@ -1172,6 +1174,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close,
+            volume: 0.0,
         }
     }
 
@@ -1936,6 +1939,7 @@ mod tests {
             high: price,
             low: price,
             close: price,
+            volume: 0.0,
         };
         let (mut live, mut chart, mut nav) = setup();
         live.apply(

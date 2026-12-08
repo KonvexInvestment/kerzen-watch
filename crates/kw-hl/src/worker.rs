@@ -1481,6 +1481,7 @@ mod tests {
                     high: 6000.0,
                     low: 5940.0,
                     close: 5940.0,
+                    volume: 0.0,
                 }],
             )])),
             fail_candles: Mutex::new(false),
@@ -1496,6 +1497,7 @@ mod tests {
             high: 6055.0,
             low: 6040.0,
             close: 6050.0,
+            volume: 0.0,
         };
         engine.set_charts(
             vec![ChartWatch {
@@ -1581,6 +1583,7 @@ mod tests {
                     high: 5970.0,
                     low: 5940.0,
                     close: 5970.0,
+                    volume: 0.0,
                 },
             },
             sat,
@@ -1630,6 +1633,7 @@ mod tests {
             high: 151.0,
             low: 149.0,
             close: 150.0,
+            volume: 0.0,
         };
         let src = FakeSource {
             coins: Mutex::new(vec!["xyz:NVDA".into(), "para:NVDA".into()]),
@@ -1646,6 +1650,7 @@ mod tests {
                         high: 152.0,
                         low: 150.0,
                         close: 151.5,
+                        volume: 0.0,
                     }],
                 ),
                 (
@@ -1656,6 +1661,7 @@ mod tests {
                         high: 153.0,
                         low: 150.5,
                         close: 152.0,
+                        volume: 0.0,
                     }],
                 ),
             ])),
@@ -1763,6 +1769,7 @@ mod tests {
             high: 1000.0,
             low: 1000.0,
             close: 1000.0,
+            volume: 0.0,
         };
         engine.set_charts(
             vec![ChartWatch {
@@ -1797,6 +1804,7 @@ mod tests {
             high: p,
             low: p,
             close: p,
+            volume: 0.0,
         };
         let src = FakeSource {
             coins: Mutex::new(vec!["xyz:SP500".into()]),
@@ -1925,6 +1933,7 @@ mod tests {
                             high: 100.0,
                             low: 100.0,
                             close: 100.0,
+                            volume: 0.0,
                         },
                         bar_size: BarSize::H1,
                         ib_covered_at: Some(fri_close + 60),
@@ -1939,6 +1948,7 @@ mod tests {
                         high: 50.0,
                         low: 50.0,
                         close: 50.0,
+                        volume: 0.0,
                     },
                     bar_size: BarSize::H1,
                     ib_covered_at: Some(fri_close + 60),
@@ -2024,6 +2034,7 @@ mod tests {
                     high: 6060.0,
                     low: 5940.0,
                     close: 6060.0,
+                    volume: 0.0,
                 }],
             )])),
             fail_candles: Mutex::new(false),
@@ -2040,6 +2051,7 @@ mod tests {
                     high: 6050.0,
                     low: 6050.0,
                     close: 6050.0,
+                    volume: 0.0,
                 },
                 bar_size: BarSize::M5,
                 ib_covered_at: Some(win_start + 60),
@@ -2061,6 +2073,7 @@ mod tests {
                     high: 6055.0,
                     low: 6040.0,
                     close: 6050.0,
+                    volume: 0.0,
                 }),
                 ib_covered_at: Some(win_start + 60),
                 ib_live: true,

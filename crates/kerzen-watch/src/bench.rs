@@ -27,7 +27,9 @@
 
 use std::time::{Duration, Instant};
 
-use kw_core::{Bar, ChartLayout, Input, Navigator, PlotRect, chart_scene, crosshair};
+use kw_core::indicators::{self, IndicatorSet};
+use kw_core::studies::StudyLayer;
+use kw_core::{Bar, ChartLayout, Decor, Input, Navigator, PlotRect, chart_scene, crosshair};
 use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT, gpu, offscreen};
 
 use crate::chart::{Axes, Chart};
@@ -130,6 +132,8 @@ pub fn synthetic_bars(n: usize) -> Vec<Bar> {
                 high,
                 low,
                 close,
+                // Ohne eigene Zufallszahl, damit die Preise gleich bleiben.
+                volume: (800.0 + ((i * 7919) % 2400) as f64 + (close - open).abs() * 300.0).round(),
             }
         })
         .collect()
@@ -448,6 +452,12 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
     let mut renderer = Renderer::new(device, queue, TARGET_FORMAT, Palette::default());
     let chart = Chart::synthetic();
     let axes = Axes::new(&chart, kw_render::metrics());
+    // Wie jeder neue Chart mit Volumen (Codex Indikatoren R1).
+    let mut studies = IndicatorSet::new(&indicators::default_list(), chart.session_rule());
+    studies.update(&chart.bars, kw_core::Change::Full);
+    let layer = StudyLayer {
+        outputs: studies.outputs(),
+    };
     let bars = chart.bars;
     let layout = layout_for(&config, &axes);
     let plot = layout.plot;
@@ -470,7 +480,11 @@ pub fn run(config: BenchConfig) -> Result<Report, String> {
         }
         drawn_cross = Some(cross_key(&nav, &bars));
         let view = nav.layout(&bars, plot, config.scale);
-        let scene = chart_scene(&bars, &view, &layout, axes.decor(), nav.cursor());
+        let decor = Decor {
+            studies: Some(&layer),
+            ..axes.decor()
+        };
+        let scene = chart_scene(&bars, &view, &layout, decor, nav.cursor());
         renderer
             .prepare(
                 device,

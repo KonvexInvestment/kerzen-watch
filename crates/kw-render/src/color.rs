@@ -77,6 +77,8 @@ pub struct Palette {
     pub long_option: Srgb8,
     pub entry: Srgb8,
     pub manual: Srgb8,
+    /// Indikatoren in der Reihenfolge ihrer Auswahl ([`Ink::Study`]).
+    pub study: [Srgb8; kw_core::studies::STUDY_COLORS as usize],
 }
 
 impl Default for Palette {
@@ -101,6 +103,16 @@ impl Default for Palette {
             long_option: Srgb8::new(0x81, 0xd4, 0xfa),
             entry: Srgb8::new(0xe0, 0xe0, 0xe0),
             manual: Srgb8::new(0x5c, 0x8d, 0xff),
+            study: [
+                Srgb8::new(0xff, 0x98, 0x00),
+                Srgb8::new(0x29, 0x96, 0xf3),
+                Srgb8::new(0xe0, 0x40, 0xfb),
+                Srgb8::new(0x00, 0xbc, 0xd4),
+                Srgb8::new(0xff, 0xeb, 0x3b),
+                Srgb8::new(0x8b, 0xc3, 0x4a),
+                Srgb8::new(0xf0, 0x62, 0x92),
+                Srgb8::new(0xbd, 0xbd, 0xbd),
+            ],
         }
     }
 }
@@ -154,7 +166,14 @@ impl Palette {
             Ink::Background => self.background,
             Ink::Drawing(color) => self.drawing(color),
             Ink::Line(kind) => self.line(kind),
+            Ink::Study(n) => self.study_color(n),
+            Ink::Volume(direction) => self.of(direction),
         }
+    }
+
+    /// Farbe des Indikators Nummer `n` (von vorn nach der letzten Farbe).
+    pub fn study_color(&self, n: u8) -> Srgb8 {
+        self.study[usize::from(n) % self.study.len()]
     }
 
     /// Farbe einer Zeichnung.
@@ -191,6 +210,7 @@ impl Palette {
             TextStyle::OnLine => self.background,
             TextStyle::Drawing(color) => self.drawing(color),
             TextStyle::Accent => self.accent,
+            TextStyle::Study(n) => self.study_color(n),
         }
     }
 }

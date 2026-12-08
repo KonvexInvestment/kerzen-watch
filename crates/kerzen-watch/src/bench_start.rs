@@ -81,6 +81,7 @@ fn bars(count: usize) -> Vec<Bar> {
                 high: base + 1.0,
                 low: base - 1.0,
                 close: base + 0.5,
+                volume: 0.0,
             }
         })
         .collect()

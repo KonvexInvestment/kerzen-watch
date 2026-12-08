@@ -1297,7 +1297,8 @@ pub fn draw_layer(
     let box_h = i64::from(layout.box_h);
     let scale = layout.scale;
     let price_clip = area(pw + 1, 0, w - pw - 1, ph);
-    let time_clip = area(0, ph + 1, w, h - ph - 1);
+    let tt = layout.time_top();
+    let time_clip = area(0, tt + 1, w, h - tt - 1);
 
     let visible = if layer.hidden { &[] } else { layer.drawings };
     let iter = visible.iter().chain(layer.draft);
@@ -1383,7 +1384,7 @@ pub fn draw_layer(
                     if let Some(lab) = make_label(
                         text,
                         left + pad_x,
-                        ph + 1 + pad_y,
+                        tt + 1 + pad_y,
                         TextStyle::OnLine,
                         time_clip,
                     ) {
@@ -2029,6 +2030,7 @@ mod tests {
                 high: 102.0 + i as f64 * 0.5,
                 low: 98.0 + i as f64 * 0.5,
                 close: 101.0 + i as f64 * 0.5,
+                volume: 0.0,
             })
             .collect()
     }
@@ -2429,6 +2431,7 @@ mod tests {
                     high: p + 4.0,
                     low: p - 4.0,
                     close: p + 2.0,
+                    volume: 0.0,
                 }
             })
             .collect();
@@ -2561,6 +2564,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.5,
+                volume: 0.0,
             })
             .collect();
         let t_a = hourly[2].time + 300; // +5m
@@ -2582,6 +2586,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.0,
+                volume: 0.0,
             })
             .collect();
         bars[43].high = 120.0;

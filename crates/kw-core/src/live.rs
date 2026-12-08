@@ -310,6 +310,7 @@ mod tests {
             high: 12.0,
             low: 9.0,
             close,
+            volume: 0.0,
         }
     }
 

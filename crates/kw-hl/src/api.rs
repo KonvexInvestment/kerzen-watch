@@ -228,6 +228,7 @@ mod tests {
                 high: 101.0,
                 low: 99.0,
                 close: 100.5,
+                volume: 0.0,
             },
             Bar {
                 time: 1_796_000_000, // endet erst 45 min nach anchor!
@@ -235,6 +236,7 @@ mod tests {
                 high: 105.0,
                 low: 100.0,
                 close: 104.0,
+                volume: 0.0,
             },
         ];
         assert_eq!(last_completed_close(&h1, 3600, anchor), Some(100.5));

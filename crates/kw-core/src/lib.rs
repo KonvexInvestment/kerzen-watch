@@ -20,6 +20,8 @@ pub mod fixture;
 pub mod geometry;
 pub mod holdings;
 pub mod hours;
+pub mod indicator_menu;
+pub mod indicators;
 pub mod instrument;
 pub mod live;
 pub mod nav;
@@ -30,6 +32,7 @@ pub mod raster;
 pub mod schedule;
 pub mod settings;
 pub mod sidebar;
+pub mod studies;
 pub mod text;
 pub mod time_axis;
 pub mod toolbar;
@@ -39,7 +42,7 @@ pub mod tz;
 pub mod view;
 pub mod weekend;
 
-pub use bar::{Bar, BarError, BarSize, Series, SeriesError};
+pub use bar::{Bar, BarError, BarSize, Change, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
 pub use chart::{AutoButton, ChartLayout, Decor, chart_scene};
 pub use decimal::Tick;
@@ -51,10 +54,12 @@ pub use drawings::{
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{
     Column, Direction, DrawingColor, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene, Stroke,
-    TextStyle,
+    Target, TargetTag, TextStyle,
 };
 pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};
+pub use indicator_menu::{IndicatorMenuLayout, indicator_menu_scene};
+pub use indicators::{Indicator, IndicatorSet, Output, Place, SessionRule};
 pub use instrument::{Instrument, InstrumentKind};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};

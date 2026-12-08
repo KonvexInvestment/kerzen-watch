@@ -1073,6 +1073,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close: 10.5,
+            volume: 0.0,
         };
         series.snapshot(1, span, vec![bar]).unwrap();
         feed.ready(series, span, 0, 0, 0);
@@ -1292,6 +1293,7 @@ mod tests {
             high: 2.0,
             low: 0.5,
             close: 1.5,
+            volume: 0.0,
         }];
         let key = Hub::series_key(&instrument, BarSize::M5);
         assert!(key.use_rth, "Aktie: reguläre Handelszeit");

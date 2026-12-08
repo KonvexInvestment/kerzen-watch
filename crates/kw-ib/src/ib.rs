@@ -37,6 +37,7 @@ use crate::select::{
     select_index, select_stock,
 };
 use crate::throttle::{SEARCH_PREFIX, Throttle};
+use kw_core::bar::clean_volume;
 use kw_core::tz::{exchange_zone, normalize_time_zone};
 
 /// Frist für den Verbindungsaufbau.
@@ -1307,6 +1308,8 @@ pub fn map_bars(
             high: b.high,
             low: b.low,
             close: b.close,
+            // IB meldet „kein Volumen“ als -1 (etwa bei Indizes).
+            volume: clean_volume(b.volume),
         };
         if dated {
             // `max`/`min` übergehen NaN; die Prüfregel weist es danach ab.
@@ -1475,17 +1478,31 @@ mod tests {
                     open: 10.0,
                     high: 11.0,
                     low: 9.5,
-                    close: 10.5
+                    close: 10.5,
+                    volume: 0.0,
                 },
                 Bar {
                     time: 1_800_000_300,
                     open: 10.5,
                     high: 10.5,
                     low: 10.5,
-                    close: 10.5
+                    close: 10.5,
+                    volume: 0.0,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn volume_is_taken_over_and_unknown_volume_is_zero() {
+        let mut a = ib_bar(1_800_000_000, 10.0, 11.0, 9.5, 10.5);
+        a.volume = 1234.0;
+        let mut b = ib_bar(1_800_000_300, 10.5, 10.5, 10.5, 10.5);
+        b.volume = -1.0;
+        let m = map_bars(&[a, b], BarSize::M5, None);
+        assert_eq!(m.rejected, 0);
+        assert_eq!(m.bars[0].volume, 1234.0);
+        assert_eq!(m.bars[1].volume, 0.0, "IB meldet kein Volumen als -1");
     }
 
     #[test]

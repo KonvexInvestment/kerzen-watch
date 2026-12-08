@@ -41,6 +41,7 @@ fn bar(open: f64, high: f64, low: f64, close: f64) -> Bar {
         high,
         low,
         close,
+        volume: 0.0,
     }
 }
 

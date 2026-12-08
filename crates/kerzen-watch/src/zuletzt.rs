@@ -33,12 +33,23 @@
 //! fenster=SPY 5m 40,60 1600x900 raster=2x2 aktiv=1 zelle=QQQ:5m zelle=RTY:5m zelle=VX:1h
 //! ```
 //!
+//! Indikatoren (Paket „Volumen und Indikatoren“): `ind=N:LISTE` je Zelle
+//! `N` (ab 0, die erste ist der Chart vorn), deren Auswahl vom Standard
+//! (nur Volumen) abweicht, als Speicherwörter mit Komma
+//! ([`kw_core::indicators::list_word`]), `-` für keine. Ohne Angabe gilt
+//! der Standard; ältere Fassungen übergehen das Wort.
+//!
+//! ```text
+//! fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m ind=0:vol,sma20,rsi14 ind=1:-
+//! ```
+//!
 //! Die Datei aus „Alltag ohne Terminal“ (`symbol=`, `exchange=`,
 //! `barsize=`) gilt weiter als ein Fenster.
 
 use std::path::{Path, PathBuf};
 
 use kw_core::BarSize;
+use kw_core::indicators::{self, Indicator};
 use kw_core::raster::Grid;
 use kw_ib::select::parse_con_id;
 
@@ -51,6 +62,8 @@ const ACTIVE: &str = "aktiv=";
 const CELL: &str = "zelle=";
 /// Feld „alle“ an.
 const SAME_SIZE: &str = "zeit=alle";
+/// Auswahl der Indikatoren einer Zelle.
+const INDICATORS: &str = "ind=";
 /// Platzhalter einer Zelle ohne speicherbaren Chart.
 const NO_CELL: &str = "-";
 
@@ -107,6 +120,9 @@ pub struct Saved {
     pub cells: Vec<Option<ChartSpec>>,
     /// Eine Kerzengröße gilt für alle Zellen (`zeit=alle`).
     pub same_size: bool,
+    /// Auswahl der Indikatoren je Zelle (Nummer ab 0), nur wo sie vom
+    /// Standard abweicht; aufsteigend nach Zelle.
+    pub indicators: Vec<(usize, Vec<Indicator>)>,
 }
 
 impl Default for Saved {
@@ -119,6 +135,7 @@ impl Default for Saved {
             active: 0,
             cells: Vec::new(),
             same_size: false,
+            indicators: Vec::new(),
         }
     }
 }
@@ -228,7 +245,26 @@ fn parse_window(value: &str) -> Option<Saved> {
         .and_then(|a| a.parse::<usize>().ok())
         .filter(|a| *a < grid.count())
         .unwrap_or(0);
+    let mut chosen: Vec<(usize, Vec<Indicator>)> = Vec::new();
+    for w in keyed.iter().filter_map(|w| w.strip_prefix(INDICATORS)) {
+        let Some((k, list)) = w.split_once(':') else {
+            continue;
+        };
+        let Ok(k) = k.parse::<usize>() else {
+            continue;
+        };
+        // Ohne ein lesbares Wort (außer `-`) gilt der Standard.
+        let parsed = indicators::parse_list(list);
+        if parsed.is_empty() && list.trim() != "-" {
+            continue;
+        }
+        if k < grid.count() && !chosen.iter().any(|(c, _)| *c == k) {
+            chosen.push((k, parsed));
+        }
+    }
+    chosen.sort_by_key(|(k, _)| *k);
     Some(Saved {
+        indicators: chosen,
         list,
         chart: ChartSpec {
             symbol: symbol.to_ascii_uppercase(),
@@ -308,6 +344,11 @@ impl Zuletzt {
                         )),
                         None => text.push_str(&format!(" {CELL}{NO_CELL}")),
                     }
+                }
+            }
+            for (k, list) in &w.indicators {
+                if *k < w.grid.count() && *list != indicators::default_list() {
+                    text.push_str(&format!(" {INDICATORS}{k}:{}", indicators::list_word(list)));
                 }
             }
             text.push('\n');
@@ -596,5 +637,45 @@ mod tests {
         if let Ok(root) = root {
             assert!(!d.starts_with(root), "{}", d.display());
         }
+    }
+
+    #[test]
+    fn indicators_are_kept_per_cell_and_only_when_not_the_default() {
+        use kw_core::Indicator;
+        let line = "fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m \
+                    ind=0:vol,sma50,rsi14 ind=1:- ind=7:sma20 ind=1:ema9 ind=x:vol ind=0\n";
+        let w = &Zuletzt::parse(line).windows[0];
+        assert_eq!(
+            w.indicators,
+            vec![
+                (
+                    0,
+                    vec![Indicator::Volume, Indicator::Sma(50), Indicator::Rsi(14)]
+                ),
+                (1, Vec::new()),
+            ]
+        );
+        // Zurück in den Text, dann gleich gelesen.
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![w.clone()],
+        };
+        assert_eq!(Zuletzt::parse(&z.to_text()).windows[0], *w);
+        assert!(z.to_text().contains(" ind=0:vol,sma50,rsi14 ind=1:-"));
+        // Der Standard (nur Volumen) und unlesbare Listen stehen nicht da.
+        let mut plain = w.clone();
+        plain.indicators = vec![(0, vec![Indicator::Volume])];
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 1,
+            windows: vec![plain],
+        };
+        assert!(!z.to_text().contains("ind="));
+        let w = &Zuletzt::parse("fenster=SPY 5m ind=0:quatsch\n").windows[0];
+        assert!(w.indicators.is_empty());
+        // Ein Chart ohne Raster behält seine Auswahl.
+        let w = &Zuletzt::parse("fenster=SPY 5m ind=0:bb20-2.5\n").windows[0];
+        assert_eq!(w.indicators, vec![(0, vec![Indicator::Bollinger(20, 25)])]);
     }
 }

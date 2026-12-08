@@ -1,6 +1,7 @@
 //! Einheitliche Kopfleiste oben über das ganze Fenster:
 //! Symbol-Auswahl/Suche, Kerzengrößen, Layout-Wahl (`1×1` … `4×4`),
-//! Zeitraum-Synchronisation (`alle`), Watchlist-Schalter und Einstellungen.
+//! Zeitraum-Synchronisation (`alle`), Indikatoren, Watchlist-Schalter und
+//! Einstellungen.
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────────────┐
@@ -18,6 +19,7 @@
 use crate::bar::BarSize;
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{DrawingColor, Ink, Label, Overlay, Scene, Stroke, TextStyle};
+use crate::indicator_menu::INDICATORS_LABEL;
 use crate::nav::normalize_scale;
 use crate::raster::Grid;
 use crate::text::TextMetrics;
@@ -54,6 +56,8 @@ pub enum TopBarHit {
     SyncToggle,
     ToggleList,
     Settings,
+    /// Menü „Indikatoren“ ([`crate::indicator_menu`]).
+    Indicators,
 }
 
 /// Zustand der Kopfleiste für Layout und Zeichnen.
@@ -71,6 +75,8 @@ pub struct TopBarState<'a> {
     pub same_size: bool,
     pub list_open: bool,
     pub settings_open: bool,
+    /// Menü „Indikatoren“ offen.
+    pub indicators_open: bool,
     /// Live-Fenster mit Wechselmöglichkeit (`false` bei Testdatei/künstlich).
     pub can_switch: bool,
 }
@@ -89,6 +95,8 @@ pub struct TopBarLayout {
     pub symbol_box: (i64, i64, i64, i64),
     /// Rechteck des Layout-Schalters `(x, y, w, h)` für das Layout-Popover.
     pub layout_box: Option<(i64, i64, i64, i64)>,
+    /// Rechteck des Felds „Indikatoren“ für dessen Menü.
+    pub indicators_box: Option<UiBox>,
     /// Alle klickbaren Felder `(x, y, w, h, hit)`.
     fields: Vec<(i64, i64, i64, i64, TopBarHit)>,
     /// x-Koordinaten der senkrechten Trennstriche.
@@ -169,6 +177,16 @@ impl TopBarLayout {
             }
         }
 
+        // Indikatoren (auch bei Testdatei und künstlicher Reihe).
+        let mut indicators_box = None;
+        let iw = text_w(INDICATORS_LABEL) + 2 * pad_x;
+        let ix = right_edge - iw;
+        if ix > pad_x {
+            indicators_box = Some((ix, btn_y, iw, btn_h));
+            fields.push((ix, btn_y, iw, btn_h, TopBarHit::Indicators));
+            right_edge = ix - div_gap;
+        }
+
         // --- Linke Gruppe (Symbolfeld, dann Kerzengrößen) ---
         let mut left = pad_x;
         let sym_display = match state.search_text {
@@ -218,6 +236,7 @@ impl TopBarLayout {
             pad_y,
             symbol_box,
             layout_box,
+            indicators_box,
             fields,
             dividers,
         })
@@ -266,12 +285,13 @@ impl TopBarLayout {
                 }
             }
             TopBarHit::Settings => "Einstellungen (Befehl/Strg+,)",
+            TopBarHit::Indicators => "Indikatoren wählen oder tippen, z. B. /sma 50",
         };
         Some(((fx, fy, fw, fh), text))
     }
 }
 
-fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
+pub(crate) fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -284,7 +304,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
     })
 }
 
-fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
+pub(crate) fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
     PlotRect {
         x0: i32::try_from(x0).unwrap_or(i32::MAX),
         y0: i32::try_from(y0).unwrap_or(i32::MAX),
@@ -293,7 +313,13 @@ fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
     }
 }
 
-fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
+pub(crate) fn label(
+    text: &str,
+    left: i64,
+    top: i64,
+    style: TextStyle,
+    clip: PlotRect,
+) -> Option<Label> {
     (!text.is_empty()).then_some(())?;
     Some(Label {
         text: text.to_owned(),
@@ -305,7 +331,7 @@ fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> O
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_ui_line(
+pub(crate) fn push_ui_line(
     scene: &mut Scene,
     x0: f64,
     y0: f64,
@@ -329,7 +355,7 @@ fn push_ui_line(
     });
 }
 
-fn push_frame(scene: &mut Scene, x: i64, y: i64, w: i64, h: i64, b: i64, ink: Ink) {
+pub(crate) fn push_frame(scene: &mut Scene, x: i64, y: i64, w: i64, h: i64, b: i64, ink: Ink) {
     for (rx, ry, rw, rh) in [
         (x, y, w, b),
         (x, y + h - b, w, b),
@@ -528,6 +554,31 @@ pub fn topbar_scene(
                 };
                 scene.labels.extend(label(
                     SYNC_LABEL,
+                    fx + (fw - tw) / 2,
+                    text_top,
+                    style,
+                    area(fx, fy, fw, fh),
+                ));
+            }
+            TopBarHit::Indicators => {
+                if state.indicators_open {
+                    scene
+                        .overlays
+                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
+                    push_frame(scene, fx, fy, fw, fh, sep, Ink::Accent);
+                } else if is_hover {
+                    scene
+                        .overlays
+                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
+                }
+                let tw = i64::from(l.metrics.box_width(INDICATORS_LABEL, l.scale));
+                let style = if state.indicators_open || is_hover {
+                    TextStyle::Crosshair
+                } else {
+                    TextStyle::Strong
+                };
+                scene.labels.extend(label(
+                    INDICATORS_LABEL,
                     fx + (fw - tw) / 2,
                     text_top,
                     style,
@@ -1138,6 +1189,7 @@ mod tests {
             list_open: true,
             settings_open: false,
             can_switch: true,
+            indicators_open: false,
         }
     }
 

@@ -820,6 +820,7 @@ mod tests {
             high: 101.0,
             low: 99.0,
             close: 100.5,
+            volume: 0.0,
         };
         let other = kw_core::Bar {
             close: 50.25,

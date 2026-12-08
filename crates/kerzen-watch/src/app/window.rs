@@ -1,0 +1,1160 @@
+//! Ein Fenster ([`ChartWindow`]): Leisten, Raster, Weiterreichen der
+//! Eingaben an die Zellen, Wechsel und Ereignisse der Worker.
+
+use super::*;
+
+/// Ein Fenster mit Kopfleiste, Werkzeugleiste links, Charts im Raster und
+/// Watchlist rechts.
+pub(super) struct ChartWindow {
+    /// Nummer des Fensters (eigene Grafik bei verlorenem Gerät).
+    pub(super) id: u64,
+    /// Charts in Lesereihenfolge; immer so viele, wie das Raster Zellen
+    /// hat.
+    pub(super) panes: Vec<Pane>,
+    pub(super) grid: Grid,
+    /// Zelle, auf die Watchlist, Tastatur, Kopfleiste und Titel wirken.
+    pub(super) active: usize,
+    /// Grafisches Layout-Popover unter der Kopfleiste offen.
+    pub(super) layout_open: bool,
+    /// Feld „alle“: Eine Kerzengröße gilt für alle Zellen.
+    pub(super) same_size: bool,
+    /// Menü „Indikatoren“ unter der Kopfleiste offen; es wirkt auf die
+    /// aktive Zelle.
+    pub(super) indicators_open: bool,
+    /// Menü der Einstellungen offen ([`kw_core::settings`]).
+    pub(super) settings_open: bool,
+    /// Zelle, in der die Maustaste gedrückt wurde: Bewegung, Rad und
+    /// Loslassen gehen bis zum Loslassen dorthin.
+    pub(super) pressed: Option<usize>,
+    /// Zelle, in der die Maus zuletzt stand.
+    pub(super) hover: Option<usize>,
+    /// Zelle, die die Maus beim Verlassen des Fensters zuletzt hatte; nur
+    /// sie bekommt den Wiedereintritt (sonst stünde unter Windows in jeder
+    /// Zelle ein altes Fadenkreuz).
+    pub(super) left_from: Option<usize>,
+    /// Zuletzt ans Fenster gegebene Mindestgröße.
+    pub(super) min_applied: Option<(f64, f64)>,
+    /// Bilder ohne Text in Folge.
+    pub(super) text_failures: u32,
+    pub(super) gfx: Option<Gfx>,
+    pub(super) frames: u64,
+    /// Getipptes Symbol, Kerzengröße oder Raster.
+    pub(super) entry: Entry,
+    pub(super) modifiers: ModifiersState,
+    /// Lage beim Öffnen.
+    pub(super) place: Option<Frame>,
+    /// Lage und Größe für `zuletzt.txt`, nachgeführt beim Bewegen und bei
+    /// jeder Größenänderung.
+    pub(super) frame: Option<Frame>,
+    /// Watchlist-Leiste eingeblendet.
+    pub(super) list: bool,
+    /// Letzte Mausposition im Fenster, physisch; `None` draußen.
+    pub(super) mouse: Option<(f64, f64)>,
+    /// Mausposition beim Verlassen des Fensters.
+    pub(super) left_at: Option<(f64, f64)>,
+    /// Zuletzt gesetzter Mauszeiger (vermeidet unnötige Aufrufe ans System).
+    pub(super) cursor_icon: CursorIcon,
+    /// Erste gezeigte Zeile der Leiste (Blättern in langen Listen).
+    pub(super) list_first: usize,
+    /// Beim nächsten Bild die Zeile des Charts in den sichtbaren Teil holen.
+    pub(super) list_reveal: bool,
+    /// Angefangene Zeile beim Blättern mit dem Touchpad, physisch.
+    pub(super) list_scroll_px: f64,
+    /// Start-Index der linken Werkzeugleiste in sehr niedrigen Fenstern.
+    pub(super) rail_scroll: usize,
+    /// Angefangener Scroll-Schritt der linken Werkzeugleiste (Touchpad).
+    pub(super) rail_scroll_px: f64,
+    /// Aktives Werkzeug der linken Leiste.
+    pub(super) tool: DrawTool,
+    /// Standardstil für neue Zeichnungen (merkt sich letzte Wahl).
+    pub(super) draw_color: DrawingColor,
+    pub(super) draw_style: LineStyle,
+    pub(super) draw_width: StrokeWidth,
+    /// OHLC-Magnet ein/aus.
+    pub(super) magnet: bool,
+    /// Nach dem Zeichnen im gewählten Werkzeug bleiben.
+    pub(super) stay_in_tool: bool,
+    /// Alle Zeichnungen vorübergehend ausblenden.
+    pub(super) drawings_hidden: bool,
+    /// Aktuell markierte Zeichnung (Symbolschlüssel und ID).
+    pub(super) selected_drawing: Option<(String, u64)>,
+    /// Zeichnung unter der Maus (Zelle und Treffer).
+    pub(super) hovered_drawing: Option<(usize, DrawingHit)>,
+    /// Laufendes Ziehen einer Zeichnung: Zelle, Ziehdaten, Stand davor (Undo).
+    pub(super) drag_drawing: Option<(usize, DrawingDrag, BTreeMap<String, Vec<Drawing>>)>,
+    /// Laufender Entwurf beim Setzen einer neuen Zeichnung.
+    pub(super) draft: Option<DraftState>,
+    /// Abgeschlossene flüchtige Messung (Zelle und Endpunkte).
+    pub(super) measure: Option<(usize, MeasureOverlay)>,
+    /// Hover-Zustände für Chrom-Elemente (für direktes visuelles Feedback).
+    pub(super) hover_top: Option<TopBarHit>,
+    pub(super) hover_rail: Option<RailHit>,
+    pub(super) hover_layout: Option<LayoutPopoverHit>,
+    pub(super) hover_indicator: Option<Indicator>,
+    pub(super) hover_search: Option<usize>,
+    pub(super) hover_draw_bar: Option<DrawingBarHit>,
+    pub(super) hover_list_row: Option<usize>,
+    pub(super) hover_list_add: bool,
+    /// Zelle, deren Schaltfläche „Auto“ unter der Preisachse überfahren wird.
+    pub(super) hover_auto: Option<usize>,
+    /// Letzter Klick auf eine Preisachse (Zelle, Zeitpunkt, Fensterposition)
+    /// zur Erkennung eines Doppelklicks (Zurücksetzen auf Automatik).
+    pub(super) price_axis_click: Option<(usize, Instant, (f64, f64))>,
+    /// Zählt jeden Symbol- oder Kerzengrößenwechsel einer Zelle (vermeidet
+    /// Watch-Scans bei bloßer Mausbewegung oder Neuzeichnen).
+    pub(super) switch_seq: u64,
+}
+
+impl ChartWindow {
+    pub(super) fn new(id: u64, pane: Pane, place: Option<Frame>) -> ChartWindow {
+        ChartWindow {
+            id,
+            panes: vec![pane],
+            grid: Grid::ONE,
+            active: 0,
+            layout_open: false,
+            indicators_open: false,
+            same_size: false,
+            settings_open: false,
+            pressed: None,
+            hover: None,
+            left_from: None,
+            min_applied: None,
+            text_failures: 0,
+            gfx: None,
+            frames: 0,
+            entry: Entry::default(),
+            modifiers: ModifiersState::empty(),
+            place,
+            frame: place,
+            list: true,
+            mouse: None,
+            left_at: None,
+            cursor_icon: CursorIcon::Crosshair,
+            list_first: 0,
+            list_reveal: true,
+            list_scroll_px: 0.0,
+            rail_scroll: 0,
+            rail_scroll_px: 0.0,
+            tool: DrawTool::Crosshair,
+            draw_color: DrawingColor::Blue,
+            draw_style: LineStyle::Solid,
+            draw_width: StrokeWidth::Thin,
+            magnet: false,
+            stay_in_tool: false,
+            drawings_hidden: false,
+            selected_drawing: None,
+            hovered_drawing: None,
+            drag_drawing: None,
+            draft: None,
+            measure: None,
+            hover_top: None,
+            hover_rail: None,
+            hover_layout: None,
+            hover_indicator: None,
+            hover_search: None,
+            hover_draw_bar: None,
+            hover_list_row: None,
+            hover_list_add: false,
+            hover_auto: None,
+            price_axis_click: None,
+            switch_seq: 0,
+        }
+    }
+
+    /// Ein neues Bild.
+    pub(super) fn want_frame(&mut self) {
+        if let Some(g) = self.gfx.as_mut() {
+            g.want_frame();
+        }
+    }
+
+    /// Der Chart der aktiven Zelle.
+    pub(super) fn current(&self) -> &Pane {
+        &self.panes[self.active]
+    }
+
+    /// Live-Charts, die wechseln können (kein Mitschnitt, keine Testdatei).
+    pub(super) fn can_switch(&self) -> bool {
+        self.panes.first().is_some_and(Pane::can_switch)
+    }
+
+    /// Kopfleiste und linke Werkzeugleiste zeigen: bei allen Live-Fenstern
+    /// ohne `--record` und bei interaktiven Datei-/künstlichen Charts.
+    pub(super) fn has_chrome(&self) -> bool {
+        self.can_switch()
+            || self
+                .panes
+                .first()
+                .is_some_and(|p| p.live.is_none() && p.auto_pan.is_none())
+    }
+
+    pub(super) fn scale(&self) -> Option<f64> {
+        Some(self.gfx.as_ref()?.window.scale_factor())
+    }
+
+    /// Mindestgröße der reinen Chart-Fläche (ohne Kopfleiste, Werkzeugleiste
+    /// und Watchlist), in logischen Punkten.
+    pub(super) fn chart_min_size(&self) -> (f64, f64) {
+        if self.grid == Grid::ONE {
+            return self.panes[0].axes.min_window;
+        }
+        let (mut w, mut h) = (0.0_f64, 0.0_f64);
+        for p in &self.panes {
+            w = w.max(p.axes.min_cell.0);
+            h = h.max(p.axes.min_cell.1);
+        }
+        let (cols, rows) = (f64::from(self.grid.cols), f64::from(self.grid.rows));
+        let w = cols * w + (cols - 1.0) * SEP_LOGICAL;
+        let h = rows * h + (rows - 1.0) * SEP_LOGICAL;
+        (w.max(MIN_WINDOW_LOGICAL.0), h.max(MIN_WINDOW_LOGICAL.1))
+    }
+
+    /// Kleinste Fenstergröße in logischen Punkten, inkl. Kopfleiste und linker
+    /// Werkzeugleiste.
+    pub(super) fn min_size(&self) -> (f64, f64) {
+        let (w, h) = self.chart_min_size();
+        if !self.has_chrome() {
+            return (w, h);
+        }
+        let top_h = topbar_height_logical(self.panes[0].axes.metrics);
+        let rail_w = toolrail_width_logical();
+        (w + rail_w, h + top_h)
+    }
+
+    /// Gibt eine neue Mindestgröße ans Fenster; ist es kleiner, wächst es
+    /// mit.
+    pub(super) fn apply_min_size(&mut self) {
+        let (min_w, min_h) = self.min_size();
+        if self.min_applied == Some((min_w, min_h)) {
+            return;
+        }
+        let Some(g) = self.gfx.as_ref() else {
+            return;
+        };
+        self.min_applied = Some((min_w, min_h));
+        g.window
+            .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
+        let size = g
+            .window
+            .inner_size()
+            .to_logical::<f64>(g.window.scale_factor());
+        let small = size.width + 0.5 < min_w || size.height + 0.5 < min_h;
+        if small && size.width > 0.0 && size.height > 0.0 {
+            let _ = g.window.request_inner_size(LogicalSize::new(
+                size.width.max(min_w),
+                size.height.max(min_h),
+            ));
+        }
+    }
+
+    /// Nach einem größeren Raster: Platz für alle Zellen und, wenn sie
+    /// eingeblendet ist, die Watchlist daneben. Der Bildschirm kann das
+    /// Fenster kleiner halten; dann fehlt die Leiste.
+    pub(super) fn make_room(&self) {
+        let Some(g) = self.gfx.as_ref() else {
+            return;
+        };
+        let (min_w, min_h) = self.min_size();
+        let list = if self.list && self.can_switch() {
+            sidebar_width_logical(self.panes[0].axes.metrics)
+        } else {
+            0.0
+        };
+        let size = g
+            .window
+            .inner_size()
+            .to_logical::<f64>(g.window.scale_factor());
+        let want = (size.width.max(min_w + list), size.height.max(min_h));
+        if size.width > 0.0 && size.height > 0.0 && want != (size.width, size.height) {
+            let _ = g
+                .window
+                .request_inner_size(LogicalSize::new(want.0, want.1));
+        }
+    }
+
+    /// Titel des Fensters: der Chart der aktiven Zelle.
+    pub(super) fn show_title(&self) {
+        if let Some(g) = self.gfx.as_ref() {
+            g.window.set_title(&self.current().chart.title);
+        }
+    }
+
+    /// Kopfleiste oben im Fenster.
+    pub(super) fn topbar(&self) -> Option<TopBarLayout> {
+        if !self.has_chrome() {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let sym = self.current().display_name();
+        let state = self.topbar_state(&sym);
+        TopBarLayout::new(
+            size.width,
+            size.height,
+            scale,
+            self.panes[0].axes.metrics,
+            &state,
+        )
+    }
+
+    pub(super) fn topbar_state<'a>(&'a self, symbol: &'a str) -> TopBarState<'a> {
+        TopBarState {
+            symbol,
+            search_text: self.entry.is_open().then(|| self.entry.text()),
+            search_invalid: self.entry.is_invalid(),
+            bar_size: Some(self.current().bar_size_effective()),
+            grid: self.grid,
+            layout_open: self.layout_open,
+            same_size: self.same_size,
+            list_open: self.list && self.can_switch(),
+            settings_open: self.settings_open,
+            can_switch: self.can_switch(),
+            indicators_open: self.indicators_open,
+        }
+    }
+
+    /// Werkzeugleiste links unterhalb der Kopfleiste; `None`, wenn zu wenig
+    /// Breite bliebe oder kein Chrom aktiv ist.
+    pub(super) fn toolrail(&self, top_h: i64) -> Option<ToolRailLayout> {
+        if !self.has_chrome() {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let rail =
+            ToolRailLayout::with_scroll(size.width, size.height, top_h, scale, self.rail_scroll)?;
+        let remain = i64::from(size.width) - rail.width;
+        (remain as f64 / scale + 0.5 >= self.chart_min_size().0).then_some(rail)
+    }
+
+    /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,
+    /// kein Wechsel möglich (Testdatei, Mitschnitt) oder das Fenster zu
+    /// schmal, damit den Charts ihre Mindestbreite bleibt.
+    pub(super) fn sidebar(&self) -> Option<SidebarLayout> {
+        if !self.list || !self.can_switch() {
+            return None;
+        }
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let top_h = self.topbar().map_or(0, |t| t.height);
+        let rail_w = self.toolrail(top_h).map_or(0, |r| r.width);
+        let l = SidebarLayout::with_top(
+            size.width,
+            size.height,
+            top_h,
+            scale,
+            self.panes[0].axes.metrics,
+        )?;
+        let remain = i64::from(l.chart_width()) - rail_w;
+        (remain as f64 / scale + 0.5 >= self.chart_min_size().0).then_some(l)
+    }
+
+    /// Fläche aller Charts zwischen Werkzeugleiste links, Kopfleiste oben und
+    /// Watchlist rechts, physisch.
+    pub(super) fn area(&self) -> Option<PlotRect> {
+        let size = self.gfx.as_ref()?.window.inner_size();
+        let top_h = self.topbar().map_or(0, |t| t.height);
+        let rail_w = self.toolrail(top_h).map_or(0, |r| r.width);
+        let right = self.sidebar().map_or(i64::from(size.width), |l| {
+            i64::from(l.chart_width()).min(i64::from(size.width))
+        });
+        let width = u32::try_from((right - rail_w).max(0)).unwrap_or(0);
+        let height = u32::try_from((i64::from(size.height) - top_h).max(0)).unwrap_or(0);
+        Some(PlotRect {
+            x0: i32::try_from(rail_w).unwrap_or(0),
+            y0: i32::try_from(top_h).unwrap_or(0),
+            width,
+            height,
+        })
+    }
+
+    /// Zellen der Charts, physisch, in Lesereihenfolge; leer, wenn das
+    /// Fenster zu klein ist (etwa minimiert).
+    pub(super) fn cells(&self) -> Vec<PlotRect> {
+        match (self.area(), self.scale()) {
+            (Some(area), Some(scale)) => {
+                raster::cells(area, self.grid, raster::separator_px(scale))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Grafisches Layout-Popover unter dem Layout-Schalter der Kopfleiste.
+    pub(super) fn layout_popover(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<LayoutPopoverLayout> {
+        if !self.layout_open || !self.can_switch() {
+            return None;
+        }
+        let anchor = topbar?.layout_box?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        LayoutPopoverLayout::new(
+            anchor,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            self.grid.count() > 1,
+        )
+    }
+
+    /// Menü „Indikatoren“ unter dem gleichnamigen Feld der Kopfleiste, mit
+    /// der Auswahl der aktiven Zelle.
+    pub(super) fn indicator_menu(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<IndicatorMenuLayout> {
+        if !self.indicators_open {
+            return None;
+        }
+        let anchor = topbar?.indicators_box?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        IndicatorMenuLayout::new(
+            anchor,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &self.current().indicators.list(),
+        )
+    }
+
+    /// Menü „Indikatoren“ schließen; `true`, wenn es offen war.
+    pub(super) fn close_indicator_menu(&mut self) -> bool {
+        let was = self.indicators_open;
+        self.indicators_open = false;
+        self.hover_indicator = None;
+        if was {
+            self.want_frame();
+        }
+        was
+    }
+
+    /// Such-Dropdown direkt unter dem Symbolfeld der Kopfleiste.
+    pub(super) fn search_dropdown(
+        &self,
+        topbar: Option<&TopBarLayout>,
+    ) -> Option<(SearchDropdownLayout, String, bool)> {
+        if !self.entry.is_open() || !self.can_switch() {
+            return None;
+        }
+        let tb = topbar?;
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        let choices = self.entry.choice_texts();
+        let (header, is_err) = if self.entry.is_invalid() {
+            ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
+        } else if self.entry.text().is_empty() {
+            (
+                "Symbol, Zeitraum (5, 1h), Raster (2x2), #Gruppe oder /sma 50 tippen".to_owned(),
+                false,
+            )
+        } else if let Some(note) = self.entry.note() {
+            (note.to_owned(), false)
+        } else if choices.is_empty() {
+            ("Enter öffnet Eingabe – Esc bricht ab".to_owned(), false)
+        } else {
+            ("Treffer (Klick oder ↑/↓ + Enter)".to_owned(), false)
+        };
+        let dd = SearchDropdownLayout::new(
+            tb.symbol_box,
+            tb.height,
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            &header,
+            &choices,
+        )?;
+        Some((dd, header, is_err))
+    }
+
+    /// Schwebende Kontextleiste für die markierte Zeichnung in der aktiven Zelle.
+    pub(super) fn drawing_bar(
+        &self,
+        cells: &[PlotRect],
+        drawings: &DrawingStore,
+    ) -> Option<(DrawingBarLayout, String, Drawing)> {
+        if self.drawings_hidden || self.drag_drawing.is_some() || self.draft.is_some() {
+            return None;
+        }
+        let (key, id) = self.selected_drawing.as_ref()?;
+        let active_key = self.current().drawing_key()?;
+        if &active_key != key {
+            return None;
+        }
+        let drawing = drawings.find(key, *id)?.clone();
+        let cell = *cells.get(self.active)?;
+        let scale = self.scale()?;
+        let layout = DrawingBarLayout::new(cell, scale, self.panes[0].axes.metrics)?;
+        Some((layout, key.clone(), drawing))
+    }
+
+    /// Aktueller Zustand der Werkzeugleiste links.
+    pub(super) fn rail_state(&self, drawings: &DrawingStore) -> RailState {
+        let key = self.current().drawing_key();
+        let has_drawings = key.as_deref().is_some_and(|k| !drawings.get(k).is_empty());
+        let has_selection = self.selected_drawing.as_ref().is_some_and(|(k, id)| {
+            key.as_deref() == Some(k.as_str()) && drawings.find(k, *id).is_some()
+        });
+        RailState {
+            active: self.tool,
+            magnet: self.magnet,
+            stay_in_tool: self.stay_in_tool,
+            hidden: self.drawings_hidden,
+            has_selection,
+            has_drawings,
+        }
+    }
+
+    /// Menü der Einstellungen mitten im Fenster; `None`, wenn es nicht
+    /// passt oder es keine Grafik gibt.
+    pub(super) fn settings_layout(&self, settings: &Settings) -> Option<SettingsLayout> {
+        let window = &self.gfx.as_ref()?.window;
+        let size = window.inner_size();
+        SettingsLayout::new(
+            size.width,
+            size.height,
+            window.scale_factor(),
+            self.panes[0].axes.metrics,
+            settings,
+        )
+    }
+
+    /// Menü der Einstellungen auf oder zu.
+    pub(super) fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.layout_open = false;
+            self.close_indicator_menu();
+            self.entry.cancel();
+        }
+        self.want_frame();
+    }
+
+    /// Zelle unter der Maus mit ihrer Lage (nur innerhalb der Chart-Fläche).
+    pub(super) fn under_mouse(&self, cells: &[PlotRect]) -> Option<(usize, PlotRect)> {
+        let (x, y) = self.mouse?;
+        let i = raster::cell_at(cells, x, y)?;
+        Some((i, cells[i]))
+    }
+
+    /// `true`, solange eine Zelle an ihrer Preisachse gezogen wird.
+    pub(super) fn is_price_dragging(&self) -> bool {
+        self.pressed
+            .is_some_and(|i| self.panes.get(i).is_some_and(|p| p.nav.is_price_dragging()))
+    }
+
+    /// Zelle und Lage, wenn die Maus über der Preisachse einer Zelle steht.
+    pub(super) fn price_axis_at(
+        &self,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(usize, PlotRect)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        let (lx, ly) = pane::local_point(self.mouse?, cell);
+        let layout = self.panes[i].layout(cell, scale);
+        layout.on_price_axis(lx, ly).then_some((i, cell))
+    }
+
+    /// Zelle, Lage und Fenster-Rechteck der Schaltfläche „Auto“, wenn die Maus
+    /// darüber steht und die Zelle im manuellen Preisskala-Modus ist.
+    pub(super) fn auto_button_at(
+        &self,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<(usize, PlotRect, kw_core::topbar::UiBox)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        if !self.panes[i].nav.manual_price() {
+            return None;
+        }
+        let (lx, ly) = pane::local_point(self.mouse?, cell);
+        let layout = self.panes[i].layout(cell, scale);
+        let (bx, by, bw, bh) = layout.auto_button()?;
+        let hit =
+            lx >= bx as f64 && lx < (bx + bw) as f64 && ly >= by as f64 && ly < (by + bh) as f64;
+        hit.then_some((
+            i,
+            cell,
+            (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
+        ))
+    }
+
+    /// Klickfläche (× in der Legende) unter der Maus mit ihrer Zelle.
+    pub(super) fn target_at(&self, cells: &[PlotRect]) -> Option<(usize, TargetTag)> {
+        let (i, cell) = self.under_mouse(cells)?;
+        let tag = self.panes[i].target_at(pane::local_point(self.mouse?, cell))?;
+        Some((i, tag))
+    }
+
+    /// Neue Auswahl der Indikatoren für die Zelle `i`; `true`, wenn sie
+    /// sich änderte (dann `zuletzt.txt` neu schreiben).
+    pub(super) fn set_indicators(&mut self, i: usize, list: &[Indicator]) -> bool {
+        let Some(p) = self.panes.get_mut(i) else {
+            return false;
+        };
+        if !p.set_indicators(list) {
+            return false;
+        }
+        p.drawn_cross = None;
+        self.want_frame();
+        true
+    }
+
+    /// Schaltet einen Indikator der aktiven Zelle um: genau diesen
+    /// (`exact`, getippt) oder seine Art (Menü). `true` bei Änderung.
+    pub(super) fn toggle_indicator(&mut self, indicator: Indicator, exact: bool) -> bool {
+        let mut list = self.current().indicators.list();
+        if exact {
+            indicators::toggle(&mut list, indicator);
+        } else {
+            indicators::toggle_kind(&mut list, indicator);
+        }
+        self.set_indicators(self.active, &list)
+    }
+
+    /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
+    /// Eine Auswahl aus einer anderen Symbol-Zelle wird dabei aufgehoben.
+    pub(super) fn activate(&mut self, i: usize) {
+        if i == self.active || i >= self.panes.len() {
+            return;
+        }
+        self.active = i;
+        let active_key = self.current().drawing_key();
+        if self
+            .selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            self.selected_drawing = None;
+        }
+        self.list_reveal = true;
+        self.show_title();
+        self.want_frame();
+    }
+
+    /// Bricht ein laufendes Live-Ziehen sauber ab und stellt den Stand davor
+    /// im gemeinsamen Speicher wieder her.
+    pub(super) fn abort_drag(&mut self, drawings: &mut DrawingStore) -> bool {
+        let Some((_, _, before)) = self.drag_drawing.take() else {
+            return false;
+        };
+        drawings.restore_live(before);
+        self.pressed = None;
+        self.hovered_drawing = None;
+        self.want_frame();
+        true
+    }
+
+    /// Prüft, ob die Maus in Zelle `i` innerhalb der Kerzenfläche liegt, und
+    /// liefert `(local_x, local_y, view, bar_seconds, key)`.
+    pub(super) fn plot_cursor_in(
+        &mut self,
+        i: usize,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> Option<((f64, f64), kw_core::Viewport, i64, String)> {
+        let cell = *cells.get(i)?;
+        let (x, y) = pane::local_point(self.mouse?, cell);
+        let pane = &mut self.panes[i];
+        let key = pane.drawing_key()?;
+        let bar_seconds = pane.bar_size_effective().seconds();
+        let view = pane.view(cell, scale)?;
+        let plot = view.plot;
+        let inside = x >= f64::from(plot.x0)
+            && x < f64::from(plot.x0) + f64::from(plot.width)
+            && y >= f64::from(plot.y0)
+            && y < f64::from(plot.y0) + f64::from(plot.height);
+        inside.then_some(((x, y), view, bar_seconds, key))
+    }
+
+    /// Zeichnung unter der Maus (Zelle und Treffer).
+    pub(super) fn drawing_hit_at(
+        &mut self,
+        drawings: &DrawingStore,
+        cells: &[PlotRect],
+    ) -> Option<(usize, DrawingHit)> {
+        if self.drawings_hidden {
+            return None;
+        }
+        let (i, cell) = self.under_mouse(cells)?;
+        let scale = self.scale()?;
+        let (x, y) = pane::local_point(self.mouse?, cell);
+        let pane = &mut self.panes[i];
+        let key = pane.drawing_key()?;
+        let bar_seconds = pane.bar_size_effective().seconds();
+        let view = pane.view(cell, scale)?;
+        let selected = self
+            .selected_drawing
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map(|(_, id)| *id);
+        let hit = hit_test(
+            drawings.get(&key),
+            &pane.chart.bars,
+            bar_seconds,
+            &view,
+            (x, y),
+            selected,
+        )?;
+        Some((i, hit))
+    }
+
+    /// Setzt den Mauszeiger nur bei Änderung.
+    pub(super) fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == icon {
+            return;
+        }
+        self.cursor_icon = icon;
+        if let Some(g) = self.gfx.as_ref() {
+            g.window.set_cursor(icon);
+        }
+    }
+
+    /// Blättert die Leiste um `rows` Zeilen (positiv: nach unten).
+    pub(super) fn scroll_list(&mut self, rows: i64, list: &Watchlist) {
+        let Some(l) = self.sidebar() else { return };
+        let n = list.slots().len();
+        let first = i64::try_from(self.list_first).unwrap_or(0) + rows;
+        let first = l.first_row(n, usize::try_from(first.max(0)).unwrap_or(0), None);
+        if first != self.list_first {
+            self.list_first = first;
+            self.want_frame();
+        }
+    }
+
+    pub(super) fn is_window(&self, id: WindowId) -> bool {
+        self.gfx.as_ref().is_some_and(|g| g.window.id() == id)
+    }
+
+    /// Lage und Größe aus dem Fenster; minimiert (Größe 0) bleibt die alte.
+    pub(super) fn track_frame(&mut self) {
+        if let Some(f) = self.gfx.as_ref().and_then(|g| frame_of(&g.window)) {
+            self.frame = Some(f);
+        }
+    }
+
+    /// Fenster für `zuletzt.txt`; ohne Live-Chart keins. Ein Fenster mit
+    /// einem Chart gilt erst mit seinem ersten Snapshot (Tippfehler von der
+    /// Kommandozeile); im Raster zählen Zellen ohne Snapshot mit ihrer
+    /// Anfrage, damit die anderen nicht verloren gehen (Codex Raster R1).
+    pub(super) fn saved(&self) -> Option<Saved> {
+        let spec = |p: &Pane| {
+            let live = p.live.as_ref()?;
+            Some(live.kept().cloned().unwrap_or_else(|| live.chart_spec()))
+        };
+        let first = self.panes.first()?.live.as_ref()?;
+        let chart = match first.kept() {
+            Some(c) => c.clone(),
+            None if self.grid != Grid::ONE
+                && self
+                    .panes
+                    .iter()
+                    .any(|p| p.live.as_ref().is_some_and(|l| l.kept().is_some())) =>
+            {
+                first.chart_spec()
+            }
+            None => return None,
+        };
+        let cells = self.panes[1..].iter().map(spec).collect();
+        let indicators = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (k, p.indicators.list()))
+            .filter(|(_, l)| *l != kw_core::indicators::default_list())
+            .collect();
+        Some(Saved {
+            list: self.list,
+            chart,
+            frame: self.frame,
+            grid: self.grid,
+            active: self.active,
+            cells,
+            same_size: self.same_size,
+            indicators,
+        })
+    }
+
+    /// Fadenkreuze aller Zellen gleich denen des letzten Bildes.
+    pub(super) fn crosses_drawn(&self, cells: &[PlotRect], scale: f64) -> bool {
+        self.panes
+            .iter()
+            .zip(cells)
+            .all(|(p, c)| Some(p.cross_key(*c, scale)) == p.drawn_cross)
+    }
+
+    /// Eingabe an die Zelle `i`, in deren Koordinaten. Ohne Zellen (Fenster
+    /// minimiert) kommen Loslassen, Verlassen und Betreten trotzdem an,
+    /// sonst zöge der Chart danach ohne gedrückte Taste (Codex Raster R1).
+    pub(super) fn send(&mut self, i: usize, input: Input, cells: &[PlotRect], scale: f64) -> bool {
+        let Some(p) = self.panes.get_mut(i) else {
+            return false;
+        };
+        match cells.get(i) {
+            Some(c) => p.input(pane::local(input, *c), *c, scale),
+            None if matches!(
+                input,
+                Input::Release | Input::CursorLeft | Input::CursorEntered
+            ) =>
+            {
+                p.nav.input(&p.chart.bars, input)
+            }
+            None => false,
+        }
+    }
+
+    /// Nach einem neuen Raster: Jede Zelle vergisst die Maus, dann bekommt
+    /// die Zelle unter ihr die Lage neu (Codex Raster R1).
+    pub(super) fn rehit(&mut self) {
+        let cells = self.cells();
+        let scale = self.scale().unwrap_or(1.0);
+        for i in 0..self.panes.len() {
+            self.send(i, Input::CursorLeft, &cells, scale);
+        }
+        self.hover = None;
+        self.left_from = None;
+        self.hover_auto = None;
+        self.price_axis_click = None;
+        if let Some((x, y)) = self.mouse {
+            let under = self.under_mouse(&cells).map(|(i, _)| i);
+            self.route(Input::CursorMoved { x, y }, under, &cells, scale);
+        }
+    }
+
+    /// Synchronisiert die lokale Mausposition der Zielzelle, falls sich ihr
+    /// Ursprung ohne `CursorMoved` verschoben hat (z. B. Watchlist-Toggle oder
+    /// Rasterwechsel bei stehender Maus).
+    pub(super) fn sync_cursor_for(
+        &mut self,
+        target: usize,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> bool {
+        let (Some((x, y)), Some(&cell)) = (self.mouse, cells.get(target)) else {
+            return false;
+        };
+        let want = pane::local_point((x, y), cell);
+        if self.panes[target].nav.cursor() == Some(want) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(h) = self.hover.filter(|&h| h != target) {
+            changed |= self.send(h, Input::CursorLeft, cells, scale);
+        }
+        changed |= self.send(target, Input::CursorMoved { x, y }, cells, scale);
+        self.hover = Some(target);
+        changed
+    }
+
+    /// Verteilt eine Eingabe auf die Zellen (Modulkopf von [`crate::pane`]):
+    /// Bewegung, Rad und Pinch an die Zelle unter der Maus, beim Ziehen an
+    /// die, in der es begann; verlässt die Maus eine Zelle, verliert diese
+    /// ihr Fadenkreuz. `true`, wenn sich eine Ansicht änderte.
+    pub(super) fn route(
+        &mut self,
+        input: Input,
+        under: Option<usize>,
+        cells: &[PlotRect],
+        scale: f64,
+    ) -> bool {
+        let n = self.panes.len();
+        let mut changed = false;
+        match input {
+            Input::CursorMoved { .. } => {
+                let target = self.pressed.or(under);
+                if let Some(h) = self.hover.filter(|h| Some(*h) != target) {
+                    changed |= self.send(h, Input::CursorLeft, cells, scale);
+                }
+                if let Some(t) = target {
+                    changed |= self.send(t, input, cells, scale);
+                }
+                self.hover = target;
+            }
+            Input::CursorLeft => {
+                self.left_from = self.hover.take().or(self.left_from);
+                for i in 0..n {
+                    changed |= self.send(i, Input::CursorLeft, cells, scale);
+                }
+            }
+            Input::CursorEntered => {
+                if let Some(i) = self.left_from.take() {
+                    changed |= self.send(i, Input::CursorEntered, cells, scale);
+                    self.hover = Some(i);
+                }
+            }
+            Input::Press => {
+                self.pressed = under;
+                if let Some(i) = under {
+                    changed |= self.sync_cursor_for(i, cells, scale);
+                    changed |= self.send(i, Input::Press, cells, scale);
+                }
+            }
+            Input::Release => {
+                let pressed = self.pressed.take();
+                for i in 0..n {
+                    changed |= self.send(i, Input::Release, cells, scale);
+                }
+                // Endet ein Ziehen außerhalb des Fensters oder in einer
+                // anderen Zelle, gilt die Maus dort als draußen, auch wenn
+                // das System beim Ziehen kein Verlassen gemeldet hat; sonst
+                // stünde das Fadenkreuz nach einem Vergrößern an der alten
+                // Stelle (Codex S4 R3). Die Zelle unter der Maus bekommt
+                // die Lage.
+                if let Some(p) = pressed.filter(|p| Some(*p) != under) {
+                    changed |= self.send(p, Input::CursorLeft, cells, scale);
+                    if let (Some(u), Some((x, y))) = (under, self.mouse) {
+                        changed |= self.send(u, Input::CursorMoved { x, y }, cells, scale);
+                    }
+                }
+                self.hover = under;
+            }
+            Input::Lines { .. } | Input::Pixels { .. } | Input::Pinch(_) => {
+                if let Some(t) = self.pressed.or(under) {
+                    if self.pressed.is_none() {
+                        changed |= self.sync_cursor_for(t, cells, scale);
+                    }
+                    changed |= self.send(t, input, cells, scale);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Ein neues Bild, falls die Leiste zu sehen ist (neue Kurse oder
+    /// Liste).
+    pub(super) fn list_changed(&mut self) {
+        if self.sidebar().is_some() {
+            self.want_frame();
+        }
+    }
+
+    /// Neuer leerer Chart für Symbol oder Kerzengröße in der aktiven Zelle;
+    /// eine Kerzengröße mit „alle“ in jeder Zelle.
+    pub(super) fn switch(&mut self, wish: Wish) {
+        match wish {
+            Wish::BarSize(size) => self.switch_size(self.active, size),
+            Wish::Indicator(indicator) => {
+                self.toggle_indicator(indicator, true);
+            }
+            wish => self.switch_pane(self.active, wish),
+        }
+    }
+
+    /// Kerzengröße `size` für die Zelle `i`, mit „alle“ für jede Zelle, die
+    /// eine andere hat.
+    pub(super) fn switch_size(&mut self, i: usize, size: BarSize) {
+        let cells: Vec<usize> = if self.same_size && self.panes.len() > 1 {
+            (0..self.panes.len()).collect()
+        } else {
+            vec![i]
+        };
+        for k in cells {
+            if self.panes[k].bar_size().is_some_and(|s| s != size) {
+                self.switch_pane(k, Wish::BarSize(size));
+            }
+        }
+    }
+
+    /// Neuer leerer Chart für Symbol oder Kerzengröße in der Zelle `i`.
+    pub(super) fn switch_pane(&mut self, i: usize, wish: Wish) {
+        if self.drag_drawing.is_some() {
+            return;
+        }
+        let Some(pane) = self.panes.get_mut(i) else {
+            return;
+        };
+        if !pane.switch(wish) {
+            return;
+        }
+        if matches!(
+            self.draft,
+            Some(DraftState::TwoPoint { pane: p, .. } | DraftState::ChannelWidth { pane: p, .. }) if p == i
+        ) {
+            self.draft = None;
+        }
+        if self.measure.is_some_and(|(p, _)| p == i) {
+            self.measure = None;
+        }
+        if self.hovered_drawing.is_some_and(|(p, _)| p == i) {
+            self.hovered_drawing = None;
+        }
+        if self.hover_auto == Some(i) {
+            self.hover_auto = None;
+        }
+        if self.price_axis_click.is_some_and(|(p, ..)| p == i) {
+            self.price_axis_click = None;
+        }
+        let active_key = self.current().drawing_key();
+        if self
+            .selected_drawing
+            .as_ref()
+            .is_some_and(|(k, _)| active_key.as_deref() != Some(k.as_str()))
+        {
+            self.selected_drawing = None;
+        }
+        self.switch_seq = self.switch_seq.wrapping_add(1);
+        if i == self.active {
+            self.list_reveal = true;
+            self.show_title();
+        }
+        self.apply_min_size();
+        self.want_frame();
+    }
+
+    /// Ereignis des Workers der Zelle `i`; `true`, wenn der Chart zum
+    /// Speichern neu ist.
+    pub(super) fn live_event(&mut self, i: usize, event: LiveEvent) -> bool {
+        let Some(pane) = self.panes.get_mut(i) else {
+            return false;
+        };
+        let changed = pane.live_event(event);
+        if changed.min_size {
+            self.apply_min_size();
+        }
+        if changed.title && i == self.active {
+            self.show_title();
+        }
+        if changed.frame {
+            self.want_frame();
+        }
+        changed.kept
+    }
+
+    /// Ereignis des Wochenend-Workers für die Zelle `i`.
+    pub(super) fn weekend_event(&mut self, i: usize, event: WeekendEvent) {
+        let Some(pane) = self.panes.get_mut(i) else {
+            return;
+        };
+        let changed = pane.weekend_event(event);
+        if changed.min_size {
+            self.apply_min_size();
+        }
+        if changed.title && i == self.active {
+            self.show_title();
+        }
+        if changed.frame {
+            self.want_frame();
+        }
+    }
+
+    /// Entfernt laufende Wochenendüberlagerungen in allen Zellen des Fensters.
+    pub(super) fn clear_weekend(&mut self) {
+        let mut min_size = false;
+        let mut title = false;
+        let mut frame = false;
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            let changed = pane.clear_weekend();
+            min_size |= changed.min_size;
+            title |= changed.title && i == self.active;
+            frame |= changed.frame;
+        }
+        if min_size {
+            self.apply_min_size();
+        }
+        if title {
+            self.show_title();
+        }
+        if frame {
+            self.want_frame();
+        }
+    }
+
+    /// Ältere Kerzen in den Chart der Zelle `i`.
+    pub(super) fn older(&mut self, i: usize, answer: OlderBars) {
+        let Some(pane) = self.panes.get_mut(i) else {
+            return;
+        };
+        let changed = pane.older(answer);
+        if changed.min_size {
+            self.apply_min_size();
+        }
+        if changed.frame {
+            self.want_frame();
+        }
+    }
+
+    /// Fenster und Grafik; das gemeinsame Gerät `shared` entsteht mit dem
+    /// ersten Fenster.
+    pub(super) fn start(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<UserEvent>,
+        shared: &mut Option<Rc<Gpu>>,
+    ) -> Result<Gfx, String> {
+        let (min_w, min_h) = self.min_size();
+        self.min_applied = Some((min_w, min_h));
+        let (width, height) = self.place.map_or(DEFAULT_SIZE, |f| (f.width, f.height));
+        let mut attrs = Window::default_attributes()
+            .with_title(self.current().chart.title.clone())
+            .with_inner_size(LogicalSize::new(width.max(min_w), height.max(min_h)))
+            .with_min_inner_size(LogicalSize::new(min_w, min_h));
+        if let Some(f) = self.place.filter(|f| on_screen(event_loop, f)) {
+            attrs = if LOGICAL_POSITION {
+                attrs.with_position(LogicalPosition::new(f.x, f.y))
+            } else {
+                attrs.with_position(winit::dpi::PhysicalPosition::new(
+                    f.x.round() as i32,
+                    f.y.round() as i32,
+                ))
+            };
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("Fenster nicht erzeugt: {e}"))?,
+        );
+        window.set_cursor(winit::window::CursorIcon::Crosshair);
+        let instance = shared
+            .as_ref()
+            .map_or_else(gpu::instance, |g| g.instance.clone());
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("Oberfläche nicht erzeugt: {e}"))?;
+        let gpu = match shared.as_ref() {
+            Some(g) if g.adapter.is_surface_supported(&surface) => g.clone(),
+            Some(_) => {
+                log::warn!(
+                    "Fenster {}: Oberfläche passt nicht zum gemeinsamen Adapter, eigene Grafik",
+                    self.id
+                );
+                Rc::new(Gpu::new(instance, &surface, proxy, Some(self.id))?)
+            }
+            None => {
+                let g = Rc::new(Gpu::new(instance, &surface, proxy, None)?);
+                *shared = Some(g.clone());
+                g
+            }
+        };
+        let config = surface_config(&surface, &gpu.adapter, window.inner_size())?;
+        log::info!(
+            "Oberfläche {:?}, {:?}, {:?}, Skalierung {}, Innenfläche {}×{} px bei {:?}",
+            config.format,
+            config.present_mode,
+            config.alpha_mode,
+            window.scale_factor(),
+            config.width,
+            config.height,
+            window.inner_position().ok()
+        );
+        let renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, Palette::default());
+        let mut g = Gfx {
+            window,
+            gpu,
+            surface,
+            config,
+            configured: false,
+            renderer,
+            policy: FramePolicy::default(),
+        };
+        g.configure();
+        Ok(g)
+    }
+}

@@ -1,0 +1,1726 @@
+//! Volumen und Indikatoren (Paket „Volumen und Indikatoren“), rein.
+//!
+//! Ein Chart (eine Zelle im Raster) hat eine Auswahl von höchstens
+//! [`MAX_INDICATORS`] Indikatoren. Sie bleibt beim Wechsel von Symbol oder
+//! Kerzengröße und steht je Zelle in `zuletzt.txt` ([`Indicator::word`]).
+//!
+//! - **Wo:** [`Place::Price`] im Chart auf der Preisskala (SMA, EMA, VWAP,
+//!   Bollinger), [`Place::Volume`] als halbtransparente Balken unten in der
+//!   Kerzenfläche ohne eigene Achse, [`Place::Pane`] in einer eigenen
+//!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR).
+//! - **Formeln wie bei TradingView**, damit die Werte vergleichbar sind:
+//!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit dem
+//!   ersten Schlusskurs (wie `ta.ema`, Codex Indikatoren R1); Bollinger als SMA ± `k` mal
+//!   Standardabweichung der Grundgesamtheit (geteilt durch `n`); RSI und
+//!   ATR nach Wilder (gleitender Mittelwert mit `α = 1 / n`, begonnen mit
+//!   der SMA der ersten `n` Werte); VWAP über `(H + L + C) / 3` mal Volumen
+//!   ab Sitzungsbeginn ([`SessionRule`]).
+//! - **Inkrementell** ([`IndicatorSet::update`] mit [`Change`]): Bei einer
+//!   laufenden Kerze ([`Change::LastBar`]) wird nur der letzte Wert neu
+//!   gerechnet, bei einer neuen ([`Change::Appended`]) die beiden letzten.
+//!   Jeder Wert hängt nur vom Stand der Kerze davor und einem Fenster von
+//!   Kerzen ab; so ist das Ergebnis genau das einer vollen Rechnung.
+//! - **Ohne Wert** ist `f64::NAN`: vor der Einschwingzeit, VWAP ohne
+//!   Volumen in der Sitzung und VWAP bei Tages- und Wochenkerzen.
+
+use std::fmt;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
+use crate::bar::{Bar, BarSize, Change};
+use crate::instrument::InstrumentKind;
+
+/// Höchstens so viele Indikatoren je Chart.
+pub const MAX_INDICATORS: usize = 8;
+/// Längste Periode.
+pub const MAX_PERIOD: u32 = 1000;
+/// Breite der Bollinger-Bänder in Zehnteln der Standardabweichung:
+/// 0,1 bis 10.
+pub const MAX_BAND_TENTHS: u32 = 100;
+
+/// Ein Indikator mit seinen Parametern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Indicator {
+    /// Volumen als Balken unten in der Kerzenfläche.
+    Volume,
+    /// Einfacher gleitender Durchschnitt über `n` Schlusskurse.
+    Sma(u32),
+    /// Exponentieller gleitender Durchschnitt.
+    Ema(u32),
+    /// Volumengewichteter Durchschnittspreis ab Sitzungsbeginn.
+    Vwap,
+    /// Bollinger-Bänder: Periode und Breite in Zehnteln der
+    /// Standardabweichung (`Bollinger(20, 20)` = 20 Kerzen, 2,0).
+    Bollinger(u32, u32),
+    /// Relative Stärke nach Wilder, 0 bis 100.
+    Rsi(u32),
+    /// Average True Range nach Wilder, in Preis.
+    Atr(u32),
+}
+
+/// Wo ein Indikator steht.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Im Chart auf der Preisskala.
+    Price,
+    /// Unten in der Kerzenfläche, eigene unsichtbare Skala.
+    Volume,
+    /// Eigene Fläche unter dem Chart.
+    Pane,
+}
+
+impl Indicator {
+    /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
+    pub const MENU: [Indicator; 7] = [
+        Indicator::Volume,
+        Indicator::Sma(20),
+        Indicator::Ema(20),
+        Indicator::Vwap,
+        Indicator::Bollinger(20, 20),
+        Indicator::Rsi(14),
+        Indicator::Atr(14),
+    ];
+
+    pub fn place(self) -> Place {
+        match self {
+            Indicator::Volume => Place::Volume,
+            Indicator::Sma(_) | Indicator::Ema(_) | Indicator::Vwap | Indicator::Bollinger(..) => {
+                Place::Price
+            }
+            Indicator::Rsi(_) | Indicator::Atr(_) => Place::Pane,
+        }
+    }
+
+    /// Art ohne Parameter, etwa `SMA`.
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            Indicator::Volume => "Vol",
+            Indicator::Sma(_) => "SMA",
+            Indicator::Ema(_) => "EMA",
+            Indicator::Vwap => "VWAP",
+            Indicator::Bollinger(..) => "BB",
+            Indicator::Rsi(_) => "RSI",
+            Indicator::Atr(_) => "ATR",
+        }
+    }
+
+    /// Gleiche Art, Parameter egal.
+    pub fn same_kind(self, other: Indicator) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+
+    /// Anzeige in Legende und Menü, etwa `SMA 20` oder `BB 20 2.5`.
+    pub fn label(self) -> String {
+        match self {
+            Indicator::Volume | Indicator::Vwap => self.kind_name().to_owned(),
+            Indicator::Sma(n) | Indicator::Ema(n) | Indicator::Rsi(n) | Indicator::Atr(n) => {
+                format!("{} {n}", self.kind_name())
+            }
+            Indicator::Bollinger(n, k) => format!("BB {n} {}", tenths(k)),
+        }
+    }
+
+    /// Schreibweise in `zuletzt.txt`, etwa `sma20`, `bb20-2.5`, `vol`.
+    pub fn word(self) -> String {
+        match self {
+            Indicator::Volume => "vol".into(),
+            Indicator::Vwap => "vwap".into(),
+            Indicator::Sma(n) => format!("sma{n}"),
+            Indicator::Ema(n) => format!("ema{n}"),
+            Indicator::Rsi(n) => format!("rsi{n}"),
+            Indicator::Atr(n) => format!("atr{n}"),
+            Indicator::Bollinger(n, k) => format!("bb{n}-{}", tenths(k)),
+        }
+    }
+
+    /// Liest ein Wort aus `zuletzt.txt` ([`Self::word`]).
+    pub fn from_word(word: &str) -> Option<Indicator> {
+        let word = word.trim().to_ascii_lowercase();
+        if let Some(rest) = word.strip_prefix("bb") {
+            let (n, k) = rest.split_once('-')?;
+            return bollinger(n, Some(k));
+        }
+        let split = word
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(word.len());
+        let (name, number) = word.split_at(split);
+        build(name, (!number.is_empty()).then_some(number))
+    }
+
+    /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
+    /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`; Groß- und Kleinschreibung
+    /// egal. Ohne Zahl gilt der Standardwert des Menüs.
+    pub fn parse(text: &str) -> Option<Indicator> {
+        let text = text.trim().to_ascii_lowercase();
+        let mut words = text.split_whitespace();
+        let first = words.next()?;
+        let split = first
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(first.len());
+        let (name, glued) = first.split_at(split);
+        let mut numbers: Vec<&str> = Vec::new();
+        if !glued.is_empty() {
+            numbers.push(glued);
+        }
+        numbers.extend(words);
+        match name {
+            "bb" | "boll" | "bollinger" => {
+                if numbers.len() > 2 {
+                    return None;
+                }
+                let n = numbers.first().copied().unwrap_or("20");
+                bollinger(n, numbers.get(1).copied())
+            }
+            _ => {
+                if numbers.len() > 1 {
+                    return None;
+                }
+                build(name, numbers.first().copied())
+            }
+        }
+    }
+}
+
+impl fmt::Display for Indicator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+/// Zehntel als Zahl ohne unnötige Stellen: `20` → `2`, `25` → `2.5`.
+fn tenths(k: u32) -> String {
+    if k.is_multiple_of(10) {
+        format!("{}", k / 10)
+    } else {
+        format!("{}.{}", k / 10, k % 10)
+    }
+}
+
+fn period(text: &str, min: u32) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = text.parse().ok()?;
+    (min..=MAX_PERIOD).contains(&n).then_some(n)
+}
+
+/// Breite wie `2`, `2.5` oder `2,5` in Zehnteln, höchstens eine
+/// Nachkommastelle.
+fn band(text: &str) -> Option<u32> {
+    let text = text.replace(',', ".");
+    let (whole, frac) = match text.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (text.as_str(), ""),
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 1 || whole.len() > 3 {
+        return None;
+    }
+    let k = whole.parse::<u32>().ok()? * 10 + frac.parse::<u32>().unwrap_or(0);
+    (1..=MAX_BAND_TENTHS).contains(&k).then_some(k)
+}
+
+fn bollinger(n: &str, k: Option<&str>) -> Option<Indicator> {
+    let n = period(n, 2)?;
+    let k = match k {
+        Some(k) => band(k)?,
+        None => 20,
+    };
+    Some(Indicator::Bollinger(n, k))
+}
+
+fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
+    let with = |default: u32, make: fn(u32) -> Indicator| match number {
+        Some(n) => period(n, 1).map(make),
+        None => Some(make(default)),
+    };
+    match name {
+        "vol" | "volume" | "volumen" => number.is_none().then_some(Indicator::Volume),
+        "vwap" => number.is_none().then_some(Indicator::Vwap),
+        "sma" | "ma" => with(20, Indicator::Sma),
+        "ema" => with(20, Indicator::Ema),
+        "rsi" => with(14, Indicator::Rsi),
+        "atr" => with(14, Indicator::Atr),
+        _ => None,
+    }
+}
+
+/// Liest eine Liste aus `zuletzt.txt` wie `sma20,vol,rsi14`; `-` ist die
+/// leere Auswahl. Unlesbare Wörter fallen weg, doppelte auch; höchstens
+/// [`MAX_INDICATORS`].
+pub fn parse_list(text: &str) -> Vec<Indicator> {
+    let mut out: Vec<Indicator> = Vec::new();
+    if text.trim() == "-" {
+        return out;
+    }
+    for w in text.split(',') {
+        if let Some(i) = Indicator::from_word(w)
+            && !out.contains(&i)
+            && out.len() < MAX_INDICATORS
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Schreibweise einer Auswahl für `zuletzt.txt` ([`parse_list`]).
+pub fn list_word(list: &[Indicator]) -> String {
+    if list.is_empty() {
+        return "-".into();
+    }
+    list.iter().map(|i| i.word()).collect::<Vec<_>>().join(",")
+}
+
+/// Auswahl für einen neuen Chart und für Zellen ohne gespeicherte Auswahl:
+/// das Volumen.
+pub fn default_list() -> Vec<Indicator> {
+    vec![Indicator::Volume]
+}
+
+/// Getippter Indikator: gibt es ihn schon, fällt er weg, sonst kommt er
+/// dazu, solange Platz ist. `true`, wenn sich die Auswahl geändert hat.
+pub fn toggle(list: &mut Vec<Indicator>, indicator: Indicator) -> bool {
+    if let Some(i) = list.iter().position(|x| *x == indicator) {
+        list.remove(i);
+        return true;
+    }
+    if list.len() >= MAX_INDICATORS {
+        return false;
+    }
+    list.push(indicator);
+    true
+}
+
+/// Klick auf einen Eintrag des Menüs: Gibt es die Art schon (mit
+/// beliebigen Parametern), fallen alle dieser Art weg, sonst kommt der
+/// Standard des Menüs dazu.
+pub fn toggle_kind(list: &mut Vec<Indicator>, entry: Indicator) -> bool {
+    if list.iter().any(|x| x.same_kind(entry)) {
+        list.retain(|x| !x.same_kind(entry));
+        return true;
+    }
+    toggle(list, entry)
+}
+
+/// Grenze der Sitzungen für VWAP.
+///
+/// Futures beginnen ihre Sitzung um 17:00 in Chicago (Globex, wie
+/// TradingView); alles andere zählt je Kalendertag in der Börsenzeitzone
+/// (Aktien und Indizes zeigen nur die reguläre Zeit). VWAP gibt es nur bei
+/// Kerzen unter einem Tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRule {
+    /// Zeitzone der Sitzungsgrenze.
+    pub zone: TimeZone,
+    /// Beginn der Sitzung in Sekunden nach Mitternacht dieser Zone.
+    pub start: i32,
+    /// `false` bei Tages- und Wochenkerzen: VWAP ohne Wert.
+    pub intraday: bool,
+}
+
+/// Beginn der Futures-Sitzung in Chicago: 17:00.
+pub const FUTURES_SESSION_START: i32 = 17 * 3600;
+
+impl SessionRule {
+    pub fn new(kind: InstrumentKind, exchange_zone: TimeZone, bar_size: BarSize) -> SessionRule {
+        let intraday = !bar_size.is_dated();
+        match kind {
+            InstrumentKind::Future => SessionRule {
+                zone: crate::tz::exchange_zone("US/Central").unwrap_or(exchange_zone),
+                start: FUTURES_SESSION_START,
+                intraday,
+            },
+            InstrumentKind::Stock | InstrumentKind::Index => SessionRule {
+                zone: exchange_zone,
+                start: 0,
+                intraday,
+            },
+        }
+    }
+
+    /// Nummer der Sitzung, zu der eine Kerze mit Beginn `time` gehört: der
+    /// Tag (seit 1970) ihres Ortsdatums in der Zone, bei einer Uhrzeit ab
+    /// `start` (über 0) der Folgetag. Verglichen wird die Uhrzeit vor Ort,
+    /// nicht eine abgezogene Dauer, damit die Zeitumstellung keine zweite
+    /// Grenze schafft (Codex Indikatoren R1). Zwei Kerzen gehören zur
+    /// selben Sitzung, wenn ihre Nummern gleich sind. `None` bei einer Zeit
+    /// außerhalb des Bereichs von `jiff`.
+    pub fn session_key(&self, time: i64) -> Option<i64> {
+        let local = self.zone.to_datetime(Timestamp::from_second(time).ok()?);
+        let clock = i32::from(local.hour()) * 3600
+            + i32::from(local.minute()) * 60
+            + i32::from(local.second());
+        let mut date = local.date();
+        if self.start > 0 && clock >= self.start {
+            date = date.tomorrow().ok()?;
+        }
+        let epoch = jiff::civil::date(1970, 1, 1);
+        Some(i64::from((date - epoch).get_days()))
+    }
+}
+
+/// Werte eines Indikators je Kerze, gleich lang wie die Reihe;
+/// `f64::NAN`, wo keiner ist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub indicator: Indicator,
+    /// SMA, EMA, VWAP, RSI, ATR: eine Linie; Bollinger: Mitte, oben, unten;
+    /// Volumen: keine (gezeichnet wird [`Bar::volume`]).
+    pub lines: Vec<Vec<f64>>,
+}
+
+/// Auswahl eines Charts mit ihren Werten.
+#[derive(Debug, Clone)]
+pub struct IndicatorSet {
+    rule: SessionRule,
+    outputs: Vec<Output>,
+    /// Stände je Indikator, parallel zu `outputs`.
+    tracks: Vec<Track>,
+    /// Länge der Reihe der letzten Rechnung.
+    len: usize,
+}
+
+impl IndicatorSet {
+    /// Auswahl ohne Kerzen; Werte kommen mit [`Self::update`]. Doppelte
+    /// fallen weg, höchstens [`MAX_INDICATORS`] (wie [`Self::set_list`]).
+    pub fn new(list: &[Indicator], rule: SessionRule) -> IndicatorSet {
+        let (outputs, tracks) = distinct(list)
+            .into_iter()
+            .map(|indicator| compute(indicator, &rule, &[]))
+            .unzip();
+        IndicatorSet {
+            rule,
+            outputs,
+            tracks,
+            len: 0,
+        }
+    }
+
+    /// Die Auswahl in ihrer Reihenfolge.
+    pub fn list(&self) -> Vec<Indicator> {
+        self.outputs.iter().map(|o| o.indicator).collect()
+    }
+
+    pub fn rule(&self) -> &SessionRule {
+        &self.rule
+    }
+
+    /// Werte je Indikator, in der Reihenfolge der Auswahl.
+    pub fn outputs(&self) -> &[Output] {
+        &self.outputs
+    }
+
+    /// Neue Auswahl: Indikatoren, die bleiben, behalten ihre Werte; neue
+    /// werden über die ganze Reihe gerechnet. Doppelte fallen weg,
+    /// höchstens [`MAX_INDICATORS`].
+    ///
+    /// `bars` sind die Kerzen der letzten Rechnung. Ist ihre Länge eine
+    /// andere, wird alles neu gerechnet, damit alle Linien gleich lang
+    /// bleiben.
+    pub fn set_list(&mut self, list: &[Indicator], bars: &[Bar]) {
+        let mut old: Vec<Option<(Output, Track)>> = std::mem::take(&mut self.outputs)
+            .into_iter()
+            .zip(std::mem::take(&mut self.tracks))
+            .map(Some)
+            .collect();
+        let same_len = bars.len() == self.len;
+        for indicator in distinct(list) {
+            let kept = old
+                .iter_mut()
+                .find(|o| {
+                    o.as_ref()
+                        .is_some_and(|(out, _)| out.indicator == indicator)
+                })
+                .and_then(Option::take)
+                .filter(|_| same_len);
+            let (output, track) = kept.unwrap_or_else(|| compute(indicator, &self.rule, bars));
+            self.outputs.push(output);
+            self.tracks.push(track);
+        }
+        self.len = bars.len();
+    }
+
+    /// Neue Sitzungsregel (anderes Instrument oder andere Kerzengröße):
+    /// VWAP neu, wenn sie sich ändert; bei gleicher Regel nichts.
+    ///
+    /// `bars` sind die Kerzen der letzten Rechnung. Ist ihre Länge eine
+    /// andere, wird alles neu gerechnet. Kommen mit der Regel auch neue
+    /// Kerzen (Wechsel von Symbol oder Kerzengröße), ist ein neues
+    /// [`IndicatorSet`] mit [`Change::Full`] der kürzere Weg.
+    pub fn set_rule(&mut self, rule: SessionRule, bars: &[Bar]) {
+        if rule == self.rule {
+            return;
+        }
+        self.rule = rule;
+        if bars.len() != self.len {
+            self.compute_all(bars);
+            return;
+        }
+        for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
+            if output.indicator == Indicator::Vwap {
+                (*output, *track) = compute(Indicator::Vwap, &self.rule, bars);
+            }
+        }
+    }
+
+    /// Nach einer Änderung der Kerzen: [`Change::LastBar`] rechnet den
+    /// letzten Wert, [`Change::Appended`] die beiden letzten, alles andere
+    /// (oder eine Länge, die nicht passt) die ganze Reihe.
+    ///
+    /// Bei `LastBar` und `Appended` müssen alle Kerzen vor der bisher
+    /// letzten unverändert sein; die bisher letzte darf sich bei `Appended`
+    /// noch geändert haben. Ein Schritt kostet dann höchstens O(Periode) je
+    /// Indikator.
+    pub fn update(&mut self, bars: &[Bar], change: Change) {
+        match change {
+            Change::LastBar if self.len > 0 && bars.len() == self.len => {
+                let i = self.len - 1;
+                for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
+                    track.last = step(
+                        output.indicator,
+                        &self.rule,
+                        bars,
+                        i,
+                        track.before_last,
+                        &mut output.lines,
+                    );
+                }
+            }
+            Change::Appended if self.len > 0 && bars.len() == self.len + 1 => {
+                let i = self.len;
+                for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
+                    for line in &mut output.lines {
+                        line.push(f64::NAN);
+                    }
+                    let previous = step(
+                        output.indicator,
+                        &self.rule,
+                        bars,
+                        i - 1,
+                        track.before_last,
+                        &mut output.lines,
+                    );
+                    let last = step(
+                        output.indicator,
+                        &self.rule,
+                        bars,
+                        i,
+                        previous,
+                        &mut output.lines,
+                    );
+                    *track = Track {
+                        before_last: previous,
+                        last,
+                    };
+                }
+                self.len = bars.len();
+            }
+            _ => self.compute_all(bars),
+        }
+    }
+
+    fn compute_all(&mut self, bars: &[Bar]) {
+        for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
+            (*output, *track) = compute(output.indicator, &self.rule, bars);
+        }
+        self.len = bars.len();
+    }
+}
+
+/// Auswahl ohne Doppelte, höchstens [`MAX_INDICATORS`], in der Reihenfolge
+/// des ersten Auftretens.
+fn distinct(list: &[Indicator]) -> Vec<Indicator> {
+    let mut out: Vec<Indicator> = Vec::with_capacity(MAX_INDICATORS.min(list.len()));
+    for &indicator in list {
+        if out.len() < MAX_INDICATORS && !out.contains(&indicator) {
+            out.push(indicator);
+        }
+    }
+    out
+}
+
+/// Zahl der Linien eines Indikators ([`Output::lines`]).
+fn line_count(indicator: Indicator) -> usize {
+    match indicator {
+        Indicator::Volume => 0,
+        Indicator::Bollinger(..) => 3,
+        Indicator::Sma(_)
+        | Indicator::Ema(_)
+        | Indicator::Vwap
+        | Indicator::Rsi(_)
+        | Indicator::Atr(_) => 1,
+    }
+}
+
+/// Was ein Indikator nach einer Kerze für die nächste braucht, soweit es
+/// nicht im Fenster der Kerzen steht.
+#[derive(Debug, Clone, Copy)]
+enum Carry {
+    /// SMA, Bollinger, Volumen: nichts; jeder Wert kommt aus seinem Fenster.
+    Nothing,
+    /// EMA, ATR: der Wert der Kerze (`NaN` vor der Einschwingzeit).
+    Value(f64),
+    /// RSI: Durchschnitte von Gewinn und Verlust nach Wilder (`NaN` vor der
+    /// Einschwingzeit).
+    Wilder { gain: f64, loss: f64 },
+    /// VWAP: Sitzung der Kerze ([`SessionRule::session_key`]) und Summen
+    /// von Preis mal Volumen und von Volumen seit Sitzungsbeginn.
+    Session {
+        key: Option<i64>,
+        price_volume: f64,
+        volume: f64,
+    },
+}
+
+impl Carry {
+    /// Stand vor der ersten Kerze.
+    fn start(indicator: Indicator) -> Carry {
+        match indicator {
+            Indicator::Volume | Indicator::Sma(_) | Indicator::Bollinger(..) => Carry::Nothing,
+            Indicator::Ema(_) | Indicator::Atr(_) => Carry::Value(f64::NAN),
+            Indicator::Rsi(_) => Carry::Wilder {
+                gain: f64::NAN,
+                loss: f64::NAN,
+            },
+            Indicator::Vwap => Carry::Session {
+                key: None,
+                price_volume: 0.0,
+                volume: 0.0,
+            },
+        }
+    }
+
+    fn value(self) -> f64 {
+        match self {
+            Carry::Value(v) => v,
+            _ => f64::NAN,
+        }
+    }
+}
+
+/// Stände eines Indikators an den beiden letzten Kerzen. Der vorletzte
+/// reicht, um die letzte Kerze ([`Change::LastBar`]) oder die bisher
+/// letzte und eine neue ([`Change::Appended`]) neu zu rechnen.
+#[derive(Debug, Clone, Copy)]
+struct Track {
+    /// Nach der vorletzten Kerze; bei einer oder keiner Kerze der Stand vor
+    /// der ersten.
+    before_last: Carry,
+    /// Nach der letzten Kerze.
+    last: Carry,
+}
+
+/// Ein Indikator voll über alle Kerzen.
+fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, Track) {
+    let mut lines = vec![vec![f64::NAN; bars.len()]; line_count(indicator)];
+    let start = Carry::start(indicator);
+    let mut track = Track {
+        before_last: start,
+        last: start,
+    };
+    for i in 0..bars.len() {
+        let next = step(indicator, rule, bars, i, track.last, &mut lines);
+        track = Track {
+            before_last: track.last,
+            last: next,
+        };
+    }
+    (Output { indicator, lines }, track)
+}
+
+/// Rechnet die Werte von Kerze `i` aus dem Stand nach Kerze `i − 1`
+/// (`previous`) und einem Fenster der Kerzen bis `i`, schreibt sie in jede
+/// Linie an `i` und gibt den Stand nach Kerze `i` zurück.
+///
+/// Die einzige Rechnung für den vollen und den inkrementellen Weg; deshalb
+/// sind beide bitgleich. Fenstersummen werden jedes Mal frisch gebildet,
+/// nie laufend nachgeführt.
+fn step(
+    indicator: Indicator,
+    rule: &SessionRule,
+    bars: &[Bar],
+    i: usize,
+    previous: Carry,
+    lines: &mut [Vec<f64>],
+) -> Carry {
+    match indicator {
+        Indicator::Volume => Carry::Nothing,
+        Indicator::Sma(n) => {
+            lines[0][i] = sma(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Bollinger(n, k) => {
+            let (mid, width) = bands(bars, i, n, k);
+            lines[0][i] = mid;
+            lines[1][i] = mid + width;
+            lines[2][i] = mid - width;
+            Carry::Nothing
+        }
+        Indicator::Ema(n) => {
+            let v = ema(bars, i, n, previous.value());
+            lines[0][i] = v;
+            Carry::Value(v)
+        }
+        Indicator::Atr(n) => {
+            let v = atr(bars, i, n, previous.value());
+            lines[0][i] = v;
+            Carry::Value(v)
+        }
+        Indicator::Rsi(n) => {
+            let (gain, loss) = match previous {
+                Carry::Wilder { gain, loss } => (gain, loss),
+                _ => (f64::NAN, f64::NAN),
+            };
+            let (gain, loss) = rsi_averages(bars, i, n, gain, loss);
+            lines[0][i] = rsi_of(gain, loss);
+            Carry::Wilder { gain, loss }
+        }
+        Indicator::Vwap => {
+            let (carry, v) = vwap(rule, bars, i, previous);
+            lines[0][i] = v;
+            carry
+        }
+    }
+}
+
+/// Periode als Index-Länge; `None` bei 0 (kommt aus keiner Eingabe).
+fn length(n: u32) -> Option<usize> {
+    usize::try_from(n).ok().filter(|&n| n > 0)
+}
+
+/// Die letzten `n` Kerzen bis `i`, wenn es so viele gibt.
+fn window(bars: &[Bar], i: usize, n: u32) -> Option<&[Bar]> {
+    let n = length(n)?;
+    (i + 1 >= n).then(|| &bars[i + 1 - n..=i])
+}
+
+/// Summe der Schlusskurse, von vorn nach hinten.
+fn close_sum(window: &[Bar]) -> f64 {
+    let mut sum = 0.0;
+    for bar in window {
+        sum += bar.close;
+    }
+    sum
+}
+
+/// SMA(n) an `i`: Mittel der letzten `n` Schlusskurse.
+fn sma(bars: &[Bar], i: usize, n: u32) -> f64 {
+    match window(bars, i, n) {
+        Some(w) => close_sum(w) / f64::from(n),
+        None => f64::NAN,
+    }
+}
+
+/// Bollinger an `i`: Mitte (bitgleich [`sma`]) und Breite `k / 10` mal
+/// Standardabweichung der Grundgesamtheit der letzten `n` Schlusskurse.
+fn bands(bars: &[Bar], i: usize, n: u32, k_tenths: u32) -> (f64, f64) {
+    let Some(w) = window(bars, i, n) else {
+        return (f64::NAN, f64::NAN);
+    };
+    let count = f64::from(n);
+    let mid = close_sum(w) / count;
+    let mut squares = 0.0;
+    for bar in w {
+        let d = bar.close - mid;
+        squares += d * d;
+    }
+    let deviation = (squares / count).sqrt();
+    (mid, f64::from(k_tenths) / 10.0 * deviation)
+}
+
+/// EMA(n) an `i` aus dem Wert an `i − 1`: an der ersten Kerze ihr
+/// Schlusskurs, danach `α·c + (1 − α)·vorher` mit `α = 2 / (n + 1)`, wie
+/// `ta.ema` bei TradingView (`na(vorher) ? c : …`).
+fn ema(bars: &[Bar], i: usize, n: u32, previous: f64) -> f64 {
+    if length(n).is_none() {
+        return f64::NAN;
+    }
+    if i == 0 || !previous.is_finite() {
+        return bars[i].close;
+    }
+    let alpha = 2.0 / (f64::from(n) + 1.0);
+    alpha * bars[i].close + (1.0 - alpha) * previous
+}
+
+/// Gewinn und Verlust der Änderung von Kerze `j − 1` zu `j` (`j ≥ 1`).
+fn gain_loss(bars: &[Bar], j: usize) -> (f64, f64) {
+    let d = bars[j].close - bars[j - 1].close;
+    if d > 0.0 {
+        (d, 0.0)
+    } else if d < 0.0 {
+        (0.0, -d)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Wilders Durchschnitte von Gewinn und Verlust an `i` aus denen an
+/// `i − 1`: bei `i = n` das Mittel über die Änderungen `1..=n`, danach
+/// `(vorher·(n − 1) + x) / n`. Davor `NaN`.
+fn rsi_averages(bars: &[Bar], i: usize, n: u32, gain: f64, loss: f64) -> (f64, f64) {
+    let Some(len) = length(n) else {
+        return (f64::NAN, f64::NAN);
+    };
+    if i < len {
+        return (f64::NAN, f64::NAN);
+    }
+    let count = f64::from(n);
+    if i == len {
+        let (mut gains, mut losses) = (0.0, 0.0);
+        for j in 1..=i {
+            let (g, l) = gain_loss(bars, j);
+            gains += g;
+            losses += l;
+        }
+        return (gains / count, losses / count);
+    }
+    let (g, l) = gain_loss(bars, i);
+    let keep = count - 1.0;
+    ((gain * keep + g) / count, (loss * keep + l) / count)
+}
+
+/// RSI aus Wilders Durchschnitten: 100 ohne Verlust (auch flach), 0 ohne
+/// Gewinn, sonst `100 − 100 / (1 + Gewinn / Verlust)`.
+fn rsi_of(gain: f64, loss: f64) -> f64 {
+    if gain.is_nan() || loss.is_nan() {
+        f64::NAN
+    } else if loss == 0.0 {
+        100.0
+    } else if gain == 0.0 {
+        0.0
+    } else {
+        100.0 - 100.0 / (1.0 + gain / loss)
+    }
+}
+
+/// True Range von Kerze `j`: bei der ersten Hoch − Tief, sonst das größte
+/// aus Hoch − Tief, |Hoch − Schluss davor| und |Tief − Schluss davor|.
+fn true_range(bars: &[Bar], j: usize) -> f64 {
+    let bar = &bars[j];
+    let range = bar.high - bar.low;
+    if j == 0 {
+        return range;
+    }
+    let close = bars[j - 1].close;
+    range
+        .max((bar.high - close).abs())
+        .max((bar.low - close).abs())
+}
+
+/// ATR(n) an `i` aus dem Wert an `i − 1`: bei `i = n − 1` das Mittel der
+/// True Ranges `0..=n − 1`, danach `(vorher·(n − 1) + TR) / n`.
+fn atr(bars: &[Bar], i: usize, n: u32, previous: f64) -> f64 {
+    let Some(len) = length(n) else {
+        return f64::NAN;
+    };
+    if i + 1 < len {
+        return f64::NAN;
+    }
+    let count = f64::from(n);
+    if i + 1 == len {
+        let mut sum = 0.0;
+        for j in 0..=i {
+            sum += true_range(bars, j);
+        }
+        return sum / count;
+    }
+    (previous * (count - 1.0) + true_range(bars, i)) / count
+}
+
+/// VWAP an `i` aus den Summen an `i − 1`: Kerze `i` beginnt eine Sitzung,
+/// wenn sie die erste ist, ihre Zeit keine Sitzung hat oder eine andere als
+/// die Kerze davor. Ohne Volumen seit Sitzungsbeginn und bei Tages- und
+/// Wochenkerzen `NaN`.
+fn vwap(rule: &SessionRule, bars: &[Bar], i: usize, previous: Carry) -> (Carry, f64) {
+    if !rule.intraday {
+        return (Carry::start(Indicator::Vwap), f64::NAN);
+    }
+    let (previous_key, sum_pv, sum_v) = match previous {
+        Carry::Session {
+            key,
+            price_volume,
+            volume,
+        } => (key, price_volume, volume),
+        _ => (None, 0.0, 0.0),
+    };
+    let bar = &bars[i];
+    let key = rule.session_key(bar.time);
+    let fresh = i == 0 || key.is_none() || key != previous_key;
+    let price_volume = (bar.high + bar.low + bar.close) / 3.0 * bar.volume;
+    let (price_volume, volume) = if fresh {
+        (price_volume, bar.volume)
+    } else {
+        (sum_pv + price_volume, sum_v + bar.volume)
+    };
+    let value = if volume > 0.0 {
+        price_volume / volume
+    } else {
+        f64::NAN
+    };
+    (
+        Carry::Session {
+            key,
+            price_volume,
+            volume,
+        },
+        value,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_and_words_round_trip() {
+        let cases = [
+            ("sma 50", Indicator::Sma(50), "sma50", "SMA 50"),
+            ("SMA50", Indicator::Sma(50), "sma50", "SMA 50"),
+            ("ma", Indicator::Sma(20), "sma20", "SMA 20"),
+            ("ema 9", Indicator::Ema(9), "ema9", "EMA 9"),
+            ("ema", Indicator::Ema(20), "ema20", "EMA 20"),
+            ("vwap", Indicator::Vwap, "vwap", "VWAP"),
+            ("Vol", Indicator::Volume, "vol", "Vol"),
+            ("volumen", Indicator::Volume, "vol", "Vol"),
+            ("bb", Indicator::Bollinger(20, 20), "bb20-2", "BB 20 2"),
+            (
+                "bb 20 2.5",
+                Indicator::Bollinger(20, 25),
+                "bb20-2.5",
+                "BB 20 2.5",
+            ),
+            (
+                "bb20 2,5",
+                Indicator::Bollinger(20, 25),
+                "bb20-2.5",
+                "BB 20 2.5",
+            ),
+            (
+                "bollinger 10",
+                Indicator::Bollinger(10, 20),
+                "bb10-2",
+                "BB 10 2",
+            ),
+            ("rsi", Indicator::Rsi(14), "rsi14", "RSI 14"),
+            ("rsi 9", Indicator::Rsi(9), "rsi9", "RSI 9"),
+            ("atr 14", Indicator::Atr(14), "atr14", "ATR 14"),
+        ];
+        for (typed, indicator, word, label) in cases {
+            assert_eq!(Indicator::parse(typed), Some(indicator), "{typed}");
+            assert_eq!(indicator.word(), word);
+            assert_eq!(indicator.label(), label);
+            assert_eq!(Indicator::from_word(word), Some(indicator), "{word}");
+        }
+    }
+
+    #[test]
+    fn bad_input_is_nothing() {
+        for typed in [
+            "",
+            "sma 0",
+            "sma -5",
+            "sma 1001",
+            "sma 20 30",
+            "vwap 5",
+            "vol 3",
+            "bb 1",
+            "bb 20 0",
+            "bb 20 10.5",
+            "bb 20 2.55",
+            "bb 20 2 3",
+            "rsi x",
+            "foo",
+            "spy",
+            "sma 2.5",
+        ] {
+            assert_eq!(Indicator::parse(typed), None, "{typed}");
+        }
+        for word in ["", "bb20", "bb-2", "rsi0", "xyz9", "vol5"] {
+            assert_eq!(Indicator::from_word(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn lists_are_read_and_written_without_doubles() {
+        let list = parse_list("sma20,vol,foo,sma20,rsi14,bb20-2.5");
+        assert_eq!(
+            list,
+            [
+                Indicator::Sma(20),
+                Indicator::Volume,
+                Indicator::Rsi(14),
+                Indicator::Bollinger(20, 25)
+            ]
+        );
+        assert_eq!(list_word(&list), "sma20,vol,rsi14,bb20-2.5");
+        assert_eq!(parse_list("-"), []);
+        assert_eq!(list_word(&[]), "-");
+        let many = (1..=20).map(|n| format!("sma{n}")).collect::<Vec<_>>();
+        assert_eq!(parse_list(&many.join(",")).len(), MAX_INDICATORS);
+    }
+
+    #[test]
+    fn typing_toggles_one_and_the_menu_toggles_a_kind() {
+        let mut list = default_list();
+        assert!(toggle(&mut list, Indicator::Sma(50)));
+        assert!(toggle(&mut list, Indicator::Sma(200)));
+        assert_eq!(
+            list,
+            [Indicator::Volume, Indicator::Sma(50), Indicator::Sma(200)]
+        );
+        assert!(toggle(&mut list, Indicator::Sma(50)));
+        assert_eq!(list, [Indicator::Volume, Indicator::Sma(200)]);
+        // Menü: SMA ist da (200) → alle SMA weg; dann wieder der Standard.
+        assert!(toggle_kind(&mut list, Indicator::Sma(20)));
+        assert_eq!(list, [Indicator::Volume]);
+        assert!(toggle_kind(&mut list, Indicator::Sma(20)));
+        assert_eq!(list, [Indicator::Volume, Indicator::Sma(20)]);
+        let mut full: Vec<Indicator> = (1..=8).map(Indicator::Ema).collect();
+        assert!(!toggle(&mut full, Indicator::Rsi(14)), "voll");
+    }
+
+    #[test]
+    fn futures_sessions_start_at_five_in_chicago() {
+        let chicago = crate::tz::exchange_zone("US/Central").unwrap();
+        let rule = SessionRule::new(InstrumentKind::Future, chicago.clone(), BarSize::M5);
+        let at = |y, m, d, h, min| {
+            chicago
+                .to_timestamp(jiff::civil::date(y, m, d).at(h, min, 0, 0))
+                .unwrap()
+                .as_second()
+        };
+        // Montag 16:55 gehört zur Sitzung, die Sonntag 17:00 begann; Montag
+        // 17:00 beginnt die nächste.
+        let sunday = rule.session_key(at(2026, 12, 6, 17, 0));
+        assert_eq!(rule.session_key(at(2026, 12, 7, 16, 55)), sunday);
+        assert_ne!(rule.session_key(at(2026, 12, 7, 17, 0)), sunday);
+        assert_eq!(
+            rule.session_key(at(2026, 12, 7, 17, 0)),
+            rule.session_key(at(2026, 12, 8, 8, 30))
+        );
+        // Zeitumstellung am Sonntag, 8. März und 1. November 2026: Die
+        // Sitzung ab 17:00 bleibt eine (Codex Indikatoren R1).
+        for (m, d) in [(3, 8), (11, 1)] {
+            let open = rule.session_key(at(2026, m, d, 17, 0));
+            assert_eq!(rule.session_key(at(2026, m, d, 18, 0)), open);
+            assert_eq!(rule.session_key(at(2026, m, d, 23, 55)), open);
+            assert_ne!(rule.session_key(at(2026, m, d, 16, 55)), open);
+        }
+        // Aktien: Kalendertag in New York.
+        let ny = crate::tz::exchange_zone("US/Eastern").unwrap();
+        let stock = SessionRule::new(InstrumentKind::Stock, ny.clone(), BarSize::M1);
+        let t = |d, h| {
+            ny.to_timestamp(jiff::civil::date(2026, 12, d).at(h, 0, 0, 0))
+                .unwrap()
+                .as_second()
+        };
+        assert_eq!(stock.session_key(t(7, 9)), stock.session_key(t(7, 15)));
+        assert_ne!(stock.session_key(t(7, 15)), stock.session_key(t(8, 9)));
+        assert!(!SessionRule::new(InstrumentKind::Stock, ny, BarSize::D1).intraday);
+    }
+
+    // ---- Rechnung ----------------------------------------------------------
+
+    const NAN: f64 = f64::NAN;
+
+    fn ny() -> TimeZone {
+        crate::tz::exchange_zone("US/Eastern").unwrap()
+    }
+
+    fn chicago() -> TimeZone {
+        crate::tz::exchange_zone("US/Central").unwrap()
+    }
+
+    /// Sekunden einer Ortszeit in `zone`.
+    fn at(zone: &TimeZone, d: i8, h: i8, min: i8) -> i64 {
+        zone.to_timestamp(jiff::civil::date(2026, 12, d).at(h, min, 0, 0))
+            .unwrap()
+            .as_second()
+    }
+
+    /// Aktie, 5-Minuten-Kerzen; für alles außer VWAP ohne Bedeutung.
+    fn stock_rule() -> SessionRule {
+        SessionRule::new(InstrumentKind::Stock, ny(), BarSize::M5)
+    }
+
+    fn future_rule() -> SessionRule {
+        SessionRule::new(InstrumentKind::Future, chicago(), BarSize::M5)
+    }
+
+    /// Erfundene, gültige Kerze; Eröffnung gleich Schluss.
+    fn candle(time: i64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
+        let bar = Bar {
+            time,
+            open: close,
+            high,
+            low,
+            close,
+            volume,
+        };
+        bar.validate().unwrap();
+        bar
+    }
+
+    /// Kerzen im 5-Minuten-Takt aus Schlusskursen (Hoch = Tief = Schluss).
+    fn closes(values: &[f64]) -> Vec<Bar> {
+        let t0 = at(&ny(), 7, 10, 0);
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| candle(t0 + 300 * i as i64, c, c, c, 100.0))
+            .collect()
+    }
+
+    fn full(list: &[Indicator], rule: SessionRule, bars: &[Bar]) -> IndicatorSet {
+        let mut set = IndicatorSet::new(list, rule);
+        set.update(bars, Change::Full);
+        set
+    }
+
+    /// Linien eines einzelnen Indikators, voll gerechnet.
+    fn lines_of(indicator: Indicator, rule: SessionRule, bars: &[Bar]) -> Vec<Vec<f64>> {
+        full(&[indicator], rule, bars).outputs()[0].lines.clone()
+    }
+
+    fn line(indicator: Indicator, bars: &[Bar]) -> Vec<f64> {
+        let mut lines = lines_of(indicator, stock_rule(), bars);
+        assert_eq!(lines.len(), 1, "{indicator}");
+        lines.remove(0)
+    }
+
+    /// Gleich bis auf Rundung, NaN genau an denselben Stellen.
+    #[track_caller]
+    fn assert_close(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "Index {i}: {a} statt NaN in {actual:?}");
+            } else {
+                assert!(
+                    (a - e).abs() <= 1e-9 * e.abs().max(1.0),
+                    "Index {i}: {a} statt {e} in {actual:?}"
+                );
+            }
+        }
+    }
+
+    fn same_value(a: f64, b: f64) -> bool {
+        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    }
+
+    /// Erster Unterschied zweier Ausgaben, bitgenau (NaN gleich NaN).
+    fn difference(a: &[Output], b: &[Output]) -> Option<String> {
+        if a.len() != b.len() {
+            return Some(format!("{} statt {} Ausgaben", a.len(), b.len()));
+        }
+        for (x, y) in a.iter().zip(b) {
+            if x.indicator != y.indicator || x.lines.len() != y.lines.len() {
+                return Some(format!("{x:?} statt {y:?}"));
+            }
+            for (k, (lx, ly)) in x.lines.iter().zip(&y.lines).enumerate() {
+                if lx.len() != ly.len() {
+                    return Some(format!("{} Linie {k}: Länge {}", x.indicator, lx.len()));
+                }
+                for (i, (&vx, &vy)) in lx.iter().zip(ly).enumerate() {
+                    if !same_value(vx, vy) {
+                        return Some(format!(
+                            "{} Linie {k} Index {i}: {vx} statt {vy}",
+                            x.indicator
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sma_averages_the_last_closes() {
+        // SMA 3 über 10, 12, 11, 15, 14:
+        // i=2: (10 + 12 + 11) / 3 = 11; i=3: (12 + 11 + 15) / 3 = 38/3;
+        // i=4: (11 + 15 + 14) / 3 = 40/3. Davor fehlen Kerzen: NaN.
+        let bars = closes(&[10.0, 12.0, 11.0, 15.0, 14.0]);
+        assert_close(
+            &line(Indicator::Sma(3), &bars),
+            &[NAN, NAN, 11.0, 38.0 / 3.0, 40.0 / 3.0],
+        );
+        // SMA 1 ist der Schluss selbst.
+        assert_close(
+            &line(Indicator::Sma(1), &bars),
+            &[10.0, 12.0, 11.0, 15.0, 14.0],
+        );
+        // Weniger Kerzen als die Periode: nur NaN.
+        assert_close(&line(Indicator::Sma(6), &bars), &[NAN; 5]);
+    }
+
+    #[test]
+    fn ema_starts_with_the_first_close_and_then_smooths() {
+        // EMA 3: α = 2 / (3 + 1) = 0,5. i=0: 10; i=1: 0,5·12 + 0,5·10 = 11;
+        // i=2: 0,5·11 + 0,5·11 = 11; i=3: 0,5·15 + 0,5·11 = 13;
+        // i=4: 0,5·14 + 0,5·13 = 13,5.
+        let bars = closes(&[10.0, 12.0, 11.0, 15.0, 14.0]);
+        assert_close(
+            &line(Indicator::Ema(3), &bars),
+            &[10.0, 11.0, 11.0, 13.0, 13.5],
+        );
+        // EMA 4: α = 0,4. 10; 0,4·12 + 0,6·10 = 10,8;
+        // 0,4·11 + 0,6·10,8 = 10,88; 0,4·15 + 0,6·10,88 = 12,528;
+        // 0,4·14 + 0,6·12,528 = 13,1168.
+        assert_close(
+            &line(Indicator::Ema(4), &bars),
+            &[10.0, 10.8, 10.88, 12.528, 13.1168],
+        );
+        // Beispiel aus der Prüfung: 10, 10, 16 ergibt bei EMA 3 10, 10, 13.
+        assert_close(
+            &line(Indicator::Ema(3), &closes(&[10.0, 10.0, 16.0])),
+            &[10.0, 10.0, 13.0],
+        );
+        // EMA 1: α = 1, also der Schluss.
+        assert_close(
+            &line(Indicator::Ema(1), &bars),
+            &[10.0, 12.0, 11.0, 15.0, 14.0],
+        );
+    }
+
+    #[test]
+    fn bollinger_bands_use_the_population_deviation() {
+        // BB 8 2,5 über 2, 4, 4, 4, 5, 5, 7, 9: Mitte 40/8 = 5; Abweichungen
+        // −3, −1, −1, −1, 0, 0, 2, 4, Quadrate 9 + 1 + 1 + 1 + 0 + 0 + 4 + 16
+        // = 32, durch 8 = 4, Wurzel 2 (durch n − 1 wäre es 2,14). Breite
+        // 2,5·2 = 5: oben 10, unten 0.
+        let bars = closes(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
+        let lines = lines_of(Indicator::Bollinger(8, 25), stock_rule(), &bars);
+        assert_eq!(lines.len(), 3);
+        let before = [NAN; 7];
+        assert_close(&lines[0], &[&before[..], &[5.0]].concat());
+        assert_close(&lines[1], &[&before[..], &[10.0]].concat());
+        assert_close(&lines[2], &[&before[..], &[0.0]].concat());
+
+        // BB 2 2 über 10, 12, 13, 13: i=1 Mitte 11, σ = 1, Breite 2 → 13
+        // und 9; i=2 Mitte 12,5, σ = 0,5, Breite 1 → 13,5 und 11,5; i=3
+        // flach, σ = 0 → 13 und 13.
+        let bars = closes(&[10.0, 12.0, 13.0, 13.0]);
+        let lines = lines_of(Indicator::Bollinger(2, 20), stock_rule(), &bars);
+        assert_close(&lines[0], &[NAN, 11.0, 12.5, 13.0]);
+        assert_close(&lines[1], &[NAN, 13.0, 13.5, 13.0]);
+        assert_close(&lines[2], &[NAN, 9.0, 11.5, 13.0]);
+        // Die Mitte ist bitgleich die SMA.
+        let sma = line(Indicator::Sma(2), &bars);
+        assert!(lines[0].iter().zip(&sma).all(|(&a, &b)| same_value(a, b)));
+    }
+
+    #[test]
+    fn rsi_follows_wilder() {
+        // RSI 2 über 10, 11, 10,5, 12, 11: Änderungen +1, −0,5, +1,5, −1;
+        // Gewinne 1, 0, 1,5, 0; Verluste 0, 0,5, 0, 1.
+        // i=2: Gewinn (1 + 0)/2 = 0,5, Verlust (0 + 0,5)/2 = 0,25, RS 2,
+        //      RSI 100 − 100/3 = 200/3.
+        // i=3: Gewinn (0,5·1 + 1,5)/2 = 1, Verlust (0,25·1 + 0)/2 = 0,125,
+        //      RS 8, RSI 100 − 100/9 = 800/9.
+        // i=4: Gewinn (1 + 0)/2 = 0,5, Verlust (0,125 + 1)/2 = 0,5625,
+        //      RS 8/9, RSI 100 − 100/(17/9) = 800/17.
+        let bars = closes(&[10.0, 11.0, 10.5, 12.0, 11.0]);
+        assert_close(
+            &line(Indicator::Rsi(2), &bars),
+            &[NAN, NAN, 200.0 / 3.0, 800.0 / 9.0, 800.0 / 17.0],
+        );
+        // RSI 1: nur die letzte Änderung zählt; steigt → 100, fällt → 0.
+        assert_close(
+            &line(Indicator::Rsi(1), &bars),
+            &[NAN, 100.0, 0.0, 100.0, 0.0],
+        );
+    }
+
+    #[test]
+    fn rsi_special_cases() {
+        // Nur Gewinne: Verlust-Durchschnitt 0 → 100.
+        let up = closes(&[1.0, 2.0, 3.0, 4.0]);
+        assert_close(&line(Indicator::Rsi(2), &up), &[NAN, NAN, 100.0, 100.0]);
+        // Nur Verluste: Gewinn-Durchschnitt 0 → 0.
+        let down = closes(&[4.0, 3.0, 2.0, 1.0]);
+        assert_close(&line(Indicator::Rsi(2), &down), &[NAN, NAN, 0.0, 0.0]);
+        // Flach: beide 0 → 100 (Verlust zuerst geprüft).
+        let flat = closes(&[5.0, 5.0, 5.0, 5.0]);
+        assert_close(&line(Indicator::Rsi(2), &flat), &[NAN, NAN, 100.0, 100.0]);
+        // Erst Gewinne, dann ein Verlust: i=2 Gewinn 1, Verlust 0 → 100;
+        // i=3 Gewinn (1·1 + 0)/2 = 0,5, Verlust (0·1 + 1)/2 = 0,5 → 50.
+        let turn = closes(&[1.0, 2.0, 3.0, 2.0]);
+        assert_close(&line(Indicator::Rsi(2), &turn), &[NAN, NAN, 100.0, 50.0]);
+    }
+
+    #[test]
+    fn atr_follows_wilder_with_gaps() {
+        let t0 = at(&ny(), 7, 10, 0);
+        // (Hoch, Tief, Schluss) und True Range:
+        // i0 12 / 10 / 11:        TR = 12 − 10 = 2
+        // i1 10,5 / 9 / 10:       max(1,5, |10,5 − 11| = 0,5, |9 − 11| = 2) = 2
+        // i2 11 / 10 / 10,5:      max(1, |11 − 10| = 1, |10 − 10| = 0) = 1
+        // i3 14 / 13 / 13,5:      max(1, |14 − 10,5| = 3,5, 2,5) = 3,5
+        // i4 13,75 / 13,25 / 13,5: max(0,5, 0,25, 0,25) = 0,5
+        let bars: Vec<Bar> = [
+            (12.0, 10.0, 11.0),
+            (10.5, 9.0, 10.0),
+            (11.0, 10.0, 10.5),
+            (14.0, 13.0, 13.5),
+            (13.75, 13.25, 13.5),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(h, l, c))| candle(t0 + 300 * i as i64, h, l, c, 100.0))
+        .collect();
+        // ATR 1 ist die True Range.
+        assert_close(&line(Indicator::Atr(1), &bars), &[2.0, 2.0, 1.0, 3.5, 0.5]);
+        // ATR 3: i=2 (2 + 2 + 1)/3 = 5/3; i=3 (5/3·2 + 3,5)/3 = 41/18;
+        // i=4 (41/18·2 + 0,5)/3 = 91/54.
+        assert_close(
+            &line(Indicator::Atr(3), &bars),
+            &[NAN, NAN, 5.0 / 3.0, 41.0 / 18.0, 91.0 / 54.0],
+        );
+    }
+
+    /// Vier Kerzen, typischer Preis (H + L + C)/3 = 10, 12, 20, 22, Volumen
+    /// 100, 300, 50, 150.
+    fn vwap_bars(times: [i64; 4]) -> Vec<Bar> {
+        let shapes = [
+            (11.0, 9.0, 10.0, 100.0),
+            (13.0, 11.0, 12.0, 300.0),
+            (21.0, 19.0, 20.0, 50.0),
+            (23.0, 21.0, 22.0, 150.0),
+        ];
+        times
+            .iter()
+            .zip(shapes)
+            .map(|(&t, (h, l, c, v))| candle(t, h, l, c, v))
+            .collect()
+    }
+
+    #[test]
+    fn vwap_restarts_at_five_in_chicago_for_futures() {
+        // Montag 15:50 und 15:55 gehören zur Sitzung ab Sonntag 17:00, 17:00
+        // und 17:05 zur nächsten.
+        // i0: 10·100/100 = 10; i1: (1000 + 3600)/400 = 11,5;
+        // i2: neu, 20; i3: (1000 + 3300)/200 = 21,5.
+        let c = chicago();
+        let bars = vwap_bars([
+            at(&c, 7, 15, 50),
+            at(&c, 7, 15, 55),
+            at(&c, 7, 17, 0),
+            at(&c, 7, 17, 5),
+        ]);
+        let vwap = lines_of(Indicator::Vwap, future_rule(), &bars);
+        assert_eq!(vwap.len(), 1);
+        assert_close(&vwap[0], &[10.0, 11.5, 20.0, 21.5]);
+        // Dieselben Zeiten bei einer Aktie (New York 16:50 bis 18:05,
+        // derselbe Kalendertag): kein Neubeginn.
+        // i2: (4600 + 1000)/450 = 5600/450; i3: (5600 + 3300)/600 = 8900/600.
+        assert_close(
+            &lines_of(Indicator::Vwap, stock_rule(), &bars)[0],
+            &[10.0, 11.5, 5600.0 / 450.0, 8900.0 / 600.0],
+        );
+    }
+
+    #[test]
+    fn vwap_restarts_each_calendar_day_for_stocks() {
+        let n = ny();
+        let bars = vwap_bars([
+            at(&n, 7, 15, 50),
+            at(&n, 7, 15, 55),
+            at(&n, 8, 9, 30),
+            at(&n, 8, 9, 35),
+        ]);
+        assert_close(
+            &lines_of(Indicator::Vwap, stock_rule(), &bars)[0],
+            &[10.0, 11.5, 20.0, 21.5],
+        );
+    }
+
+    #[test]
+    fn vwap_has_no_value_without_volume_or_with_daily_bars() {
+        // Volumen 0, 0, 100, 0, 300 bei typischen Preisen 10, 11, 12, 13,
+        // 14: erst NaN; i2 = 12; i3 ohne Volumen bleibt 12;
+        // i4 = (1200 + 4200)/400 = 13,5.
+        let n = ny();
+        let bars: Vec<Bar> = [
+            (10.0, 0.0),
+            (11.0, 0.0),
+            (12.0, 100.0),
+            (13.0, 0.0),
+            (14.0, 300.0),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(p, v))| candle(at(&n, 7, 10, 0) + 300 * i as i64, p, p, p, v))
+        .collect();
+        assert_close(
+            &lines_of(Indicator::Vwap, stock_rule(), &bars)[0],
+            &[NAN, NAN, 12.0, 12.0, 13.5],
+        );
+        // Ganz ohne Volumen (Index): nur NaN.
+        let index: Vec<Bar> = bars.iter().map(|b| Bar { volume: 0.0, ..*b }).collect();
+        assert_close(
+            &lines_of(Indicator::Vwap, stock_rule(), &index)[0],
+            &[NAN; 5],
+        );
+        // Tages- und Wochenkerzen: nur NaN, auch mit Volumen.
+        for size in [BarSize::D1, BarSize::W1] {
+            let rule = SessionRule::new(InstrumentKind::Stock, ny(), size);
+            assert_close(&lines_of(Indicator::Vwap, rule, &bars)[0], &[NAN; 5]);
+        }
+    }
+
+    #[test]
+    fn vwap_starts_anew_where_a_time_has_no_session() {
+        // Zeiten jenseits des Jahres 9999 haben keine Sitzung
+        // (`session_key` ist `None`): jede Kerze beginnt eine neue.
+        let far = 400_000_000_000;
+        assert_eq!(stock_rule().session_key(far), None);
+        let bars = vwap_bars([far, far + 300, far + 600, far + 900]);
+        assert_close(
+            &lines_of(Indicator::Vwap, stock_rule(), &bars)[0],
+            &[10.0, 12.0, 20.0, 22.0],
+        );
+    }
+
+    #[test]
+    fn line_counts_and_lengths() {
+        let bars = closes(&[10.0, 11.0, 12.0]);
+        let list = [
+            Indicator::Volume,
+            Indicator::Sma(2),
+            Indicator::Ema(2),
+            Indicator::Vwap,
+            Indicator::Bollinger(2, 20),
+            Indicator::Rsi(2),
+            Indicator::Atr(2),
+        ];
+        let counts = [0, 1, 1, 1, 3, 1, 1];
+        // Ohne Kerzen: Linien da, aber leer.
+        let empty = IndicatorSet::new(&list, stock_rule());
+        let set = full(&list, stock_rule(), &bars);
+        for (sets, len) in [(&empty, 0), (&set, 3)] {
+            assert_eq!(sets.list(), list);
+            for (out, &count) in sets.outputs().iter().zip(&counts) {
+                assert_eq!(out.lines.len(), count, "{}", out.indicator);
+                assert!(out.lines.iter().all(|l| l.len() == len));
+            }
+        }
+        // Volle Rechnung über eine leere Reihe leert alles wieder.
+        let mut set = set;
+        set.update(&[], Change::LastBar);
+        assert!(
+            set.outputs()
+                .iter()
+                .all(|o| o.lines.iter().all(Vec::is_empty))
+        );
+    }
+
+    #[test]
+    fn zero_periods_have_no_values() {
+        // Periode 0 kommt aus keiner Eingabe, darf aber nicht abstürzen.
+        let bars = closes(&[10.0, 11.0, 12.0]);
+        for indicator in [
+            Indicator::Sma(0),
+            Indicator::Ema(0),
+            Indicator::Bollinger(0, 20),
+            Indicator::Rsi(0),
+            Indicator::Atr(0),
+        ] {
+            for l in lines_of(indicator, stock_rule(), &bars) {
+                assert_close(&l, &[NAN; 3]);
+            }
+        }
+    }
+
+    /// Alle Arten, auch Perioden 1 und 2, verteilt auf Auswahlen zu je
+    /// höchstens [`MAX_INDICATORS`].
+    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 3] = [
+        [
+            Indicator::Volume,
+            Indicator::Sma(1),
+            Indicator::Sma(2),
+            Indicator::Sma(5),
+            Indicator::Ema(1),
+            Indicator::Ema(2),
+            Indicator::Ema(4),
+            Indicator::Vwap,
+        ],
+        [
+            Indicator::Bollinger(1, 25),
+            Indicator::Bollinger(2, 20),
+            Indicator::Bollinger(5, 15),
+            Indicator::Rsi(1),
+            Indicator::Rsi(2),
+            Indicator::Rsi(4),
+            Indicator::Atr(1),
+            Indicator::Atr(2),
+        ],
+        [
+            Indicator::Atr(5),
+            Indicator::Rsi(14),
+            Indicator::Ema(20),
+            Indicator::Sma(20),
+            Indicator::Bollinger(20, 20),
+            Indicator::Vwap,
+            Indicator::Volume,
+            Indicator::Rsi(3),
+        ],
+    ];
+
+    /// Kerzen mit wechselnden Preisen und Sitzungen (Abstände bis 10 h).
+    fn mixed_bars(count: usize) -> Vec<Bar> {
+        let t0 = at(&chicago(), 7, 12, 0);
+        let mut t = t0;
+        (0..count)
+            .map(|i| {
+                t += 300 * (1 + (i as i64 * 7) % 120);
+                let low = 100.0 + ((i * 13) % 17) as f64 * 0.25;
+                let high = low + ((i * 5) % 7) as f64 * 0.25;
+                let close = low + (high - low) * (((i * 3) % 4) as f64 / 3.0);
+                candle(t, high, low, close, ((i * 37) % 5) as f64 * 100.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn last_bar_and_appended_match_a_full_run() {
+        for rule in [stock_rule(), future_rule()] {
+            for list in ALL_KINDS {
+                let mut bars = mixed_bars(30);
+                let mut set = full(&list, rule.clone(), &bars);
+                // Laufende Kerze ändert sich.
+                let last = bars.len() - 1;
+                bars[last] = Bar {
+                    close: bars[last].high,
+                    volume: bars[last].volume + 50.0,
+                    ..bars[last]
+                };
+                set.update(&bars, Change::LastBar);
+                let fresh = full(&list, rule.clone(), &bars);
+                assert_eq!(difference(set.outputs(), fresh.outputs()), None);
+                // Neue Kerze, und die vorige bekommt noch ihren Schluss.
+                bars[last] = Bar {
+                    close: bars[last].low,
+                    ..bars[last]
+                };
+                let next = mixed_bars(31)[30];
+                bars.push(next);
+                set.update(&bars, Change::Appended);
+                let fresh = full(&list, rule.clone(), &bars);
+                assert_eq!(difference(set.outputs(), fresh.outputs()), None);
+            }
+        }
+    }
+
+    #[test]
+    fn changes_that_do_not_fit_are_computed_in_full() {
+        let list = ALL_KINDS[1];
+        let bars = mixed_bars(20);
+        let mut set = full(&list, stock_rule(), &bars[..10]);
+        // „Letzte Kerze“, aber zehn Kerzen mehr; „angehängt“, aber eine
+        // weniger: beides voll.
+        set.update(&bars, Change::LastBar);
+        assert_eq!(
+            difference(set.outputs(), full(&list, stock_rule(), &bars).outputs()),
+            None
+        );
+        set.update(&bars[..19], Change::Appended);
+        assert_eq!(
+            difference(
+                set.outputs(),
+                full(&list, stock_rule(), &bars[..19]).outputs()
+            ),
+            None
+        );
+        // Angehängt an eine leere Reihe.
+        let mut set = IndicatorSet::new(&list, stock_rule());
+        set.update(&bars[..1], Change::Appended);
+        assert_eq!(
+            difference(
+                set.outputs(),
+                full(&list, stock_rule(), &bars[..1]).outputs()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn set_list_keeps_values_of_indicators_that_stay() {
+        let bars = closes(&[10.0, 12.0, 11.0, 15.0, 14.0]);
+        let mut set = full(&[Indicator::Sma(3), Indicator::Rsi(2)], stock_rule(), &bars);
+        let sma = set.outputs()[0].clone();
+        let rsi = set.outputs()[1].clone();
+        // Andere Kerzen gleicher Länge zeigen, was neu gerechnet wird: nur
+        // die neue EMA. Doppelte fallen weg, die Reihenfolge ist die neue.
+        let other = closes(&[20.0, 22.0, 21.0, 25.0, 24.0]);
+        set.set_list(
+            &[
+                Indicator::Rsi(2),
+                Indicator::Ema(3),
+                Indicator::Sma(3),
+                Indicator::Rsi(2),
+            ],
+            &other,
+        );
+        assert_eq!(
+            set.list(),
+            [Indicator::Rsi(2), Indicator::Ema(3), Indicator::Sma(3)]
+        );
+        assert_eq!(difference(&set.outputs()[..1], &[rsi]), None);
+        assert_eq!(difference(&set.outputs()[2..], &[sma]), None);
+        assert_close(&set.outputs()[1].lines[0], &[20.0, 21.0, 21.0, 23.0, 23.5]);
+
+        // Weggefallene sind weg; Zustände bleiben, sodass es inkrementell
+        // weitergeht wie bei einer vollen Rechnung.
+        let mut set = full(&ALL_KINDS[1], future_rule(), &mixed_bars(20));
+        let list = [Indicator::Rsi(4), Indicator::Ema(5), Indicator::Atr(2)];
+        set.set_list(&list, &mixed_bars(20));
+        assert_eq!(set.list(), list);
+        let bars = mixed_bars(21);
+        set.update(&bars, Change::Appended);
+        assert_eq!(
+            difference(set.outputs(), full(&list, future_rule(), &bars).outputs()),
+            None
+        );
+
+        // Höchstens MAX_INDICATORS.
+        let many: Vec<Indicator> = (1..=12).map(Indicator::Sma).collect();
+        set.set_list(&many, &bars);
+        assert_eq!(set.list(), many[..MAX_INDICATORS]);
+    }
+
+    #[test]
+    fn set_list_with_other_length_computes_everything() {
+        // Kerzen anderer Länge als bei der letzten Rechnung: alle neu, damit
+        // alle Linien gleich lang bleiben.
+        let mut set = IndicatorSet::new(&[Indicator::Sma(2)], stock_rule());
+        let bars = closes(&[10.0, 12.0, 11.0]);
+        set.set_list(&[Indicator::Sma(2), Indicator::Ema(2)], &bars);
+        assert_eq!(
+            difference(
+                set.outputs(),
+                full(&[Indicator::Sma(2), Indicator::Ema(2)], stock_rule(), &bars).outputs()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn set_rule_recomputes_vwap_only_when_the_rule_changes() {
+        let c = chicago();
+        let bars = vwap_bars([
+            at(&c, 7, 15, 50),
+            at(&c, 7, 15, 55),
+            at(&c, 7, 17, 0),
+            at(&c, 7, 17, 5),
+        ]);
+        let list = [Indicator::Sma(2), Indicator::Vwap];
+        let mut set = full(&list, stock_rule(), &bars);
+        let before = set.outputs().to_vec();
+        // Andere Kerzen gleicher Länge zeigen, was neu gerechnet wird.
+        let other: Vec<Bar> = bars
+            .iter()
+            .map(|b| candle(b.time, b.high * 2.0, b.low * 2.0, b.close * 2.0, b.volume))
+            .collect();
+        // Gleiche Regel: nichts.
+        set.set_rule(stock_rule(), &other);
+        assert_eq!(difference(set.outputs(), &before), None);
+        // Andere Regel: nur VWAP neu, mit Neubeginn um 17:00 Chicago
+        // (20, 23, 40, 43 statt 10, 11,5, 20, 21,5).
+        set.set_rule(future_rule(), &other);
+        assert_eq!(set.rule(), &future_rule());
+        assert_eq!(difference(&set.outputs()[..1], &before[..1]), None);
+        assert_close(&set.outputs()[1].lines[0], &[20.0, 23.0, 40.0, 43.0]);
+        // Tageskerzen: VWAP ohne Wert.
+        let daily = SessionRule::new(InstrumentKind::Future, c, BarSize::D1);
+        set.set_rule(daily, &bars);
+        assert_close(&set.outputs()[1].lines[0], &[NAN; 4]);
+    }
+
+    /// Preise in Vierteln: Tief, Spanne, Lage von Eröffnung und Schluss in
+    /// der Spanne, Volumen (oft 0). Wenige Stufen, damit gleiche Schlüsse
+    /// (flacher RSI) oft vorkommen.
+    fn arb_prices() -> impl proptest::strategy::Strategy<Value = (u32, u32, u32, u32, u32)> {
+        use proptest::prelude::*;
+        (
+            4u32..40,
+            0u32..6,
+            0u32..6,
+            0u32..6,
+            prop_oneof![Just(0u32), 1u32..1000],
+        )
+    }
+
+    fn make_bar(time: i64, (low, span, open, close, volume): (u32, u32, u32, u32, u32)) -> Bar {
+        let q = |ticks: u32| f64::from(ticks) * 0.25;
+        let bar = Bar {
+            time,
+            open: q(low + open.min(span)),
+            high: q(low + span),
+            low: q(low),
+            close: q(low + close.min(span)),
+            volume: f64::from(volume),
+        };
+        debug_assert!(bar.validate().is_ok());
+        bar
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
+
+        /// Beliebige Folgen aus „letzte Kerze ändern“ und „Kerze anhängen“
+        /// (dabei auch die vorige ändern): nach jedem Schritt bitgenau wie
+        /// eine volle Rechnung über dieselben Kerzen.
+        #[test]
+        fn incremental_equals_full(
+            rule_pick in 0usize..3,
+            start in proptest::collection::vec((arb_prices(), 1i64..160), 0..25),
+            steps in proptest::collection::vec(
+                (
+                    proptest::bool::ANY,
+                    proptest::option::of(arb_prices()),
+                    arb_prices(),
+                    1i64..160,
+                ),
+                1..40,
+            ),
+        ) {
+            let rule = match rule_pick {
+                0 => future_rule(),
+                1 => stock_rule(),
+                _ => SessionRule::new(InstrumentKind::Stock, ny(), BarSize::D1),
+            };
+            let mut time = at(&chicago(), 7, 12, 0);
+            let mut bars: Vec<Bar> = Vec::new();
+            for (prices, gap) in start {
+                time += 300 * gap;
+                bars.push(make_bar(time, prices));
+            }
+            let mut sets: Vec<IndicatorSet> = ALL_KINDS
+                .iter()
+                .map(|list| full(list, rule.clone(), &bars))
+                .collect();
+            for (append, previous, prices, gap) in steps {
+                let change = if append || bars.is_empty() {
+                    if let Some(p) = previous && let Some(last) = bars.last_mut() {
+                        *last = make_bar(last.time, p);
+                    }
+                    time += 300 * gap;
+                    bars.push(make_bar(time, prices));
+                    Change::Appended
+                } else {
+                    let last = bars.last_mut().unwrap();
+                    *last = make_bar(last.time, prices);
+                    Change::LastBar
+                };
+                for (set, list) in sets.iter_mut().zip(ALL_KINDS) {
+                    set.update(&bars, change);
+                    let fresh = full(&list, rule.clone(), &bars);
+                    let diff = difference(set.outputs(), fresh.outputs());
+                    proptest::prop_assert!(diff.is_none(), "{:?} nach {:?}", diff, change);
+                }
+            }
+        }
+    }
+}

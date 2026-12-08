@@ -10,7 +10,10 @@ use std::path::Path;
 use jiff::tz::TimeZone;
 use kw_core::chart::{MAX_PRICE_CHARS, min_cell_logical, min_window_logical, price_chars_of};
 use kw_core::crosshair::PriceStats;
-use kw_core::{Bar, BarSize, ChartLayout, Decor, Fixture, TextMetrics, Tick, TimeIndex};
+use kw_core::{
+    Bar, BarSize, ChartLayout, Decor, Fixture, InstrumentKind, SessionRule, TextMetrics, Tick,
+    TimeIndex,
+};
 
 /// Was das Fenster zeigt.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +24,8 @@ pub struct Chart {
     /// Börsenzeitzone für Zeitachse und Fadenkreuz.
     pub time_zone: TimeZone,
     pub bar_size: BarSize,
+    /// Art des Instruments (Sitzungsgrenze für VWAP, [`SessionRule`]).
+    pub kind: InstrumentKind,
 }
 
 impl Chart {
@@ -43,6 +48,7 @@ impl Chart {
             min_tick: fixture.instrument.min_tick,
             time_zone,
             bar_size: fixture.bar_size,
+            kind: fixture.instrument.kind,
         })
     }
 
@@ -60,19 +66,18 @@ impl Chart {
             min_tick: 0.25,
             time_zone: kw_core::tz::exchange_zone("US/Central").unwrap_or(TimeZone::UTC),
             bar_size: BarSize::M1,
+            kind: InstrumentKind::Future,
         }
     }
 }
 
-/// Wie sich die Kerzen eines Charts seit den letzten Achsen geändert haben.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    /// Beliebig, auch Tick oder Zeitzone: alles neu.
-    Full,
-    /// Nur die letzte Kerze hat neue Werte.
-    LastBar,
-    /// Am Ende kam genau eine Kerze dazu.
-    Appended,
+pub use kw_core::Change;
+
+impl Chart {
+    /// Sitzungsgrenze für VWAP ([`SessionRule`]).
+    pub fn session_rule(&self) -> SessionRule {
+        SessionRule::new(self.kind, self.time_zone.clone(), self.bar_size)
+    }
 }
 
 /// Zeitachse, Tick, Breite der Preisachse, Textmaße und Mindestgröße des
@@ -185,6 +190,7 @@ impl Axes {
             weekend_from: None,
             drawings: None,
             auto_button: None,
+            studies: None,
         }
     }
 }
@@ -231,6 +237,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close,
+            volume: 0.0,
         }
     }
 

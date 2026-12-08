@@ -227,6 +227,7 @@ fn run_weekend(
         high: ib_close,
         low: ib_close,
         close: ib_close,
+        volume: 0.0,
     };
     let tz = inst.exchange_time_zone().unwrap_or(TimeZone::UTC);
     let Some(anchor_time) = anchor_time_of(

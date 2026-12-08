@@ -25,8 +25,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **macOS:** `scripts/mac-app.sh` baut das Programm und legt es nach „Programme“. Danach startet es per Doppelklick, aus Spotlight oder dem Dock.
 - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
 - **Im Fenster:**
-  - Die Kopfleiste oben im Fenster vereint Symbolsuche, Kerzengrößen (`1m 5m 15m 30m 1h 4h 1D 1W`), Layout-Wahl (`1×1` … `4×4`), Watchlist-Schalter und Einstellungen an einer festen Stelle.
-  - Ein Klick ins Symbolfeld links oben (oder einfach lostippen) öffnet die Suche: Symbol (`SPY`, `SPX`, `VX`, `ES`), Kerzengröße (`1`, `5`, `15`, `30`, `60`, `240`, `1d`, `1w`), Raster (`2x2`) oder Watchlist-Gruppe (`#Name`) eingeben und Enter drücken.
+  - Die Kopfleiste oben im Fenster vereint Symbolsuche, Kerzengrößen (`1m 5m 15m 30m 1h 4h 1D 1W`), Indikatoren, Layout-Wahl (`1×1` … `4×4`), Watchlist-Schalter und Einstellungen an einer festen Stelle.
+  - Ein Klick ins Symbolfeld links oben (oder einfach lostippen) öffnet die Suche: Symbol (`SPY`, `SPX`, `VX`, `ES`), Kerzengröße (`1`, `5`, `15`, `30`, `60`, `240`, `1d`, `1w`), Raster (`2x2`), Watchlist-Gruppe (`#Name`) oder Indikator (`/sma 50`) eingeben und Enter drücken.
     - Aktien und ETFs: jedes US-Symbol, in der regulären Handelszeit.
     - Indizes: `SPX`, `XSP`, `NDX`, `RUT`, `VIX`, in der regulären Handelszeit.
     - Futures: `VX`, `RTY`, `ES`, `MES`, `NQ`, `MNQ`, `YM`, `MYM`, `M2K`, in der vollen Handelszeit. Genommen wird der vordere Kontrakt. `ES` ist damit der Future, nicht die gleichnamige Aktie.
@@ -89,6 +89,14 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Ein Klick auf eine bestehende Zeichnung markiert sie und zeigt ihre Ankerpunkte sowie eine schwebende Kontextleiste oben im Chart für Farbe (6 Farben), Linienart (durchgezogen/gestrichelt), Linienstärke (dünn/mittel) und Löschen. Ziehen an einem Anker ändert Form oder Größe, Ziehen am Körper verschiebt die ganze Zeichnung.
   - `Entf` oder Rücktaste löscht die markierte Zeichnung (bzw. die unter der Maus), `Esc` oder Rechtsklick bricht laufende Entwürfe ab und kehrt zum Fadenkreuz zurück. `Befehl + Z` / `Strg + Z` macht die letzte Zeichenänderung rückgängig, `Befehl + Shift + Z` / `Strg + Y` / `Strg + Shift + Z` stellt sie wieder her.
   - Zeichnungen sind über Zeit und Preis verankert, gelten je Symbol über alle Kerzengrößen und Fenster hinweg und werden in `zeichnungen.json` im Benutzerordner gespeichert. Vorhandene Linien aus `linien.txt` werden beim ersten Start automatisch übernommen.
+- **Volumen und Indikatoren:** Unten in der Kerzenfläche steht das Volumen als halbtransparente Balken in der Farbe ihrer Kerze, ohne eigene Achse; der höchste sichtbare Balken füllt ein Fünftel der Höhe.
+  - Im Chart: SMA, EMA, VWAP ab Sitzungsbeginn (Aktien ab Mitternacht Börsenzeit, Futures ab 17:00 Chicago; nur bei Kerzen unter einem Tag) und Bollinger-Bänder. In eigenen Flächen unter dem Chart: RSI (0 bis 100, Linien bei 30 und 70) und ATR. Alle RSI teilen sich eine Fläche, alle ATR eine.
+  - Gerechnet wird wie bei TradingView, RSI und ATR nach Wilder. Bei jeder Kerze rechnet das Programm nur die letzten Werte neu.
+  - Das Feld „Indikatoren“ in der Kopfleiste öffnet ein Menü: Ein Klick schaltet eine Art mit Standardwerten ein (SMA/EMA 20, Bollinger 20 und 2, RSI/ATR 14) oder alle dieser Art aus. Eigene Werte gehen getippt mit `/` davor, etwa `/sma 50`, `/ema 9`, `/bb 20 2.5`, `/rsi 2`, `/atr`, `/vwap`, `/vol`; dieselbe Eingabe noch einmal entfernt den Indikator wieder.
+  - Links oben steht je Indikator eine Zeile mit Namen und Wert an der Kerze unter dem Fadenkreuz (sonst der letzten); das `×` dahinter entfernt ihn. Das Fadenkreuz wirkt auch in den Flächen unter dem Chart.
+  - Höchstens acht Indikatoren je Chart. Ist ein Chart zu klein für die Flächen, fallen sie weg; RSI und ATR stehen dann nur in der Legende.
+  - Die Wahl gehört zum Chart bzw. zur Zelle im Raster und bleibt beim Wechsel von Symbol und Kerzengröße. Sie kommt mit `zuletzt.txt` beim nächsten Start wieder. Neue Charts zeigen nur das Volumen.
+  - Der Kerzen-Cache speichert das Volumen mit; ältere Caches werden einmal verworfen und neu geladen. Wochenendkerzen von Hyperliquid haben kein Volumen.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Cache:** Kerzen und aufgelöste Kontrakte liegen im Ordner `cache` neben den gespeicherten Fenstern. Beim Start und bei jedem Wechsel steht der zuletzt gesehene Chart sofort da; von der TWS kommt nur, was seitdem fehlt. Weicht eine ältere Kerze ab, etwa nach einem Split, lädt der Chart neu. Der Ordner darf jederzeit gelöscht werden. Mitschnitte mit `--record` nutzen keinen Cache.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.

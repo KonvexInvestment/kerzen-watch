@@ -246,6 +246,11 @@ pub enum Ink {
     Drawing(DrawingColor),
     /// Preislinie und ihr Kasten an der Achse ([`crate::price_lines`]).
     Line(LineKind),
+    /// Farbe eines Indikators, Nummer in der Auswahl des Charts
+    /// ([`crate::studies::STUDY_COLORS`] Farben, dann von vorn).
+    Study(u8),
+    /// Volumenbalken in der Farbe ihrer Kerze ([`crate::studies`]).
+    Volume(Direction),
 }
 
 /// Zusatzrechteck in physischen Pixeln, über den Kerzen gezeichnet.
@@ -314,6 +319,25 @@ pub enum TextStyle {
     Drawing(DrawingColor),
     /// Akzenttext (z. B. aktives Werkzeug oder gewählter Zeitraum).
     Accent,
+    /// Text in der Farbe eines Indikators ([`Ink::Study`]).
+    Study(u8),
+}
+
+/// Klickfläche in einem Bild, etwa das × eines Indikators in der Legende.
+/// Wird nicht gezeichnet; das Fenster prüft Klicks gegen die Flächen des
+/// zuletzt gezeigten Bildes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    /// Fläche in physischen Pixeln.
+    pub rect: PlotRect,
+    pub tag: TargetTag,
+}
+
+/// Was eine Klickfläche bewirkt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetTag {
+    /// Indikator mit dieser Nummer in der Auswahl des Charts entfernen.
+    RemoveIndicator(usize),
 }
 
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in
@@ -347,6 +371,8 @@ pub struct Scene {
     /// Kantengeglättete Vektor-Symbole über den Chrom-Flächen.
     pub ui_strokes: Vec<Stroke>,
     pub labels: Vec<Label>,
+    /// Klickflächen (nicht gezeichnet).
+    pub targets: Vec<Target>,
 }
 
 impl Scene {
@@ -391,6 +417,9 @@ impl Scene {
             l.left = l.left.saturating_add(dx);
             l.top = l.top.saturating_add(dy);
             shift(&mut l.clip);
+        }
+        for t in &mut self.targets {
+            shift(&mut t.rect);
         }
     }
 
@@ -470,6 +499,13 @@ impl Scene {
         self.labels.retain_mut(|l| match cut_rect(l.clip) {
             Some(c) => {
                 l.clip = c;
+                true
+            }
+            None => false,
+        });
+        self.targets.retain_mut(|t| match cut_rect(t.rect) {
+            Some(c) => {
+                t.rect = c;
                 true
             }
             None => false,
@@ -583,6 +619,7 @@ impl Scene {
             overlays,
             ui_strokes,
             labels,
+            targets,
         } = other;
         self.underlays.extend(underlays);
         self.fills.extend(fills);
@@ -592,6 +629,7 @@ impl Scene {
         self.overlays.extend(overlays);
         self.ui_strokes.extend(ui_strokes);
         self.labels.extend(labels);
+        self.targets.extend(targets);
     }
 }
 
@@ -623,6 +661,7 @@ mod tests {
             high,
             low,
             close,
+            volume: 0.0,
         }
     }
 
@@ -917,6 +956,10 @@ mod tests {
                 style: TextStyle::Normal,
                 clip,
             }],
+            targets: vec![Target {
+                rect: clip,
+                tag: TargetTag::RemoveIndicator(tag as usize),
+            }],
         }
     }
 
@@ -1190,6 +1233,7 @@ mod tests {
                         high: p + 1.0,
                         low: p - 1.0,
                         close: p + 0.5,
+                        volume: 0.0,
                     }
                 })
                 .collect();
@@ -1250,6 +1294,7 @@ mod tests {
                         high: open.max(close) + up * reach,
                         low: open.min(close) - down * reach,
                         close,
+                        volume: 0.0,
                     }
                 })
         }
