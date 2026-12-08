@@ -8,9 +8,9 @@
 //!   Bollinger), [`Place::Volume`] als halbtransparente Balken unten in der
 //!   Kerzenfläche ohne eigene Achse, [`Place::Pane`] in einer eigenen
 //!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR).
-//! - **Formeln wie bei TradingView**, damit die Werte vergleichbar sind:
+//! - **Formeln** nach den üblichen Definitionen:
 //!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit dem
-//!   ersten Schlusskurs (wie `ta.ema`, Codex Indikatoren R1); Bollinger als SMA ± `k` mal
+//!   ersten Schlusskurs (Codex Indikatoren R1); Bollinger als SMA ± `k` mal
 //!   Standardabweichung der Grundgesamtheit (geteilt durch `n`); RSI und
 //!   ATR nach Wilder (gleitender Mittelwert mit `α = 1 / n`, begonnen mit
 //!   der SMA der ersten `n` Werte); VWAP über `(H + L + C) / 3` mal Volumen
@@ -306,8 +306,8 @@ pub fn toggle_kind(list: &mut Vec<Indicator>, entry: Indicator) -> bool {
 
 /// Grenze der Sitzungen für VWAP.
 ///
-/// Futures beginnen ihre Sitzung um 17:00 in Chicago (Globex, wie
-/// TradingView); alles andere zählt je Kalendertag in der Börsenzeitzone
+/// Futures beginnen ihre Sitzung um 17:00 in Chicago (Beginn der
+/// Globex-Sitzung); alles andere zählt je Kalendertag in der Börsenzeitzone
 /// (Aktien und Indizes zeigen nur die reguläre Zeit). VWAP gibt es nur bei
 /// Kerzen unter einem Tag.
 #[derive(Debug, Clone, PartialEq)]
@@ -731,8 +731,7 @@ fn bands(bars: &[Bar], i: usize, n: u32, k_tenths: u32) -> (f64, f64) {
 }
 
 /// EMA(n) an `i` aus dem Wert an `i − 1`: an der ersten Kerze ihr
-/// Schlusskurs, danach `α·c + (1 − α)·vorher` mit `α = 2 / (n + 1)`, wie
-/// `ta.ema` bei TradingView (`na(vorher) ? c : …`).
+/// Schlusskurs, danach `α·c + (1 − α)·vorher` mit `α = 2 / (n + 1)`.
 fn ema(bars: &[Bar], i: usize, n: u32, previous: f64) -> f64 {
     if length(n).is_none() {
         return f64::NAN;

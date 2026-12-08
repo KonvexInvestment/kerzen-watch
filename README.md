@@ -11,7 +11,7 @@ Eine native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Die Daten komm
 - Läuft auf macOS und Windows.
 - Zeigt US-Aktien und ETFs in der regulären Handelszeit sowie VX- und RTY-Futures in der vollen Handelszeit, mit Kerzen von 1 Minute, 5 Minuten, 15 Minuten und 1 Stunde. Seitdem kamen Indizes, weitere Futures, längere Kerzen und die eigenen Positionen im Chart dazu (siehe „Benutzen“).
 - Bietet Verschieben, Zoomen, Achsen, Fadenkreuz und Live-Kurse.
-- Jeder Schritt wird von außen geprüft: gegen TradingView, den TWS-Chart, die Börsenkalender, von Hand nachgerechnete Pixel und eine Messung des Bildtakts.
+- Jeder Schritt wird von außen geprüft: gegen eine zweite Datenquelle, den TWS-Chart, die Börsenkalender, von Hand nachgerechnete Pixel und eine Messung des Bildtakts.
 
 Gebaut wird in fünf Scheiben, von klein nach groß:
 1. Daten holen
@@ -91,7 +91,7 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Zeichnungen sind über Zeit und Preis verankert, gelten je Symbol über alle Kerzengrößen und Fenster hinweg und werden in `zeichnungen.json` im Benutzerordner gespeichert. Vorhandene Linien aus `linien.txt` werden beim ersten Start automatisch übernommen.
 - **Volumen und Indikatoren:** Unten in der Kerzenfläche steht das Volumen als halbtransparente Balken in der Farbe ihrer Kerze, ohne eigene Achse; der höchste sichtbare Balken füllt ein Fünftel der Höhe.
   - Im Chart: SMA, EMA, VWAP ab Sitzungsbeginn (Aktien ab Mitternacht Börsenzeit, Futures ab 17:00 Chicago; nur bei Kerzen unter einem Tag) und Bollinger-Bänder. In eigenen Flächen unter dem Chart: RSI (0 bis 100, Linien bei 30 und 70) und ATR. Alle RSI teilen sich eine Fläche, alle ATR eine.
-  - Gerechnet wird wie bei TradingView, RSI und ATR nach Wilder. Bei jeder Kerze rechnet das Programm nur die letzten Werte neu.
+  - Formeln: SMA über die Schlusskurse, EMA ab dem ersten Schlusskurs, Bollinger mit der Standardabweichung über `n`, RSI und ATR nach Wilder. Bei jeder Kerze rechnet das Programm nur die letzten Werte neu.
   - Das Feld „Indikatoren“ in der Kopfleiste öffnet ein Menü: Ein Klick schaltet eine Art mit Standardwerten ein (SMA/EMA 20, Bollinger 20 und 2, RSI/ATR 14) oder alle dieser Art aus. Eigene Werte gehen getippt mit `/` davor, etwa `/sma 50`, `/ema 9`, `/bb 20 2.5`, `/rsi 2`, `/atr`, `/vwap`, `/vol`; dieselbe Eingabe noch einmal entfernt den Indikator wieder.
   - Links oben steht je Indikator eine Zeile mit Namen und Wert an der Kerze unter dem Fadenkreuz (sonst der letzten); das `×` dahinter entfernt ihn. Das Fadenkreuz wirkt auch in den Flächen unter dem Chart.
   - Höchstens acht Indikatoren je Chart. Ist ein Chart zu klein für die Flächen, fallen sie weg; RSI und ATR stehen dann nur in der Legende.

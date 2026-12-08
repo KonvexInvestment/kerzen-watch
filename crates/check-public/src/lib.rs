@@ -17,6 +17,9 @@
 //!   `schema_version` und `fetched_at`, gleich welche Endung) außerhalb von
 //!   `fixtures/synthetic/`; geprüft bei jedem Pfad, unter dem derselbe Inhalt
 //!   in einem Commit vorkommt,
+//! - kein Name eines fremden Chart-Produkts als Maßstab
+//!   ([`FOREIGN_PRODUCTS`]): kerzen-watch baut eigenständig (Bennett,
+//!   2026-12-08),
 //! - Autor und Committer mit GitHub-noreply-Adresse,
 //! - kein Claude-Session-Link in Commit-Nachrichten.
 //!
@@ -59,6 +62,15 @@ pub const NOREPLY_SUFFIX: &str = "@users.noreply.github.com";
 /// Verbotener Text in Commit-Nachrichten.
 pub const SESSION_LINK: &str = "claude.ai/code/session_";
 
+/// Namen fremder Chart-Produkte, in Kleinbuchstaben, die weder in Dateien
+/// noch in Commit-Nachrichten stehen dürfen. Zusammengesetzt, damit diese
+/// Datei selbst nicht auf die Prüfung passt.
+pub const FOREIGN_PRODUCTS: [&str; 3] = [
+    concat!("trading", "view"),
+    concat!("pine", "script"),
+    concat!("pine", " script"),
+];
+
 /// Ein Befund.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -79,6 +91,10 @@ pub enum FindingKind {
     },
     /// Private IPv4- oder IPv6-Adresse; nur die Zeilennummer.
     PrivateIp {
+        line: usize,
+    },
+    /// Name eines fremden Chart-Produkts ([`FOREIGN_PRODUCTS`]).
+    ForeignProduct {
         line: usize,
     },
     /// Der Pfad selbst enthält eine Kontonummer oder private IP.
@@ -103,6 +119,9 @@ impl fmt::Display for Finding {
             // Den Treffer selbst nicht ausgeben, sonst steht er im Terminal-Log.
             FindingKind::AccountPattern { line } => write!(f, ":{line}: Kontonummer-Muster"),
             FindingKind::PrivateIp { line } => write!(f, ":{line}: private IP-Adresse"),
+            FindingKind::ForeignProduct { line } => {
+                write!(f, ":{line}: Name eines fremden Chart-Produkts")
+            }
             FindingKind::PathPattern => {
                 write!(f, ": Pfad enthält Kontonummer-Muster oder private IP")
             }
@@ -224,7 +243,7 @@ pub fn as_scannable(content: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// Inhaltsbefunde, die nicht vom Pfad abhängen: Kontonummern, private IPs,
-/// je Zeile höchstens einmal je Art.
+/// Namen fremder Chart-Produkte, je Zeile höchstens einmal je Art.
 pub fn content_findings(content: &[u8]) -> Vec<FindingKind> {
     let text = as_scannable(content);
     let mut accounts = Vec::new();
@@ -249,7 +268,28 @@ pub fn content_findings(content: &[u8]) -> Vec<FindingKind> {
         .map(|line| FindingKind::AccountPattern { line })
         .collect();
     out.extend(ips.into_iter().map(|line| FindingKind::PrivateIp { line }));
+    out.extend(
+        foreign_product_lines(&text)
+            .into_iter()
+            .map(|line| FindingKind::ForeignProduct { line }),
+    );
     out
+}
+
+/// Zeilen (ab 1), in denen ein Name aus [`FOREIGN_PRODUCTS`] steht, gleich
+/// in welcher Schreibung.
+fn foreign_product_lines(text: &[u8]) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (k, line) in text.split(|&b| b == b'\n').enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if FOREIGN_PRODUCTS
+            .iter()
+            .any(|name| lower.windows(name.len()).any(|w| w == name.as_bytes()))
+        {
+            lines.push(k + 1);
+        }
+    }
+    lines
 }
 
 /// Ist der Inhalt eine Testdatei im Fixture-Schema mit Abrufzeit? Erkannt
@@ -939,6 +979,26 @@ mod tests {
         ] {
             assert!(ip_lines(addr.as_bytes()).is_empty(), "{addr}");
         }
+    }
+
+    #[test]
+    fn foreign_product_names_are_found_in_any_case() {
+        let name = format!("Trading{}", "View");
+        let text = format!(
+            "Zeile eins\nwie bei {name}\n{}\nPine{} v6\n",
+            name.to_uppercase(),
+            "Script"
+        );
+        assert_eq!(
+            content_findings(text.as_bytes()),
+            vec![
+                FindingKind::ForeignProduct { line: 2 },
+                FindingKind::ForeignProduct { line: 3 },
+                FindingKind::ForeignProduct { line: 4 },
+            ]
+        );
+        // Wörter, die nur Teile enthalten, sind erlaubt.
+        assert!(content_findings(b"trading view of the pine tree").is_empty());
     }
 
     #[test]

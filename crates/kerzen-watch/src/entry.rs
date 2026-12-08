@@ -3,7 +3,7 @@
 //! - Beginnt die Eingabe mit einem Buchstaben, ist sie ein Symbol (`VX`,
 //!   `RTY`, `SPY`); mit einer Ziffer eine Kerzengröße: `1`, `5`, `15`,
 //!   `30`, `60`, `240` (Minuten) oder mit Einheit `1m` … `30m`, `1h`,
-//!   `4h`, `1d`, `1w`. Wie bei TradingView; einzelne Buchstaben für
+//!   `4h`, `1d`, `1w`. Einzelne Buchstaben für
 //!   Kerzengrößen gingen nicht, weil sie auch Symbole sind (etwa `F`, `D`,
 //!   `W`). Die Leiste oben links im Fenster wechselt dasselbe per Klick
 //!   ([`kw_core::toolbar`]).

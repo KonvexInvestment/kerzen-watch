@@ -2,6 +2,8 @@
 
 Datum: 2026-11-29 · Status: freigegeben am 2026-11-29 · Umsetzung noch nicht gestartet (auf Wunsch des Nutzers)
 
+Fremde Produktnamen sind seit 2026-12-08 neutral als „zweite Datenquelle“ bezeichnet; der Inhalt ist sonst unverändert.
+
 ## Kern
 - Ziel: native Rust-App für macOS und Windows mit eigener Kerzen-Engine auf wgpu. Sie zeigt echte IB-Kerzen (1m, 5m, 15m, 1h) für US-Aktien/ETFs (reguläre Handelszeit) sowie VX- und RTY-Futures (volle Handelszeit, bestimmter Kontrakt), lässt sich verschieben und zoomen, hat Achsen und Fadenkreuz und läuft live mit.
 - Aufbau:
@@ -10,7 +12,7 @@ Datum: 2026-11-29 · Status: freigegeben am 2026-11-29 · Umsetzung noch nicht g
   - `kw-ib` liest TWS über `ibapi` 5.8 (sync), nur lesend. Ein eigener Worker besitzt die Verbindung und startet sie bei jeder Störung neu („Neustart statt Reparatur“).
 - Zuerst kommt eine kleine Probe gegen die echte TWS (Version, Kontrakte, Historie, Live für jede Größe, LAN von Windows). Erst danach wird der Adapter gebaut.
 - Beweise:
-  - Kerzen zeilenweise gegen TradingView, Stichproben im TWS-Chart, `protoc --decode_raw`.
+  - Kerzen zeilenweise gegen eine zweite Datenquelle, Stichproben im TWS-Chart, `protoc --decode_raw`.
   - Zeiten und Verfall gegen NYSE-, Cboe- und CME-Kalender.
   - Pixel gegen Handrechnung auf Metal und DX12 und in echten Fenstern.
   - Arbeitszeit pro Bild und Bildtakt extern gemessen.
@@ -24,7 +26,7 @@ Baue in Rust eine native Chart-App ohne Webview mit eigener Kerzen-Engine auf wg
 - **Zeit:** Die Zeitachse zählt Kerzen und kennt Sommerzeit, halbe Handelstage und Futures-Sitzungen.
 - **Darstellung:** Sie liegt exakt auf physischen Pixeln bei Skalierung 1,5 und 2, verliert beim Herauszoomen keine Ausreißer und zeichnet nur bei Bedarf.
 - **IB-Anbindung:** Sie liest nur, hält die Abfragegrenzen ein und nutzt eigene Client-IDs. Sie wählt den richtigen Futures-Kontrakt bis auf die Verfallsminute und startet nach jeder Störung frisch, wobei der neue Snapshot die Lücke füllt.
-- **Prüfung:** Jedes Ergebnis wird von außen geprüft: TradingView, TWS-Chart, Börsenkalender, Handrechnung, externe Bildtaktmessung.
+- **Prüfung:** Jedes Ergebnis wird von außen geprüft: zweite Datenquelle, TWS-Chart, Börsenkalender, Handrechnung, externe Bildtaktmessung.
 
 ## Vertiefung
 1. Profi-Zusätze:
@@ -35,7 +37,7 @@ Baue in Rust eine native Chart-App ohne Webview mit eigener Kerzen-Engine auf wg
    - IB-Kontraktdetails und historische Handelszeitpläne.
    - Offizielle TWS-API-Doku, Quellcode von `ibapi` 5.8.0, `wgpu` 30 und `winit` 0.30.
    - Spezifikationen von Cboe (VX) und CME (RTY), NYSE-Kalender.
-3. Methoden: `cargo test`, `proptest`, Offscreen-Rendern mit Rücklesen, `kw-probe`, TradingView-MCP `data_get_ohlcv`, `protoc --decode_raw`, Bench-Modus, Metal-HUD/Instruments und PresentMon, `clippy`, `fmt`.
+3. Methoden: `cargo test`, `proptest`, Offscreen-Rendern mit Rücklesen, `kw-probe`, Abruf der zweiten Datenquelle (lokales Werkzeug), `protoc --decode_raw`, Bench-Modus, Metal-HUD/Instruments und PresentMon, `clippy`, `fmt`.
 4. Unabhängiger Beweis: siehe „Woran wir wissen, dass es stimmt“.
 
 ## Ziel und Nicht-Ziele
@@ -76,7 +78,7 @@ Fahrplan danach, je mit eigenem Plan:
 | Neuzeichnen | nur bei Eingabe, Größenänderung, Skalierungswechsel, Invalidierung durch das System, Wiederherstellung der Oberfläche oder neuen Daten | Annahme | Leerlauf ohne Last |
 | IB-Modus | `ibapi` mit Feature `sync`, ohne automatische Wiederverbindung. Ein eigener Worker liest mit Fristen und startet die Sitzung bei jeder Störung neu, mit Lebenszeichen alle 10 s | Nutzer (Vereinfachung nach Runde 3) | ein einziger, vollständig testbarer Weg; stiller Netzabriss wird erkannt; Status zeigt nie fälschlich „live“ |
 | Live-Quelle | ein `stream()` (keepUpToDate) je Sitzung; der Snapshot nach einem Neustart füllt die Lücke | Annahme (nach Prüfung) | Snapshot und Updates aus einer Quelle |
-| Anzeigezeit | Börsenzeitzone aus Kontraktdetails | Annahme | wie TradingView |
+| Anzeigezeit | Börsenzeitzone aus Kontraktdetails | Annahme | Zeiten so, wie die Börse sie nennt |
 | Verbindung | Mac-TWS live, Port 7496; Client-ID 81 am Mac, 82 unter Windows; Host, Port und ID per Startangabe | Annahme (nach Prüfung) | 71 und 7100–7199 sind belegt; zwei Rechner gleichzeitig ohne Konflikt |
 | Schrift | mitgelieferte OFL-Schrift mit gleich breiten Ziffern | Annahme | gleiches Bild auf beiden Systemen |
 | Toolchain | `rust-toolchain.toml` fest auf 1.98.1, Edition 2024 | Annahme | auf beiden Rechnern installiert |
@@ -125,7 +127,7 @@ Fahrplan danach, je mit eigenem Plan:
   - Mitschnitt: `IBAPI_RECORDING_DIR` schreibt Anfragen und Antworten; Protobuf-Frames beginnen mit 4 Byte Nachrichtenkennung (`transport/recorder.rs:1–7`, `:90`).
 - **`wgpu` 30:** `get_current_texture()` liefert `Success`, `Suboptimal`, `Timeout`, `Occluded`, `Outdated`, `Lost` oder `Validation` (`api/surface_texture.rs:48`).
 - **`winit` 0.30.13:** `PinchGesture` gibt es nur unter macOS und iOS (`event.rs:280–286`). Horizontales Mausrad meldet Windows als `LineDelta(x, 0)` (`platform_impl/windows/event_loop.rs:1747`).
-- **TradingView-MCP** (lokales Werkzeug): `data_get_ohlcv` liefert höchstens die letzten 500 geladenen Kerzen.
+- **Zweite Datenquelle** (lokales Werkzeug): liefert höchstens die letzten 500 geladenen Kerzen.
 - **Client-IDs:** Andere eigene Programme an derselben TWS nutzen feste IDs (Liste in `lokal/umgebung.md`). 81 und 82 sind frei.
 - **TWS:** läuft derzeit weder auf dem Mac noch unter Windows.
 - **Extern:**
@@ -368,7 +370,7 @@ Startbefehl: `kerzen-watch SYMBOL BARSIZE [--month] [--exchange] [--host --port 
 ## Woran wir wissen, dass es stimmt
 | # | Ergebnis | Unabhängiger Beweis | Quelle | Bestanden, wenn | Wann |
 |---|---|---|---|---|---|
-| 1 | Kerzenwerte | Zeilenweiser Abgleich mit TradingView; Stichproben im TWS-Chart; `protoc --decode_raw` auf den Mitschnitt (Nutzlast ohne die 4 Byte Kennung) | TradingView-MCP `data_get_ohlcv`, je Fenster die letzten ≤ 500 abgeschlossenen Kerzen. Fenster: SPY 5m und 15m, VXZ6 1m, 5m und 15m, RTYZ6 1m, 5m und 15m. SPY 1h wird nicht 1:1 verglichen, weil IB Stunden an der vollen Uhrzeit ausrichtet (erste Kerze 09:30–10:00) und TradingView am Sitzungsbeginn; SPY 1h wird gegen den TWS-Chart und gegen TradingView-15m, auf das IB-Stundenraster zusammengefasst, geprüft. Sitzung regulär bei Aktien, voll bei Futures; Dividendenbereinigung aus, „Settlement als Close“ aus; die Einstellungen werden festgehalten | Jedes Fenster ist auf beiden Seiten vollständig belegt; jede fehlende oder zusätzliche Zeile ist aufgelistet und erklärt. Jede Abweichung > 1 Tick in O H L C braucht eine benannte Ursache (z. B. Filterung bei IB), sonst durchgefallen; ein systematisches Muster heißt durchgefallen. Drei Kerzen je Instrument im TWS-Chart (erste und letzte einer Sitzung, eine zufällige) stimmen exakt. Ein Frame je Instrument stimmt Feld für Feld mit `protoc` | S1 |
+| 1 | Kerzenwerte | Zeilenweiser Abgleich mit einer zweiten Datenquelle; Stichproben im TWS-Chart; `protoc --decode_raw` auf den Mitschnitt (Nutzlast ohne die 4 Byte Kennung) | Zweite Datenquelle (lokales Werkzeug), je Fenster die letzten ≤ 500 abgeschlossenen Kerzen. Fenster: SPY 5m und 15m, VXZ6 1m, 5m und 15m, RTYZ6 1m, 5m und 15m. SPY 1h wird nicht 1:1 verglichen, weil IB Stunden an der vollen Uhrzeit ausrichtet (erste Kerze 09:30–10:00) und die zweite Quelle am Sitzungsbeginn; SPY 1h wird gegen den TWS-Chart und gegen 15m der zweiten Quelle, auf das IB-Stundenraster zusammengefasst, geprüft. Sitzung regulär bei Aktien, voll bei Futures; Dividendenbereinigung aus, „Settlement als Close“ aus; die Einstellungen werden festgehalten | Jedes Fenster ist auf beiden Seiten vollständig belegt; jede fehlende oder zusätzliche Zeile ist aufgelistet und erklärt. Jede Abweichung > 1 Tick in O H L C braucht eine benannte Ursache (z. B. Filterung bei IB), sonst durchgefallen; ein systematisches Muster heißt durchgefallen. Drei Kerzen je Instrument im TWS-Chart (erste und letzte einer Sitzung, eine zufällige) stimmen exakt. Ein Frame je Instrument stimmt Feld für Feld mit `protoc` | S1 |
 | 3 | Sitzungen und Zeit | Börsenkalender und IB-Handelszeitplan für dieselben Tage | NYSE, Cboe, CME, `historical_schedules` aus `kw-probe fetch --schedule` | SPY 5m: 30.10. erste Kerze 13:30 UTC, 2.11. 14:30 UTC, je 78 Kerzen; 27.11. 42 Kerzen, letzte 12:55 ET. VXZ6 und RTYZ6 5m: Sonntagsöffnung, Tagespause und Frühschluss am 27.11. so, wie Cboe und CME sie angeben | S1 |
 | 4 | Kontraktwahl | Spezifikationen | Cboe VX, CME RTY | Mit eingesetzter Uhr: Standard-VX = VXZ6 bis zur Schlusszeit am 16.12.2026, danach VXF7, nie ein Wochen- oder Mini-Kontrakt; Standard-RTY = RTYZ6 bis zur Schlusszeit am 18.12.2026, danach RTYH7. Live: IB meldet für VXZ6 und RTYZ6 den 16.12. und den 18.12. als letzten Handelstag | S1 |
 | 5 | Geometrie | Handrechnung, GPU-Rücklesen | Testvektoren mit Rechenweg | Pixelmasken exakt bei Skalierung 1, 1,5 und 2 auf Metal und DX12 | S2 |
@@ -385,7 +387,7 @@ Startbefehl: `kerzen-watch SYMBOL BARSIZE [--month] [--exchange] [--host --port 
 ## Risiken
 - **TWS-Version:** Liegt die Serverversion unter 213, braucht es ein TWS-Update oder eine ältere `ibapi`-Version.
 - **Live-Abo:** keepUpToDate belegt eventuell ein Live-Abo. Gemessen wird in der Probe, während die anderen eigenen IB-Programme laufen.
-- **TradingView:** Für VX- oder RTY-Monatskontrakte gibt es dort vielleicht keine Daten. Dann zählen für die Futures nur der TWS-Chart und `protoc`.
+- **Zweite Datenquelle:** Für VX- oder RTY-Monatskontrakte gibt es dort vielleicht keine Daten. Dann zählen für die Futures nur der TWS-Chart und `protoc`.
 - **Rollwoche:** Ab etwa 10.12. ist RTYZ6 weniger liquide; `--month 2027-03` wählt RTYH7.
 - **Windows-Sitzung offline:** Dann wartet die Abnahme, oder der Nutzer führt die Befehle selbst aus.
 - **Schärfe bei 1,5:** `glyphon` könnte unscharf rendern; Beweis 6 deckt das ab.
