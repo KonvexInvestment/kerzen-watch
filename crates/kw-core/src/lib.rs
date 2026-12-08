@@ -5,9 +5,10 @@
 //! Ansicht mit der Kerzenform in physischen Pixeln, Verschieben und Zoomen
 //! ([`nav`]), Achsen und Fadenkreuz ([`chart`]), die Live-Zusammenführung
 //! ([`live`]), die Aufteilung eines Fensters in mehrere Charts
-//! ([`raster`]) und das gemeinsame JSON-Schema der Testdateien. Kein Modul
-//! hier darf Ein- oder Ausgabe machen, außer den ausdrücklich benannten
-//! Lese- und Schreibhilfen für Testdateien in [`fixture`].
+//! ([`raster`]), Optionen im Chart des Basiswerts ([`option_view`]) und
+//! das gemeinsame JSON-Schema der Testdateien. Kein Modul hier darf Ein-
+//! oder Ausgabe machen, außer den ausdrücklich benannten Lese- und
+//! Schreibhilfen für Testdateien in [`fixture`].
 
 pub mod alerts;
 pub mod bar;
@@ -28,6 +29,7 @@ pub mod instrument;
 pub mod levels;
 pub mod live;
 pub mod nav;
+pub mod option_view;
 pub mod price_axis;
 pub mod price_format;
 pub mod price_lines;
@@ -76,6 +78,11 @@ pub use instrument::{Instrument, InstrumentKind};
 pub use levels::{key_levels, session_break_times};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
+pub use option_view::{
+    ExpectedMove, OptionDecor, OptionGreeks, OptionOverlay, affects_chart, drawn_changes,
+    expected_move, expected_move_lines, expiry_index, expiry_index_closing, option_decor,
+    option_overlay, payoff_at_expiry, position_pnl, sigma_distance,
+};
 pub use price_format::PriceFormat;
 pub use price_lines::{LineKind, PriceLine, plain_lines};
 pub use raster::Grid;

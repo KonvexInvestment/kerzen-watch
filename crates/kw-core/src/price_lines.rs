@@ -28,10 +28,13 @@ pub enum LineKind {
     KeyLevel,
     /// Aktiver Preis-Alarm.
     Alert,
+    /// Erwartete Bewegung bis zum Verfall (±1σ aus der impliziten
+    /// Volatilität) und die Verfallsmarke ([`crate::option_view`]).
+    ExpectedMove,
 }
 
 impl LineKind {
-    pub const ALL: [LineKind; 7] = [
+    pub const ALL: [LineKind; 8] = [
         LineKind::ShortPut,
         LineKind::ShortCall,
         LineKind::LongOption,
@@ -39,6 +42,7 @@ impl LineKind {
         LineKind::Manual,
         LineKind::KeyLevel,
         LineKind::Alert,
+        LineKind::ExpectedMove,
     ];
 }
 
@@ -56,8 +60,9 @@ pub struct PriceLine {
 
 /// Schlichte Texte für Zellen im Raster (Wunsch nach dem Live-Test): je
 /// Linie nur ihr erster Teil vor ` · `, etwa `-1 P 85` ohne Verfall,
-/// Resttage und Abstand; Breakevens ohne Text, also nur gestrichelt mit
-/// dem Preis an der Achse und außerhalb der Ansicht gar nicht.
+/// Resttage, Abstand und Kennzahlen; gestrichelte Linien (Breakevens und
+/// erwartete Bewegung) ohne Text, also nur gestrichelt mit dem Preis an der
+/// Achse und außerhalb der Ansicht gar nicht.
 pub fn plain_lines(lines: &mut [PriceLine]) {
     for l in lines {
         if l.dashed {

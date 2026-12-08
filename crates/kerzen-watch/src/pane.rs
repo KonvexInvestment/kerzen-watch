@@ -9,9 +9,11 @@
 //! verschoben ([`kw_core::Scene::translate`]). So bleiben Navigator,
 //! Achsen und Fadenkreuz genau wie beim Fenster mit einem Chart.
 
+use std::collections::HashMap;
+
 use kw_core::PriceFormat;
 use kw_core::chart::{MAX_PRICE_CHARS, price_chars_for_range};
-use kw_core::holdings::position_lines;
+use kw_core::holdings::position_lines_with;
 use kw_core::indicators::{self, Indicator, IndicatorSet};
 use kw_core::raster;
 use kw_core::studies::{self, StudyLayer};
@@ -22,6 +24,7 @@ use kw_core::{
     PlotRect, PriceLine, Scene, SyncPoint, Target, TargetTag, TextMetrics, TextStyle, Tick,
     bar_countdown_session, chart_scene, countdown_min_chars, crosshair, sync_column_at,
 };
+use kw_core::{OptionDecor, OptionGreeks, expected_move_lines, option_decor, option_overlay};
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
 use kw_ib::select::InstrumentSpec;
@@ -325,10 +328,20 @@ impl Pane {
         Some(self.nav.layout(&self.chart.bars, plot, scale))
     }
 
-    /// Positionslinien des Charts aus offenen IB-Positionen.
-    pub fn position_lines(&self, holdings: &[Holding]) -> Vec<PriceLine> {
+    /// Positionslinien des Charts aus offenen IB-Positionen, bei Optionen
+    /// mit Delta, Abstand in Standardabweichungen und GuV aus `greeks`,
+    /// dazu die Linien der erwarteten Bewegung bis zu den nächsten
+    /// Verfällen; daneben Verfallsmarken und Auszahlungsprofil fürs Bild
+    /// (`None` ohne Positionen in diesem Chart). `plain` (im Raster): ohne
+    /// verzögerte Bänder, die dort ohne Text wie frische aussähen.
+    pub fn position_lines(
+        &self,
+        holdings: &[Holding],
+        greeks: &HashMap<i64, OptionGreeks>,
+        plain: bool,
+    ) -> (Vec<PriceLine>, Option<OptionDecor>) {
         let Some(instrument) = self.live.as_ref().and_then(Live::instrument) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let now = jiff::Timestamp::now();
         let today = match instrument.exchange_time_zone() {
@@ -340,7 +353,28 @@ impl Pane {
             .axes
             .tick
             .map_or(PriceFormat::Decimal(2), PriceFormat::of);
-        position_lines(instrument, holdings, last, today, format)
+        let mut lines = position_lines_with(instrument, holdings, last, today, format, greeks);
+        let overlay = option_overlay(instrument, holdings, greeks, last, today);
+        lines.extend(expected_move_lines(&overlay, format, plain));
+        if overlay.legs.is_empty() {
+            return (lines, None);
+        }
+        // Aktienoptionen verfallen mit dem regulären Schluss, auch wenn der
+        // Chart Vor- und Nachbörse zeigt. Bei Index- und Futures-Optionen
+        // ist die Abrechnung (morgens oder abends) hier nicht bekannt: dort
+        // keine Marke unter einem Tag.
+        let close_hours = match instrument.kind {
+            kw_core::InstrumentKind::Stock => instrument.liquid_hours.as_ref(),
+            _ => None,
+        };
+        let decor = option_decor(
+            &overlay,
+            &self.chart.bars,
+            &self.bar_context(),
+            close_hours,
+            today,
+        );
+        (lines, Some(decor))
     }
 
     /// Kerzengröße des Charts.
@@ -849,6 +883,7 @@ impl Pane {
             extended_hours: extra.extended_hours,
             jump_latest,
             sync_column: sync_col,
+            options: extra.options.as_ref(),
             ..self.axes.decor()
         };
         let scene = chart_scene(&self.chart.bars, &view, &layout, decor, cursor);
@@ -930,6 +965,8 @@ pub struct Extras {
     pub jump_hover: bool,
     /// Synchronisierte Zeit eines Fadenkreuzes aus einer anderen Rasterzelle.
     pub sync_time: Option<SyncPoint>,
+    /// Verfallsmarken und Auszahlungsprofil der Optionen dieses Charts.
+    pub options: Option<OptionDecor>,
 }
 
 /// Szene aller Zellen eines Fensters: jede in ihren Koordinaten gezeichnet

@@ -9,13 +9,14 @@
 //!   Konto und conId gilt die letzte Meldung; das Konto steht dabei nur als
 //!   unkenntliche Kennung ([`PositionEvent::Holding`]). Zusammengefasst über
 //!   alle Konten wird mit [`kw_core::holdings::aggregate`].
-//! - Bei Optionen fehlen Basiswert, tatsächlicher Verfall und manchmal der
-//!   Multiplikator. Sie kommen aus den Kontraktdetails der Option
+//! - Bei Optionen fehlen Basiswert, tatsächlicher Verfall, die Börse für
+//!   Kursabos ([`Holding::exchange`]) und manchmal der Multiplikator. Sie
+//!   kommen aus den Kontraktdetails der Option
 //!   ([`Session::option_details`]), einmal je conId und nur, wenn die
 //!   Bremse [`QUIET`] lang frei war und der Hintergrund dran ist
-//!   ([`Session::background_turn`]: erst 30 s nach dem Verbinden, dann
-//!   höchstens alle 2,5 s), in einem Hilfsthread an einer eigenen
-//!   Session. Gemerkt werden sie für die Laufzeit des Programms.
+//!   ([`Session::background_turn_when_quiet`]: erst 30 s nach dem
+//!   Verbinden, dann höchstens alle 2,5 s; Ruhe und Takt unter einer
+//!   Sperre), in einem Hilfsthread an einer eigenen Session. Gemerkt werden sie für die Laufzeit des Programms.
 //! - Nach dem Verlust der Verbindung bleibt der letzte Stand stehen; an der
 //!   nächsten Verbindung kommt ein neues Abo, und sein Stand ersetzt den
 //!   alten, sobald er vollständig ist. Ebenso nach 1101 (Verbindung zu IB
@@ -146,9 +147,10 @@ impl Book {
     pub fn found(&mut self, con_id: i64, result: Result<OptionDetails, ()>, now: Instant) -> bool {
         match result {
             Ok(d) => {
+                let known = d != OptionDetails::default();
                 self.details.insert(con_id, d);
                 self.retry.remove(&con_id);
-                d != OptionDetails::default()
+                known
             }
             Err(()) => {
                 self.retry.insert(con_id, now + RETRY);
@@ -168,10 +170,15 @@ impl Book {
         let holdings = self.holdings();
         let options = holdings.iter().filter(|h| h.option.is_some()).count();
         let open = holdings.iter().filter(|h| h.needs_underlying()).count();
+        // Ohne Chart: andere Arten und Optionen ohne lesbare Bedingungen.
         let mut other: Vec<i64> = self
             .shown
             .values()
-            .filter(|h| h.kind == HoldingKind::Other)
+            .filter(|h| {
+                h.kind == HoldingKind::Other
+                    || (matches!(h.kind, HoldingKind::Option | HoldingKind::FutureOption)
+                        && h.option.is_none())
+            })
             .map(|h| h.con_id)
             .collect();
         other.sort_unstable();
@@ -184,13 +191,15 @@ impl Book {
     }
 
     /// Zusammengefasster Stand mit den bekannten Angaben der Optionen:
-    /// Basiswert, tatsächlicher Verfall statt letztem Handelstag und, wenn
-    /// die Position keinen nennt, Multiplikator.
+    /// Basiswert, Börse für Kursabos, tatsächlicher Verfall statt letztem
+    /// Handelstag und, wenn die Position keine nennt, Multiplikator und
+    /// Handelsklasse.
     pub fn holdings(&self) -> Vec<Holding> {
         aggregate(self.shown.values().cloned().map(|mut h| {
             if let Some(o) = h.option.as_mut() {
-                let d = self.details.get(&h.con_id).copied().unwrap_or_default();
+                let d = self.details.get(&h.con_id).cloned().unwrap_or_default();
                 h.underlying = d.underlying;
+                h.exchange = d.exchange;
                 if let Some(expiry) = d.expiry {
                     o.expiry = expiry;
                 }
@@ -198,6 +207,9 @@ impl Book {
                     && let Some(m) = d.multiplier
                 {
                     h.multiplier = m;
+                }
+                if h.trading_class.is_none() {
+                    h.trading_class = d.trading_class;
                 }
             }
             h
@@ -313,7 +325,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, mut emit: impl FnMut(Vec<Holding>) 
             if lookup.is_none()
                 && session.idle().is_none_or(|d| d >= QUIET)
                 && let Some(h) = book.next_lookup(now)
-                && session.background_turn()
+                && session.background_turn_when_quiet(QUIET)
             {
                 let con_id = h.con_id;
                 match start_lookup(session, h) {
@@ -374,6 +386,7 @@ mod tests {
 
     fn put(con_id: i64, quantity: f64) -> Holding {
         Holding {
+            trading_class: None,
             con_id,
             kind: HoldingKind::Option,
             symbol: "SPY".into(),
@@ -386,6 +399,7 @@ mod tests {
                 expiry: date(2026, 12, 19),
             }),
             underlying: None,
+            exchange: None,
         }
     }
 
@@ -477,14 +491,118 @@ mod tests {
                 underlying: Some(5),
                 expiry: Some(date(2026, 12, 18)),
                 multiplier: Some(50.0),
+                exchange: Some("CME".into()),
+                trading_class: Some("E1A".into()),
             }),
             now
         ));
         let h = &b.holdings()[0];
         assert_eq!(h.underlying, Some(5));
+        assert_eq!(h.exchange.as_deref(), Some("CME"));
         assert_eq!(h.option.unwrap().expiry, date(2026, 12, 18));
         assert_eq!(h.multiplier, 50.0);
         assert_eq!(h.unit_cost(), Some(2.0));
+        assert_eq!(h.trading_class.as_deref(), Some("E1A"));
+    }
+
+    #[test]
+    fn the_trading_class_comes_from_the_position_or_else_its_details() {
+        let now = Instant::now();
+        let mut b = Book::default();
+        b.restart();
+        // Gleiches Datum, andere Klasse (etwa AM- und PM-Verfall).
+        let mut am = put(30, -1.0);
+        am.trading_class = Some("XYZ".into());
+        let mut pm = put(31, -1.0);
+        pm.trading_class = Some("XYZW".into());
+        b.apply(1, am);
+        b.apply(1, pm);
+        b.apply(1, put(32, -1.0));
+        b.end();
+        let class = |b: &Book, con_id: i64| {
+            b.holdings()
+                .into_iter()
+                .find(|h| h.con_id == con_id)
+                .and_then(|h| h.trading_class)
+        };
+        assert_eq!(class(&b, 30).as_deref(), Some("XYZ"));
+        assert_eq!(class(&b, 31).as_deref(), Some("XYZW"));
+        assert_eq!(class(&b, 32), None, "noch unbekannt");
+        // Die Details ergänzen eine fehlende Klasse, ersetzen aber keine.
+        for con_id in [31, 32] {
+            assert!(b.found(
+                con_id,
+                Ok(OptionDetails {
+                    trading_class: Some("XYZ".into()),
+                    ..details(Some(5))
+                }),
+                now
+            ));
+        }
+        assert_eq!(class(&b, 31).as_deref(), Some("XYZW"));
+        assert_eq!(class(&b, 32).as_deref(), Some("XYZ"));
+    }
+
+    #[test]
+    fn details_wait_for_a_quiet_throttle_and_the_background_turn() {
+        use crate::throttle::{START_QUIET, Throttle};
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        th.connected(t0);
+        let mut b = Book::default();
+        b.restart();
+        b.apply(1, put(20, -1.0));
+        b.end();
+        assert_eq!(b.next_lookup(t0).unwrap().con_id, 20);
+        // Erst 30 s nach dem Verbinden.
+        assert!(!th.background_turn_when_quiet(t0, QUIET));
+        // Ein Chart sucht eben einen Kontrakt: Die Angaben der Option warten,
+        // bis die Bremse QUIET frei war.
+        let chart = t0 + START_QUIET;
+        th.record(chart, "contract:SPY:STK:SMART");
+        assert!(!th.background_turn_when_quiet(chart + QUIET / 2, QUIET));
+        assert!(th.background_turn_when_quiet(chart + QUIET, QUIET));
+        // Die Abfrage selbst ist dann in ihrer Spur frei.
+        assert!(th.wait_before(chart + QUIET, "contract:id:20").is_zero());
+    }
+
+    #[test]
+    fn an_unreadable_option_stays_without_lookup() {
+        let now = Instant::now();
+        let mut b = Book::default();
+        b.restart();
+        b.apply(1, put(40, -1.0));
+        b.apply(
+            1,
+            Holding {
+                option: None,
+                trading_class: Some("XYZW".into()),
+                ..put(41, -1.0)
+            },
+        );
+        b.end();
+        // Keine Detailabfrage für die unlesbare, auch nicht nach Fristen.
+        assert_eq!(b.next_lookup(now).unwrap().con_id, 40);
+        b.found(40, Ok(details(Some(5))), now);
+        assert!(b.next_lookup(now + RETRY).is_none());
+        // Sie bleibt im Stand, mit Art, Klasse und Multiplikator, ohne
+        // Bedingungen; Details ändern sie nicht.
+        let holdings = b.holdings();
+        let u = holdings.iter().find(|h| h.con_id == 41).unwrap();
+        assert_eq!((u.kind, u.option), (HoldingKind::Option, None));
+        assert_eq!(u.trading_class.as_deref(), Some("XYZW"));
+        assert_eq!((u.multiplier, u.underlying), (100.0, None));
+        assert!(!u.needs_underlying());
+        assert_eq!(
+            b.summary(),
+            "2 Positionen, davon 1 Optionen (0 ohne Basiswert); 1 ohne Chart"
+        );
+        // Kein Kursabo für Kennzahlen, auch mit bekannter Börse.
+        let listed = Holding {
+            exchange: Some("SMART".into()),
+            ..u.clone()
+        };
+        assert_eq!(crate::greeks::OptionListed::of(&listed), None);
     }
 
     #[test]

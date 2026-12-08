@@ -72,7 +72,10 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "notice_stream",
     "is_connected",
     // Watchlist: laufende Kurse (`reqMktData`), nur lesend. Den
-    // Marktdatentyp umzuschalten bleibt verboten (Liste oben).
+    // Marktdatentyp umzuschalten bleibt verboten (Liste oben). Dieselbe
+    // Methode liefert die Kennzahlen der Optionen im Depot
+    // (`Session::option_market_data`, Paket „Options-Vorteil“): IV, Delta
+    // und Modellpreis rechnet die TWS, das Abo ändert nichts.
     "market_data",
     // Optionen im Chart: offene Positionen (`reqPositions`), nur lesend.
     // Das Konto jeder Position liest das Programm nie (Test unten).

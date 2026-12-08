@@ -36,6 +36,7 @@ use crate::geometry::{
 };
 use crate::instrument::InstrumentKind;
 use crate::nav::normalize_scale;
+use crate::option_view::{self, OptionDecor};
 use crate::price_axis::price_axis;
 use crate::price_format::PriceFormat;
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
@@ -422,7 +423,7 @@ fn is_us_future(ctx: &BarContext<'_>) -> bool {
 /// mit nur `09:30` und `12:00 EDT`), zählt ein kürzerer Schritt innerhalb
 /// derselben Sitzung (`SessionRule`). Sitzungswechsel wie `14:00 CT → 17:00 CT`
 /// (3 h Pause über den täglichen CME-Schluss) bleiben ausgeschlossen.
-fn series_bar_phase(bars: &[Bar], step: i64, ctx: &BarContext<'_>) -> Option<i64> {
+pub(crate) fn series_bar_phase(bars: &[Bar], step: i64, ctx: &BarContext<'_>) -> Option<i64> {
     if step <= 0 {
         return None;
     }
@@ -463,6 +464,37 @@ enum BarEnd {
     UnknownSession { nominal_end: i64 },
 }
 
+/// Rasterphase (`time mod step`) der Reihe für die Kerze ab `bar_time`:
+/// [`series_bar_phase`], sonst bei US-Aktien und -Indizes in `1h`/`4h` an
+/// der Eröffnung (09:30; mit Vor- und Nachbörse bei `4h` auch 04:00) das
+/// Raster von IB in UTC (Phase 0). `Some(None)` ohne bekannte Phase;
+/// `None`, wenn die Zeit nicht lesbar ist. Gemeinsam für das Kerzenende
+/// ([`bar_end_time`]) und die Zählung künftiger Kerzen
+/// ([`crate::option_view::expiry_index_closing`]).
+pub(crate) fn bar_grid_phase(
+    bars: &[Bar],
+    bar_time: i64,
+    ctx: &BarContext<'_>,
+) -> Option<Option<i64>> {
+    let phase = series_bar_phase(bars, ctx.bar_size.seconds(), ctx);
+    if phase.is_none() && is_us_ny_equity(ctx) && matches!(ctx.bar_size, BarSize::H1 | BarSize::H4)
+    {
+        let tz = TimeZone::get("America/New_York").ok()?;
+        let ts = Timestamp::from_second(bar_time).ok()?;
+        let dt = tz.to_datetime(ts);
+        let is_open = (dt.hour() == 9 && dt.minute() == 30)
+            || (ctx.kind == InstrumentKind::Stock
+                && ctx.extended_hours
+                && ctx.bar_size == BarSize::H4
+                && dt.hour() == 4
+                && dt.minute() == 0);
+        if is_open {
+            return Some(Some(0));
+        }
+    }
+    Some(phase)
+}
+
 fn bar_end_internal(bars: &[Bar], bar_time: i64, ctx: &BarContext<'_>) -> Option<BarEnd> {
     if ctx.bar_size.is_dated() {
         return None;
@@ -476,22 +508,7 @@ fn bar_end_internal(bars: &[Bar], bar_time: i64, ctx: &BarContext<'_>) -> Option
     }
     // Ausrichtung auf das reale IB-Kerzenraster (z. B. SPY 1h 09:30 → 10:00 ET,
     // SPY 4h 09:30 EDT → 12:00 EDT bzw. 09:30 EST → 11:00 EST, ES 4h 17:00 CST → 18:00 CST).
-    let mut phase = series_bar_phase(bars, step, ctx);
-    if phase.is_none() && is_us_ny_equity(ctx) && matches!(ctx.bar_size, BarSize::H1 | BarSize::H4)
-    {
-        let tz = TimeZone::get("America/New_York").ok()?;
-        let ts = Timestamp::from_second(bar_time).ok()?;
-        let dt = tz.to_datetime(ts);
-        let is_open = (dt.hour() == 9 && dt.minute() == 30)
-            || (ctx.kind == InstrumentKind::Stock
-                && ctx.extended_hours
-                && ctx.bar_size == BarSize::H4
-                && dt.hour() == 4
-                && dt.minute() == 0);
-        if is_open {
-            phase = Some(0);
-        }
-    }
+    let phase = bar_grid_phase(bars, bar_time, ctx)?;
     if let Some(p) = phase {
         let rem = (p - bar_time).rem_euclid(step);
         if rem > 0 {
@@ -637,20 +654,7 @@ fn trading_date_for(sync_time: i64, ctx: &BarContext<'_>, allow_weekend_d1: bool
     if let Some((start, end)) = ctx.hours.and_then(|h| h.session_bounds_at(sync_time))
         && end - start <= MAX_SESSION_FOR_DATE
     {
-        let date_of = |t: i64| {
-            Timestamp::from_second(t)
-                .ok()
-                .map(|ts| ctx.zone.to_datetime(ts).date())
-        };
-        let (first, last) = (date_of(start)?, date_of(end - 1)?);
-        // Eine Nachtsitzung, die ins Wochenende reicht (Fr-Abend bis Sa
-        // früh), gehört zum nächsten Werktag (Codex Abschluss R3).
-        let skip = match last.weekday() {
-            Weekday::Saturday if last > first => 2,
-            Weekday::Sunday if last > first => 1,
-            _ => 0,
-        };
-        return crate::weekend::date_shift(last, skip);
+        return session_trading_date(start, end, ctx.zone);
     }
     if is_us_future(ctx) {
         let chi = TimeZone::get("America/Chicago").ok()?;
@@ -668,7 +672,30 @@ fn trading_date_for(sync_time: i64, ctx: &BarContext<'_>, allow_weekend_d1: bool
     }
 }
 
-fn monday_of(d: Date) -> Option<Date> {
+/// Handelstag einer (zusammengefassten) Sitzung `[start, end)` von
+/// höchstens [`MAX_SESSION_FOR_DATE`]: das Datum ihres Endes in `zone`;
+/// eine Nachtsitzung, die ins Wochenende reicht (Fr-Abend bis Sa früh),
+/// gehört zum nächsten Werktag (Codex Abschluss R3). `None` für längere
+/// Sitzungen, die über den Tag nichts sagen.
+pub(crate) fn session_trading_date(start: i64, end: i64, zone: &TimeZone) -> Option<Date> {
+    if end - start > MAX_SESSION_FOR_DATE {
+        return None;
+    }
+    let date_of = |t: i64| {
+        Timestamp::from_second(t)
+            .ok()
+            .map(|ts| zone.to_datetime(ts).date())
+    };
+    let (first, last) = (date_of(start)?, date_of(end - 1)?);
+    let skip = match last.weekday() {
+        Weekday::Saturday if last > first => 2,
+        Weekday::Sunday if last > first => 1,
+        _ => 0,
+    };
+    crate::weekend::date_shift(last, skip)
+}
+
+pub(crate) fn monday_of(d: Date) -> Option<Date> {
     let offset = i32::from(d.weekday().to_monday_zero_offset());
     crate::weekend::date_shift(d, -offset)
 }
@@ -877,6 +904,10 @@ pub struct Decor<'a> {
     /// Synchronisiertes Fadenkreuz (nur senkrechte Linie, Zeit und Werte)
     /// aus einer anderen Zelle im Raster, wenn `cursor` `None` ist.
     pub sync_column: Option<Column>,
+    /// Optionen im Chart des Basiswerts ([`crate::option_view`]):
+    /// Verfallsmarken in der Zeit und Auszahlungsprofil am rechten Rand der
+    /// Kerzenfläche.
+    pub options: Option<&'a OptionDecor>,
 }
 
 impl<'a> Decor<'a> {
@@ -902,6 +933,7 @@ impl<'a> Decor<'a> {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         }
     }
 }
@@ -994,7 +1026,7 @@ fn wrap_rows(text: &str, inner: i64, width_of: impl Fn(&str) -> i64) -> String {
 /// er höchstens `inner` Pixel breit ist (`width_of`); der erste Teil bleibt
 /// immer. So steht in einer schmalen Fläche kein halber Teil wie „-4“ von
 /// „-4.2%“ (Bildprüfung Raster).
-fn drop_parts(text: &str, inner: i64, width_of: impl Fn(&str) -> i64) -> String {
+pub(crate) fn drop_parts(text: &str, inner: i64, width_of: impl Fn(&str) -> i64) -> String {
     let mut end = text.len();
     while width_of(&text[..end]) > inner
         && let Some(i) = text[..end].rfind(" · ")
@@ -1391,6 +1423,23 @@ pub fn chart_scene(
             }
         }
         line_labels.plot.extend(dl.plot);
+    }
+    // Optionen: Auszahlungsprofil (Füllungen unter den Kerzen) und
+    // Verfallsmarken; deren Texte stehen oben in der Fläche wie die Texte
+    // der Preislinien und weichen ihnen und dem Fadenkreuz.
+    if let Some(opts) = decor.options {
+        let taken: Vec<(i64, i64, i64, i64)> = line_labels.plot.iter().map(|(r, _)| *r).collect();
+        let marks = option_view::draw_options(
+            &mut scene,
+            bars,
+            view,
+            layout,
+            metrics,
+            decor.top + status_h,
+            opts,
+            &taken,
+        );
+        line_labels.plot.extend(marks);
     }
     // Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
     // `(top, height, ink, price_label, countdown_label)`
@@ -2284,6 +2333,7 @@ mod tests {
                 extended_hours: false,
                 jump_latest: None,
                 sync_column: None,
+                options: None,
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
             // und mit eingeblendeter „Auto“-Schaltfläche.
@@ -2436,6 +2486,7 @@ mod tests {
                 extended_hours: false,
                 jump_latest: None,
                 sync_column: None,
+                options: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -2508,6 +2559,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2549,6 +2601,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2625,6 +2678,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -2672,6 +2726,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2727,6 +2782,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2842,6 +2898,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -2925,6 +2982,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -3011,6 +3069,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3097,6 +3156,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3208,6 +3268,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3258,6 +3319,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3341,6 +3403,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -3399,6 +3462,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let auto = scene
@@ -3515,6 +3579,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         // Volumen im unteren Fünftel der Kerzenfläche.
@@ -3604,6 +3669,7 @@ mod tests {
             extended_hours: false,
             jump_latest: None,
             sync_column: None,
+            options: None,
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let right = layout.plot.x0 + layout.plot.width as i32;
@@ -3695,6 +3761,7 @@ mod tests {
             auto_button: Some(AutoButton::Shown),
             jump_latest: Some(JumpButton::Shown),
             sync_column: sync,
+            options: None,
             ..Decor::minimal(&index, tick, METRICS)
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);

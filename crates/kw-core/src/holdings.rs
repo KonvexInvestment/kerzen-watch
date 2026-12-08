@@ -4,7 +4,8 @@
 //!   Kontonummer beim Empfang; sie kommt nie bis hierher.
 //! - [`aggregate`] fasst dieselbe conId aus mehreren Konten zusammen.
 //! - [`position_lines`] wählt die Positionen eines Charts und macht daraus
-//!   Linien ([`PriceLine`]):
+//!   Linien ([`PriceLine`]); [`position_lines_with`] hängt an Optionen
+//!   laufende Kennzahlen an ([`crate::option_view`]):
 //!   - Optionen, deren Basiswert die conId des Charts hat (aus den
 //!     Kontraktdetails der Option, [`Holding::underlying`]): eine Linie am
 //!     Strike, bei verkauften Optionen dazu gestrichelt der Breakeven.
@@ -19,12 +20,17 @@
 //!
 //! Texte, etwa `-2 P 540 · 19.12. · 17 T · -4.2%`: Stückzahl mit
 //! Vorzeichen, Put oder Call, Strike, Verfall, Kalendertage bis dahin und
-//! der Abstand des Strikes vom letzten Kurs.
+//! der Abstand des Strikes vom letzten Kurs. Mit Kennzahlen der TWS folgen
+//! Delta, Abstand in Standardabweichungen und Gewinn oder Verlust:
+//! `-2 P 540 · 19.12. · 17 T · -4.2% · Δ -0.23 · 1.3σ · GuV +412`.
+
+use std::collections::HashMap;
 
 use jiff::civil::Date;
 
 use crate::decimal::format_fixed;
 use crate::instrument::{Instrument, InstrumentKind};
+use crate::option_view::{OptionGreeks, figure_parts};
 use crate::price_format::PriceFormat;
 use crate::price_lines::{LineKind, PriceLine};
 
@@ -77,10 +83,29 @@ pub struct Holding {
     /// conId des Basiswerts, bei Optionen aus ihren Kontraktdetails;
     /// `None`, solange sie fehlen.
     pub underlying: Option<i64>,
+    /// Börse für Kursabos der Option, aus den Kontraktdetails; `None` bei
+    /// Nicht-Optionen oder solange unbekannt.
+    pub exchange: Option<String>,
+    /// Handelsklasse wie bei IB (`SPX`, `SPXW`, `ES`, `E1A`); Optionen
+    /// derselben Klasse und desselben Verfalls rechnen gleich ab. `None`,
+    /// solange unbekannt.
+    pub trading_class: Option<String>,
 }
 
 impl Holding {
-    /// Option, deren Basiswert noch nicht bekannt ist.
+    /// Option (auf Aktie, Index oder Future), deren Recht oder Verfall IB
+    /// nicht lesbar geliefert hat: Art [`HoldingKind::Option`] bzw.
+    /// [`HoldingKind::FutureOption`] ohne [`Holding::option`]. Sie wird nie
+    /// gezeichnet, nie als Depot-Zeile oder Markierung gelistet und nie
+    /// bewertet, hält aber das Profil eines Charts zurück, zu dem sie gehören
+    /// könnte ([`may_belong_to`]).
+    pub fn unreadable(&self) -> bool {
+        matches!(self.kind, HoldingKind::Option | HoldingKind::FutureOption)
+            && self.option.is_none()
+    }
+
+    /// Option, deren Basiswert noch nicht bekannt ist (lesbare Bedingungen,
+    /// Kontraktdetails fehlen noch).
     pub fn needs_underlying(&self) -> bool {
         self.option.is_some() && self.underlying.is_none()
     }
@@ -125,6 +150,12 @@ pub fn aggregate(raw: impl IntoIterator<Item = Holding>) -> Vec<Holding> {
                 if o.underlying.is_none() {
                     o.underlying = h.underlying;
                 }
+                if o.exchange.is_none() {
+                    o.exchange = h.exchange;
+                }
+                if o.trading_class.is_none() {
+                    o.trading_class = h.trading_class;
+                }
             }
             None => sums.push((h, cost)),
         }
@@ -153,32 +184,91 @@ pub fn aggregate(raw: impl IntoIterator<Item = Holding>) -> Vec<Holding> {
     out
 }
 
-/// Gehört die Position in den Chart von `chart`?
+/// Gehört die Position in den Chart von `chart`? Optionen über ihren
+/// Basiswert (VIX-Optionen auch im VX-Future), Aktien, Indizes und Futures
+/// über die eigene conId. Unlesbare Optionen ([`Holding::unreadable`])
+/// und [`HoldingKind::Other`] nie.
 pub fn belongs_to(h: &Holding, chart: &Instrument) -> bool {
     match h.option {
         Some(o) => h.underlying == Some(chart.con_id) || vix_on_vx(h, o, chart),
-        None => h.kind != HoldingKind::Other && h.con_id == chart.con_id,
+        None => {
+            matches!(
+                h.kind,
+                HoldingKind::Stock | HoldingKind::Future | HoldingKind::Index
+            ) && h.con_id == chart.con_id
+        }
     }
 }
 
-/// VIX-Optionen richten sich nach dem VX-Future, der am selben Tag
-/// ausläuft; ihr Basiswert bei IB ist aber der Index.
-fn vix_on_vx(h: &Holding, o: OptionTerms, chart: &Instrument) -> bool {
+/// Könnte die offene Option `h` in den Chart von `chart` gehören? Offen
+/// heißt: Ihre Kontraktdetails fehlen noch ([`Holding::needs_underlying`];
+/// beim Start kommen sie eine nach der anderen, bis dahin fehlt ein Bein in
+/// [`belongs_to`]), oder IB lieferte Recht oder Verfall nicht lesbar
+/// ([`Holding::unreadable`]; sie wird nie ein Bein). Vorsichtige Regel: Sie
+/// könnte gehören, solange nichts dagegen spricht.
+/// - Gehört sie schon dazu ([`belongs_to`]), ist sie nicht offen.
+/// - Ist ihr Basiswert bekannt (nur bei unlesbaren möglich), entscheidet
+///   er; eine VIX-Option könnte zudem in jeden VX-Future gehören, denn ihr
+///   Verfall ist unbekannt.
+/// - VIX-Optionen ohne Details könnten in jeden VX-Future gehören: Bis die
+///   Details den echten Verfall (Mittwoch) liefern, trägt die Position den
+///   letzten Handelstag (Dienstag).
+/// - Sonst spricht nur dagegen: Die Art passt nicht (Optionen auf Futures
+///   haben einen Future als Basiswert, Optionen auf Aktien und Indizes nie;
+///   die Aktie `ES` ist nicht der Future `ES`), oder beide Symbole sind
+///   bekannt und verschieden (Groß- und Kleinschreibung egal; bei Optionen
+///   ist das Symbol das des Basiswerts). Ein leeres Symbol auf einer Seite
+///   schließt nichts aus.
+pub fn may_belong_to(h: &Holding, chart: &Instrument) -> bool {
+    let unreadable = h.unreadable();
+    if !(unreadable || h.needs_underlying()) || belongs_to(h, chart) {
+        return false;
+    }
+    if let Some(u) = h.underlying {
+        return u == chart.con_id || vix_candidate(h, chart);
+    }
+    if vix_candidate(h, chart) {
+        return true;
+    }
+    let kind_fits = match h.kind {
+        HoldingKind::FutureOption => chart.kind == InstrumentKind::Future,
+        HoldingKind::Option => chart.kind != InstrumentKind::Future,
+        _ => false,
+    };
+    let (a, b) = (h.symbol.trim(), chart.symbol.trim());
+    kind_fits && (a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b))
+}
+
+/// Eine VIX-Option und der Chart eines VX-Futures.
+fn vix_candidate(h: &Holding, chart: &Instrument) -> bool {
     h.kind == HoldingKind::Option
         && h.symbol.eq_ignore_ascii_case("VIX")
         && chart.kind == InstrumentKind::Future
         && chart.trading_class == "VX"
-        && chart.last_trade_date == Some(o.expiry)
+}
+
+/// VIX-Optionen richten sich nach dem VX-Future, der am selben Tag
+/// ausläuft; ihr Basiswert bei IB ist aber der Index. Erst mit den
+/// Kontraktdetails (Basiswert bekannt): Vorher trägt die Position den
+/// letzten Handelstag statt des echten Verfalls ([`may_belong_to`]).
+fn vix_on_vx(h: &Holding, o: OptionTerms, chart: &Instrument) -> bool {
+    vix_candidate(h, chart) && h.underlying.is_some() && chart.last_trade_date == Some(o.expiry)
 }
 
 /// Gibt es im Chart eine gekaufte Option derselben Art und desselben
-/// Verfalls wie `o`?
+/// Verfalls wie `o`, oder eine gekaufte offene, die dazugehören könnte
+/// ([`may_belong_to`])? Dann bleibt der Breakeven weg, bis klar ist, ob das
+/// verkaufte Bein Teil eines Spreads ist. Bei offenen zählt der Verfall
+/// nicht (vor den Details der letzte Handelstag, der sich noch ändern kann),
+/// bei unlesbaren auch die Art nicht (beides unbekannt).
 fn has_long_leg(o: OptionTerms, holdings: &[Holding], chart: &Instrument) -> bool {
     holdings.iter().any(|g| {
         g.quantity > 0.0
-            && g.option
-                .is_some_and(|t| t.right == o.right && t.expiry == o.expiry)
-            && belongs_to(g, chart)
+            && match g.option {
+                Some(t) if belongs_to(g, chart) => t.right == o.right && t.expiry == o.expiry,
+                Some(t) => t.right == o.right && may_belong_to(g, chart),
+                None => may_belong_to(g, chart),
+            }
     })
 }
 
@@ -186,11 +276,12 @@ fn has_long_leg(o: OptionTerms, holdings: &[Holding], chart: &Instrument) -> boo
 /// Symbol eines Charts: bei Optionen das des Basiswerts, bei VIX-Optionen
 /// auch `VX` (ihre Linien stehen im VX-Future mit demselben Verfall,
 /// [`belongs_to`]). Den VX-Future meldet IB mit dem Symbol `VIX`; sein
-/// Chart heißt `VX` (Codex Optionen R1).
+/// Chart heißt `VX` (Codex Optionen R1). Unlesbare Optionen
+/// ([`Holding::unreadable`]) nicht.
 pub fn held_symbols(holdings: &[Holding]) -> Vec<String> {
     let mut out: Vec<String> = holdings
         .iter()
-        .filter(|h| h.kind != HoldingKind::Other)
+        .filter(|h| h.kind != HoldingKind::Other && !h.unreadable())
         .flat_map(|h| {
             let symbol = h.symbol.to_ascii_uppercase();
             let vix = symbol == "VIX";
@@ -232,8 +323,12 @@ pub struct DepotTarget {
     pub con_id: Option<i64>,
 }
 
-/// Ziel und Beschriftung einer Position; `None` für Positionen ohne Zeile.
+/// Ziel und Beschriftung einer Position; `None` für Positionen ohne Zeile
+/// (auch unlesbare Optionen, [`Holding::unreadable`]).
 fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
+    if h.unreadable() {
+        return None;
+    }
     let symbol = h.symbol.to_ascii_uppercase();
     let chart_name = |s: String| if s == "VIX" { "VX".to_owned() } else { s };
     match h.kind {
@@ -259,7 +354,8 @@ fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
 /// - Futures: [`DepotKey::Contract`] mit ihrer conId.
 /// - Optionen auf Futures: [`DepotKey::Contract`] mit der conId des
 ///   Futures darunter; solange die fehlt, keine Zeile.
-/// - [`HoldingKind::Other`] und geschlossene Positionen: keine Zeile.
+/// - [`HoldingKind::Other`], unlesbare Optionen ([`Holding::unreadable`])
+///   und geschlossene Positionen: keine Zeile.
 pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
     let mut out: Vec<DepotTarget> = Vec::new();
     for h in holdings {
@@ -309,7 +405,7 @@ pub fn strike_text(strike: f64) -> String {
 }
 
 /// Verfall `19.12.`, in einem anderen Jahr als `today` mit Jahr: `16.01.27`.
-fn expiry_text(expiry: Date, today: Date) -> String {
+pub(crate) fn expiry_text(expiry: Date, today: Date) -> String {
     if expiry.year() == today.year() {
         format!("{:02}.{:02}.", expiry.day(), expiry.month())
     } else {
@@ -337,12 +433,35 @@ fn distance_text(price: f64, last: Option<f64>) -> Option<String> {
 /// bis zum Verfall), `format` die Schreibweise der Preise im Chart.
 /// Strikes stehen bei Anleihe-Futures in Zweiunddreißigsteln wie die Achse
 /// (`111'16`), sonst ohne überflüssige Stellen ([`strike_text`]).
+/// Ohne Kennzahlen; mit ihnen [`position_lines_with`].
 pub fn position_lines(
     chart: &Instrument,
     holdings: &[Holding],
     last: Option<f64>,
     today: Date,
     format: PriceFormat,
+) -> Vec<PriceLine> {
+    position_lines_with(chart, holdings, last, today, format, &HashMap::new())
+}
+
+/// Wie [`position_lines`], dazu an den Strike-Linien der Optionen mit nicht
+/// veralteten Kennzahlen (`greeks` je conId, [`OptionGreeks::stale`] nicht
+/// gesetzt) nach dem Abstand: Delta je Kontrakt (`Δ -0.23`), Abstand des
+/// Strikes in Standardabweichungen bis zum Verfall aus der IV dieser Option
+/// (`1.3σ`, [`crate::option_view::sigma_distance`]) und Gewinn oder Verlust
+/// der Position in ganzen Einheiten (`GuV +412`,
+/// [`crate::option_view::position_pnl`]). Fehlt ein Wert, fällt nur er weg.
+/// Verzögerte Kennzahlen beginnen mit `verz.` (`verz. Δ -0.23 · 1.3σ`):
+/// Eine schmale Fläche kürzt Texte von hinten um ganze Teile; so steht der
+/// Hinweis bei jeder Kennzahl, die übrig bleibt, und fehlt, wenn keine
+/// mehr steht (etwa im Raster, [`crate::price_lines::plain_lines`]).
+pub fn position_lines_with(
+    chart: &Instrument,
+    holdings: &[Holding],
+    last: Option<f64>,
+    today: Date,
+    format: PriceFormat,
+    greeks: &HashMap<i64, OptionGreeks>,
 ) -> Vec<PriceLine> {
     let strike_text = |s: f64| match format {
         PriceFormat::ThirtySeconds { .. } if format.is_exact(s) => format.text(s),
@@ -375,6 +494,12 @@ pub fn position_lines(
                 if let Some(d) = distance_text(o.strike, last) {
                     text.push_str(" · ");
                     text.push_str(&d);
+                }
+                if let Some(g) = greeks.get(&h.con_id).filter(|g| !g.stale) {
+                    for part in figure_parts(h, o, g, last, days.into()) {
+                        text.push_str(" · ");
+                        text.push_str(&part);
+                    }
                 }
                 out.push(PriceLine {
                     price: o.strike,
@@ -468,6 +593,7 @@ mod tests {
         underlying: Option<i64>,
     ) -> Holding {
         Holding {
+            trading_class: None,
             con_id,
             kind: HoldingKind::Option,
             symbol: symbol.into(),
@@ -480,6 +606,7 @@ mod tests {
                 expiry,
             }),
             underlying,
+            exchange: None,
         }
     }
 
@@ -641,6 +768,7 @@ mod tests {
         let mut es = instrument(700, InstrumentKind::Future, "ES");
         es.multiplier = Some(50.0);
         let fut = Holding {
+            trading_class: None,
             con_id: 700,
             kind: HoldingKind::Future,
             symbol: "ES".into(),
@@ -650,6 +778,7 @@ mod tests {
             multiplier: 50.0,
             option: None,
             underlying: None,
+            exchange: None,
         };
         let lines = position_lines(&es, &[fut], None, TODAY, PriceFormat::Decimal(2));
         assert_eq!(lines.len(), 1);
@@ -662,7 +791,10 @@ mod tests {
     fn accounts_are_summed_and_closed_positions_dropped() {
         let e = date(2026, 12, 19);
         let a = option(1, "SPY", Right::Put, 540.0, e, -1.0, 200.0, Some(7));
-        let b = option(1, "SPY", Right::Put, 540.0, e, -3.0, 300.0, None);
+        let b = Holding {
+            exchange: Some("SMART".into()),
+            ..option(1, "SPY", Right::Put, 540.0, e, -3.0, 300.0, None)
+        };
         let closed = option(2, "SPY", Right::Put, 530.0, e, 0.0, 0.0, Some(7));
         let other = Holding {
             kind: HoldingKind::Other,
@@ -684,6 +816,7 @@ mod tests {
         assert_eq!(out[1].quantity, -4.0);
         assert_eq!(out[1].avg_cost, 275.0);
         assert_eq!(out[1].underlying, Some(7));
+        assert_eq!(out[1].exchange.as_deref(), Some("SMART"));
         assert_eq!(held_symbols(&out), ["QQQ", "SPY"]);
         let vix = option(5, "VIX", Right::Call, 30.0, e, -1.0, 90.0, None);
         assert_eq!(held_symbols(std::slice::from_ref(&vix)), ["VIX", "VX"]);
@@ -795,6 +928,7 @@ mod tests {
 
     fn plain(con_id: i64, kind: HoldingKind, symbol: &str, quantity: f64) -> Holding {
         Holding {
+            trading_class: None,
             con_id,
             kind,
             symbol: symbol.into(),
@@ -803,6 +937,7 @@ mod tests {
             multiplier: 1.0,
             option: None,
             underlying: None,
+            exchange: None,
         }
     }
 
@@ -908,6 +1043,394 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].label, "SPY");
         assert!(depot_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn option_lines_carry_figures_from_fresh_greeks() {
+        let spy = instrument(756_733, InstrumentKind::Stock, "SPY");
+        // -2 Puts 540, 19.12., Prämie 2,35; jetzt Geld 1,10, Brief 1,30.
+        let h = option(
+            1,
+            "SPY",
+            Right::Put,
+            540.0,
+            date(2026, 12, 19),
+            -2.0,
+            235.0,
+            Some(756_733),
+        );
+        let fresh = OptionGreeks {
+            con_id: 1,
+            implied_vol: Some(0.15),
+            delta: Some(-0.234),
+            bid: Some(1.1),
+            ask: Some(1.3),
+            ..OptionGreeks::default()
+        };
+        let texts = |g: Option<OptionGreeks>, last: Option<f64>, h: &Holding| {
+            let map: HashMap<i64, OptionGreeks> = g.into_iter().map(|g| (g.con_id, g)).collect();
+            let format = PriceFormat::Decimal(2);
+            position_lines_with(&spy, std::slice::from_ref(h), last, TODAY, format, &map)
+                .into_iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+        };
+        // Abstand 23,7 bei einer Bewegung von 563,7 · 0,15 · √(17/365) =
+        // 18,25: 1,3σ. Gewinn -2 · (120 − 235) = +230.
+        assert_eq!(
+            texts(Some(fresh), Some(563.7), &h),
+            [
+                "-2 P 540 · 19.12. · 17 T · -4.2% · Δ -0.23 · 1.3σ · GuV +230",
+                "BE P 540 · -4.6%",
+            ]
+        );
+        // Ohne Kennzahlen, veraltet oder zu einer anderen Option: wie bisher.
+        let before = ["-2 P 540 · 19.12. · 17 T · -4.2%", "BE P 540 · -4.6%"];
+        assert_eq!(texts(None, Some(563.7), &h), before);
+        let stale = OptionGreeks {
+            stale: true,
+            ..fresh
+        };
+        assert_eq!(texts(Some(stale), Some(563.7), &h), before);
+        let other = OptionGreeks { con_id: 2, ..fresh };
+        assert_eq!(texts(Some(other), Some(563.7), &h), before);
+        assert_eq!(
+            position_lines(
+                &spy,
+                std::slice::from_ref(&h),
+                Some(563.7),
+                TODAY,
+                PriceFormat::Decimal(2)
+            )
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>(),
+            before
+        );
+        // Fehlt ein Wert, fällt nur er weg: ohne Kurs kein Abstand und kein σ.
+        assert_eq!(
+            texts(Some(fresh), None, &h)[0],
+            "-2 P 540 · 19.12. · 17 T · Δ -0.23 · GuV +230"
+        );
+        let no_price = OptionGreeks {
+            bid: None,
+            ask: None,
+            ..fresh
+        };
+        assert_eq!(
+            texts(Some(no_price), Some(563.7), &h)[0],
+            "-2 P 540 · 19.12. · 17 T · -4.2% · Δ -0.23 · 1.3σ"
+        );
+        let only_mark = OptionGreeks {
+            implied_vol: None,
+            delta: None,
+            model_price: Some(2.35),
+            bid: None,
+            ..fresh
+        };
+        assert_eq!(
+            texts(Some(only_mark), Some(563.7), &h)[0],
+            "-2 P 540 · 19.12. · 17 T · -4.2% · GuV 0"
+        );
+        let unknown = Holding {
+            multiplier: 0.0,
+            ..h.clone()
+        };
+        let tiny_delta = OptionGreeks {
+            delta: Some(-0.001),
+            ..fresh
+        };
+        assert_eq!(
+            texts(Some(tiny_delta), Some(563.7), &unknown),
+            ["-2 P 540 · 19.12. · 17 T · -4.2% · Δ 0.00 · 1.3σ"]
+        );
+        // Im Raster bleibt nur der erste Teil.
+        let mut lines = position_lines_with(
+            &spy,
+            std::slice::from_ref(&h),
+            Some(563.7),
+            TODAY,
+            PriceFormat::Decimal(2),
+            &HashMap::from([(1, fresh)]),
+        );
+        crate::price_lines::plain_lines(&mut lines);
+        assert_eq!(lines[0].text, "-2 P 540");
+    }
+
+    /// Instrument mit Symbol (die anderen Tests brauchen nur die conId).
+    fn named(con_id: i64, kind: InstrumentKind, symbol: &str) -> Instrument {
+        Instrument {
+            symbol: symbol.into(),
+            ..instrument(con_id, kind, symbol)
+        }
+    }
+
+    #[test]
+    fn unresolved_options_may_belong_to_charts_of_their_symbol() {
+        let e = date(2026, 12, 18);
+        let spy = named(756_733, InstrumentKind::Stock, "SPY");
+        let open = option(1, "spy", Right::Put, 540.0, e, 1.0, 100.0, None);
+        // Gleiches Symbol, Groß- und Kleinschreibung egal: könnte gehören.
+        assert!(may_belong_to(&open, &spy));
+        // Basiswert bekannt: entschieden, nicht offen.
+        let known = option(2, "SPY", Right::Put, 540.0, e, 1.0, 100.0, Some(1));
+        assert!(!may_belong_to(&known, &spy));
+        // Anderes Symbol: nicht.
+        let qqq = option(3, "QQQ", Right::Put, 480.0, e, 1.0, 100.0, None);
+        assert!(!may_belong_to(&qqq, &spy));
+        // Ohne Symbol auf einer Seite nicht auszuschließen.
+        let blank = option(4, "", Right::Put, 540.0, e, 1.0, 100.0, None);
+        assert!(may_belong_to(&blank, &spy));
+        assert!(may_belong_to(&qqq, &named(9, InstrumentKind::Stock, "")));
+        // Optionen auf Futures nur im Chart eines Futures (die Aktie ES ist
+        // nicht der Future ES), Optionen auf Aktien und Indizes nie dort.
+        let es_stock = named(1, InstrumentKind::Stock, "ES");
+        let es_future = named(700, InstrumentKind::Future, "ES");
+        let es_index = named(2, InstrumentKind::Index, "ES");
+        let fop = Holding {
+            kind: HoldingKind::FutureOption,
+            ..option(5, "ES", Right::Put, 6000.0, e, 1.0, 100.0, None)
+        };
+        assert!(!may_belong_to(&fop, &es_stock));
+        assert!(!may_belong_to(&fop, &es_index));
+        assert!(may_belong_to(&fop, &es_future));
+        let opt = option(6, "ES", Right::Put, 60.0, e, 1.0, 100.0, None);
+        assert!(may_belong_to(&opt, &es_stock));
+        assert!(may_belong_to(&opt, &es_index));
+        assert!(!may_belong_to(&opt, &es_future));
+        // VIX-Optionen im VX-Future desselben Tages: mit Details gehören sie
+        // dazu, ohne sind sie offen (Verfall noch nicht sicher).
+        let mut vx = named(500, InstrumentKind::Future, "VIX");
+        vx.trading_class = "VX".into();
+        vx.last_trade_date = Some(e);
+        let vix = option(7, "VIX", Right::Put, 17.5, e, -1.0, 90.0, None);
+        assert!(!belongs_to(&vix, &vx) && may_belong_to(&vix, &vx));
+        let resolved = Holding {
+            underlying: Some(1),
+            ..vix
+        };
+        assert!(belongs_to(&resolved, &vx) && !may_belong_to(&resolved, &vx));
+        // Positionen ohne Option sind nie offen.
+        assert!(!may_belong_to(
+            &plain(756_733, HoldingKind::Stock, "SPY", 1.0),
+            &spy
+        ));
+    }
+
+    #[test]
+    fn a_pending_long_leg_hides_the_breakeven_of_the_short_leg() {
+        let spy = named(756_733, InstrumentKind::Stock, "SPY");
+        let e = date(2026, 12, 18);
+        let short = option(1, "SPY", Right::Put, 540.0, e, -1.0, 250.0, Some(756_733));
+        let long = option(2, "SPY", Right::Put, 530.0, e, 1.0, 100.0, None);
+        let lines =
+            |held: &[Holding]| position_lines(&spy, held, None, TODAY, PriceFormat::Decimal(2));
+        // Das gekaufte Bein ist noch nicht aufgelöst: Strike-Linie des
+        // verkauften bleibt, sein Breakeven fehlt (es könnte ein Spread sein).
+        let shown = lines(&[short.clone(), long.clone()]);
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].price, shown[0].dashed), (540.0, false));
+        // Ein offenes Bein eines anderen Symbols oder einer anderen Art
+        // ändert nichts: Breakeven bleibt.
+        let qqq = Holding {
+            symbol: "QQQ".into(),
+            ..long.clone()
+        };
+        assert_eq!(lines(&[short.clone(), qqq]).len(), 2);
+        let call = option(3, "SPY", Right::Call, 600.0, e, 1.0, 100.0, None);
+        assert_eq!(lines(&[short.clone(), call]).len(), 2);
+        // Aufgelöst: beide Strike-Linien, kein Breakeven.
+        let resolved = Holding {
+            underlying: Some(756_733),
+            ..long
+        };
+        let shown = lines(&[short, resolved]);
+        assert_eq!(shown.len(), 2);
+        assert!(shown.iter().all(|l| !l.dashed));
+    }
+
+    #[test]
+    fn unreadable_options_are_neither_drawn_nor_listed() {
+        let e = date(2026, 12, 18);
+        let spy = named(756_733, InstrumentKind::Stock, "SPY");
+        let format = PriceFormat::Decimal(2);
+        // Ohne lesbares Recht oder Verfall: Art bleibt, Bedingungen fehlen.
+        let bad = Holding {
+            option: None,
+            ..option(1, "SPY", Right::Put, 540.0, e, -1.0, 250.0, Some(756_733))
+        };
+        let es_bad = Holding {
+            kind: HoldingKind::FutureOption,
+            option: None,
+            ..option(2, "ES", Right::Put, 6000.0, e, -1.0, 500.0, None)
+        };
+        assert!(bad.unreadable() && es_bad.unreadable());
+        assert!(!bad.needs_underlying());
+        assert!(!option(3, "SPY", Right::Put, 540.0, e, -1.0, 1.0, None).unreadable());
+        assert!(!plain(756_733, HoldingKind::Stock, "SPY", 1.0).unreadable());
+        // Nie gezeichnet, auch nicht als Einstand mit der conId des Charts.
+        let same_id = Holding {
+            con_id: 756_733,
+            ..bad.clone()
+        };
+        assert!(!belongs_to(&bad, &spy) && !belongs_to(&same_id, &spy));
+        assert!(position_lines(&spy, &[bad.clone(), same_id], None, TODAY, format).is_empty());
+        // Keine Depot-Zeile und keine Markierung in der Watchlist.
+        assert!(depot_targets(&[bad.clone(), es_bad.clone()]).is_empty());
+        assert!(held_symbols(&[bad.clone(), es_bad.clone()]).is_empty());
+        // Aber offen: mit bekanntem Basiswert in genau dessen Chart, ohne
+        // nach Art und Symbol wie andere offene Optionen.
+        assert!(may_belong_to(&bad, &spy));
+        assert!(!may_belong_to(
+            &bad,
+            &named(1, InstrumentKind::Stock, "SPY")
+        ));
+        let unknown = Holding {
+            underlying: None,
+            ..bad.clone()
+        };
+        assert!(may_belong_to(&unknown, &spy));
+        assert!(!may_belong_to(
+            &unknown,
+            &named(2, InstrumentKind::Stock, "QQQ")
+        ));
+        assert!(may_belong_to(
+            &es_bad,
+            &named(700, InstrumentKind::Future, "ES")
+        ));
+        assert!(!may_belong_to(
+            &es_bad,
+            &named(9, InstrumentKind::Stock, "ES")
+        ));
+        // Ein unlesbares gekauftes Bein könnte zu einem Spread gehören: Der
+        // Breakeven des verkauften wartet; ein unlesbares verkauftes nicht.
+        let short = option(4, "SPY", Right::Put, 540.0, e, -1.0, 250.0, Some(756_733));
+        let long_bad = Holding {
+            quantity: 1.0,
+            ..bad.clone()
+        };
+        assert_eq!(
+            position_lines(&spy, &[short.clone(), long_bad], None, TODAY, format).len(),
+            1
+        );
+        assert_eq!(
+            position_lines(&spy, &[short, bad], None, TODAY, format).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn vix_options_stay_pending_until_their_real_expiry_is_known() {
+        let (tue, wed) = (date(2026, 12, 15), date(2026, 12, 16));
+        let mut vx = named(500, InstrumentKind::Future, "VIX");
+        vx.trading_class = "VX".into();
+        vx.last_trade_date = Some(wed);
+        let vix_index = 13_455_763;
+        // Mit Details (Basiswert, echter Verfall Mittwoch): im VX des Mittwochs.
+        let known = option(1, "VIX", Right::Put, 17.5, wed, -1.0, 90.0, Some(vix_index));
+        assert!(belongs_to(&known, &vx));
+        // Noch ohne Details trägt die Position den Dienstag (letzter
+        // Handelstag): gehört nicht, ist aber offen.
+        let open = option(2, "VIX", Right::Put, 15.0, tue, 1.0, 40.0, None);
+        assert!(!belongs_to(&open, &vx) && may_belong_to(&open, &vx));
+        // Auch ein zufällig passendes Datum reicht ohne Details nicht.
+        let open_wed = option(3, "VIX", Right::Put, 15.0, wed, 1.0, 40.0, None);
+        assert!(!belongs_to(&open_wed, &vx) && may_belong_to(&open_wed, &vx));
+        // Ein anderer Future ist kein Kandidat.
+        assert!(!may_belong_to(
+            &open,
+            &named(700, InstrumentKind::Future, "ES")
+        ));
+        // Unlesbar mit bekanntem Basiswert: könnte zu jedem VX gehören.
+        let bad = Holding {
+            option: None,
+            underlying: Some(vix_index),
+            ..open.clone()
+        };
+        assert!(may_belong_to(&bad, &vx));
+        // Der Breakeven des verkauften Beins wartet auf das offene gekaufte.
+        let lines = position_lines(&vx, &[known, open], None, TODAY, PriceFormat::Decimal(2));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].dashed);
+    }
+
+    #[test]
+    fn aggregate_keeps_the_trading_class() {
+        let e = date(2026, 12, 18);
+        let a = option(1, "SPX", Right::Call, 6000.0, e, -1.0, 100.0, None);
+        let b = Holding {
+            trading_class: Some("SPXW".into()),
+            ..a.clone()
+        };
+        for raw in [[a.clone(), b.clone()], [b, a]] {
+            assert_eq!(aggregate(raw)[0].trading_class.as_deref(), Some("SPXW"));
+        }
+    }
+
+    #[test]
+    fn delayed_figures_keep_their_mark_in_every_cut() {
+        let spy = instrument(756_733, InstrumentKind::Stock, "SPY");
+        let h = option(
+            1,
+            "SPY",
+            Right::Put,
+            540.0,
+            date(2026, 12, 19),
+            -2.0,
+            235.0,
+            Some(756_733),
+        );
+        let delayed = OptionGreeks {
+            con_id: 1,
+            implied_vol: Some(0.15),
+            delta: Some(-0.234),
+            bid: Some(1.1),
+            ask: Some(1.3),
+            delayed: true,
+            ..OptionGreeks::default()
+        };
+        let lines = |g: OptionGreeks| {
+            position_lines_with(
+                &spy,
+                std::slice::from_ref(&h),
+                Some(563.7),
+                TODAY,
+                PriceFormat::Decimal(2),
+                &HashMap::from([(1, g)]),
+            )
+        };
+        let text = lines(delayed)[0].text.clone();
+        assert_eq!(
+            text,
+            "-2 P 540 · 19.12. · 17 T · -4.2% · verz. Δ -0.23 · 1.3σ · GuV +230"
+        );
+        // In jeder Breite: Wo noch eine Kennzahl steht, steht der Hinweis.
+        let len = |t: &str| t.chars().count() as i64;
+        for inner in 0..=len(&text) {
+            let shown = crate::chart::drop_parts(&text, inner, len);
+            let figures = ["Δ", "σ", "GuV"].iter().any(|f| shown.contains(f));
+            assert_eq!(figures, shown.contains("verz."), "{inner}: {shown}");
+        }
+        // Nur eine Kennzahl: der Hinweis vor ihr; keine: kein Hinweis.
+        let only_mark = OptionGreeks {
+            implied_vol: None,
+            delta: None,
+            ..delayed
+        };
+        assert_eq!(
+            lines(only_mark)[0].text,
+            "-2 P 540 · 19.12. · 17 T · -4.2% · verz. GuV +230"
+        );
+        let none = OptionGreeks {
+            bid: None,
+            ask: None,
+            ..only_mark
+        };
+        assert_eq!(lines(none)[0].text, "-2 P 540 · 19.12. · 17 T · -4.2%");
+        // Im Raster bleibt der erste Teil, ohne Hinweis (keine Kennzahlen).
+        let mut shown = lines(delayed);
+        crate::price_lines::plain_lines(&mut shown);
+        assert_eq!(shown[0].text, "-2 P 540");
     }
 
     #[test]

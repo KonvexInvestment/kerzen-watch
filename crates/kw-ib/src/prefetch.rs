@@ -13,8 +13,9 @@
 //!   volle Länge ([`default_duration`], nach einem Zeitablauf kürzer:
 //!   [`Session::history_or_shorter`]), eine zur Zeit und nur, wenn die
 //!   Bremse [`QUIET`] lang frei war und der Hintergrund dran ist
-//!   ([`Session::background_turn`]: erst 30 s nach dem Verbinden, dann
-//!   höchstens alle 2,5 s): Charts gehen vor. Die Abfrage ist
+//!   ([`Session::background_turn_when_quiet`]: erst 30 s nach dem
+//!   Verbinden, dann höchstens alle 2,5 s; Ruhe und Takt unter einer
+//!   Sperre): Charts gehen vor. Die Abfrage ist
 //!   dieselbe wie die volle eines Charts, nur ohne `keepUpToDate`; IB nur
 //!   lesend. Als erledigt gilt eine Reihe mit Stand je Epoche; verwirft der
 //!   Hub sie, kommt sie wieder dran.
@@ -589,7 +590,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
             );
             weekend_anchored.extend(newly_anchored);
             if let Some((instrument, key, window)) = job {
-                if !session.background_turn() {
+                if !session.background_turn_when_quiet(QUIET) {
                     continue;
                 }
                 let force_full = weekend_force_full.remove(&key);
@@ -642,7 +643,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
         let Some((instrument, key)) = job else {
             continue;
         };
-        if !session.background_turn() {
+        if !session.background_turn_when_quiet(QUIET) {
             continue;
         }
         let epoch = hub.epoch(&key);
@@ -683,6 +684,26 @@ mod tests {
             liquid_hours: None,
             trading_hours: None,
         }
+    }
+
+    #[test]
+    fn prefetching_waits_a_quiet_second_and_shares_the_turn() {
+        use crate::throttle::{BACKGROUND_GAP, START_QUIET, Throttle};
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        th.connected(t0);
+        // Ein Chart wechselt: Auflösen und Stream kurz nacheinander. Das
+        // Vorladen wartet, bis die Bremse QUIET (1 s) frei war.
+        let wave = t0 + START_QUIET;
+        th.record(wave, "contract:SPY:STK:SMART");
+        th.record(wave + Duration::from_millis(300), "stream:1:5m:true:2 D");
+        let ms = |n: u64| wave + Duration::from_millis(n);
+        assert!(!th.background_turn_when_quiet(ms(1_299), QUIET));
+        assert!(th.background_turn_when_quiet(ms(1_300), QUIET));
+        // Ein anderer Hintergrund-Thread im selben Augenblick bekommt den
+        // Takt nicht, auch bei Ruhe.
+        assert!(!th.background_turn_when_quiet(ms(1_300), QUIET));
+        assert!(th.background_turn_when_quiet(ms(1_300) + BACKGROUND_GAP, QUIET));
     }
 
     #[test]

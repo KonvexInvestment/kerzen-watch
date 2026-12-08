@@ -13,6 +13,8 @@
 //! - [`hub`]: eine Verbindung für alle Charts, mit Cache der Kontrakte und
 //!   Reihen ([`cache`]) und einem gemeinsamen Stream je Reihe ([`feed`]).
 //! - [`search`]: Tickersuche bei IB für das Suchfeld, entprellt und gebremst.
+//! - [`greeks`]: laufende Kennzahlen der Optionen im Depot (IV, Delta,
+//!   Modellpreis, Bid/Ask) an der gemeinsamen Verbindung.
 //!
 //! Es gibt keine Order-Funktionen; ein Quelltexttest
 //! (`tests/read_only.rs`) wacht darüber.
@@ -21,6 +23,7 @@ pub mod backfill;
 pub mod cache;
 pub mod classify;
 pub mod feed;
+pub mod greeks;
 pub mod hub;
 pub mod ib;
 pub mod ibtime;

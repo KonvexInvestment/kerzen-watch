@@ -13,7 +13,7 @@ impl ChartWindow {
         drawings: &mut DrawingStore,
         alerts: &mut AlertStore,
         toast: Option<&ActiveToast>,
-        holdings: &[Holding],
+        portfolio: &Portfolio,
         settings: Settings,
     ) -> Result<Option<ListAction>, String> {
         match &event {
@@ -1097,7 +1097,7 @@ impl ChartWindow {
         }
         match event {
             WindowEvent::RedrawRequested => {
-                self.redraw(list, drawings, alerts, toast, holdings, settings)?;
+                self.redraw(list, drawings, alerts, toast, portfolio, settings)?;
             }
             WindowEvent::ModifiersChanged(m) => {
                 let shift_changed = m.state().shift_key() != self.modifiers.shift_key();

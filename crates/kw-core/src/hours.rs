@@ -156,10 +156,27 @@ impl MarketHours {
         self.covered.0 <= ts_sec && ts_sec < self.covered.1
     }
 
+    /// Sitzungen wie [`MarketHours::sessions`], aber unmittelbar
+    /// aneinanderstoßende oder sich überlappende Teilabschnitte (etwa
+    /// `0400-0930,0930-1600`) zu einer durchgehenden Sitzung
+    /// zusammengefasst, aufsteigend. So zählen Kerzen und Handelstage über
+    /// eine solche Grenze wie eine Sitzung ([`MarketHours::session_bounds_at`]).
+    pub fn merged_sessions(&self) -> Vec<(i64, i64)> {
+        let mut out: Vec<(i64, i64)> = Vec::with_capacity(self.sessions.len());
+        for &(s, e) in &self.sessions {
+            match out.last_mut() {
+                Some((_, me)) if s <= *me => *me = (*me).max(e),
+                _ => out.push((s, e)),
+            }
+        }
+        out
+    }
+
     /// Anfang und Ende `(start, end)` der laufenden Handelssitzung zum
     /// Zeitpunkt `ts_sec`; unmittelbar aneinanderstoßende Teilabschnitte
     /// (etwa `0400-0930,0930-1600`) werden als durchgehende Sitzung
-    /// zusammengefasst. `None`, wenn zu `ts_sec` keine Sitzung offen ist.
+    /// zusammengefasst ([`MarketHours::merged_sessions`]). `None`, wenn zu
+    /// `ts_sec` keine Sitzung offen ist.
     pub fn session_bounds_at(&self, ts_sec: i64) -> Option<(i64, i64)> {
         let mut merged: Option<(i64, i64)> = None;
         for &(s, e) in &self.sessions {
@@ -258,6 +275,31 @@ mod tests {
             two.session_end_at(ts("2026-11-30T21:00:00Z").as_second()),
             None
         );
+    }
+
+    #[test]
+    fn merged_sessions_join_adjacent_parts() {
+        let h = MarketHours::parse(
+            &[
+                "20261130:0400-0930,0930-1600",
+                "20261201:0400-0930,1000-1600",
+                "20261202:CLOSED",
+            ],
+            &ny(),
+        )
+        .unwrap();
+        let t = |s: &str| ts(s).as_second();
+        // Am 30.11. stoßen die Teile aneinander: eine Sitzung 04:00–16:00;
+        // am 1.12. liegt eine Pause dazwischen: zwei.
+        assert_eq!(
+            h.merged_sessions(),
+            [
+                (t("2026-11-30T09:00:00Z"), t("2026-11-30T21:00:00Z")),
+                (t("2026-12-01T09:00:00Z"), t("2026-12-01T14:30:00Z")),
+                (t("2026-12-01T15:00:00Z"), t("2026-12-01T21:00:00Z")),
+            ]
+        );
+        assert_eq!(h.sessions().len(), 4);
     }
 
     #[test]

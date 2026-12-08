@@ -83,6 +83,9 @@ pub struct Palette {
     pub manual: Srgb8,
     pub key_level: Srgb8,
     pub alert: Srgb8,
+    /// Erwartete Bewegung bis zum Verfall und Verfallsmarke: ruhiges
+    /// Violett, im schwarzen Thema etwas heller.
+    pub expected_move: Srgb8,
     /// Indikatoren in der Reihenfolge ihrer Auswahl ([`Ink::Study`]).
     pub study: [Srgb8; kw_core::studies::STUDY_COLORS as usize],
 }
@@ -113,6 +116,7 @@ impl Default for Palette {
             manual: Srgb8::new(0x5c, 0x8d, 0xff),
             key_level: Srgb8::new(0x7e, 0x9b, 0xb8),
             alert: Srgb8::new(0xff, 0xd5, 0x4f),
+            expected_move: Srgb8::new(0x8e, 0x7c, 0xc3),
             study: [
                 Srgb8::new(0xff, 0x98, 0x00),
                 Srgb8::new(0x29, 0x96, 0xf3),
@@ -138,7 +142,8 @@ impl Palette {
 
     /// Echtes Schwarz für OLED-Bildschirme: Hintergrund `#000000`, Kästen
     /// und Trennlinien dunkelgrau, damit sie sich vom Grund abheben; Kerzen,
-    /// Texte und Linien wie im Standard.
+    /// Texte und Linien wie im Standard, nur die erwartete Bewegung etwas
+    /// heller, damit das ruhige Violett auf Schwarz nicht versinkt.
     pub fn black() -> Palette {
         Palette {
             background: Srgb8::new(0x00, 0x00, 0x00),
@@ -151,6 +156,7 @@ impl Palette {
             hover_back: Srgb8::new(0x15, 0x17, 0x1e),
             active_cell: Srgb8::new(0x20, 0x24, 0x2f),
             accent: Srgb8::new(0x4f, 0x86, 0xff),
+            expected_move: Srgb8::new(0xa3, 0x93, 0xd6),
             ..Palette::default()
         }
     }
@@ -213,6 +219,7 @@ impl Palette {
             LineKind::Manual => self.manual,
             LineKind::KeyLevel => self.key_level,
             LineKind::Alert => self.alert,
+            LineKind::ExpectedMove => self.expected_move,
         }
     }
 
@@ -272,6 +279,28 @@ mod tests {
             (s.up, s.down, s.text, s.crosshair)
         );
         assert_ne!(p.label_back, p.axis);
+    }
+
+    #[test]
+    fn the_expected_move_is_a_calm_violet_lighter_on_black() {
+        let s = Palette::of_theme(Theme::Standard);
+        let b = Palette::of_theme(Theme::Black);
+        let line = Ink::Line(LineKind::ExpectedMove);
+        assert_eq!(s.ink(line), Srgb8::new(0x8e, 0x7c, 0xc3));
+        assert_eq!(b.ink(line), Srgb8::new(0xa3, 0x93, 0xd6));
+        assert_eq!(
+            s.text_of(TextStyle::Line(LineKind::ExpectedMove)),
+            s.expected_move
+        );
+        // Heller auf Schwarz: jeder Kanal größer.
+        let (a, c) = (s.expected_move, b.expected_move);
+        assert!(c.r > a.r && c.g > a.g && c.b > a.b);
+        // Violett: Blau vor Rot vor Grün; anders als der verkaufte Call.
+        for p in [s, b] {
+            let v = p.expected_move;
+            assert!(v.b > v.r && v.r > v.g);
+            assert_ne!(v, p.short_call);
+        }
     }
 
     #[test]

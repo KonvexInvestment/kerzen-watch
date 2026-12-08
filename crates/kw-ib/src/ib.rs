@@ -277,7 +277,8 @@ pub struct SentRequests {
     pub contract_details: u32,
     /// Kennung 20 (`RequestHistoricalData`): Historie, Handelszeitplan, Stream.
     pub historical: u32,
-    /// Kennung 1 (`RequestMarketData`): Kurse der Watchlist.
+    /// Kennung 1 (`RequestMarketData`): Kurse der Watchlist und der Optionen
+    /// ([`Session::option_market_data`]).
     pub market_data: u32,
     /// Kennung 61 (`RequestPositions`): offene Positionen.
     pub positions: u32,
@@ -425,6 +426,15 @@ impl Session {
         }
         throttle.record_background(now);
         true
+    }
+
+    /// Wie [`Self::background_turn`], aber nur, wenn die Bremse zudem
+    /// mindestens `quiet` lang frei war, damit nichts mitten in eine Welle
+    /// von Chartabfragen geht. Ruhe prüfen und Takt festhalten unter einer
+    /// Sperre wie bei `pace_when_quiet`; `false`: nichts
+    /// festgehalten.
+    pub fn background_turn_when_quiet(&self, quiet: Duration) -> bool {
+        locked(&self.link.throttle).background_turn_when_quiet(Instant::now(), quiet)
     }
 
     /// Wie lange die Bremse eine Abfrage mit Schlüssel `key` noch zurückhält.
@@ -710,6 +720,31 @@ impl Session {
             .map_err(|e| IbError::from_api(e, "Kurse"))
     }
 
+    /// Laufende Kurse und Kennzahlen einer Option (`reqMktData` ohne
+    /// Zusatz-Ticks, Marktdatentyp der TWS, nur lesend; Paket
+    /// „Options-Vorteil“): Bid, Ask, Last und die Berechnungen der TWS
+    /// (implizite Volatilität, Delta, Gamma, Theta, Modellpreis, Kurs des
+    /// Basiswerts), siehe [`crate::greeks`]. Gefragt wird mit conId, Art (OPT
+    /// oder FOP) und Börse ([`OptionDetails::exchange`]), ohne Währung wie
+    /// bei `by_con_id`: `ibapi` lässt leere Felder auf dem Draht weg. Wie
+    /// [`Self::market_data`] nicht über die Bremse; den Abstand zwischen Abos
+    /// hält der Aufrufer. Eine ungültige conId, eine leere Börse oder eine
+    /// Art, die keine Option ist, scheitern, bevor etwas gesendet wird.
+    pub fn option_market_data(
+        &mut self,
+        con_id: i64,
+        kind: HoldingKind,
+        exchange: &str,
+    ) -> Result<Subscription<TickTypes>, IbError> {
+        let contract = option_contract(con_id, kind, exchange)?;
+        self.count(|s| s.market_data += 1);
+        self.link
+            .client
+            .market_data(&contract)
+            .subscribe()
+            .map_err(|e| IbError::from_api(e, "Optionskurse"))
+    }
+
     /// Laufende Positionen aller Konten (`reqPositions`, nur lesend):
     /// zuerst der ganze Stand bis `PositionEnd`, danach jede Änderung.
     /// Nicht über die Bremse; es gibt höchstens ein solches Abo je
@@ -987,6 +1022,24 @@ fn query_contract(symbol: &str, q: &ContractQuery) -> Result<Contract, IbError> 
     })
 }
 
+/// Vertrag für das Kursabo einer Option ([`Session::option_market_data`]):
+/// conId, Art und Börse, ohne Währung.
+fn option_contract(con_id: i64, kind: HoldingKind, exchange: &str) -> Result<Contract, IbError> {
+    let security_type = match kind {
+        HoldingKind::Option => SecurityType::Option,
+        HoldingKind::FutureOption => SecurityType::FuturesOption,
+        _ => return Err(IbError::Data("Kursabo nur für Optionen".into())),
+    };
+    let exchange = exchange.trim();
+    if exchange.is_empty() {
+        return Err(IbError::Data("Börse der Option fehlt".into()));
+    }
+    Ok(Contract {
+        exchange: Exchange::from(exchange),
+        ..by_con_id(con_id, security_type)?
+    })
+}
+
 /// Vertrag nur mit conId und Art, ohne Börse und Währung (sonst schickte
 /// `Contract::default()` SMART und USD mit, Codex Optionen R1). Eine conId
 /// ≤ 0 oder außerhalb von `i32` wird abgewiesen, bevor etwas gesendet wird
@@ -1156,7 +1209,7 @@ fn without_text(e: IbError) -> IbError {
 
 /// Angaben einer Option aus ihren Kontraktdetails
 /// ([`Session::option_details`]).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OptionDetails {
     /// conId des Basiswerts; `None`, wenn IB keinen nennt.
     pub underlying: Option<i64>,
@@ -1166,18 +1219,50 @@ pub struct OptionDetails {
     pub expiry: Option<jiff::civil::Date>,
     /// Multiplikator laut Kontraktdetails.
     pub multiplier: Option<f64>,
+    /// Börse für Kursabos der Option ([`option_exchange`]).
+    pub exchange: Option<String>,
+    /// Handelsklasse laut Kontraktdetails (`SPX`, `SPXW`), falls die
+    /// Position keine nennt.
+    pub trading_class: Option<String>,
+}
+
+/// Handelsklasse aus einem Textfeld von IB; leer heißt unbekannt.
+fn trading_class_of(text: &str) -> Option<String> {
+    let class = text.trim();
+    (!class.is_empty()).then(|| class.to_owned())
 }
 
 fn option_details_of(details: &[ContractDetails]) -> OptionDetails {
     let first = details.first();
     OptionDetails {
+        trading_class: first.and_then(|d| trading_class_of(&d.contract.trading_class)),
         underlying: details
             .iter()
             .map(|d| i64::from(d.under_contract_id))
             .find(|&id| id > 0),
         expiry: first.and_then(|d| yyyymmdd(&d.real_expiration_date)),
         multiplier: first.and_then(|d| positive(&d.contract.multiplier)),
+        exchange: first.and_then(option_exchange),
     }
+}
+
+/// Börse für das Kursabo einer Option aus ihren Kontraktdetails (Paket
+/// „Options-Vorteil“): Optionen auf Futures (FOP) an ihrer eigenen Börse
+/// (`CME`, `CBOT` …); andere Optionen über `SMART`, wenn die gültigen
+/// Börsen der Details es nennen, sonst an ihrer eigenen. Ohne Angabe
+/// `None`.
+pub fn option_exchange(d: &ContractDetails) -> Option<String> {
+    let own = d.contract.exchange.0.trim();
+    let smart = d
+        .valid_exchanges
+        .iter()
+        .any(|x| x.trim().eq_ignore_ascii_case("SMART"));
+    let chosen = match d.contract.security_type {
+        SecurityType::FuturesOption => own,
+        _ if smart => "SMART",
+        _ => own,
+    };
+    (!chosen.is_empty()).then(|| chosen.to_owned())
 }
 
 /// Datum im Format `JJJJMMTT` (weitere Zeichen danach werden übergangen).
@@ -1219,10 +1304,14 @@ impl AccountKeys {
     }
 }
 
-/// Position aus IB → [`Holding`]. Übernommen werden nur Kontrakt,
-/// Stückzahl und Einstand; das Konto bleibt in `ibapi` (Funktion „Optionen
-/// im Chart“, Datenschutz). Der Basiswert einer Option fehlt noch
-/// ([`Session::option_details`]). Fehlt bei einem Derivat der
+/// Position aus IB → [`Holding`]. Übernommen werden nur Kontrakt (mit
+/// Handelsklasse, damit etwa `SPX` und `SPXW` desselben Tags getrennt
+/// bleiben), Stückzahl und Einstand; das Konto bleibt in `ibapi` (Funktion
+/// „Optionen im Chart“, Datenschutz). Der Basiswert einer Option fehlt noch
+/// ([`Session::option_details`]). Eine Option ohne lesbares Recht oder
+/// vollen Verfall behält ihre Art mit `option: None`: Gezeichnet wird sie
+/// nie, aber sie bleibt im Stand, damit der Kern sie als unlesbar sieht
+/// (Codex Optionen R3). Fehlt bei einem Derivat der
 /// Multiplikator, bleibt er unbekannt (0) statt 1, damit kein Einstand
 /// erfunden wird (Codex Optionen R1).
 fn holding_of(p: &Position) -> Holding {
@@ -1248,14 +1337,8 @@ fn holding_of(p: &Position) -> Holding {
         }
         _ => None,
     };
-    // Eine Option ohne lesbare Bedingungen ist nicht zu zeichnen.
-    let kind =
-        if matches!(kind, HoldingKind::Option | HoldingKind::FutureOption) && option.is_none() {
-            HoldingKind::Other
-        } else {
-            kind
-        };
     Holding {
+        trading_class: trading_class_of(&c.trading_class),
         con_id: i64::from(c.contract_id),
         kind,
         symbol: c.symbol.0.to_ascii_uppercase(),
@@ -1267,6 +1350,7 @@ fn holding_of(p: &Position) -> Holding {
         }),
         option,
         underlying: None,
+        exchange: None,
     }
 }
 
@@ -1659,6 +1743,7 @@ mod tests {
             strike: 540.0,
             right: Some(OptionRight::Put),
             multiplier: "100".into(),
+            trading_class: "SPY".into(),
             ..Default::default()
         };
         let p = Position {
@@ -1681,13 +1766,35 @@ mod tests {
             })
         );
         assert_eq!(h.underlying, None);
+        assert_eq!(h.trading_class.as_deref(), Some("SPY"));
+        // Handelsklasse: getrennt nach Klasse, leer heißt unbekannt.
+        let mut weekly = p.clone();
+        weekly.contract.trading_class = " SPXW ".into();
+        assert_eq!(holding_of(&weekly).trading_class.as_deref(), Some("SPXW"));
+        weekly.contract.trading_class = "  ".into();
+        assert_eq!(holding_of(&weekly).trading_class, None);
         // Kennung des Kontos: gleich je Lauf, nicht die Nummer selbst.
         let keys = AccountKeys::new();
         assert_eq!(keys.key(&p), keys.key(&p));
-        // Option ohne Verfall: nicht zu zeichnen. Aktie: Multiplikator 1.
-        let mut broken = p.clone();
-        broken.contract.last_trade_date_or_contract_month.clear();
-        assert_eq!(holding_of(&broken).kind, HoldingKind::Other);
+        // Option ohne vollen Verfall oder ohne Recht: unlesbar, aber mit
+        // Art, Symbol, Klasse und Multiplikator. Aktie: Multiplikator 1.
+        let mut no_expiry = p.clone();
+        no_expiry.contract.last_trade_date_or_contract_month = "202612".into();
+        let mut no_right = p.clone();
+        no_right.contract.right = None;
+        no_right.contract.security_type = SecurityType::FuturesOption;
+        for (broken, kind) in [
+            (no_expiry, HoldingKind::Option),
+            (no_right, HoldingKind::FutureOption),
+        ] {
+            let u = holding_of(&broken);
+            assert_eq!((u.kind, u.option), (kind, None));
+            assert_eq!(
+                (u.symbol.as_str(), u.trading_class.as_deref(), u.multiplier),
+                ("SPY", Some("SPY"), 100.0)
+            );
+            assert_eq!((u.quantity, u.con_id), (-2.0, 123));
+        }
         let mut stock = p.clone();
         stock.contract.security_type = SecurityType::Stock;
         stock.contract.multiplier.clear();
@@ -1719,6 +1826,12 @@ mod tests {
             ..Default::default()
         };
         e.contract.multiplier = "100".into();
+        e.contract.trading_class = "XYZW".into();
+        // `Contract::default()` nennt SMART; `ibapi` dekodiert eine fehlende
+        // Börse aber leer, deshalb hier ausdrücklich.
+        e.contract.security_type = SecurityType::Option;
+        e.contract.exchange = Exchange::from("CBOE");
+        e.valid_exchanges = vec!["SMART".into(), "CBOE".into()];
         let first_without = option_details_of(&[d, e.clone()]);
         assert_eq!(first_without.underlying, Some(13_455_763));
         let details = option_details_of(&[e]);
@@ -1728,6 +1841,8 @@ mod tests {
                 underlying: Some(13_455_763),
                 expiry: Some(jiff::civil::date(2026, 12, 16)),
                 multiplier: Some(100.0),
+                exchange: Some("SMART".into()),
+                trading_class: Some("XYZW".into()),
             }
         );
         assert_eq!(option_details_of(&[]), OptionDetails::default());
@@ -1738,6 +1853,84 @@ mod tests {
         );
         assert_eq!(positive("0"), None);
         assert_eq!(positive(" 50 "), Some(50.0));
+    }
+
+    #[test]
+    fn the_exchange_of_an_option_comes_from_its_details() {
+        let option = |sec_type: SecurityType, own: &str, valid: &[&str]| {
+            let mut d = ContractDetails::default();
+            d.contract.security_type = sec_type;
+            d.contract.exchange = Exchange::from(own);
+            d.valid_exchanges = valid.iter().map(|x| (*x).to_owned()).collect();
+            d
+        };
+        // Option auf ETF oder Index: SMART, wenn gültig, sonst die eigene.
+        let etf = option(SecurityType::Option, "CBOE", &["SMART", "AMEX", "CBOE"]);
+        assert_eq!(option_exchange(&etf).as_deref(), Some("SMART"));
+        let lower = option(SecurityType::Option, "CBOE", &[" smart "]);
+        assert_eq!(option_exchange(&lower).as_deref(), Some("SMART"));
+        let index = option(SecurityType::Option, "CBOE", &["CBOE"]);
+        assert_eq!(option_exchange(&index).as_deref(), Some("CBOE"));
+        // Option auf Future: immer die eigene Börse, auch wenn SMART dabei ist.
+        let fop = option(SecurityType::FuturesOption, "CME", &["CME", "SMART"]);
+        assert_eq!(option_exchange(&fop).as_deref(), Some("CME"));
+        let fop = option(SecurityType::FuturesOption, "CBOT", &[]);
+        assert_eq!(option_exchange(&fop).as_deref(), Some("CBOT"));
+        // Keine Angabe: unbekannt.
+        assert_eq!(
+            option_exchange(&option(SecurityType::Option, "", &[])),
+            None
+        );
+        assert_eq!(
+            option_exchange(&option(SecurityType::FuturesOption, " ", &["SMART"])),
+            None
+        );
+        // Über die Details der ersten Antwort.
+        let mut first = option(SecurityType::Option, "CBOE", &["SMART"]);
+        first.under_contract_id = 7;
+        let d = option_details_of(&[first, option(SecurityType::Option, "AMEX", &[])]);
+        assert_eq!(d.exchange.as_deref(), Some("SMART"));
+        assert_eq!(d.underlying, Some(7));
+    }
+
+    #[test]
+    fn an_option_quote_asks_with_con_id_kind_and_exchange_only() {
+        let c = option_contract(123, HoldingKind::Option, "SMART").unwrap();
+        assert_eq!(c.contract_id, 123);
+        assert_eq!(c.security_type, SecurityType::Option);
+        assert_eq!(c.exchange.to_string(), "SMART");
+        // Ohne Währung und Symbol: `ibapi` lässt sie auf dem Draht weg.
+        assert_eq!(c.currency.to_string(), "");
+        assert_eq!(c.symbol.to_string(), "");
+        assert_eq!(c.primary_exchange.to_string(), "");
+        assert!(!c.include_expired);
+        let f = option_contract(456, HoldingKind::FutureOption, " CME ").unwrap();
+        assert_eq!(f.security_type, SecurityType::FuturesOption);
+        assert_eq!(f.exchange.to_string(), "CME");
+        // Scheitert vor dem Senden: ungültige conId, leere Börse, keine Option.
+        assert!(matches!(
+            option_contract(0, HoldingKind::Option, "SMART"),
+            Err(IbError::InvalidConId(0))
+        ));
+        assert!(matches!(
+            option_contract(i64::from(i32::MAX) + 1, HoldingKind::Option, "SMART"),
+            Err(IbError::InvalidConId(_))
+        ));
+        assert!(matches!(
+            option_contract(1, HoldingKind::Option, " "),
+            Err(IbError::Data(_))
+        ));
+        for kind in [
+            HoldingKind::Stock,
+            HoldingKind::Future,
+            HoldingKind::Index,
+            HoldingKind::Other,
+        ] {
+            assert!(matches!(
+                option_contract(1, kind, "SMART"),
+                Err(IbError::Data(_))
+            ));
+        }
     }
 
     #[test]

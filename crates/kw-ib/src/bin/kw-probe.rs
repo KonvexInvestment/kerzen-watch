@@ -14,6 +14,16 @@
 //!   im Chart (Funktion „Optionen im Chart“), mit Basiswert und den Linien
 //!   je gehaltenem Symbol; nur auf dem Bildschirm, ohne Mitschnitt. Das
 //!   Konto wird nicht gelesen, nur unkenntlich gemacht unterschieden.
+//! - `kw-probe option-quote '#<conId>' [--secs N] [--host --port --client-id]`:
+//!   Kennzahlen einer Option wie im Chart (Paket „Options-Vorteil“): holt
+//!   ihre Kontraktdetails (Art OPT, bei Misserfolg FOP), wählt die Börse wie
+//!   die App und zeigt je Sekunde IV, Delta, Modellpreis, Basiswertkurs,
+//!   Bid und Ask; nur auf dem Bildschirm, ohne Mitschnitt. Die Meldungen
+//!   der Verbindung zählen wie im Thread der App: „veraltet“ ohne
+//!   Verbindung, nach 1100 bis 1101/1102 und solange eine Kursfarm gestört
+//!   ist; nach 1101 ein neues Abo. Die Konvention der IV steht in einer
+//!   eigenen Zeile (gezeigt wird nur renditebasiert). Exit-Code 1, wenn bis
+//!   zum Ende kein Wert kam (auch bei „kein Abo“).
 //!
 //! Nur lesend. Jede Ausgabe (stdout, stderr, Bericht, auch Fehler der
 //! Kommandozeile) läuft durch [`redact`], das Kontonummern und IPv4-Adressen
@@ -31,17 +41,25 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use ibapi::Notice;
 use ibapi::market_data::historical::{Duration as IbDuration, HistoricalBarUpdate};
+use ibapi::market_data::realtime::TickTypes;
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use kw_core::tz::normalize_time_zone;
-use kw_core::{Bar, BarSize, Fixture, Instrument, MarketHours, MarketStatus, SCHEMA_VERSION};
-use kw_ib::classify::{ErrorClass, classify};
-use kw_ib::ib::{
-    Endpoint, HistoryRequest, IbError, PositionEvent, SNAPSHOT_DEADLINE, SentRequests, Session,
-    SymbolMatch, candidate_from_details, default_duration, resolve_candidates,
+use kw_core::{
+    Bar, BarSize, Fixture, Holding, HoldingKind, Instrument, MarketHours, MarketStatus,
+    SCHEMA_VERSION,
 };
+use kw_ib::classify::{ErrorClass, classify};
+use kw_ib::greeks::{OptionQuote, OptionState, RETURN_BASED};
+use kw_ib::ib::{
+    Endpoint, HistoryRequest, IbError, OptionDetails, PositionEvent, SNAPSHOT_DEADLINE,
+    SentRequests, Session, SymbolMatch, candidate_from_details, default_duration,
+    resolve_candidates,
+};
+use kw_ib::live::Notice as FeedNotice;
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
+use kw_ib::quotes::{Feed, QuoteStatus};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
 use kw_ib::replay::{
     CLOSING_FILE, Closing, Deviation, Message, Outcome, Stream, compare_with, deviations_with,
@@ -159,6 +177,17 @@ enum Command {
         /// gelten als ein Text.
         #[arg(required = true)]
         text: Vec<String>,
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Kennzahlen einer Option wie im Chart: je Sekunde IV, Delta,
+    /// Modellpreis, Basiswertkurs, Bid und Ask; ohne Mitschnitt.
+    OptionQuote {
+        /// `#<conId>` der Option (OPT oder FOP), etwa aus `kw-probe positions`.
+        contract: String,
+        /// So viele Sekunden lang.
+        #[arg(long, default_value_t = 10)]
+        secs: u64,
         #[command(flatten)]
         conn: Conn,
     },
@@ -1166,7 +1195,8 @@ fn main() -> ExitCode {
         Command::Check { conn, .. } | Command::Fetch { conn, .. } => conn.record,
         Command::Resolve { conn, .. }
         | Command::Positions { conn }
-        | Command::Search { conn, .. } => {
+        | Command::Search { conn, .. }
+        | Command::OptionQuote { conn, .. } => {
             // Antworten der Positionen enthalten das Konto: nie mitschneiden.
             if conn.record {
                 warn("--record gilt nur für check und fetch");
@@ -1224,6 +1254,11 @@ fn main() -> ExitCode {
         Command::Resolve { symbols, conn } => run_resolve(symbols, conn),
         Command::Positions { conn } => run_positions(conn),
         Command::Search { text, conn } => run_search(text, conn),
+        Command::OptionQuote {
+            contract,
+            secs,
+            conn,
+        } => run_option_quote(contract, *secs, conn),
     }
 }
 
@@ -1402,6 +1437,7 @@ fn run_positions(conn: &Conn) -> ExitCode {
             match session.option_details(h, None) {
                 Ok(Some(d)) => {
                     h.underlying = d.underlying;
+                    h.exchange = d.exchange;
                     if let (Some(o), Some(expiry)) = (h.option.as_mut(), d.expiry) {
                         o.expiry = expiry;
                     }
@@ -1416,8 +1452,15 @@ fn run_positions(conn: &Conn) -> ExitCode {
         let terms = h.option.map_or(String::new(), |o| {
             format!(" {:?} {} {}", o.right, o.strike, o.expiry)
         });
+        let quote = h.option.map_or(String::new(), |_| {
+            format!(
+                " Börse {} → kw-probe option-quote '#{}'",
+                h.exchange.as_deref().unwrap_or("–"),
+                h.con_id
+            )
+        });
         say(format!(
-            "  {:?} {} {}{terms} conId {} Einstand/Stück {} Basiswert {}",
+            "  {:?} {} {}{terms} conId {} Einstand/Stück {} Basiswert {}{quote}",
             h.kind,
             h.symbol,
             h.quantity,
@@ -1463,6 +1506,250 @@ fn run_positions(conn: &Conn) -> ExitCode {
     }
     session.disconnect();
     ExitCode::SUCCESS
+}
+
+/// Kontraktdetails einer Option über ihre conId: zuerst als OPT, bei
+/// Misserfolg (Fehler oder leere Antwort) als FOP.
+fn option_details_for(session: &mut Session, con_id: i64) -> Option<(HoldingKind, OptionDetails)> {
+    for kind in [HoldingKind::Option, HoldingKind::FutureOption] {
+        let probe = Holding {
+            trading_class: None,
+            con_id,
+            kind,
+            symbol: String::new(),
+            quantity: 0.0,
+            avg_cost: 0.0,
+            multiplier: 0.0,
+            option: None,
+            underlying: None,
+            exchange: None,
+        };
+        match session.option_details(&probe, None) {
+            Ok(Some(d)) if d != OptionDetails::default() => return Some((kind, d)),
+            Ok(_) => say(format!("{kind:?}: keine Kontraktdetails")),
+            Err(e) => say(format!("{kind:?}: {e}")),
+        }
+    }
+    None
+}
+
+/// Eine Zeile mit den Kennzahlen einer Option.
+fn option_quote_line(q: &OptionQuote) -> String {
+    let num =
+        |v: Option<f64>, digits: usize| v.map_or("–".to_owned(), |x| format!("{x:.digits$}"));
+    let iv = q
+        .implied_vol
+        .map_or("–".to_owned(), |v| format!("{:.1}%", v * 100.0));
+    let status = match &q.status {
+        QuoteStatus::Waiting => "wartet".to_owned(),
+        QuoteStatus::Live => "live".to_owned(),
+        QuoteStatus::Failed(why) => format!("gescheitert: {why}"),
+    };
+    let flags = [(q.delayed, " verzögert"), (q.stale, " veraltet")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, text)| *text)
+        .collect::<String>();
+    format!(
+        "IV {iv} Delta {} Gamma {} Theta {} Modell {} Basis {} Bid {} Ask {} Last {} {status}{flags}",
+        num(q.delta, 3),
+        num(q.gamma, 4),
+        num(q.theta, 3),
+        num(q.model_price, 2),
+        num(q.underlying_price, 2),
+        num(q.bid, 2),
+        num(q.ask, 2),
+        num(q.last, 2),
+    )
+}
+
+/// Stand der Probe `option-quote`: Werte des Abos und Zustand der
+/// Kursdaten wie im Thread der App ([`kw_ib::greeks`]).
+#[derive(Debug, Default)]
+struct OptionWatch {
+    state: OptionState,
+    feed: Feed,
+    /// Zuletzt gemeldete Konvention der Volatilität (`tick_attribute`).
+    vol_basis: Option<Option<i32>>,
+}
+
+/// Konvention der Volatilität für die Ausgabe der Probe.
+fn vol_basis_text(basis: Option<i32>) -> &'static str {
+    match basis {
+        Some(RETURN_BASED) => "renditebasiert",
+        Some(_) => "preisbasiert, IV nicht gezeigt",
+        None => "ohne Angabe, renditebasiert angenommen",
+    }
+}
+
+/// Exit-Code der Probe `option-quote` aus Abbruch und Endstand: Erfolg nur
+/// mit Werten. „kein Abo“ ohne Wert oder gar kein Wert in der Zeit ist ein
+/// Misserfolg (Codex Optionen R3).
+fn option_quote_outcome(failed: bool, status: &QuoteStatus) -> Result<(), String> {
+    match status {
+        _ if failed => Err("Kursabo abgebrochen".into()),
+        QuoteStatus::Live => Ok(()),
+        QuoteStatus::Failed(why) => Err(format!("Endstand: {why}")),
+        QuoteStatus::Waiting => Err("Endstand: kein Wert".into()),
+    }
+}
+
+impl OptionWatch {
+    /// Übernimmt einen Tick des Abos. Nennt eine Berechnung mit IV eine
+    /// andere Konvention als zuletzt, kommt eine Zeile dazu zurück, damit
+    /// sie an der TWS zu prüfen ist.
+    fn tick(&mut self, tick: &TickTypes) -> Option<String> {
+        self.state.apply(tick);
+        let TickTypes::OptionComputation(c) = tick else {
+            return None;
+        };
+        c.implied_volatility?;
+        if self.vol_basis == Some(c.tick_attribute) {
+            return None;
+        }
+        self.vol_basis = Some(c.tick_attribute);
+        Some(format!(
+            "IV-Konvention ({:?}): {}",
+            c.field,
+            vol_basis_text(c.tick_attribute)
+        ))
+    }
+
+    /// Meldungen der Verbindung ([`Feed::notices`]); `true` bei 1101: Das
+    /// Abo ist neu zu stellen, seine Werte beginnen neu.
+    fn notices(&mut self, notices: &[FeedNotice]) -> bool {
+        let renew = self.feed.notices(notices).renew;
+        if renew {
+            self.state = OptionState::default();
+        }
+        renew
+    }
+
+    /// Stand wie im Thread: veraltet ohne Verbindung, nach 1100 und bei
+    /// gestörter Kursfarm.
+    fn quote(&self, con_id: i64, connected: bool) -> OptionQuote {
+        self.state.quote(con_id, !connected || self.feed.stale())
+    }
+}
+
+/// Kennzahlen einer Option wie im Chart, je Sekunde eine Zeile.
+fn run_option_quote(contract: &str, secs: u64, conn: &Conn) -> ExitCode {
+    let InstrumentSpec::Contract(con_id) = InstrumentSpec::parse(contract, None) else {
+        warn("option-quote erwartet '#<conId>' einer Option");
+        return ExitCode::from(2);
+    };
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    let Some((kind, details)) = option_details_for(&mut session, con_id) else {
+        warn(format!(
+            "conId {con_id}: keine Option (OPT oder FOP) gefunden"
+        ));
+        session.disconnect();
+        return ExitCode::from(1);
+    };
+    let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".to_owned());
+    say(format!(
+        "conId {con_id}: {kind:?} Börse {} Basiswert {} Verfall {} Faktor {}",
+        or_dash(details.exchange.clone()),
+        or_dash(details.underlying.map(|u| u.to_string())),
+        or_dash(details.expiry.map(|d| d.to_string())),
+        or_dash(details.multiplier.map(|m| m.to_string())),
+    ));
+    let Some(exchange) = details.exchange else {
+        warn("Kontraktdetails ohne Börse: kein Kursabo");
+        session.disconnect();
+        return ExitCode::from(1);
+    };
+    let mut sub = match session.option_market_data(con_id, kind, &exchange) {
+        Ok(s) => s,
+        Err(e) => {
+            warn(format!("Kursabo: {e}"));
+            session.disconnect();
+            return ExitCode::from(1);
+        }
+    };
+    let mut watch = OptionWatch::default();
+    let started = Instant::now();
+    let end = started + Duration::from_secs(secs);
+    let mut next = started + Duration::from_secs(1);
+    let mut failed = false;
+    loop {
+        // Meldungen der Verbindung, auch die vom Aufbau (schon gestörte
+        // Farmen); Texte mit Kontobezug sind schon leer.
+        let notices: Vec<FeedNotice> = session
+            .drain_notices()
+            .iter()
+            .map(|n| {
+                say(format!("TWS {}: {}", n.code, n.message));
+                FeedNotice::new(n.code, &n.message)
+            })
+            .collect();
+        if watch.notices(&notices) {
+            say("1101: Kursabo neu");
+            drop(sub);
+            sub = match session.option_market_data(con_id, kind, &exchange) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn(format!("Kursabo: {e}"));
+                    session.disconnect();
+                    return ExitCode::from(1);
+                }
+            };
+        }
+        let connected = session.is_connected();
+        let now = Instant::now();
+        if now >= next {
+            say(format!(
+                "{:>3} s  {}",
+                next.duration_since(started).as_secs(),
+                option_quote_line(&watch.quote(con_id, connected))
+            ));
+            next += Duration::from_secs(1);
+        }
+        if !connected {
+            warn(format!(
+                "Verbindung weg: {}",
+                option_quote_line(&watch.quote(con_id, connected))
+            ));
+            failed = true;
+            break;
+        }
+        if now >= end {
+            break;
+        }
+        match sub.next_timeout(next.min(end).saturating_duration_since(now)) {
+            Some(Ok(SubscriptionItem::Data(tick))) => {
+                if let Some(line) = watch.tick(&tick) {
+                    say(line);
+                }
+            }
+            Some(Ok(SubscriptionItem::Notice(n))) => {
+                say(format!("TWS {}: {}", n.code, n.message));
+                watch.state.notice(n.code);
+            }
+            Some(Err(e)) => {
+                warn(format!("Kursabo: {}", IbError::from_api(e, "Optionskurse")));
+                failed = true;
+                break;
+            }
+            None if sub.is_terminated() => {
+                warn("Kursabo beendet");
+                failed = true;
+                break;
+            }
+            None => {}
+        }
+    }
+    drop(sub);
+    session.disconnect();
+    match option_quote_outcome(failed, &watch.state.quote(con_id, false).status) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            warn(why);
+            ExitCode::from(1)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,6 +2593,155 @@ mod tests {
         assert_eq!(
             line,
             "STK XYZ NASDAQ USD conId 42 XYZ INC [OPT] → kw-probe resolve '#42'"
+        );
+    }
+
+    #[test]
+    fn option_quote_parses_and_prints_one_line() {
+        let cli = Cli::try_parse_from(["kw-probe", "option-quote", "#123"]).unwrap();
+        match cli.command {
+            Command::OptionQuote {
+                contract,
+                secs,
+                conn,
+            } => {
+                assert_eq!(
+                    InstrumentSpec::parse(&contract, None),
+                    InstrumentSpec::Contract(123)
+                );
+                assert_eq!(secs, 10);
+                assert!(!conn.record);
+            }
+            _ => panic!(),
+        }
+        let cli = Cli::try_parse_from(["kw-probe", "option-quote", "#123", "--secs", "3"]).unwrap();
+        assert!(matches!(cli.command, Command::OptionQuote { secs: 3, .. }));
+        assert!(Cli::try_parse_from(["kw-probe", "option-quote"]).is_err());
+        let q = OptionQuote {
+            con_id: 123,
+            implied_vol: Some(0.1834),
+            delta: Some(-0.2154),
+            gamma: Some(0.01234),
+            theta: Some(-0.4567),
+            model_price: Some(2.345),
+            underlying_price: Some(101.5),
+            bid: Some(2.3),
+            ask: None,
+            last: None,
+            delayed: true,
+            stale: false,
+            status: QuoteStatus::Live,
+        };
+        assert_eq!(
+            option_quote_line(&q),
+            "IV 18.3% Delta -0.215 Gamma 0.0123 Theta -0.457 Modell 2.35 Basis 101.50 \
+             Bid 2.30 Ask – Last – live verzögert"
+        );
+        let waiting = OptionQuote {
+            implied_vol: None,
+            status: QuoteStatus::Failed("kein Abo"),
+            delayed: false,
+            stale: true,
+            ..q
+        };
+        assert!(option_quote_line(&waiting).starts_with("IV – Delta"));
+        assert!(option_quote_line(&waiting).ends_with("gescheitert: kein Abo veraltet"));
+    }
+
+    #[test]
+    fn option_quote_fails_without_values_and_names_the_volatility_basis() {
+        use ibapi::contracts::OptionComputation;
+        use ibapi::contracts::tick_types::TickType;
+        // Exit-Code: nur mit Werten erfolgreich.
+        assert_eq!(option_quote_outcome(false, &QuoteStatus::Live), Ok(()));
+        assert!(option_quote_outcome(true, &QuoteStatus::Live).is_err());
+        assert_eq!(
+            option_quote_outcome(false, &QuoteStatus::Failed("kein Abo")),
+            Err("Endstand: kein Abo".into())
+        );
+        assert!(option_quote_outcome(false, &QuoteStatus::Waiting).is_err());
+        // 10089 ohne je einen Wert: Endstand „kein Abo“.
+        let mut w = OptionWatch::default();
+        w.state.notice(10089);
+        assert!(option_quote_outcome(false, &w.quote(7, true).status).is_err());
+        // Konvention der IV: gemeldet beim ersten Mal und bei Wechsel.
+        let computation = |basis: Option<i32>, iv: Option<f64>| {
+            TickTypes::OptionComputation(OptionComputation {
+                field: TickType::ModelOption,
+                tick_attribute: basis,
+                implied_volatility: iv,
+                delta: Some(0.3),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            w.tick(&computation(Some(RETURN_BASED), Some(0.2))),
+            Some("IV-Konvention (ModelOption): renditebasiert".into())
+        );
+        assert_eq!(w.tick(&computation(Some(RETURN_BASED), Some(0.21))), None);
+        assert_eq!(w.tick(&computation(Some(1), None)), None, "ohne IV");
+        assert_eq!(
+            w.tick(&computation(Some(1), Some(4.5))),
+            Some("IV-Konvention (ModelOption): preisbasiert, IV nicht gezeigt".into())
+        );
+        assert_eq!(
+            vol_basis_text(None),
+            "ohne Angabe, renditebasiert angenommen"
+        );
+        // Mit Werten erfolgreich, auch nach dem Hinweis.
+        assert_eq!(
+            option_quote_outcome(false, &w.quote(7, true).status),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn option_quote_reads_the_connection_like_the_thread() {
+        use ibapi::contracts::tick_types::TickType;
+        use ibapi::market_data::realtime::{TickAttribute, TickPrice, TickTypes};
+        let bid = TickTypes::Price(TickPrice {
+            tick_type: TickType::Bid,
+            price: 2.0,
+            attributes: TickAttribute::default(),
+        });
+        let line = |w: &OptionWatch, connected: bool| option_quote_line(&w.quote(7, connected));
+        let farm = |code: i32, kind: &str, state: &str, name: &str| {
+            FeedNotice::new(
+                code,
+                &format!("{kind} data farm connection is {state}:{name}"),
+            )
+        };
+        let mut w = OptionWatch::default();
+        // Schon beim Verbinden gestörte Kursfarm (Meldungen des Aufbaus).
+        assert!(!w.notices(&[
+            farm(2103, "Market", "broken", "usfarm"),
+            farm(2106, "HMDS", "OK", "ushmds"),
+        ]));
+        w.state.apply(&bid);
+        assert!(line(&w, true).ends_with("Last – live veraltet"));
+        w.notices(&[farm(2104, "Market", "OK", "usfarm")]);
+        assert!(line(&w, true).ends_with("Last – live"));
+        // Eine gestörte Historienfarm betrifft die Kurse nicht.
+        w.notices(&[farm(2105, "HMDS", "broken", "ushmds")]);
+        assert!(line(&w, true).ends_with("Last – live"));
+        // Nach dem ersten Preis: 1100 bis 1102 veraltet, ohne Verbindung auch.
+        w.notices(&[FeedNotice::new(
+            1100,
+            "Connectivity between IB and Trader Workstation has been lost.",
+        )]);
+        assert!(line(&w, true).ends_with("live veraltet"));
+        assert!(!w.notices(&[FeedNotice::new(1102, "restored - data maintained")]));
+        assert!(line(&w, true).ends_with("Last – live"));
+        assert!(line(&w, false).ends_with("live veraltet"));
+        // 1101: neues Abo, die Werte beginnen neu.
+        assert!(w.notices(&[
+            FeedNotice::new(1100, ""),
+            FeedNotice::new(1101, "restored - data lost"),
+        ]));
+        let q = w.quote(7, true);
+        assert_eq!(
+            (q.bid, &q.status, q.stale),
+            (None, &QuoteStatus::Waiting, false)
         );
     }
 }

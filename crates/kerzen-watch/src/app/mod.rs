@@ -84,7 +84,7 @@
 //! `draw_tools` (Zeichentools), `redraw` (ein Bild), `gfx` (Gerät und
 //! Oberfläche) und `handler` (Ereignisschleife).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,7 +94,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
-use kw_core::holdings::{depot_targets, held_symbols};
+use kw_core::holdings::{belongs_to, depot_targets, held_symbols};
 use kw_core::indicators::{self, Indicator};
 use kw_core::price_lines::snap;
 use kw_core::raster::{self, Grid};
@@ -112,9 +112,12 @@ use kw_core::{
     search_dropdown_scene, settings_scene, sidebar_scene_hover, supports_drawing_alert,
     toolrail_scene, toolrail_width_logical, tooltip_scene, topbar_height_logical, topbar_scene,
 };
-use kw_core::{IndicatorMenuLayout, indicator_menu_scene};
+use kw_core::{
+    IndicatorMenuLayout, OptionGreeks, affects_chart, drawn_changes, indicator_menu_scene,
+};
 use kw_hl::worker::{ChartWatch, QuoteRef, QuoteWatch, WeekendEvent, WeekendWorker};
 use kw_ib::backfill::{Backfill, OlderBars};
+use kw_ib::greeks::{OptionListed, OptionQuote, OptionQuoteWorker};
 use kw_ib::hub::Hub;
 use kw_ib::live::Status as LiveStatus;
 use kw_ib::positions::PositionWorker;
@@ -178,6 +181,8 @@ pub enum UserEvent {
     Older(OlderBars),
     /// Stand der offenen Positionen (Funktion „Optionen im Chart“).
     Holdings(Vec<Holding>),
+    /// Kennzahlen der Optionen im Depot (Funktion „Options-Vorteil“).
+    OptionQuotes(Vec<OptionQuote>),
     /// Treffer der Tickersuche (Paket 2).
     Search(SearchResult),
     /// Wochenenddaten aus Hyperliquid (Charts und Watchlist).
@@ -327,10 +332,15 @@ pub struct App {
     toast: Option<ActiveToast>,
     /// Einstellungen aller Fenster ([`crate::einstellungen`]).
     settings: Settings,
-    /// Offene Positionen, zuletzt gemeldet.
-    holdings: Vec<Holding>,
+    /// Offene Positionen und Kennzahlen ihrer Optionen, zuletzt gemeldet.
+    portfolio: Portfolio,
     /// Thread der Positionen; wie die Kurse nicht bei `--record`.
     positions: Option<PositionWorker>,
+    /// Thread der Kennzahlen der Optionen im Depot; nicht bei `--record`.
+    option_quotes: Option<OptionQuoteWorker>,
+    /// Zuletzt an [`App::option_quotes`] gegebene Liste
+    /// ([`App::sync_option_quotes`]).
+    option_listed: Vec<OptionListed>,
     /// Tickersuche (Paket 2); nicht beim Mitschnitt.
     search: Option<SearchWorker>,
     /// Wochenendhandel über Hyperliquid (HIP-3); nicht bei `--record`.
@@ -386,8 +396,10 @@ impl App {
             persist_alerts: false,
             toast: None,
             settings: Settings::default(),
-            holdings: Vec::new(),
+            portfolio: Portfolio::default(),
             positions: None,
+            option_quotes: None,
+            option_listed: Vec::new(),
             search: None,
             weekend: None,
             weekend_charts: Vec::new(),
@@ -469,6 +481,7 @@ impl App {
             }
         } else {
             self.sync_weekend_charts();
+            self.sync_option_quotes();
             self.sync_weekend_quotes();
             for w in &mut self.windows {
                 w.want_frame();
@@ -496,6 +509,7 @@ impl App {
             w.set_extended_hours(enabled);
         }
         self.sync_weekend_charts();
+        self.sync_option_quotes();
         self.sync_weekend_quotes();
     }
 
@@ -853,6 +867,19 @@ impl App {
         }
         if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
             let proxy = self.proxy.clone();
+            let list = self.shown_option_list();
+            match OptionQuoteWorker::start(hub, list.clone(), move |q| {
+                proxy.send_event(UserEvent::OptionQuotes(q)).is_ok()
+            }) {
+                Ok(o) => {
+                    self.option_quotes = Some(o);
+                    self.option_listed = list;
+                }
+                Err(e) => log::warn!("Kennzahlen der Optionen nicht gestartet: {e}"),
+            }
+        }
+        if let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) {
+            let proxy = self.proxy.clone();
             match SearchWorker::start(hub, move |r| proxy.send_event(UserEvent::Search(r)).is_ok())
             {
                 Ok(s) => self.search = Some(s),
@@ -944,12 +971,39 @@ impl App {
             }
         }
         self.sync_weekend_charts();
+        self.sync_option_quotes();
         self.sync_weekend_quotes();
         Ok(())
     }
 
     /// Meldet dem Wochenend-Worker alle offenen Live-Charts, wenn sich der
     /// Stand geändert hat.
+    /// Optionen, deren Basiswert ein offener Chart zeigt (alle Fenster und
+    /// Zellen, [`option_list`]).
+    fn shown_option_list(&self) -> Vec<OptionListed> {
+        let charts: Vec<&kw_core::Instrument> = self
+            .windows
+            .iter()
+            .flat_map(|w| &w.panes)
+            .filter_map(|p| p.live.as_ref().and_then(Live::instrument))
+            .collect();
+        option_list(&self.portfolio.holdings, &charts)
+    }
+
+    /// Gibt dem Kennzahlen-Thread die Optionen der gezeigten Charts, nur
+    /// wenn sich die Liste geändert hat (neue Positionen, Wechsel von
+    /// Symbol, Zelle oder Fenster, aufgelöstes Instrument).
+    fn sync_option_quotes(&mut self) {
+        let Some(o) = self.option_quotes.as_ref() else {
+            return;
+        };
+        let list = self.shown_option_list();
+        if list != self.option_listed {
+            o.set_list(list.clone());
+            self.option_listed = list;
+        }
+    }
+
     fn sync_weekend_charts(&mut self) {
         if !self.settings.weekend {
             return;
@@ -1486,6 +1540,7 @@ impl App {
         self.save();
         self.sync_prefetch(false);
         self.sync_weekend_charts();
+        self.sync_option_quotes();
         self.sync_weekend_quotes();
     }
 
@@ -1511,6 +1566,9 @@ impl App {
         }
         if let Some(p) = self.positions.as_mut() {
             p.close();
+        }
+        if let Some(o) = self.option_quotes.as_mut() {
+            o.close();
         }
         if let Some(s) = self.search.as_mut() {
             s.close();
@@ -1616,6 +1674,7 @@ impl App {
                 self.save();
                 self.sync_prefetch(false);
                 self.sync_weekend_charts();
+                self.sync_option_quotes();
                 self.sync_weekend_quotes();
             }
             Err(e) => log::error!("{e}"),
@@ -1653,6 +1712,7 @@ impl App {
         self.save();
         self.sync_prefetch(false);
         self.sync_weekend_charts();
+        self.sync_option_quotes();
         self.sync_weekend_quotes();
     }
 }
@@ -1667,6 +1727,53 @@ const LOGICAL_POSITION: bool = cfg!(target_os = "macos");
 /// Lage der Innenfläche, unter Windows die des Rahmens (winit
 /// `with_position`); die Größe der Innenfläche in logischen Punkten.
 /// `None` bei Größe 0.
+/// Offene Positionen und die Kennzahlen ihrer Optionen, zuletzt gemeldet.
+#[derive(Debug, Default)]
+pub(super) struct Portfolio {
+    pub(super) holdings: Vec<Holding>,
+    /// Je conId der Option.
+    pub(super) greeks: HashMap<i64, OptionGreeks>,
+}
+
+/// Optionen der Positionen, für die der Kennzahlen-Thread Abos hält: nur
+/// solche, deren Basiswert einer der offenen Charts `charts` zeigt
+/// ([`belongs_to`]), in der Reihenfolge der Positionen. So belegen
+/// Kennzahlen Kurszeilen nur für sichtbare Charts, nicht für das ganze
+/// Depot.
+fn option_list(holdings: &[Holding], charts: &[&kw_core::Instrument]) -> Vec<OptionListed> {
+    holdings
+        .iter()
+        .filter(|h| charts.iter().any(|c| belongs_to(h, c)))
+        .filter_map(OptionListed::of)
+        .collect()
+}
+
+/// Kennzahlen aus dem Stand des Threads, je conId.
+fn greeks_of(quotes: &[OptionQuote]) -> HashMap<i64, OptionGreeks> {
+    quotes
+        .iter()
+        .map(|q| {
+            (
+                q.con_id,
+                OptionGreeks {
+                    con_id: q.con_id,
+                    implied_vol: q.implied_vol,
+                    delta: q.delta,
+                    gamma: q.gamma,
+                    theta: q.theta,
+                    model_price: q.model_price,
+                    underlying_price: q.underlying_price,
+                    bid: q.bid,
+                    ask: q.ask,
+                    last: q.last,
+                    delayed: q.delayed,
+                    stale: q.stale,
+                },
+            )
+        })
+        .collect()
+}
+
 fn frame_of(window: &Window) -> Option<Frame> {
     let scale = window.scale_factor();
     let position = if LOGICAL_POSITION {

@@ -273,9 +273,10 @@ mod tests {
     /// Jedes Zeichen, das Achsen, Fadenkreuz und Hinweis schreiben können:
     /// Ziffern, Zeichen der Zahlen und Zeiten, Wochentage, Monate, O H L C,
     /// Zonenkürzel (Großbuchstaben, `+`), Gedankenstrich, Hinweistext und
-    /// das Malzeichen der Raster (`2×2`, [`kw_core::Grid::label`]).
+    /// das Malzeichen der Raster (`2×2`, [`kw_core::Grid::label`]) sowie
+    /// die Zeichen der Optionslinien (`Δ 0.45`, `±1σ`, `−1σ`).
     const ALPHABET: &str = "0123456789.-:+– ABCDEFGHIJKLMNOPQRSTUVWXYZ\
-        abcdefghijklmnopqrstuvwxyzäöüÄÖÜß()/%_,·●○×»◆▲▼ \
+        abcdefghijklmnopqrstuvwxyzäöüÄÖÜß()/%_,·●○×»◆▲▼σΔ±− \
         MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen";
 
     #[test]

@@ -1057,3 +1057,61 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
         vec!["IWM kein Abo"]
     );
 }
+
+#[test]
+fn option_quotes_only_for_options_of_shown_charts() {
+    use kw_core::holdings::{Holding, HoldingKind, OptionTerms, Right};
+    let option = |con_id: i64, underlying: Option<i64>| Holding {
+        con_id,
+        kind: HoldingKind::Option,
+        symbol: "DEMO".into(),
+        quantity: -1.0,
+        avg_cost: 100.0,
+        multiplier: 100.0,
+        option: Some(OptionTerms {
+            right: Right::Put,
+            strike: 100.0,
+            expiry: jiff::civil::date(2026, 12, 18),
+        }),
+        underlying,
+        exchange: Some("SMART".into()),
+        trading_class: Some("DEMO".into()),
+    };
+    let chart = |con_id: i64| kw_core::Instrument {
+        con_id,
+        kind: kw_core::InstrumentKind::Stock,
+        symbol: "DEMO".into(),
+        local_symbol: "DEMO".into(),
+        exchange: "SMART".into(),
+        primary_exchange: None,
+        trading_class: "DEMO".into(),
+        currency: "USD".into(),
+        multiplier: None,
+        min_tick: 0.01,
+        time_zone: "US/Eastern".into(),
+        contract_month: None,
+        last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
+    };
+    let unreadable = Holding {
+        option: None,
+        ..option(5, Some(10))
+    };
+    let holdings = [
+        option(1, Some(10)),
+        option(2, Some(20)),
+        option(3, Some(10)),
+        // Ohne Basiswert gehört sie noch in keinen Chart.
+        option(4, None),
+        unreadable,
+    ];
+    let ids = |list: Vec<OptionListed>| list.into_iter().map(|l| l.con_id).collect::<Vec<_>>();
+    let (a, b) = (chart(10), chart(20));
+    // Nur Optionen, deren Basiswert ein offener Chart zeigt; ohne Charts
+    // keine Abos.
+    assert_eq!(ids(option_list(&holdings, &[&a])), [1, 3]);
+    assert_eq!(ids(option_list(&holdings, &[&b, &a, &a])), [1, 2, 3]);
+    assert!(option_list(&holdings, &[]).is_empty());
+    assert!(option_list(&holdings, &[&chart(30)]).is_empty());
+}

@@ -56,6 +56,9 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => None,
                 };
                 let refresh_weekend = !matches!(event, LiveEvent::Rejected { .. });
+                // Instrument aufgelöst oder gewechselt: Kennzahlen nur für
+                // gezeigte Basiswerte. Nicht je Kurs-Update.
+                let refresh_options = !matches!(event, LiveEvent::Update { .. });
                 if self.windows[i].live_event(k, event) {
                     self.save();
                 }
@@ -111,6 +114,9 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                     }
+                }
+                if refresh_options {
+                    self.sync_option_quotes();
                 }
                 if refresh_weekend {
                     self.sync_weekend_charts();
@@ -304,9 +310,31 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sync_prefetch(true);
                     self.sync_weekend_quotes();
                 }
-                self.holdings = holdings;
+                self.portfolio.holdings = holdings;
+                self.sync_option_quotes();
                 for w in &mut self.windows {
                     w.want_frame();
+                }
+            }
+            UserEvent::OptionQuotes(quotes) => {
+                // Nur was im Bild steht (Preis, IV, Delta, verzögert,
+                // veraltet), und nur Fenster mit einem Chart dieser Optionen.
+                let greeks = greeks_of(&quotes);
+                let changed = drawn_changes(&self.portfolio.greeks, &greeks);
+                self.portfolio.greeks = greeks;
+                if !changed.is_empty() {
+                    let holdings = &self.portfolio.holdings;
+                    for w in &mut self.windows {
+                        let shown = w.panes.iter().any(|p| {
+                            p.live
+                                .as_ref()
+                                .and_then(Live::instrument)
+                                .is_some_and(|i| affects_chart(&changed, holdings, i))
+                        });
+                        if shown {
+                            w.want_frame();
+                        }
+                    }
                 }
             }
         }
@@ -431,7 +459,7 @@ impl ApplicationHandler<UserEvent> for App {
             &mut self.drawings,
             &mut self.alerts,
             self.toast.as_ref(),
-            &self.holdings,
+            &self.portfolio,
             self.settings,
         ) {
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
@@ -468,6 +496,7 @@ impl ApplicationHandler<UserEvent> for App {
         // (nicht bei Mausbewegung oder Neuzeichnen).
         if self.windows[i].switch_seq != switched_before {
             self.sync_prefetch(false);
+            self.sync_option_quotes();
             self.sync_weekend_charts();
             self.sync_weekend_quotes();
         }

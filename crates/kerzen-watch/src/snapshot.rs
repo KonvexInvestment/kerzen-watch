@@ -2047,3 +2047,223 @@ fn snapshot_p2a() {
     }
     println!("P2A-Snapshots unter {}", out.display());
 }
+
+/// Kennzahlen der Optionen im Chart (Funktion „Options-Vorteil“) auf einer
+/// erfundenen Tagesreihe: Positionslinien mit Delta, Abstand in
+/// Standardabweichungen und GuV, erwartete Bewegung bis zu den zwei
+/// nächsten Verfällen, Verfallsmarken und Auszahlungsprofil an der
+/// Preisachse. `cargo test -p kerzen-watch -- --ignored snapshot_optionen`
+/// legt Bilder unter `captures/optionen/` ab. Keine echten Positionen.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/optionen/ ab"]
+fn snapshot_optionen() {
+    use std::collections::HashMap;
+
+    use kw_core::holdings::{Holding, HoldingKind, OptionTerms, Right, position_lines_with};
+    use kw_core::{
+        Bar, BarContext, BarSize, Decor, Instrument, InstrumentKind, OptionGreeks, PriceFormat,
+        expected_move_lines, option_decor, option_overlay, plain_lines,
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/optionen");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let zone = kw_core::tz::exchange_zone("US/Eastern").unwrap();
+    let today = jiff::civil::date(2026, 12, 8);
+    // 120 Handelstage bis heute, ruhige Wellen um 580.
+    let mut days = Vec::new();
+    let mut d = today;
+    while days.len() < 120 {
+        if d.weekday().to_monday_one_offset() <= 5 {
+            days.push(d);
+        }
+        d = d.yesterday().unwrap();
+    }
+    days.reverse();
+    let bars: Vec<Bar> = days
+        .iter()
+        .enumerate()
+        .map(|(i, day)| {
+            let t = i as f64;
+            let base = 560.0 + 0.2 * t + 9.0 * (t / 9.0).sin() + 3.0 * (t / 2.3).cos();
+            let cent = |v: f64| (v * 100.0).round() / 100.0;
+            let open = cent(base - 1.5 * (t / 1.7).sin());
+            let close = cent(base + 1.5 * (t / 1.3).cos());
+            Bar {
+                time: day
+                    .to_zoned_datetime(zone.clone())
+                    .unwrap()
+                    .timestamp()
+                    .as_second(),
+                open,
+                high: cent(open.max(close) + 2.0 + (t / 3.1).sin().abs() * 2.0),
+                low: cent(open.min(close) - 2.0 - (t / 2.7).cos().abs() * 2.0),
+                close,
+                volume: 1.0e6,
+            }
+        })
+        .collect();
+    let last = bars.last().unwrap().close;
+    let chart = Chart {
+        title: "DEMO".into(),
+        bars: bars.clone(),
+        min_tick: 0.01,
+        time_zone: zone.clone(),
+        bar_size: BarSize::D1,
+        kind: InstrumentKind::Stock,
+    };
+    let instrument = Instrument {
+        con_id: 1,
+        kind: InstrumentKind::Stock,
+        symbol: "DEMO".into(),
+        local_symbol: "DEMO".into(),
+        exchange: "SMART".into(),
+        primary_exchange: None,
+        trading_class: "DEMO".into(),
+        currency: "USD".into(),
+        multiplier: None,
+        min_tick: 0.01,
+        time_zone: "US/Eastern".into(),
+        contract_month: None,
+        last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
+    };
+    let near = jiff::civil::date(2026, 12, 18);
+    let far = jiff::civil::date(2027, 1, 15);
+    let option = |con_id, right, strike: f64, expiry, quantity, avg_cost| Holding {
+        trading_class: Some("DEMO".into()),
+        con_id,
+        kind: HoldingKind::Option,
+        symbol: "DEMO".into(),
+        quantity,
+        avg_cost,
+        multiplier: 100.0,
+        option: Some(OptionTerms {
+            right,
+            strike: strike.round(),
+            expiry,
+        }),
+        underlying: Some(1),
+        exchange: Some("SMART".into()),
+    };
+    let holdings = vec![
+        option(11, Right::Put, last * 0.95, near, -2.0, 310.0),
+        option(12, Right::Call, last * 1.04, far, 1.0, 820.0),
+        option(13, Right::Call, last * 1.08, far, -1.0, 390.0),
+    ];
+    let greek = |con_id, iv, delta, bid, ask| OptionGreeks {
+        con_id,
+        implied_vol: Some(iv),
+        delta: Some(delta),
+        bid: Some(bid),
+        ask: Some(ask),
+        ..OptionGreeks::default()
+    };
+    let greeks: HashMap<i64, OptionGreeks> = [
+        greek(11, 0.21, -0.18, 1.85, 2.05),
+        greek(12, 0.19, 0.41, 9.6, 10.0),
+        greek(13, 0.18, 0.22, 4.1, 4.4),
+    ]
+    .into_iter()
+    .map(|g| (g.con_id, g))
+    .collect();
+
+    let format = PriceFormat::Decimal(2);
+    let ctx = BarContext {
+        bar_size: BarSize::D1,
+        kind: InstrumentKind::Stock,
+        currency: "USD",
+        zone: &zone,
+        extended_hours: false,
+        weekend_from: None,
+        weekend_end: None,
+        hours: None,
+    };
+    // `plain`: im Raster, ohne verzögerte Bänder (wie `Pane::position_lines`).
+    let decorated = |held: &[Holding], plain: bool| {
+        let mut lines = position_lines_with(&instrument, held, Some(last), today, format, &greeks);
+        let overlay = option_overlay(&instrument, held, &greeks, Some(last), today);
+        lines.extend(expected_move_lines(&overlay, format, plain));
+        (lines, option_decor(&overlay, &bars, &ctx, None, today))
+    };
+    // Alle drei Positionen: zwei Verfälle, deshalb ohne Auszahlungsprofil.
+    let (all_lines, all_options) = decorated(&holdings, false);
+    assert_eq!(all_options.expiries.len(), 2, "{:?}", all_options.expiries);
+    assert!(all_options.legs.is_empty());
+    let (grid_lines, _) = decorated(&holdings, true);
+    // Nur der Put: ein Verfall, mit Profil.
+    let (put_lines, put_options) = decorated(&holdings[..1], false);
+    assert!(!put_options.legs.is_empty());
+
+    let axes = Axes::new(&chart, kw_render::metrics());
+    for (name, w, h, theme, plain, lines, options) in [
+        (
+            "tag",
+            2400u32,
+            1400u32,
+            kw_core::Theme::Standard,
+            false,
+            &all_lines,
+            &all_options,
+        ),
+        (
+            "tag-schwarz",
+            2400,
+            1400,
+            kw_core::Theme::Black,
+            false,
+            &all_lines,
+            &all_options,
+        ),
+        (
+            "raster",
+            1200,
+            800,
+            kw_core::Theme::Standard,
+            true,
+            &grid_lines,
+            &all_options,
+        ),
+        (
+            "profil",
+            2400,
+            1400,
+            kw_core::Theme::Standard,
+            false,
+            &put_lines,
+            &put_options,
+        ),
+    ] {
+        let scale = 2.0;
+        let layout = axes.layout(w, h, scale);
+        let mut nav = Navigator::new(chart.min_tick);
+        nav.layout(&bars, layout.plot, scale);
+        // Platz rechts für die Verfälle der nächsten Wochen.
+        nav.pan_px(&bars, -f64::from(layout.plot.width) * 0.3);
+        let view = nav.layout(&bars, layout.plot, scale);
+        let mut shown = lines.clone();
+        if plain {
+            plain_lines(&mut shown);
+        }
+        let decor = Decor {
+            lines: &shown,
+            options: Some(options),
+            ..axes.decor()
+        };
+        let cursor = (
+            f64::from(layout.plot.width) * 0.45,
+            f64::from(layout.plot.height) * 0.35,
+        );
+        let scene = chart_scene(&bars, &view, &layout, decor, Some(cursor));
+        let mut r = Renderer::new(&g.device, &g.queue, TARGET_FORMAT, Palette::of_theme(theme));
+        r.prepare(&g.device, &g.queue, w, h, scale, &scene).unwrap();
+        let target = Offscreen::new(&g.device, w, h, TARGET_FORMAT);
+        let mut encoder = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        r.render(&mut encoder, target.view()).unwrap();
+        let image = target.read(&g.device, &g.queue, encoder).unwrap();
+        write_ppm(&out.join(format!("vorteil-{name}.ppm")), &image);
+    }
+}

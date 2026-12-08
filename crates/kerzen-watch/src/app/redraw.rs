@@ -10,7 +10,7 @@ impl ChartWindow {
         drawings: &DrawingStore,
         alerts: &AlertStore,
         toast: Option<&ActiveToast>,
-        holdings: &[Holding],
+        portfolio: &Portfolio,
         settings: Settings,
     ) -> Result<(), String> {
         let Some(scale) = self.scale() else {
@@ -66,7 +66,9 @@ impl ChartWindow {
                     });
                 // Im Raster nur Positions- und Breakeven-Linien vereinfachen;
                 // Key-Levels (`PDH`/`PDC`) und Alarme behalten ihre Beschriftung.
-                let mut lines = p.position_lines(holdings);
+                // Verzögerte Bänder der erwarteten Bewegung fehlen dort.
+                let (mut lines, options) =
+                    p.position_lines(&portfolio.holdings, &portfolio.greeks, several);
                 if several {
                     kw_core::plain_lines(&mut lines);
                 }
@@ -140,6 +142,7 @@ impl ChartWindow {
                     show_jump: has_chrome,
                     jump_hover: self.hover_jump == Some(i),
                     sync_time,
+                    options,
                 }
             })
             .collect();

@@ -155,6 +155,19 @@ impl Throttle {
         self.last_background = Some(now);
     }
 
+    /// Hält eine Abfrage im Hintergrund fest, wenn sie jetzt los darf
+    /// ([`Self::background_wait`]) und die Bremse mindestens `quiet` lang
+    /// frei war ([`Self::idle`]): Charts gehen vor. Prüfung und Festhalten
+    /// in einem Schritt, damit der Aufrufer beides unter einer Sperre tut.
+    /// `false`: nichts festgehalten.
+    pub fn background_turn_when_quiet(&mut self, now: Instant, quiet: Duration) -> bool {
+        if self.idle(now).is_some_and(|d| d < quiet) || !self.background_wait(now).is_zero() {
+            return false;
+        }
+        self.record_background(now);
+        true
+    }
+
     /// Hält fest, dass die Abfrage `key` zum Zeitpunkt `now` gesendet wurde.
     pub fn record(&mut self, now: Instant, key: &str) {
         if key.starts_with(SEARCH_PREFIX) {
@@ -282,5 +295,37 @@ mod tests {
         assert_eq!(th.background_wait(t0 + s(32.5)), Duration::ZERO);
         th.connected(t0 + s(40.0));
         assert_eq!(th.background_wait(t0 + s(41.0)), s(29.0));
+    }
+
+    #[test]
+    fn a_quiet_background_turn_waits_for_the_charts_and_its_gap() {
+        let quiet = s(1.0);
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        th.connected(t0);
+        assert!(
+            !th.background_turn_when_quiet(t0 + s(10.0), quiet),
+            "erst nach START_QUIET"
+        );
+        // Eine Welle von Chartabfragen: Der Hintergrund wartet, bis die
+        // Bremse `quiet` lang frei war, und hält bis dahin nichts fest.
+        let wave = t0 + START_QUIET;
+        th.record(wave, "contract:SPY:STK:SMART");
+        th.record(wave + s(0.4), "stream:1:5m:true:2 D");
+        assert!(!th.background_turn_when_quiet(wave + s(0.5), quiet));
+        assert!(!th.background_turn_when_quiet(wave + s(1.3), quiet));
+        assert_eq!(
+            th.background_wait(wave + s(1.3)),
+            Duration::ZERO,
+            "nichts festgehalten"
+        );
+        assert!(th.background_turn_when_quiet(wave + s(1.4), quiet));
+        // Festgehalten: Der nächste wartet den Takt ab, auch bei Ruhe.
+        assert!(!th.background_turn_when_quiet(wave + s(1.4), quiet));
+        assert!(!th.background_turn_when_quiet(wave + s(3.8), quiet));
+        assert!(th.background_turn_when_quiet(wave + s(3.9), quiet));
+        // Ohne jede Chartabfrage zählt nur der Takt.
+        let mut fresh = Throttle::new();
+        assert!(fresh.background_turn_when_quiet(t0, quiet));
     }
 }

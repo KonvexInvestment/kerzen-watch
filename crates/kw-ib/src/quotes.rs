@@ -31,9 +31,11 @@
 //! - Die Liste geht höchstens alle [`EMIT_EVERY`] an die Fenster, als
 //!   ganzer Stand in der Reihenfolge der Watchlist.
 //! - Symbole nur aus der Gruppe „Depot“ ([`Listed::background`]) gehören
-//!   zum Hintergrund: Suche und Abo erst, wenn er dran ist
-//!   ([`Session::background_turn`]: 30 s nach dem Verbinden, dann höchstens
-//!   alle 2,5 s, geteilt mit Vorladen und Positionen).
+//!   zum Hintergrund: Suche und Abo erst, wenn er dran ist und die Bremse
+//!   [`QUIET`] lang frei war ([`Session::background_turn_when_quiet`]: 30 s
+//!   nach dem Verbinden, dann höchstens alle 2,5 s, geteilt mit Vorladen und
+//!   Positionen; Ruhe und Takt unter einer Sperre). Ein solches Symbol hält
+//!   die Abos der eigenen Gruppen nicht auf ([`next_subscription`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,9 +75,9 @@ pub const RECONNECT: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(100);
 /// Hinweise der TWS zu einem Abo ohne Kursrechte (`ibapi`: Hinweise, kein
 /// Abbruch des Abos).
-const NO_ENTITLEMENT: [i32; 3] = [10089, 10090, 10091];
+pub(crate) const NO_ENTITLEMENT: [i32; 3] = [10089, 10090, 10091];
 /// Hinweis der TWS: Es kommen verzögerte Kurse.
-const DELAYED_NOTICE: i32 = 10167;
+pub(crate) const DELAYED_NOTICE: i32 = 10167;
 
 /// Letzter Kurs und Schluss des Vortags.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -252,6 +254,17 @@ pub fn background_share(
     }
 }
 
+/// Nächstes Symbol für ein Abo: das erste, das eines will; eines nur aus
+/// dem Depot nur mit `background_ok` (Hintergrund kann dran sein, Bremse
+/// [`QUIET`] lang frei, das Abo ist im Wechsel mit der Suche an der Reihe).
+/// So wartet kein Abo der eigenen Gruppen hinter einem Depot-Symbol auf
+/// Ruhe.
+fn next_subscription(entries: &[Entry], now: Instant, background_ok: bool) -> Option<usize> {
+    entries
+        .iter()
+        .position(|e| e.wants_subscription(now) && (!e.background || background_ok))
+}
+
 /// Erster Index ab `cursor` (reihum), für den `pick` gilt.
 pub fn rotate(n: usize, cursor: usize, pick: impl Fn(usize) -> bool) -> Option<usize> {
     (0..n).map(|k| (cursor + k) % n).find(|&i| pick(i))
@@ -266,7 +279,43 @@ pub struct Feed {
     broken: BTreeSet<String>,
 }
 
+/// Folge einer Leerung von Meldungen für die Abos ([`Feed::notices`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedChange {
+    /// Darunter war 1101: Jedes Abo ist neu zu stellen.
+    pub renew: bool,
+    /// Die Zeilen ändern sich und müssen hinaus: „veraltet“ wechselt, oder
+    /// Abos sind neu zu stellen und bis dahin veraltet. Auch wenn 1100 und
+    /// 1101 in derselben Leerung kamen und „veraltet“ vorher wie nachher aus
+    /// ist (Codex Optionen R2).
+    pub changed: bool,
+}
+
 impl Feed {
+    /// Stand beim Anhängen an die Verbindung aus ihren Startmeldungen
+    /// ([`crate::hub::Joined::seed`]): 1100 und gestörte Kursfarmen (2103)
+    /// gelten; eine gestörte Historienfarm (2105) betrifft die Kurse nicht.
+    /// Sonst kämen Kurse während einer Störung, die vor dem Anhängen begann,
+    /// als frisch (Codex Optionen R2).
+    pub fn seeded(seed: &[Notice]) -> Feed {
+        let mut feed = Feed::default();
+        feed.notices(seed);
+        feed
+    }
+
+    /// Übernimmt Meldungen der Reihe nach ([`FeedChange`]).
+    pub fn notices(&mut self, notices: &[Notice]) -> FeedChange {
+        let was = self.stale();
+        let mut renew = false;
+        for n in notices {
+            renew |= self.notice(n);
+        }
+        FeedChange {
+            renew,
+            changed: renew || self.stale() != was,
+        }
+    }
+
     /// Übernimmt eine Meldung; `true` bei 1101: Jedes Abo ist neu zu
     /// stellen.
     pub fn notice(&mut self, n: &Notice) -> bool {
@@ -656,12 +705,8 @@ fn run(
                     None => {}
                     Some(Ok(joined)) => {
                         log::info!("Kurse: an Verbindung {}", joined.link);
-                        // Nur 1100 aus dem Stand der Verbindung: Die
-                        // gestörten Farmen dort mischen Kurs- und
-                        // Historienfarmen.
-                        for n in joined.seed.iter().filter(|n| n.code == 1100) {
-                            feed.notice(n);
-                        }
+                        // Stand der Verbindung: 1100 und gestörte Kursfarmen.
+                        feed = Feed::seeded(&joined.seed);
                         conn = Some(joined.session);
                         joining = None;
                         dirty = true;
@@ -680,17 +725,21 @@ fn run(
             }
         }
         if let Some(session) = conn.as_mut() {
-            for n in session.drain_notices() {
-                let n = Notice::new(n.code, &n.message);
-                let was = feed.stale();
-                if feed.notice(&n) {
-                    log::info!("Kurse: 1101, Abos neu");
-                    for e in &mut entries {
-                        e.renew = e.sub.is_some();
-                    }
+            let notices: Vec<Notice> = session
+                .drain_notices()
+                .iter()
+                .map(|n| Notice::new(n.code, &n.message))
+                .collect();
+            let change = feed.notices(&notices);
+            if change.renew {
+                log::info!("Kurse: 1101, Abos neu");
+                for e in &mut entries {
+                    e.renew = e.sub.is_some();
                 }
-                dirty |= feed.stale() != was;
             }
+            // Auch 1100 und 1101 in einer Leerung: Die Zeilen sind bis zum
+            // neuen Abo veraltet und gehen hinaus.
+            dirty |= change.changed;
             let wall = Timestamp::now();
             for e in &mut entries {
                 if e.expires.is_some_and(|t| wall >= t) {
@@ -719,6 +768,7 @@ fn run(
                         .iter()
                         .any(|e| e.background && e.instrument.is_none() && e.due(now)),
                 gap_over
+                    && quiet
                     && entries
                         .iter()
                         .any(|e| e.background && e.wants_subscription(now)),
@@ -734,7 +784,7 @@ fn run(
                         && (!e.background || (ready && bg_lookup))
                         && session.wait_before_resolve(&e.spec).is_zero()
                 })
-                && (!entries[i].background || session.background_turn())
+                && (!entries[i].background || session.background_turn_when_quiet(QUIET))
             {
                 cursor = i + 1;
                 if entries[i].background {
@@ -753,13 +803,13 @@ fn run(
                 }
             }
             let ready = session.background_ready();
+            let quiet = session.idle().is_none_or(|d| d >= QUIET);
             if gap_over
-                && let Some(e) = entries.iter_mut().find(|e| {
-                    e.wants_subscription(now) && (!e.background || (ready && bg_subscribe))
-                })
-                && (!e.background || session.background_turn())
-                && let Some(instrument) = e.instrument.clone()
+                && let Some(i) = next_subscription(&entries, now, ready && quiet && bg_subscribe)
+                && (!entries[i].background || session.background_turn_when_quiet(QUIET))
+                && let Some(instrument) = entries[i].instrument.clone()
             {
+                let e = &mut entries[i];
                 if e.background {
                     last_bg_lookup = false;
                 }
@@ -938,6 +988,72 @@ mod tests {
         feed.notice(&Notice::new(1100, ""));
         assert!(!feed.notice(&Notice::new(1102, "restored - data maintained")));
         assert!(!feed.stale());
+        // Mehrere auf einmal: 1101 irgendwo darin heißt neu.
+        assert!(
+            feed.notices(&[
+                Notice::new(2104, "Market data farm connection is OK:usfarm"),
+                Notice::new(1101, ""),
+                Notice::new(2106, "HMDS data farm connection is OK:ushmds"),
+            ])
+            .renew
+        );
+        assert_eq!(
+            feed.notices(&[Notice::new(1102, "")]),
+            FeedChange::default()
+        );
+        assert_eq!(feed.notices(&[]), FeedChange::default());
+        // 1100 und 1101 in derselben Leerung: vorher wie nachher nicht
+        // veraltet, aber die Abos sind neu und die Zeilen gehen hinaus.
+        assert_eq!(
+            feed.notices(&[Notice::new(1100, ""), Notice::new(1101, "")]),
+            FeedChange {
+                renew: true,
+                changed: true
+            }
+        );
+        assert!(!feed.stale());
+        // Nur „veraltet“ wechselt: hinaus, ohne neue Abos.
+        assert_eq!(
+            feed.notices(&[Notice::new(1100, "")]),
+            FeedChange {
+                renew: false,
+                changed: true
+            }
+        );
+        // Gestört und zurück in einer Leerung: nichts zu tun.
+        assert_eq!(
+            feed.notices(&[Notice::new(1102, ""), Notice::new(1100, "")]),
+            FeedChange::default()
+        );
+    }
+
+    #[test]
+    fn the_seed_of_the_hub_counts_quote_farms_but_not_history_farms() {
+        let quote_farm = Notice {
+            code: 2103,
+            farm: "usfarm".into(),
+        };
+        let history_farm = Notice {
+            code: 2105,
+            farm: "ushmds".into(),
+        };
+        let lost = Notice {
+            code: 1100,
+            farm: String::new(),
+        };
+        assert!(!Feed::seeded(&[]).stale());
+        assert!(!Feed::seeded(std::slice::from_ref(&history_farm)).stale());
+        assert!(Feed::seeded(std::slice::from_ref(&lost)).stale());
+        // Vor dem Anhängen gestört: veraltet, bis die Farm zurück ist.
+        let mut feed = Feed::seeded(&[quote_farm, history_farm]);
+        assert!(feed.stale());
+        feed.notice(&Notice::new(2106, "HMDS data farm connection is OK:ushmds"));
+        assert!(feed.stale());
+        feed.notice(&Notice::new(
+            2104,
+            "Market data farm connection is OK:usfarm",
+        ));
+        assert!(!feed.stale());
     }
 
     #[test]
@@ -949,6 +1065,60 @@ mod tests {
         assert_eq!(rotate(4, 3, |i| i == 1), Some(1));
         assert_eq!(rotate(4, 2, |_| false), None);
         assert_eq!(rotate(0, 0, |_| true), None);
+    }
+
+    #[test]
+    fn a_depot_subscription_waits_for_quiet_without_holding_up_own_groups() {
+        use crate::throttle::{START_QUIET, Throttle};
+        let instrument = Instrument {
+            symbol: "XYZ".into(),
+            kind: kw_core::InstrumentKind::Stock,
+            con_id: 1,
+            exchange: "SMART".into(),
+            primary_exchange: None,
+            trading_class: "XYZ".into(),
+            currency: "USD".into(),
+            local_symbol: "XYZ".into(),
+            min_tick: 0.01,
+            multiplier: None,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        };
+        let entry = |key: &str, background: bool| {
+            let mut e = Entry::new(&Listed {
+                key: key.into(),
+                spec: InstrumentSpec::parse(key, None),
+                background,
+            });
+            e.set_instrument(instrument.clone());
+            e
+        };
+        // Vorn ein Symbol nur aus dem Depot, dahinter eines aus einer
+        // eigenen Gruppe; beide wollen ein Abo.
+        let entries = [entry("XYZ", true), entry("ABC", false)];
+        let t0 = Instant::now();
+        let mut th = Throttle::new();
+        th.connected(t0);
+        // Ein Chart fragt eben ab: Das Depot wartet auf Ruhe, die eigene
+        // Gruppe nicht.
+        let chart = t0 + START_QUIET;
+        th.record(chart, "stream:1:5m:true:2 D");
+        let now = chart + Duration::from_millis(500);
+        let quiet = th.idle(now).is_none_or(|d| d >= QUIET);
+        assert!(!quiet);
+        assert_eq!(next_subscription(&entries, now, quiet), Some(1));
+        assert!(!th.background_turn_when_quiet(now, QUIET));
+        // Nach QUIET ist das Depot dran; der Takt ist dann festgehalten.
+        let now = chart + QUIET;
+        let quiet = th.idle(now).is_none_or(|d| d >= QUIET);
+        assert_eq!(next_subscription(&entries, now, quiet), Some(0));
+        assert!(th.background_turn_when_quiet(now, QUIET));
+        assert!(!th.background_turn_when_quiet(now, QUIET), "Takt vergeben");
+        // Ohne Abo-Wunsch keines.
+        assert_eq!(next_subscription(&[], now, true), None);
     }
 
     #[test]

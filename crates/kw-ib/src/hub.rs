@@ -116,8 +116,10 @@ impl Failure {
 pub struct Joined {
     pub session: Session,
     pub link: u64,
-    /// Stand der Verbindung als Meldungen für den Supervisor: 1100 und je
-    /// gestörte Farm 2103.
+    /// Stand der Verbindung als Meldungen: 1100 und je gestörte Farm ihre
+    /// Meldung, 2103 für eine Kursfarm, 2105 für eine Historienfarm (HMDS).
+    /// Charts zählen beide ([`crate::live::Supervisor`]), die Kurse nur
+    /// Kursfarmen ([`crate::quotes::Feed::seeded`]).
     pub seed: Vec<Notice>,
 }
 
@@ -160,9 +162,8 @@ struct Inner {
     failed: Vec<(u64, Failure)>,
     /// Bremse für den nächsten Versuch.
     throttle: Throttle,
-    /// Gestörte Farmen und 1100 der stehenden Verbindung.
-    broken_farms: BTreeSet<String>,
-    lost: bool,
+    /// Stand der stehenden Verbindung aus ihren Meldungen.
+    seen: Seen,
     /// Bis dann kann eine eigene frühere Verbindung die Client-ID halten.
     id_held_until: Option<Instant>,
     instruments: Vec<Known>,
@@ -200,23 +201,40 @@ struct Inner {
     hours_refreshed: Vec<(i64, Instant)>,
 }
 
-impl Inner {
-    /// Liest die Meldungen der Session des Aufbaus und führt den Stand.
-    fn read_notices(&mut self) {
-        let State::Up(s) = &self.state else { return };
+/// Stand einer Verbindung aus den Meldungen der Session des Aufbaus.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Gestörte Farmen mit der Meldung, die sie gestört nannte (2103
+    /// Kursfarm, 2105 Historienfarm), damit der Stand beim Anhängen die Art
+    /// behält ([`Joined::seed`]).
+    broken_farms: BTreeSet<(i32, String)>,
+    /// 1100 bis 1101 oder 1102.
+    lost: bool,
+}
+
+impl Seen {
+    /// Führt den Stand mit allen bisher eingegangenen Meldungen der Session
+    /// `s`.
+    fn read(&mut self, s: &Session) {
         for n in s.drain_notices() {
-            let n = Notice::new(n.code, &n.message);
-            match n.code {
-                1100 => self.lost = true,
-                1101 | 1102 => self.lost = false,
-                2103 | 2105 => {
-                    self.broken_farms.insert(n.farm);
-                }
-                2104 | 2106 | 2107 | 2108 => {
-                    self.broken_farms.remove(&n.farm);
-                }
-                _ => {}
+            self.note(Notice::new(n.code, &n.message));
+        }
+    }
+
+    /// Führt den Stand mit einer Meldung. Eine zurückgemeldete Farm (2104
+    /// bis 2108) gilt wieder, gleich unter welcher Meldung sie gestört war,
+    /// wie im Supervisor.
+    fn note(&mut self, n: Notice) {
+        match n.code {
+            1100 => self.lost = true,
+            1101 | 1102 => self.lost = false,
+            2103 | 2105 => {
+                self.broken_farms.insert((n.code, n.farm));
             }
+            2104 | 2106 | 2107 | 2108 => {
+                self.broken_farms.retain(|(_, farm)| *farm != n.farm);
+            }
+            _ => {}
         }
     }
 
@@ -226,11 +244,35 @@ impl Inner {
             farm: String::new(),
         });
         lost.into_iter()
-            .chain(self.broken_farms.iter().map(|farm| Notice {
-                code: 2103,
+            .chain(self.broken_farms.iter().map(|(code, farm)| Notice {
+                code: *code,
                 farm: farm.clone(),
             }))
             .collect()
+    }
+}
+
+/// Neue Session mit dem Stand der Verbindung als Seed: erst anhängen
+/// (`attach` abonniert die künftigen Meldungen), dann die bisherigen lesen
+/// und den Seed bilden (`seed`). So steht jede Meldung im Seed oder im
+/// Strom der neuen Session, auch eine, die genau dazwischen kommt. Andersherum
+/// ginge sie verloren: Eine Kursfarm, die sich dazwischen erholt, bliebe für
+/// den Neuen gestört (Codex Optionen R2). Steht eine Meldung in beiden,
+/// schadet das nicht; gestörte Farmen zählen als Menge.
+fn attach_then_seed<S>(
+    attach: impl FnOnce() -> Result<S, Failure>,
+    seed: impl FnOnce() -> Vec<Notice>,
+) -> Result<(S, Vec<Notice>), Failure> {
+    let session = attach()?;
+    Ok((session, seed()))
+}
+
+impl Inner {
+    /// Liest die Meldungen der Session des Aufbaus und führt den Stand.
+    fn read_notices(&mut self) {
+        if let State::Up(s) = &self.state {
+            self.seen.read(s);
+        }
     }
 
     /// Die stehende Verbindung fällt weg: Die TWS kann die ID noch halten.
@@ -240,8 +282,7 @@ impl Inner {
             self.id_held_until = Some(now + ID_GRACE);
         }
         self.state = State::Down;
-        self.broken_farms.clear();
-        self.lost = false;
+        self.seen = Seen::default();
     }
 
     fn fail(&mut self, link: u64, f: Failure) {
@@ -252,7 +293,6 @@ impl Inner {
     }
 
     fn joined(&mut self, link: u64) -> Result<Joined, Failure> {
-        self.read_notices();
         let State::Up(s) = &self.state else {
             return Err(Failure::gone(link));
         };
@@ -261,11 +301,18 @@ impl Inner {
             self.down(Instant::now());
             return Err(Failure::gone(link));
         }
-        let session = s.attach().map_err(|e| Failure::of(&e))?;
+        let seen = &mut self.seen;
+        let (session, seed) = attach_then_seed(
+            || s.attach().map_err(|e| Failure::of(&e)),
+            || {
+                seen.read(s);
+                seen.seed()
+            },
+        )?;
         Ok(Joined {
             session,
             link,
-            seed: self.seed(),
+            seed,
         })
     }
 }
@@ -349,8 +396,7 @@ impl Hub {
                 state: State::Down,
                 failed: Vec::new(),
                 throttle: Throttle::new(),
-                broken_farms: BTreeSet::new(),
-                lost: false,
+                seen: Seen::default(),
                 id_held_until: None,
                 instruments: Vec::new(),
                 instruments_loaded: false,
@@ -1972,14 +2018,124 @@ mod tests {
     fn the_seed_reports_the_state_of_the_connection() {
         let hub = hub(1);
         let mut inner = hub.inner();
-        assert!(inner.seed().is_empty());
-        inner.broken_farms.insert("usfarm".into());
-        inner.lost = true;
-        let codes: Vec<(i32, String)> =
-            inner.seed().into_iter().map(|n| (n.code, n.farm)).collect();
-        assert_eq!(codes, [(1100, String::new()), (2103, "usfarm".into())]);
+        assert!(inner.seen.seed().is_empty());
+        inner.seen.note(Notice::new(
+            2103,
+            "Market data farm connection is broken:usfarm",
+        ));
+        inner.seen.note(Notice::new(
+            2105,
+            "HMDS data farm connection is broken:ushmds",
+        ));
+        inner.seen.note(Notice::new(
+            1100,
+            "Connectivity between IB and TWS has been lost.",
+        ));
+        let codes = |inner: &Inner| -> Vec<(i32, String)> {
+            inner
+                .seen
+                .seed()
+                .into_iter()
+                .map(|n| (n.code, n.farm))
+                .collect()
+        };
+        // Die Art der Farm bleibt: Kurse zählen nur 2103 (Codex Optionen R2).
+        assert_eq!(
+            codes(&inner),
+            [
+                (1100, String::new()),
+                (2103, "usfarm".into()),
+                (2105, "ushmds".into())
+            ]
+        );
+        inner
+            .seen
+            .note(Notice::new(1102, "restored - data maintained"));
+        inner.seen.note(Notice::new(
+            2104,
+            "Market data farm connection is OK:usfarm",
+        ));
+        assert_eq!(codes(&inner), [(2105, "ushmds".into())]);
+        // „inaktiv, bei Bedarf verfügbar“ gilt als zurück.
+        inner.seen.note(Notice::new(
+            2107,
+            "HMDS data farm connection is inactive but should be available upon demand.ushmds",
+        ));
+        assert!(inner.seen.seed().is_empty());
+        inner.seen.note(Notice::new(
+            2103,
+            "Market data farm connection is broken:eufarm",
+        ));
+        inner.seen.lost = true;
         inner.down(Instant::now());
-        assert!(inner.seed().is_empty());
+        assert!(inner.seen.seed().is_empty());
+    }
+
+    #[test]
+    fn a_new_session_misses_no_notice_while_it_attaches() {
+        use crate::quotes::Feed;
+        use std::cell::RefCell;
+        // Ein Bus wie in `ibapi`: Jede Meldung geht an die Ströme, die gerade
+        // abonniert sind, die der Session des Aufbaus und, ab dem Anhängen,
+        // die der neuen.
+        #[derive(Default)]
+        struct Bus {
+            hub: Vec<Notice>,
+            new: Option<Vec<Notice>>,
+        }
+        impl Bus {
+            fn send(&mut self, n: &Notice) {
+                self.hub.push(n.clone());
+                if let Some(new) = self.new.as_mut() {
+                    new.push(n.clone());
+                }
+            }
+        }
+        let broken = Notice::new(2103, "Market data farm connection is broken:usfarm");
+        let back = Notice::new(2104, "Market data farm connection is OK:usfarm");
+        // Die Kursfarm ist gestört, bevor der Thread kommt, und erholt sich
+        // vor, während oder nach dem Anhängen.
+        for moment in 0..3 {
+            let bus = RefCell::new(Bus::default());
+            bus.borrow_mut().send(&broken);
+            let mut seen = Seen::default();
+            let ((), seed) = attach_then_seed(
+                || {
+                    if moment == 0 {
+                        bus.borrow_mut().send(&back);
+                    }
+                    bus.borrow_mut().new = Some(Vec::new());
+                    if moment == 1 {
+                        bus.borrow_mut().send(&back);
+                    }
+                    Ok(())
+                },
+                || {
+                    for n in std::mem::take(&mut bus.borrow_mut().hub) {
+                        seen.note(n);
+                    }
+                    seen.seed()
+                },
+            )
+            .unwrap();
+            if moment == 2 {
+                bus.borrow_mut().send(&back);
+            }
+            let mut feed = Feed::seeded(&seed);
+            feed.notices(bus.borrow().new.as_deref().unwrap());
+            assert!(!feed.stale(), "Erholung im Moment {moment} verloren");
+        }
+        // Scheitert das Anhängen, bleibt der Stand ungelesen.
+        let mut read = false;
+        let failed: Result<((), Vec<Notice>), Failure> = attach_then_seed(
+            || Err(Failure::gone(1)),
+            || {
+                read = true;
+                Vec::new()
+            },
+        );
+        assert!(failed.is_err());
+        assert!(!read);
     }
 
     #[test]
