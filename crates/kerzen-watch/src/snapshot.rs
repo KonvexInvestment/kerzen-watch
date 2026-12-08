@@ -614,7 +614,7 @@ fn snapshot_raster() {
                 let p = &mut panes[i];
                 // Wie `ChartWindow::toolbar` und `Pane::toolbar` für einen
                 // Live-Chart, der wechseln kann.
-                let toolbar = p.plot(*c, scale).and_then(|plot| {
+                let _toolbar = p.plot(*c, scale).and_then(|plot| {
                     let plain = || ToolbarLayout::new(plot.width, plot.height, scale, metrics);
                     if i == 0 {
                         let field = RasterField {
@@ -690,10 +690,10 @@ fn snapshot_raster() {
                     kw_core::plain_lines(&mut lines);
                 }
                 Extras {
-                    toolbar: toolbar.zip(Some(p.chart.bar_size)),
                     status,
                     lines,
                     name: several.then(|| format!("TEST{i}")),
+                    drawings: None,
                 }
             })
             .collect();
@@ -704,10 +704,10 @@ fn snapshot_raster() {
             let (part, _) = p.scene(
                 *c,
                 scale,
-                e.toolbar,
                 e.status.as_deref(),
                 &e.lines,
                 e.name.as_deref(),
+                None,
             );
             let (cw, ch) = (i64::from(c.width), i64::from(c.height));
             let outside =
@@ -768,51 +768,20 @@ fn snapshot_raster() {
             );
             kw_core::menu_mark_scene(&l, false, &mut scene);
         }
-        let toolbars = extras.iter().filter(|e| e.toolbar.is_some()).count();
-        let c0 = cells[0];
-        // Breite der Leisten ohne Grenze gegen die Fläche der Zelle 0,
-        // logisch.
-        let need = |raster: Option<RasterField>| {
-            let l = match raster {
-                Some(r) => ToolbarLayout::with_raster(100_000, 100_000, scale, metrics, r),
-                None => ToolbarLayout::new(100_000, 100_000, scale, metrics),
-            };
-            l.map_or(0.0, |l| l.width() as f64 / scale)
-        };
-        let field = |open| {
-            Some(RasterField {
-                grid: case.grid,
-                open,
-                sync: true,
-            })
-        };
-        println!(
-            "{}: Fläche der Zelle 0 {:.0} breit; Leiste braucht {:.0}, mit Rasterfeld \
-             {:.0}, offen {:.0} (logisch)",
-            case.tag,
-            panes[0]
-                .plot(c0, scale)
-                .map_or(0.0, |p| f64::from(p.width) / scale),
-            need(None),
-            need(field(false)),
-            need(field(true)),
+        let _ = (
+            fallback,
+            toolbar_note(&case.grid, &panes, cells[0], scale, metrics),
         );
         println!(
             "{}: {w}×{h} physisch ({lw}×{lh} logisch, Skalierung {scale}), Mindestgröße \
              {min_w:.0}×{min_h:.0} logisch, Watchlist {}, Zelle 0 {}×{} physisch \
-             ({:.0}×{:.0} logisch), Leisten {toolbars} von {n}, Rasterfeld {}, \
-             Fadenkreuz in Zelle {ci}: {}",
+             ({:.0}×{:.0} logisch), Fadenkreuz in Zelle {ci}: {}",
             case.tag,
             if sidebar.is_some() { "ja" } else { "nein" },
-            c0.width,
-            c0.height,
-            f64::from(c0.width) / scale,
-            f64::from(c0.height) / scale,
-            if fallback {
-                "fehlt (passt nicht)"
-            } else {
-                "ja"
-            },
+            cells[0].width,
+            cells[0].height,
+            f64::from(cells[0].width) / scale,
+            f64::from(cells[0].height) / scale,
             if crosses[ci].is_some() { "ja" } else { "nein" },
         );
         render_ppm(
@@ -847,4 +816,532 @@ fn snapshot_raster() {
             );
         }
     }
+}
+
+fn toolbar_note(
+    grid: &kw_core::raster::Grid,
+    panes: &[crate::pane::Pane],
+    c0: kw_core::PlotRect,
+    scale: f64,
+    metrics: kw_core::TextMetrics,
+) -> f64 {
+    let field = kw_core::RasterField {
+        grid: *grid,
+        open: false,
+        sync: true,
+    };
+    let _ = panes[0].plot(c0, scale);
+    kw_core::ToolbarLayout::with_raster(100_000, 100_000, scale, metrics, field)
+        .map_or(0.0, |l| l.width() as f64 / scale)
+}
+
+/// Neues Layout (Kopfleiste, Werkzeugleiste links, Watchlist rechts) samt allen
+/// Zeichentools, Kontextleiste, Layout-Popover, Such-Dropdown und Tooltip in
+/// Standard- und OLED-Schwarz-Palette sowie schmalem Fenster:
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_layout_drawings`
+/// legt PPM-Bilder unter `captures/layout_drawings/` ab (nur künstliche Daten).
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/layout_drawings/ ab"]
+fn snapshot_layout_drawings() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        BarSize, Direction, DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout,
+        DrawingColor, DrawingShape, LayoutPopoverHit, LayoutPopoverLayout, LineStyle,
+        MeasureOverlay, PlotRect, RailHit, RailState, SearchDropdownLayout, SidebarEntry,
+        SidebarHeader, SidebarLayout, SidebarRow, StrokeWidth, Theme, ToolRailLayout, TooltipSide,
+        TopBarHit, TopBarLayout, TopBarState, add_mark_scene, drawing_bar_scene,
+        layout_popover_scene, search_dropdown_scene, sidebar_scene_hover, toolrail_scene,
+        tooltip_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane, PaneDrawings};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/layout_drawings");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+
+    let entries = vec![
+        SidebarEntry::Header(SidebarHeader {
+            title: "Indizes".into(),
+            count: 4,
+            collapsed: false,
+            active: true,
+        }),
+        SidebarEntry::Row(SidebarRow {
+            symbol: "DEMO".into(),
+            price: "560.25".into(),
+            change: "+0.84%".into(),
+            direction: Direction::Up,
+            current: true,
+            stale: false,
+            held: true,
+        }),
+        SidebarEntry::Row(SidebarRow {
+            symbol: "ALFA".into(),
+            price: "214.50".into(),
+            change: "-0.42%".into(),
+            direction: Direction::Down,
+            current: false,
+            stale: false,
+            held: false,
+        }),
+        SidebarEntry::Row(SidebarRow {
+            symbol: "BETA".into(),
+            price: "1892.0".into(),
+            change: "+1.15%".into(),
+            direction: Direction::Up,
+            current: false,
+            stale: false,
+            held: false,
+        }),
+        SidebarEntry::Row(SidebarRow {
+            symbol: "GAMA".into(),
+            price: "48.10".into(),
+            change: "0.00%".into(),
+            direction: Direction::Flat,
+            current: false,
+            stale: true,
+            held: false,
+        }),
+    ];
+
+    // Zeichnungen aus dem sichtbaren rechten Bereich der künstlichen Reihe.
+    let n = base.bars.len();
+    let bar = |back: usize| base.bars[n.saturating_sub(back)];
+    let sample_drawings = vec![
+        Drawing {
+            id: 1,
+            shape: DrawingShape::Trendline {
+                a: DrawAnchor {
+                    time: bar(110).time,
+                    price: bar(110).low,
+                },
+                b: DrawAnchor {
+                    time: bar(45).time,
+                    price: bar(45).high,
+                },
+            },
+            color: DrawingColor::Blue,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Medium,
+        },
+        Drawing {
+            id: 2,
+            shape: DrawingShape::Ray {
+                a: DrawAnchor {
+                    time: bar(95).time,
+                    price: bar(95).high,
+                },
+                b: DrawAnchor {
+                    time: bar(60).time,
+                    price: bar(60).high,
+                },
+            },
+            color: DrawingColor::Amber,
+            style: LineStyle::Dashed,
+            width: StrokeWidth::Thin,
+        },
+        Drawing {
+            id: 3,
+            shape: DrawingShape::HorizontalLine {
+                price: bar(30).close,
+            },
+            color: DrawingColor::Teal,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Thin,
+        },
+        Drawing {
+            id: 4,
+            shape: DrawingShape::VerticalLine { time: bar(75).time },
+            color: DrawingColor::Violet,
+            style: LineStyle::Dashed,
+            width: StrokeWidth::Thin,
+        },
+        Drawing {
+            id: 5,
+            shape: DrawingShape::Rectangle {
+                a: DrawAnchor {
+                    time: bar(130).time,
+                    price: bar(130).low,
+                },
+                b: DrawAnchor {
+                    time: bar(98).time,
+                    price: bar(115).high,
+                },
+            },
+            color: DrawingColor::Teal,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Thin,
+        },
+        Drawing {
+            id: 6,
+            shape: DrawingShape::Channel {
+                a: DrawAnchor {
+                    time: bar(85).time,
+                    price: bar(85).low,
+                },
+                b: DrawAnchor {
+                    time: bar(25).time,
+                    price: bar(25).low,
+                },
+                price_offset: (bar(55).high - bar(55).low).max(2.0) * 1.6,
+            },
+            color: DrawingColor::Violet,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Thin,
+        },
+        Drawing {
+            id: 7,
+            shape: DrawingShape::FibRetracement {
+                a: DrawAnchor {
+                    time: bar(100).time,
+                    price: bar(100).high,
+                },
+                b: DrawAnchor {
+                    time: bar(56).time,
+                    price: bar(56).low,
+                },
+            },
+            color: DrawingColor::Amber,
+            style: LineStyle::Solid,
+            width: StrokeWidth::Thin,
+        },
+    ];
+    let sample_measure = MeasureOverlay {
+        a: DrawAnchor {
+            time: bar(125).time,
+            price: bar(125).close,
+        },
+        b: DrawAnchor {
+            time: bar(102).time,
+            price: bar(102).high,
+        },
+    };
+
+    // --- 1) 1×1 Standard & OLED-Schwarz mit allen Zeichentools, Kontextleiste und Tooltip ---
+    for (tag, theme) in [
+        ("1x1-standard", Theme::Standard),
+        ("1x1-oled-black", Theme::Black),
+    ] {
+        let (lw, lh, scale) = (1360.0, 800.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: true,
+            settings_open: false,
+            can_switch: true,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
+        let sidebar = SidebarLayout::with_top(w, h, topbar.height, scale, metrics).unwrap();
+        let area = PlotRect {
+            x0: toolrail.width as i32,
+            y0: topbar.height as i32,
+            width: sidebar.chart_width() - toolrail.width as u32,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut panes = vec![Pane::new(1, base.clone(), None, metrics)];
+        let extras = vec![Extras {
+            status: None,
+            lines: Vec::new(),
+            name: Some("DEMO · 5m".into()),
+            drawings: Some(PaneDrawings {
+                bar_seconds: base.bar_size.seconds(),
+                drawings: sample_drawings.clone(),
+                draft: None,
+                selected: Some(1),
+                hovered: None,
+                measure: Some(sample_measure),
+                magnet_snap: None,
+                hidden: false,
+            }),
+        }];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(
+            &topbar,
+            &top_state,
+            Some(TopBarHit::LayoutToggle),
+            &mut scene,
+        );
+        let rail_state = RailState {
+            active: DrawTool::Crosshair,
+            magnet: true,
+            stay_in_tool: false,
+            hidden: false,
+            has_selection: true,
+            has_drawings: true,
+        };
+        toolrail_scene(
+            &toolrail,
+            rail_state,
+            Some(RailHit::Tool(DrawTool::Trendline)),
+            &mut scene,
+        );
+        sidebar_scene_hover(
+            &sidebar,
+            crate::watchlist::TITLE,
+            &entries,
+            0,
+            Some(crate::watchlist::HINT),
+            Some(2),
+            &mut scene,
+        );
+        add_mark_scene(&sidebar, false, &mut scene);
+        let draw_bar = DrawingBarLayout::new(cells[0], scale, metrics).unwrap();
+        drawing_bar_scene(
+            &draw_bar,
+            &sample_drawings[0],
+            Some(DrawingBarHit::Color(DrawingColor::Teal)),
+            &mut scene,
+        );
+        // Tooltip direkt neben Trendlinie in der linken Leiste.
+        let tip_y = (topbar.height as f64) + 56.0 * scale;
+        if let Some((anchor, tip)) = toolrail.tooltip_at(18.0 * scale, tip_y, rail_state) {
+            tooltip_scene(
+                anchor,
+                &tip,
+                TooltipSide::Right,
+                w,
+                h,
+                scale,
+                metrics,
+                &mut scene,
+            );
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // --- 2) 2×2 Raster mit offenem Layout-Popover ---
+    {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let grid = Grid::new(2, 2).unwrap();
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            grid,
+            layout_open: true,
+            same_size: true,
+            list_open: true,
+            settings_open: false,
+            can_switch: true,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
+        let sidebar = SidebarLayout::with_top(w, h, topbar.height, scale, metrics).unwrap();
+        let area = PlotRect {
+            x0: toolrail.width as i32,
+            y0: topbar.height as i32,
+            width: sidebar.chart_width() - toolrail.width as u32,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let names = ["DEMO · 5m", "ALFA · 15m", "BETA · 1h", "GAMA · 1D"];
+        let mut panes: Vec<Pane> = (0..4)
+            .map(|i| {
+                let mut p = Pane::new(i as u64 + 1, base.clone(), None, metrics);
+                p.raster = true;
+                p
+            })
+            .collect();
+        let extras: Vec<Extras> = (0..4)
+            .map(|i| Extras {
+                status: None,
+                lines: Vec::new(),
+                name: Some(names[i].into()),
+                drawings: (i == 0).then(|| PaneDrawings {
+                    bar_seconds: base.bar_size.seconds(),
+                    drawings: sample_drawings[..3].to_vec(),
+                    ..PaneDrawings::default()
+                }),
+            })
+            .collect();
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        toolrail_scene(
+            &toolrail,
+            RailState {
+                active: DrawTool::Trendline,
+                has_drawings: true,
+                ..RailState::default()
+            },
+            None,
+            &mut scene,
+        );
+        sidebar_scene_hover(
+            &sidebar,
+            crate::watchlist::TITLE,
+            &entries,
+            0,
+            Some(crate::watchlist::HINT),
+            None,
+            &mut scene,
+        );
+        add_mark_scene(&sidebar, false, &mut scene);
+        let pop = LayoutPopoverLayout::new(topbar.layout_box.unwrap(), w, h, scale, metrics, true)
+            .unwrap();
+        layout_popover_scene(
+            &pop,
+            grid,
+            true,
+            Some(LayoutPopoverHit::Grid(Grid::new(3, 2).unwrap())),
+            &mut scene,
+        );
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("2x2-layout-popover.ppm"),
+        );
+    }
+
+    // --- 3) 1×1 mit offenem Such-Dropdown ---
+    {
+        let (lw, lh, scale) = (1280.0, 760.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: Some("ALF"),
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: true,
+            settings_open: false,
+            can_switch: true,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
+        let sidebar = SidebarLayout::with_top(w, h, topbar.height, scale, metrics).unwrap();
+        let area = PlotRect {
+            x0: toolrail.width as i32,
+            y0: topbar.height as i32,
+            width: sidebar.chart_width() - toolrail.width as u32,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut panes = vec![Pane::new(1, base.clone(), None, metrics)];
+        let extras = vec![Extras {
+            status: None,
+            lines: Vec::new(),
+            name: Some("DEMO · 5m".into()),
+            drawings: None,
+        }];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        toolrail_scene(&toolrail, RailState::default(), None, &mut scene);
+        sidebar_scene_hover(
+            &sidebar,
+            crate::watchlist::TITLE,
+            &entries,
+            0,
+            Some(crate::watchlist::HINT),
+            None,
+            &mut scene,
+        );
+        add_mark_scene(&sidebar, false, &mut scene);
+        let choices = [
+            "ALFA      STK NASDAQ   ALFA TECH CORP",
+            "ALFB      STK NYSE     ALFA BIOSCIENCE",
+            "ALFC      FUT CME      ALFA INDEX FUT",
+        ];
+        let header = "Treffer (Klick oder ↑/↓ + Enter)";
+        let dd = SearchDropdownLayout::new(
+            topbar.symbol_box,
+            topbar.height,
+            w,
+            h,
+            scale,
+            metrics,
+            header,
+            &choices,
+        )
+        .unwrap();
+        search_dropdown_scene(&dd, header, false, &choices, Some(0), Some(1), &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("1x1-search-dropdown.ppm"),
+        );
+    }
+
+    // --- 4) Schmales Fenster (ohne Watchlist, kompakte Leisten) ---
+    {
+        let (lw, lh, scale) = (460.0, 320.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let toolrail = ToolRailLayout::new(w, h, topbar.height, scale).unwrap();
+        let area = PlotRect {
+            x0: toolrail.width as i32,
+            y0: topbar.height as i32,
+            width: w - toolrail.width as u32,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut panes = vec![Pane::new(1, base.clone(), None, metrics)];
+        let extras = vec![Extras {
+            status: DrawTool::Trendline.hint().map(str::to_owned),
+            lines: Vec::new(),
+            name: Some("DEMO · 5m".into()),
+            drawings: Some(PaneDrawings {
+                bar_seconds: base.bar_size.seconds(),
+                drawings: sample_drawings[..3].to_vec(),
+                ..PaneDrawings::default()
+            }),
+        }];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &top_state, None, &mut scene);
+        toolrail_scene(
+            &toolrail,
+            RailState {
+                active: DrawTool::Trendline,
+                has_drawings: true,
+                ..RailState::default()
+            },
+            None,
+            &mut scene,
+        );
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::default(),
+            &scene,
+            &out.join("narrow-min.ppm"),
+        );
+    }
+    println!("Layout- und Zeichnungs-Snapshots unter {}", out.display());
 }

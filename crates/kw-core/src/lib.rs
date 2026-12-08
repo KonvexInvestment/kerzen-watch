@@ -14,6 +14,7 @@ pub mod cache;
 pub mod chart;
 pub mod crosshair;
 pub mod decimal;
+pub mod drawings;
 mod exact;
 pub mod fixture;
 pub mod geometry;
@@ -32,6 +33,8 @@ pub mod sidebar;
 pub mod text;
 pub mod time_axis;
 pub mod toolbar;
+pub mod toolrail;
+pub mod topbar;
 pub mod tz;
 pub mod view;
 pub mod weekend;
@@ -40,8 +43,16 @@ pub use bar::{Bar, BarError, BarSize, Series, SeriesError};
 pub use cache::{CachedSeries, Fetch, Lookback};
 pub use chart::{ChartLayout, Decor, chart_scene};
 pub use decimal::Tick;
+pub use drawings::{
+    Anchor as DrawAnchor, DrawTool, Drawing, DrawingBarHit, DrawingBarLayout, DrawingDrag,
+    DrawingHit, DrawingLayer, DrawingShape, HandleKind, LineStyle, MeasureOverlay, StrokeWidth,
+    drawing_bar_scene,
+};
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
-pub use geometry::{Column, Direction, Hint, Ink, Label, Overlay, Part, Rect, Scene, TextStyle};
+pub use geometry::{
+    Column, Direction, DrawingColor, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene, Stroke,
+    TextStyle,
+};
 pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};
 pub use instrument::{Instrument, InstrumentKind};
@@ -53,11 +64,20 @@ pub use raster::Grid;
 pub use schedule::{Session, TradingSchedule};
 pub use settings::{Settings, SettingsHit, SettingsLayout, Theme, settings_scene};
 pub use sidebar::{
-    SidebarEntry, SidebarHeader, SidebarLayout, SidebarRow, menu_mark_scene, sidebar_scene,
-    sidebar_width_logical,
+    SidebarEntry, SidebarHeader, SidebarLayout, SidebarRow, add_mark_scene, menu_mark_scene,
+    sidebar_scene, sidebar_scene_hover, sidebar_width_logical,
 };
 pub use text::TextMetrics;
 pub use time_axis::TimeIndex;
 pub use toolbar::{RasterField, ToolbarHit, ToolbarLayout, toolbar_scene};
+pub use toolrail::{
+    RailHit, RailState, ToolRailLayout, TooltipSide, toolrail_scene, toolrail_width_logical,
+    tooltip_scene,
+};
+pub use topbar::{
+    LAYOUT_PRESETS, LayoutPopoverHit, LayoutPopoverLayout, SearchDropdownLayout, TopBarHit,
+    TopBarLayout, TopBarState, layout_popover_scene, search_dropdown_scene, topbar_height_logical,
+    topbar_scene,
+};
 pub use view::{PlotRect, Viewport};
 pub use weekend::{Anchor, MarketMatch, MatchKind, WeekendWindow};

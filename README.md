@@ -25,13 +25,13 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **macOS:** `scripts/mac-app.sh` baut das Programm und legt es nach „Programme“. Danach startet es per Doppelklick, aus Spotlight oder dem Dock.
 - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
 - **Im Fenster:**
-  - Ein Symbol tippen (`SPY`, `SPX`, `VX`, `ES`) und Enter drücken.
+  - Die Kopfleiste oben im Fenster vereint Symbolsuche, Kerzengrößen (`1m 5m 15m 30m 1h 4h 1D 1W`), Layout-Wahl (`1×1` … `4×4`), Watchlist-Schalter und Einstellungen an einer festen Stelle.
+  - Ein Klick ins Symbolfeld links oben (oder einfach lostippen) öffnet die Suche: Symbol (`SPY`, `SPX`, `VX`, `ES`), Kerzengröße (`1`, `5`, `15`, `30`, `60`, `240`, `1d`, `1w`), Raster (`2x2`) oder Watchlist-Gruppe (`#Name`) eingeben und Enter drücken.
     - Aktien und ETFs: jedes US-Symbol, in der regulären Handelszeit.
     - Indizes: `SPX`, `XSP`, `NDX`, `RUT`, `VIX`, in der regulären Handelszeit.
     - Futures: `VX`, `RTY`, `ES`, `MES`, `NQ`, `MNQ`, `YM`, `MYM`, `M2K`, in der vollen Handelszeit. Genommen wird der vordere Kontrakt. `ES` ist damit der Future, nicht die gleichnamige Aktie.
-  - Die Kerzengröße wechselt ein Klick oben links in der Leiste `1m 5m 15m 30m 1h 4h 1D 1W`. Getippt geht es auch: `1`, `5`, `15`, `30`, `60`, `240`, `1d` oder `1w` und Enter.
   - Tageskerzen sind nach dem Börsentag datiert, bei Futures nach dem Tag, an dem die Sitzung endet. Wochenkerzen stehen auf dem Montag ihrer Woche. Als Schluss gilt bei Futures das Settlement, sobald IB es liefert; das kann Stunden nach Handelsschluss sein. Liegt es außerhalb von Hoch und Tief des Handels, reicht der Docht bis dorthin.
-  - Tickersuche: Beim Tippen eines Symbols fragt das Programm IB nach passenden Kontrakten. Bis zu acht Treffer stehen unter der Eingabe, mit Art, Börse und Name. ↓/↑ wählt einen, Enter öffnet ihn; ohne Auswahl öffnet Enter das Symbol wie getippt. Aktien öffnen an ihrer Primärbörse; Futures und Indizes, die das Programm nicht als Symbol kennt, öffnen über ihre Kontraktnummer.
+  - Tickersuche: Beim Tippen eines Symbols fragt das Programm IB nach passenden Kontrakten. Bis zu acht Treffer erscheinen im Dropdown unter dem Symbolfeld, mit Art, Börse und Name — klickbar mit der Maus oder per ↓/↑ + Enter. Ohne Auswahl öffnet Enter das Symbol wie getippt. Aktien öffnen an ihrer Primärbörse; Futures und Indizes, die das Programm nicht als Symbol kennt, öffnen über ihre Kontraktnummer.
   - `#` und eine Kontraktnummer (conId) öffnet genau diesen Kontrakt, etwa `#756733`. So gehen auch spätere Futures-Monate und Futures außerhalb der Liste oben.
   - Mitschnitte mit `--record` gehen nur mit 1m bis 4h.
   - Escape bricht eine Eingabe ab.
@@ -39,16 +39,16 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Ein weiteres Fenster öffnet Befehl + N (Windows: Strg + N), mit demselben Chart (im Raster dem aktiven). Darin ein anderes Symbol tippen. Befehl + W bzw. Strg + W schließt ein Fenster.
   - Alle Fenster teilen sich eine Verbindung zur TWS; Fenster mit demselben Chart auch die Abfrage.
 - **Raster:** Ein Fenster zeigt bis zu 4 × 4 Charts nebeneinander.
-  - Das Feld am Ende der Kerzengrößen-Leiste oben links, etwa `1×1`, öffnet die Vorwahlen `1×1 2×1 2×2 3×2 3×3 4×3 4×4` (Spalten × Zeilen); ein Klick wählt eine. Getippt geht jede Größe bis 4 × 4, etwa `3x2` und Enter.
-  - Jeder Chart hat seine Leiste der Kerzengrößen, Achsen, Fadenkreuz, Linien und seinen Zustand. Links oben steht sein Ticker, mit Fadenkreuz vor dessen Werten.
-  - Das Feld `alle` hinter dem Rasterfeld schaltet gleiche Kerzengrößen ein: Dann wechselt eine Kerzengröße, geklickt oder getippt, alle Charts des Fensters. Beim Einschalten nehmen alle die Größe des ersten Charts an.
+  - Der Layout-Schalter in der Kopfleiste (z. B. `1×1`) öffnet ein grafisches Menü mit den Vorwahlen `1×1`, `2×1`, `1×2`, `2×2`, `3×2`, `3×3`, `4×3` und `4×4` (Spalten × Zeilen); ein Klick wählt eine. Getippt geht jede Größe bis 4 × 4, etwa `3x2` und Enter.
+  - Jeder Chart hat eigene Achsen, Fadenkreuz, Zeichnungen, Positionen und seinen Zustand. Links oben steht sein Ticker samt Kerzengröße (z. B. `SPY · 5m`), mit Fadenkreuz vor dessen Werten.
+  - Der Schalter `alle` neben dem Layout-Feld (und im Layout-Menü) schaltet gleiche Kerzengrößen ein: Dann wechselt eine Kerzengröße, geklickt oder getippt, alle Charts des Fensters. Beim Einschalten nehmen alle die Größe des aktiven Charts an.
   - Linien der Positionen stehen im Raster schlicht: nur Stückzahl, Art und Strike wie `-1 P 85`; Breakevens nur gestrichelt mit dem Preis an der Achse.
   - Ein Klick macht einen Chart aktiv; bei mehreren hat er einen hellen Rahmen. Watchlist, ↑/↓, `+`/`-`, Tippen und der Fenstertitel gelten dem aktiven Chart.
   - Neue Charts nehmen die nächsten Symbole der Watchlist, die im Fenster noch fehlen, in der Kerzengröße des aktiven. Ein kleineres Raster schließt die hinteren Charts.
   - Das Fenster wächst, bis jeder Chart seine Mindestgröße hat und die Watchlist daneben passt, soweit der Bildschirm reicht.
   - Höchstens 32 Charts über alle Fenster, damit die Abfragen bei IB unter deren Grenze bleiben.
   - Raster, Charts und `alle` jedes Fensters kommen beim nächsten Start wieder.
-- **Einstellungen:** Befehl + Komma (Windows: Strg + Komma) oder ein Klick auf `≡` oben rechts in der Watchlist öffnet ein kleines Menü mitten im Fenster.
+- **Einstellungen:** Befehl + Komma (Windows: Strg + Komma) oder ein Klick auf das Einstellungen-Symbol ganz rechts in der Kopfleiste öffnet ein kleines Menü mitten im Fenster.
   - Farben: „Standard“ (dunkelblaugrau) oder „Schwarz (OLED)“ mit echtem Schwarz als Hintergrund. Ein Klick gilt sofort für alle Fenster.
   - Wochenendhandel: „Ein (Hyperliquid)“ oder „Aus“; schaltet implizite Wochenendkerzen und -kurse sofort ein oder aus.
   - Esc, `×` oder ein Klick daneben schließt das Menü.
@@ -63,9 +63,9 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
   - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).
   - `#` und ein Name, dann Enter, wählt die Gruppe, in die `+` aufnimmt, etwa `#Ideen` oder `#Global Tech`; gibt es sie nicht, wird sie angelegt. Bei mehreren Gruppen markiert ein grauer Balken links die gewählte.
-  - `+` nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
+  - `+` (oder der `+`-Knopf oben rechts in der Watchlist) nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
   - **Depot:** Ganz oben steht von selbst die Gruppe „Depot“ mit den Basiswerten der offenen Positionen, mit Kurs und Tagesänderung wie jede Zeile. Ein Klick öffnet genau den Kontrakt der Position, bei Optionen auf Futures also den Monat, auf den sie laufen, auch bei Währungen oder Anleihen. Solche Zeilen tragen den Namen des Kontrakts mit Monat, etwa `ESZ6`. Positionen, deren Kontrakt die TWS nicht kennt, etwa nach einer Kapitalmaßnahme, fehlen im Depot. Damit der Start die TWS nicht auf einmal belastet, holt das Programm Kurse nur fürs Depot, Angaben der Optionen und vorgeladene Kerzen erst 30 Sekunden nach dem Verbinden und dann höchstens alle 2,5 Sekunden eine; die Gruppe füllt sich also in den ersten Minuten nach und nach.
-  - Befehl + L (Windows: Strg + L) blendet die Leiste ein und aus.
+  - Befehl + L (Windows: Strg + L) oder der Watchlist-Schalter in der Kopfleiste blendet die Leiste ein und aus.
   - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. `[Name]` beginnt eine Gruppe, dahinter `zu` für eingeklappt und `aktiv` für die gewählte. Eine Datei ohne Gruppen bleibt gültig; ihre Symbole bilden die Gruppe „Watchlist“. Beim ersten Start enthält sie SPY, RTY und VX. Höchstens 50 verschiedene Symbole, denn jedes belegt bei IB eine Kurszeile.
   - Lange Listen blättert das Mausrad oder das Touchpad über der Leiste.
   - Fehlt bei IB das Kursabo für ein Symbol, steht „kein Abo“ in der Zeile; verzögerte Kurse sind mit „verz.“ markiert. Ohne Verbindung oder bei einer Störung der Kursdaten sind die Kurse gedimmt.
@@ -81,8 +81,13 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Das gilt überall: Watchlist, Preisachse, Fadenkreuz, Werte der Kerze, Positionslinien mit Strike und eigene Linien.
   - Die Preisachse läuft in Schritten von Zweiunddreißigsteln, etwa 112'08, 112'16, 112'24.
   - Alle anderen Instrumente bleiben dezimal.
-- **Eigene Linien:** Alt + Klick (Mac: ⌥ + Klick) in den Chart setzt eine waagrechte Linie auf den Preis an der Maus. Ziehen verschiebt sie, Alt + Klick auf die Linie oder Entf bzw. die Rücktaste, während die Maus auf ihr steht, entfernt sie.
-  - Die Linien gelten je Symbol, in jeder Kerzengröße und in allen Fenstern. Sie stehen in `linien.txt` neben den gespeicherten Fenstern, eine je Zeile, etwa `SPY 540.25`; im Chart über eine Kontraktnummer unter dieser, etwa `#756733 540.25`.
+- **Zeichentools:** Links im Fenster steht die vertikale Werkzeugleiste mit Tooltips beim Überfahren:
+  - Werkzeuge: Fadenkreuz (`Esc`), Trendlinie (`Alt + T`), Strahl (`Alt + R`), Horizontale Linie (`Alt + H` oder schnell per `Alt + Klick`), Vertikale Linie (`Alt + V`), Rechteck / Zone (`Alt + B`), Parallelkanal (`Alt + C`), Fibonacci-Retracement (`Alt + F`) und flüchtiges Messwerkzeug (`Alt + M` für Preis-, Prozent-, Kerzen- und Zeitspanne).
+  - Zweipunkt-Werkzeuge unterstützen sowohl Klick–Klick als auch Ziehen–Loslassen; `Shift` richtet Trendlinien, Strahlen und Kanäle an 0°/45°/90° aus.
+  - Hilfsschalter unten in der Leiste: **Magnet** (rastet Anker an Kerzen-OHLC ein), **Zeichenmodus halten** (bleibt nach dem Zeichnen im gewählten Werkzeug), **Zeichnungen ein-/ausblenden** und **Löschen** (entfernt die markierte Zeichnung oder, ohne Auswahl, alle Zeichnungen des aktuellen Charts).
+  - Ein Klick auf eine bestehende Zeichnung markiert sie und zeigt ihre Ankerpunkte sowie eine schwebende Kontextleiste oben im Chart für Farbe (6 Farben), Linienart (durchgezogen/gestrichelt), Linienstärke (dünn/mittel) und Löschen. Ziehen an einem Anker ändert Form oder Größe, Ziehen am Körper verschiebt die ganze Zeichnung.
+  - `Entf` oder Rücktaste löscht die markierte Zeichnung (bzw. die unter der Maus), `Esc` oder Rechtsklick bricht laufende Entwürfe ab und kehrt zum Fadenkreuz zurück. `Befehl + Z` / `Strg + Z` macht die letzte Zeichenänderung rückgängig, `Befehl + Shift + Z` / `Strg + Y` / `Strg + Shift + Z` stellt sie wieder her.
+  - Zeichnungen sind über Zeit und Preis verankert, gelten je Symbol über alle Kerzengrößen und Fenster hinweg und werden in `zeichnungen.json` im Benutzerordner gespeichert. Vorhandene Linien aus `linien.txt` werden beim ersten Start automatisch übernommen.
 - **Start:** Das Programm öffnet die zuletzt offenen Fenster mit ihrem Chart, an ihrer Stelle und in ihrer Größe. Beim ersten Start zeigt es SPY 5m.
 - **Cache:** Kerzen und aufgelöste Kontrakte liegen im Ordner `cache` neben den gespeicherten Fenstern. Beim Start und bei jedem Wechsel steht der zuletzt gesehene Chart sofort da; von der TWS kommt nur, was seitdem fehlt. Weicht eine ältere Kerze ab, etwa nach einem Split, lädt der Chart neu. Der Ordner darf jederzeit gelöscht werden. Mitschnitte mit `--record` nutzen keinen Cache.
 - **Terminal:** `cargo run --release -p kerzen-watch -- [SYMBOL BARSIZE] [--host H --port P]`.

@@ -318,26 +318,7 @@ impl SettingsLayout {
 /// fällt deshalb weg, sonst schiene es durch (Bildprüfung Einstellungen).
 pub fn settings_scene(l: &SettingsLayout, scene: &mut Scene) {
     let (x0, y0) = (l.x0, l.y0);
-    let (x1, y1) = (x0 + l.width, y0 + l.height);
-    let box_h = i64::from(l.metrics.box_height(l.scale));
-    let width_of = |t: &str| i64::from(l.metrics.box_width(t, l.scale));
-    let under = |left: i64, top: i64, w: i64, h: i64| {
-        left < x1 && left + w > x0 && top < y1 && top + h > y0
-    };
-    scene.labels.retain(|t| {
-        !under(
-            i64::from(t.left),
-            i64::from(t.top),
-            width_of(&t.text),
-            box_h,
-        )
-    });
-    scene.hints.retain(|h| {
-        let rows = h.text.lines().count().max(1) as i64;
-        let w = h.text.lines().map(width_of).max().unwrap_or(0);
-        let (cx, cy) = (h.center_x.round() as i64, h.center_y.round() as i64);
-        !under(cx - w / 2, cy - rows * box_h / 2, w, rows * box_h)
-    });
+    scene.occlude_overlay((x0, y0, l.width, l.height), l.metrics, l.scale);
     let clip = area(x0, y0, l.width, l.height);
     scene
         .overlays

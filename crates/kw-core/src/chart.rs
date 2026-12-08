@@ -26,6 +26,7 @@
 use crate::bar::Bar;
 use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
+use crate::drawings::{self, DrawingLayer};
 use crate::geometry::{self, Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_axis::price_axis;
@@ -203,6 +204,9 @@ pub struct Decor<'a> {
     /// ab dort liegt ein dezenter Hintergrund ([`Ink::WeekendBack`]) samt
     /// Trennlinie unter den Kerzen.
     pub weekend_from: Option<i64>,
+    /// Zeichentools (Trendlinien, horizontale/vertikale Linien, Zonen,
+    /// Kanäle, Fibonacci, Messwerkzeug).
+    pub drawings: Option<&'a DrawingLayer<'a>>,
 }
 
 fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
@@ -240,8 +244,10 @@ fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
 
 /// Texte der Preislinien, die [`chart_scene`] noch einordnet.
 struct LineLabels {
-    /// An der Preisachse: obere Kante des Kastens und Text.
-    axis: Vec<(i64, Label)>,
+    /// An der Preisachse: gewünschte obere Kante, Farbe des Kastens und Text.
+    /// Wird gemeinsam mit horizontalen Zeichnungen gestapelt, bevor Hintergründe
+    /// und Texte ausgegeben werden.
+    axis: Vec<(i64, Ink, Label)>,
     /// In der Fläche: Hintergrund (links, oben, Breite, Höhe) und Text. Die
     /// Hintergründe zeichnet [`chart_scene`] erst, wenn klar ist, welche
     /// Texte dem Fadenkreuz weichen.
@@ -397,19 +403,14 @@ fn draw_lines(
             plot.push((top, k, l.kind, l.text.clone()));
         }
     }
-    axis.sort_by_key(|&(t, k, ..)| (t, k));
-    let mut tops: Vec<i64> = axis.iter().map(|a| a.0).collect();
-    stack(&mut tops, box_h, 0, ph - box_h);
     let mut out = LineLabels {
         axis: Vec::new(),
         plot: Vec::new(),
     };
-    for ((_, _, kind, text), top) in axis.into_iter().zip(tops) {
-        scene
-            .overlays
-            .extend(overlay(pw + 1, top, w - pw - 1, box_h, Ink::Line(kind)));
+    for (top, _, kind, text) in axis {
         out.axis.extend(
-            label(text, pw + 1 + pad_x, top, TextStyle::OnLine, price_clip).map(|l| (top, l)),
+            label(text, pw + 1 + pad_x, top, TextStyle::OnLine, price_clip)
+                .map(|l| (top, Ink::Line(kind), l)),
         );
     }
     // Ist die Fläche unter `pin_top` niedriger als ein Text, steht in ihr
@@ -551,7 +552,58 @@ pub fn chart_scene(
         axis.format,
         decor.top + status_h,
     );
-    for (b, _) in &line_labels.axis {
+    let mut draw_time_axis: Vec<(i64, i64, Ink, Label)> = Vec::new();
+    let mut axis_tags: Vec<(i64, usize, Ink, Label)> = line_labels
+        .axis
+        .into_iter()
+        .enumerate()
+        .map(|(k, (top, ink, lab))| (top, k, ink, lab))
+        .collect();
+    if let Some(layer) = decor.drawings {
+        let dl = drawings::draw_layer(
+            &mut scene,
+            bars,
+            view,
+            layout,
+            decor.index,
+            metrics,
+            axis.format,
+            layer,
+        );
+        let base_idx = axis_tags.len();
+        axis_tags.extend(
+            dl.price_axis
+                .into_iter()
+                .enumerate()
+                .map(|(k, (top, ink, lab))| (top, base_idx + k, ink, lab)),
+        );
+        // Überlappende Zeit-Badges vertikaler Linien vermeiden.
+        let mut raw_time = dl.time_axis;
+        raw_time.sort_by_key(|&(left, ..)| left);
+        let mut last_right: Option<i64> = None;
+        for entry in raw_time {
+            if last_right.is_none_or(|r| entry.0 >= r + 2) {
+                last_right = Some(entry.0 + entry.1);
+                draw_time_axis.push(entry);
+            }
+        }
+        line_labels.plot.extend(dl.plot);
+    }
+    // Positions- und Zeichnungs-Preistags gemeinsam an der Preisachse stapeln,
+    // damit nahe Linien sich niemals gegenseitig überschreiben.
+    let mut stacked_price_axis: Vec<(i64, Ink, Label)> = Vec::new();
+    if ph >= box_h && !axis_tags.is_empty() {
+        axis_tags.sort_by_key(|&(top, k, ..)| (top, k));
+        let mut tops: Vec<i64> = axis_tags.iter().map(|a| a.0).collect();
+        stack(&mut tops, box_h, 0, ph - box_h);
+        for ((_, _, ink, mut lab), top) in axis_tags.into_iter().zip(tops) {
+            if let Ok(top_i32) = i32::try_from(top) {
+                lab.top = top_i32;
+                stacked_price_axis.push((top, ink, lab));
+            }
+        }
+    }
+    for (b, _, _) in &stacked_price_axis {
         prices.retain(|(t, _)| *t + box_h + pad_y <= *b || *t >= *b + box_h + pad_y);
     }
     // Hier kommen die Hintergründe der Texte in der Fläche hinein: über die
@@ -573,6 +625,9 @@ pub fn chart_scene(
             label(l.text, l.left, time_y, style, time_clip).map(|lab| (left, right, lab))
         })
         .collect();
+    for &(dl, dw, _, _) in &draw_time_axis {
+        times.retain(|(l, r, _)| *r + pad_x <= dl || *l >= dl + dw + pad_x);
+    }
 
     if let Some(c) = crosshair::crosshair(bars, view, cursor) {
         let cx = c.column.x - i64::from(p.x0);
@@ -606,6 +661,7 @@ pub fn chart_scene(
                 .extend(label(text, left + pad_x, top, TextStyle::Crosshair, clip));
         }
         times.retain(|(l, r, _)| *r + pad_x <= left || *l >= left + box_w + pad_x);
+        draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= left || dl >= left + box_w);
         // Reicht ein zweizeiliger Kasten in die Preisachse, endet die Achse
         // für Beschriftung und Preiskasten über ihm (Codex S4 R2).
         let gutter_end = if left + box_w > pw + 1 {
@@ -615,7 +671,7 @@ pub fn chart_scene(
         };
         if gutter_end < ph {
             prices.retain(|(t, _)| *t + box_h + pad_y <= gutter_end);
-            line_labels.axis.retain(|(t, _)| *t + box_h <= gutter_end);
+            stacked_price_axis.retain(|(t, _, _)| *t + box_h <= gutter_end);
         }
 
         // Preis an der Maus im Kasten auf der Preisachse, nie unter die
@@ -635,9 +691,7 @@ pub fn chart_scene(
         // Achsenbeschriftungen weichen dem Kasten samt Rand, Texte der
         // Preislinien dem Kasten selbst.
         prices.retain(|(t, _)| *t + box_h + pad_y <= top || *t >= top + box_h + pad_y);
-        line_labels
-            .axis
-            .retain(|(t, _)| *t + box_h <= top || *t >= top + box_h);
+        stacked_price_axis.retain(|(t, _, _)| *t + box_h <= top || *t >= top + box_h);
 
         // Werte links oben in der Fläche: so wenige Zeilen wie möglich,
         // eine, zwei oder vier. Mit Namen steht er vorn oder in einer
@@ -824,21 +878,35 @@ pub fn chart_scene(
             }
         }
     }
-    // Texte der Preislinien in der Fläche weichen den Werten und dem
-    // Zeitkasten des Fadenkreuzes (Codex Optionen R1).
+    // Kästen der Positions- und Zeichnungslinien an den Achsen (unter dem
+    // Fadenkreuz, über der regulären Achsenbeschriftung).
+    let mut axis_backs: Vec<Overlay> = Vec::new();
+    for &(top, ink, _) in &stacked_price_axis {
+        axis_backs.extend(overlay(pw + 1, top, w - pw - 1, box_h, ink));
+    }
+    for &(left, box_w, ink, _) in &draw_time_axis {
+        axis_backs.extend(overlay(left, ph + 1, box_w, h - ph - 1, ink));
+    }
+    // Texte der Preislinien und Zeichnungen in der Fläche weichen den Werten
+    // und dem Zeitkasten des Fadenkreuzes (Codex Optionen R1).
     line_labels
         .plot
         .retain(|(r, _)| !cross_boxes.iter().any(|c| intersects(*r, *c)));
-    let backs: Vec<Overlay> = line_labels
-        .plot
-        .iter()
-        .filter_map(|&((x, y, bw, bh), _)| overlay(x, y, bw, bh, Ink::LabelBack))
+    let backs: Vec<Overlay> = axis_backs
+        .into_iter()
+        .chain(
+            line_labels
+                .plot
+                .iter()
+                .filter_map(|&((x, y, bw, bh), _)| overlay(x, y, bw, bh, Ink::LabelBack)),
+        )
         .collect();
     scene.overlays.splice(plot_backs_at..plot_backs_at, backs);
     // Achsentext vor dem Text des Fadenkreuzes, damit dessen Kästen oben liegen.
     let mut labels: Vec<Label> = prices.into_iter().map(|(_, l)| l).collect();
-    labels.extend(line_labels.axis.into_iter().map(|(_, l)| l));
+    labels.extend(stacked_price_axis.into_iter().map(|(_, _, l)| l));
     labels.extend(times.into_iter().map(|(_, _, l)| l));
+    labels.extend(draw_time_axis.into_iter().map(|(_, _, _, l)| l));
     labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
@@ -1033,6 +1101,7 @@ mod tests {
                 lines: &[],
                 name: None,
                 weekend_from: None,
+                drawings: None,
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2).
             for (scale, decor) in [1.0, 1.25, 1.5, 2.0].into_iter().flat_map(|s| {
@@ -1164,6 +1233,7 @@ mod tests {
                 lines: &[],
                 name: None,
                 weekend_from: None,
+                drawings: None,
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -1226,6 +1296,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1257,6 +1328,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -1323,6 +1395,7 @@ mod tests {
             lines: &lines,
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -1360,6 +1433,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1405,6 +1479,7 @@ mod tests {
             lines: &[],
             name: Some("TESTZ6"),
             weekend_from: None,
+            drawings: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1510,6 +1585,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -1583,6 +1659,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -1659,6 +1736,7 @@ mod tests {
             lines: &lines,
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1735,6 +1813,7 @@ mod tests {
             lines: &lines,
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1836,6 +1915,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: None,
+            drawings: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1876,6 +1956,7 @@ mod tests {
             lines: &[],
             name: None,
             weekend_from: Some(data[30].time),
+            drawings: None,
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -1897,5 +1978,72 @@ mod tests {
         assert_eq!(sep[0].x, back[0].x);
         let x = i128::from(sep[0].x);
         assert!(view.local_column(29) < x && x < view.local_column(30));
+    }
+
+    #[test]
+    fn horizontal_drawings_and_position_lines_stack_together_on_price_axis() {
+        let data = bars(80);
+        let tick = Tick::of(0.25);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let layout = ChartLayout::new(1000, 600, 1.0, METRICS, price_chars(&data, tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let mid = data[40].close;
+        let pos = [crate::PriceLine {
+            price: mid,
+            kind: crate::LineKind::ShortPut,
+            text: "-1 P".into(),
+            dashed: false,
+        }];
+        let drawn = [
+            crate::Drawing {
+                id: 1,
+                shape: crate::DrawingShape::HorizontalLine { price: mid + 0.05 },
+                color: crate::DrawingColor::Blue,
+                style: crate::LineStyle::Solid,
+                width: crate::StrokeWidth::Thin,
+            },
+            crate::Drawing {
+                id: 2,
+                shape: crate::DrawingShape::HorizontalLine { price: mid - 0.05 },
+                color: crate::DrawingColor::Teal,
+                style: crate::LineStyle::Solid,
+                width: crate::StrokeWidth::Thin,
+            },
+        ];
+        let layer = crate::DrawingLayer {
+            bar_seconds: 300,
+            drawings: &drawn,
+            draft: None,
+            selected: None,
+            hovered: None,
+            measure: None,
+            magnet_snap: None,
+            hidden: false,
+        };
+        let decor = Decor {
+            index: &index,
+            tick,
+            metrics: METRICS,
+            status: None,
+            gaps: &[],
+            top: 0,
+            lines: &pos,
+            name: None,
+            weekend_from: None,
+            drawings: Some(&layer),
+        };
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let pw = layout.plot.width as i32;
+        let box_h = layout.box_h as i32;
+        let price_labels: Vec<&Label> = scene.labels.iter().filter(|l| l.left > pw).collect();
+        assert!(price_labels.len() >= 3);
+        for (i, a) in price_labels.iter().enumerate() {
+            for b in price_labels.iter().skip(i + 1) {
+                assert!(
+                    !overlaps(a, b, METRICS, 1.0, box_h),
+                    "Preistags auf der Achse überlappen sich: {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }
