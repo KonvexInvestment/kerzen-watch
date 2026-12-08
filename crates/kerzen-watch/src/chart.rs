@@ -64,16 +64,7 @@ impl Chart {
     }
 }
 
-/// Wie sich die Kerzen eines Charts seit den letzten Achsen geändert haben.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    /// Beliebig, auch Tick oder Zeitzone: alles neu.
-    Full,
-    /// Nur die letzte Kerze hat neue Werte.
-    LastBar,
-    /// Am Ende kam genau eine Kerze dazu.
-    Appended,
-}
+pub use kw_core::Change;
 
 /// Zeitachse, Tick, Breite der Preisachse, Textmaße und Mindestgröße des
 /// Fensters eines Charts.

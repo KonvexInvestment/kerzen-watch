@@ -127,6 +127,18 @@ impl FromStr for BarSize {
     }
 }
 
+/// Wie sich die Kerzen eines Charts seit der letzten Rechnung geändert
+/// haben (Achsen, Indikatoren).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Beliebig, auch Tick oder Zeitzone: alles neu.
+    Full,
+    /// Nur die letzte Kerze hat neue Werte.
+    LastBar,
+    /// Am Ende kam genau eine Kerze dazu.
+    Appended,
+}
+
 /// Eine Kerze. `time` ist der Beginn der Kerze in UTC-Sekunden.
 ///
 /// `volume` ist das gehandelte Volumen (IB `TRADES`: Aktien in Stück,
