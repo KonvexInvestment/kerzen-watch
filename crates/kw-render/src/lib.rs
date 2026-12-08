@@ -32,11 +32,28 @@ pub struct Renderer {
     vector: VectorRenderer,
     text: TextLayer,
     palette: Palette,
-    underlay_end: u32,
-    candle_end: u32,
-    overlay_end: u32,
-    chart_stroke_end: u32,
-    total_stroke_end: u32,
+    /// Je Ebene der Szene ([`kw_core::Scene::passes`]) ihre Ausschnitte in
+    /// den Puffern.
+    passes: Vec<PassRanges>,
+}
+
+/// Ausschnitte einer Ebene in den Puffern von Rechtecken, Füllungen und
+/// Linien.
+#[derive(Debug, Clone, Default)]
+struct PassRanges {
+    underlays: std::ops::Range<u32>,
+    candles: std::ops::Range<u32>,
+    overlays: std::ops::Range<u32>,
+    fills: std::ops::Range<u32>,
+    chart_strokes: std::ops::Range<u32>,
+    ui_strokes: std::ops::Range<u32>,
+}
+
+/// Bereich `start..start + len`, an `u32` gekappt.
+fn span(start: &mut u32, len: usize) -> std::ops::Range<u32> {
+    let s = *start;
+    *start = s.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+    s..*start
 }
 
 impl Renderer {
@@ -51,11 +68,7 @@ impl Renderer {
             vector: VectorRenderer::new(device, format),
             text: TextLayer::new(device, queue, format),
             palette,
-            underlay_end: 0,
-            candle_end: 0,
-            overlay_end: 0,
-            chart_stroke_end: 0,
-            total_stroke_end: 0,
+            passes: Vec::new(),
         }
     }
 
@@ -85,55 +98,50 @@ impl Renderer {
             h: o.h,
             color: palette.ink(o.ink),
         };
-        let underlay_len = scene.underlays.len();
-        let candle_len = scene.rects.len();
-        let overlay_len = scene.overlays.len();
-        self.underlay_end = u32::try_from(underlay_len).unwrap_or(u32::MAX);
-        self.candle_end =
-            u32::try_from(underlay_len.saturating_add(candle_len)).unwrap_or(u32::MAX);
-        self.overlay_end = u32::try_from(
-            underlay_len
-                .saturating_add(candle_len)
-                .saturating_add(overlay_len),
-        )
-        .unwrap_or(u32::MAX);
-        // Reihenfolge im Puffer: Unterlagen, Kerzen, Zusätze; beim Zeichnen
-        // liegen Füllungen dazwischen (unter Kerzen) und Linien darüber.
-        let rects: Vec<ColoredRect> = scene
-            .underlays
-            .iter()
-            .map(ink)
-            .chain(scene.rects.iter().map(|r| ColoredRect {
-                x: r.x,
-                y: r.y,
-                w: r.w,
-                h: r.h,
-                color: palette.of(r.direction),
-            }))
-            .chain(scene.overlays.iter().map(ink))
-            .collect();
+        let passes = scene.passes();
+        // Je Ebene in den Puffern: Unterlagen, Kerzen, Zusätze bzw.
+        // Chart-Linien, UI-Symbole; beim Zeichnen liegen Füllungen zwischen
+        // Unterlagen und Kerzen.
+        let mut rects: Vec<ColoredRect> = Vec::new();
+        let (mut r, mut f, mut st) = (0u32, 0u32, 0u32);
+        self.passes.clear();
+        for p in &passes {
+            let underlays = span(&mut r, p.underlays.len());
+            rects.extend(p.underlays.iter().map(ink));
+            let candles = span(&mut r, p.rects.len());
+            rects.extend(p.rects.iter().map(|c| ColoredRect {
+                x: c.x,
+                y: c.y,
+                w: c.w,
+                h: c.h,
+                color: palette.of(c.direction),
+            }));
+            let overlays = span(&mut r, p.overlays.len());
+            rects.extend(p.overlays.iter().map(ink));
+            // Gleiche Reihenfolge wie in `VectorRenderer::prepare`.
+            let fill_range = span(&mut f, p.fills.len());
+            let chart_strokes = span(&mut st, p.strokes.len());
+            let ui_strokes = span(&mut st, p.ui_strokes.len());
+            self.passes.push(PassRanges {
+                underlays,
+                candles,
+                overlays,
+                fills: fill_range,
+                chart_strokes,
+                ui_strokes,
+            });
+        }
         self.rects
             .prepare_colored(device, queue, width, height, &rects);
-        self.chart_stroke_end = u32::try_from(scene.strokes.len()).unwrap_or(u32::MAX);
-        self.total_stroke_end =
-            u32::try_from(scene.strokes.len().saturating_add(scene.ui_strokes.len()))
-                .unwrap_or(u32::MAX);
-        self.vector.prepare(
-            device,
-            queue,
-            width,
-            height,
-            &scene.fills,
-            &scene.strokes,
-            &scene.ui_strokes,
-            palette,
-        );
+        self.vector
+            .prepare(device, queue, width, height, &passes, palette);
         self.text
-            .prepare(device, queue, width, height, scale, scene, palette)
+            .prepare(device, queue, width, height, scale, &passes, palette)
     }
 
-    /// Ein Pass: Hintergrund löschen, Unterlagen, Füllungen, Kerzen,
-    /// Zeichnungslinien, Zusatzrechtecke, UI-Vektoren, dann Text.
+    /// Ein Pass: Hintergrund löschen, dann je Ebene Unterlagen, Füllungen,
+    /// Kerzen, Zeichnungslinien, Zusatzrechtecke, UI-Vektoren und Text; jede
+    /// Ebene liegt ganz über der davor.
     pub fn render(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -161,17 +169,16 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.rects.draw_range(&mut pass, 0..self.underlay_end);
-        self.vector.draw_fills(&mut pass);
-        self.rects
-            .draw_range(&mut pass, self.underlay_end..self.candle_end);
-        self.vector
-            .draw_strokes(&mut pass, 0..self.chart_stroke_end);
-        self.rects
-            .draw_range(&mut pass, self.candle_end..self.overlay_end);
-        self.vector
-            .draw_strokes(&mut pass, self.chart_stroke_end..self.total_stroke_end);
-        self.text.draw(&mut pass)
+        for (i, p) in self.passes.iter().enumerate() {
+            self.rects.draw_range(&mut pass, p.underlays.clone());
+            self.vector.draw_fills(&mut pass, p.fills.clone());
+            self.rects.draw_range(&mut pass, p.candles.clone());
+            self.vector.draw_strokes(&mut pass, p.chart_strokes.clone());
+            self.rects.draw_range(&mut pass, p.overlays.clone());
+            self.vector.draw_strokes(&mut pass, p.ui_strokes.clone());
+            self.text.draw(i, &mut pass)?;
+        }
+        Ok(())
     }
 
     /// Nach jedem gezeigten Bild.

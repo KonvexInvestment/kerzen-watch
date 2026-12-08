@@ -644,7 +644,8 @@ pub fn tooltip_scene(
     x0 = x0.clamp(mx, ww - w - mx);
     y0 = y0.clamp(my, wh - h - my);
 
-    scene.occlude_overlay((x0, y0, w, h), metrics, scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let b = scale.round().max(1.0) as i64;
     scene.overlays.extend(overlay(x0, y0, w, h, Ink::LabelBack));
     for (rx, ry, rw, rh) in [
@@ -740,7 +741,7 @@ mod tests {
             METRICS,
             &mut scene,
         );
-        assert_eq!(scene.labels.len(), 1);
+        assert_eq!(scene.all_labels().count(), 1);
     }
 
     #[test]
@@ -763,8 +764,11 @@ mod tests {
             METRICS,
             &mut scene,
         );
+        // Die alte Zeile bleibt in der Grundebene, der Tooltip liegt als
+        // eigene Ebene darüber.
         assert_eq!(scene.labels.len(), 1);
-        assert_eq!(scene.labels[0].text, "Trendlinie (Alt+T)");
+        assert_eq!(scene.layers[0].labels.len(), 1);
+        assert_eq!(scene.layers[0].labels[0].text, "Trendlinie (Alt+T)");
 
         // Tooltip über einer Schaltfläche unten rechts bleibt im Fenster.
         let mut above = Scene::default();
@@ -778,8 +782,9 @@ mod tests {
             METRICS,
             &mut above,
         );
-        assert_eq!(above.labels.len(), 1);
-        assert!(above.labels[0].top < 575);
-        assert!(above.labels[0].left + METRICS.box_width(&above.labels[0].text, 1.0) as i32 <= 800);
+        let tip = &above.layers[0].labels;
+        assert_eq!(tip.len(), 1);
+        assert!(tip[0].top < 575);
+        assert!(tip[0].left + METRICS.box_width(&tip[0].text, 1.0) as i32 <= 800);
     }
 }

@@ -397,3 +397,71 @@ fn every_byte_survives_the_clear_path() {
         assert_eq!(image.at(0, 0), level(i).rgba(), "Stufe {i}");
     }
 }
+
+/// Eine Ebene ([`Scene::layer`]) liegt ganz über der Szene, auch über ihrem
+/// Text: Unter einem deckenden Menükasten bleibt kein Pixel des Textes,
+/// daneben ist der Text da; der Text der Ebene liegt auf ihrem Kasten.
+#[test]
+fn a_layer_covers_text_below_and_shows_its_own() {
+    use kw_core::{Ink, Label, Overlay, TextStyle};
+    let (w, h) = (200, 60);
+    let clip = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: w,
+        height: h,
+    };
+    let label = |text: &str, left: i32| Label {
+        text: text.into(),
+        left,
+        top: 20,
+        style: TextStyle::Normal,
+        clip,
+    };
+    let mut scene = Scene::default();
+    // Text links (frei) und rechts (unter dem Kasten).
+    scene.labels.push(label("WWWW", 4));
+    scene.labels.push(label("WWWW", 120));
+    let layer = scene.layer();
+    layer.overlays.push(Overlay {
+        x: 110,
+        y: 10,
+        w: 90,
+        h: 40,
+        ink: Ink::PanelBack,
+    });
+    let image = render(w, h, 1.0, &scene);
+    let p = Palette::default();
+    let (bg, panel) = (p.background.rgba(), p.panel_back.rgba());
+    let left_text = (0..60)
+        .flat_map(|x| (10..50).map(move |y| (x, y)))
+        .filter(|&(x, y)| image.at(x, y) != bg)
+        .count();
+    assert!(left_text > 0, "freier Text fehlt");
+    for x in 110..200 {
+        for y in 10..50 {
+            assert_eq!(image.at(x, y), panel, "Pixel ({x}, {y}) unter dem Kasten");
+        }
+    }
+
+    // Text der Ebene liegt über ihrem Kasten, und im selben Bild bleibt der
+    // freie Text der Grundebene genau gleich: beide Textebenen werden
+    // gezeichnet, nicht nur die letzte.
+    let mut with_text = scene.clone();
+    with_text.layers[0].labels.push(label("MENU", 125));
+    let both = render(w, h, 1.0, &with_text);
+    let on_panel = (110..200)
+        .flat_map(|x| (10..50).map(move |y| (x, y)))
+        .filter(|&(x, y)| both.at(x, y) != panel)
+        .count();
+    assert!(on_panel > 0, "Text der Ebene fehlt");
+    for x in 0..110 {
+        for y in 0..h {
+            assert_eq!(
+                both.at(x, y),
+                image.at(x, y),
+                "Pixel ({x}, {y}) der Grundebene"
+            );
+        }
+    }
+}

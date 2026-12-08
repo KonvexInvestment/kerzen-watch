@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use kw_core::{Fill, PlotRect, Stroke};
+use kw_core::{Fill, PlotRect, Scene, Stroke};
 
 use crate::color::Palette;
 
@@ -126,22 +126,34 @@ impl VectorRenderer {
         }
     }
 
-    /// Lädt Füllungen und Linien (Chart-Linien gefolgt von UI-Symbolen) für
-    /// ein Ziel von `width × height` physischen Pixeln.
-    #[allow(clippy::too_many_arguments)]
+    /// Lädt Füllungen und Linien aller Ebenen ([`Scene::passes`]) für ein
+    /// Ziel von `width × height` physischen Pixeln, direkt aus der Szene
+    /// ohne Kopie. Reihenfolge in den Puffern: Füllungen Ebene für Ebene;
+    /// Linien je Ebene erst die Chart-Linien, dann die UI-Symbole.
+    /// Gezeichnet wird in Ausschnitten ([`Self::draw_fills`],
+    /// [`Self::draw_strokes`]), die der Aufrufer in derselben Reihenfolge
+    /// zählt.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
-        fills: &[Fill],
-        chart_strokes: &[Stroke],
-        ui_strokes: &[Stroke],
+        passes: &[&Scene],
         palette: &Palette,
     ) {
-        self.fill_count = u32::try_from(fills.len()).unwrap_or(u32::MAX);
-        let total_strokes = chart_strokes.len().saturating_add(ui_strokes.len());
+        let fills = || passes.iter().flat_map(|p| p.fills.iter());
+        let strokes = || {
+            passes
+                .iter()
+                .flat_map(|p| p.strokes.iter().chain(p.ui_strokes.iter()))
+        };
+        let total_fills: usize = passes.iter().map(|p| p.fills.len()).sum();
+        let total_strokes: usize = passes
+            .iter()
+            .map(|p| p.strokes.len() + p.ui_strokes.len())
+            .sum();
+        self.fill_count = u32::try_from(total_fills).unwrap_or(u32::MAX);
         self.stroke_count = u32::try_from(total_strokes).unwrap_or(u32::MAX);
         if self.fill_count == 0 && self.stroke_count == 0 {
             return;
@@ -152,13 +164,14 @@ impl VectorRenderer {
         }
         queue.write_buffer(&self.uniform, 0, &screen);
 
-        let needed_fills = fills.len() as u64;
+        let needed_fills = total_fills as u64;
         if needed_fills > self.fill_capacity {
             self.fill_capacity = needed_fills.next_power_of_two();
             self.fill_instances = instance_buffer(device, "vector.fills", self.fill_capacity);
         }
-        if !fills.is_empty() {
-            queue.write_buffer(&self.fill_instances, 0, &encode_fills(fills, palette));
+        if total_fills > 0 {
+            let bytes = encode_fills_counted(fills(), total_fills, palette);
+            queue.write_buffer(&self.fill_instances, 0, &bytes);
         }
 
         let needed_strokes = total_strokes as u64;
@@ -167,14 +180,17 @@ impl VectorRenderer {
             self.stroke_instances = instance_buffer(device, "vector.strokes", self.stroke_capacity);
         }
         if total_strokes > 0 {
-            let bytes = encode_strokes(chart_strokes.iter().chain(ui_strokes.iter()), palette);
+            let bytes = encode_strokes_counted(strokes(), total_strokes, palette);
             queue.write_buffer(&self.stroke_instances, 0, &bytes);
         }
     }
 
-    /// Zeichnet alle vorbereiteten Füllungen.
-    pub fn draw_fills(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.fill_count == 0 {
+    /// Zeichnet einen Ausschnitt der vorbereiteten Füllungen (die einer
+    /// Ebene).
+    pub fn draw_fills(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>) {
+        let start = range.start.min(self.fill_count);
+        let end = range.end.min(self.fill_count);
+        if start >= end {
             return;
         }
         pass.set_pipeline(&self.fill_pipeline);
@@ -184,11 +200,11 @@ impl VectorRenderer {
             self.fill_instances
                 .slice(..u64::from(self.fill_count) * INSTANCE_SIZE),
         );
-        pass.draw(0..4, 0..self.fill_count);
+        pass.draw(0..4, start..end);
     }
 
-    /// Zeichnet einen Ausschnitt der vorbereiteten Linien (`0..chart_len` für
-    /// Zeichnungen im Chart, `chart_len..total` für UI-Symbole).
+    /// Zeichnet einen Ausschnitt der vorbereiteten Linien (etwa die
+    /// Chart-Linien oder die UI-Symbole einer Ebene).
     pub fn draw_strokes(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>) {
         let start = range.start.min(self.stroke_count);
         let end = range.end.min(self.stroke_count);
@@ -230,8 +246,20 @@ fn push_f32s(out: &mut Vec<u8>, values: [f32; 16]) {
 }
 
 /// Instanzdaten für [`Fill`].
-pub fn encode_fills(fills: &[Fill], palette: &Palette) -> Vec<u8> {
-    let mut out = Vec::with_capacity(fills.len() * INSTANCE_SIZE as usize);
+pub fn encode_fills<'a>(fills: impl IntoIterator<Item = &'a Fill>, palette: &Palette) -> Vec<u8> {
+    let iter = fills.into_iter();
+    let (hint, _) = iter.size_hint();
+    encode_fills_counted(iter, hint, palette)
+}
+
+/// Wie [`encode_fills`], mit der Zahl der Füllungen für die Reserve (die
+/// Iteratoren über Ebenen kennen sie nicht).
+fn encode_fills_counted<'a>(
+    fills: impl Iterator<Item = &'a Fill>,
+    count: usize,
+    palette: &Palette,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count * INSTANCE_SIZE as usize);
     for f in fills {
         let c = palette.ink(f.ink).linear();
         let a = f32::from(f.alpha) / 255.0;
@@ -268,8 +296,17 @@ pub fn encode_strokes<'a>(
 ) -> Vec<u8> {
     let iter = strokes.into_iter();
     let (hint, _) = iter.size_hint();
-    let mut out = Vec::with_capacity(hint * INSTANCE_SIZE as usize);
-    for s in iter {
+    encode_strokes_counted(iter, hint, palette)
+}
+
+/// Wie [`encode_strokes`], mit der Zahl der Linien für die Reserve.
+fn encode_strokes_counted<'a>(
+    strokes: impl Iterator<Item = &'a Stroke>,
+    count: usize,
+    palette: &Palette,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count * INSTANCE_SIZE as usize);
+    for s in strokes {
         let c = palette.ink(s.ink).linear();
         let a = f32::from(s.alpha) / 255.0;
         let clip = clip_vec(s.clip);

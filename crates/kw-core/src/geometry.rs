@@ -36,7 +36,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::bar::Bar;
 use crate::price_lines::LineKind;
-use crate::text::TextMetrics;
 use crate::view::{PlotRect, Viewport};
 
 /// Farbauswahl für Zeichnungen im Chart.
@@ -381,9 +380,97 @@ pub struct Scene {
     pub labels: Vec<Label>,
     /// Klickflächen (nicht gezeichnet).
     pub targets: Vec<Target>,
+    /// Ebenen über allem davor, in Reihenfolge (Menüs, Listen, Tooltips,
+    /// schwebende Leisten, Toasts; [`Scene::layer`]). Jede wird vollständig
+    /// mit Flächen, Linien und Text über die Szene und die Ebenen davor
+    /// gezeichnet. So verdeckt ein Menü auch den Text darunter, ohne ihn aus
+    /// der Szene zu nehmen.
+    pub layers: Vec<Scene>,
 }
 
+/// Höchstzahl unbedeckter Reste in [`Scene::layer_covers`]; darüber gilt ein
+/// Kasten als sichtbar.
+const MAX_COVER_PIECES: usize = 256;
+
 impl Scene {
+    /// Beginnt eine neue Ebene über allem, was schon in der Szene steht,
+    /// und gibt sie zum Füllen zurück.
+    pub fn layer(&mut self) -> &mut Scene {
+        self.layers.push(Scene::default());
+        self.layers.last_mut().expect("Ebene wurde eben angelegt")
+    }
+
+    /// Die Szene und ihre Ebenen in Zeichenreihenfolge, je Eintrag nur mit
+    /// den eigenen Teilen (ohne `layers`): zuerst die Szene selbst, dann jede
+    /// Ebene samt ihren Ebenen.
+    pub fn passes(&self) -> Vec<&Scene> {
+        let mut out = vec![self];
+        for l in &self.layers {
+            out.extend(l.passes());
+        }
+        out
+    }
+
+    /// `true`, wenn der Kasten `x..x+w`, `y..y+h` (physisch) ganz unter den
+    /// Zusatzrechtecken der Ebenen über der Grundebene liegt, einzeln oder
+    /// zusammen, also verdeckt ist: Menüs, Listen, Tooltips, Leisten und
+    /// Toasts haben deckende Hintergründe. Gedacht für Texte der
+    /// Grundebene. Bleibt ein Pixel frei, gilt der Kasten als sichtbar; ein
+    /// leerer Kasten ist nie verdeckt.
+    pub fn layer_covers(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let (x0, y0) = (i64::from(x), i64::from(y));
+        let (x1, y1) = (x0 + i64::from(w), y0 + i64::from(h));
+        // Unbedeckte Reste des Kastens, je `(x0, y0, x1, y1)`; `next` wird
+        // je Rechteck wiederverwendet.
+        let mut rest = vec![(x0, y0, x1, y1)];
+        let mut next = Vec::new();
+        for o in self.passes().into_iter().skip(1).flat_map(|p| &p.overlays) {
+            let (ox0, oy0) = (i64::from(o.x), i64::from(o.y));
+            let (ox1, oy1) = (ox0 + i64::from(o.w), oy0 + i64::from(o.h));
+            // Rechtecke neben dem Kasten ändern nichts.
+            if ox0 >= x1 || ox1 <= x0 || oy0 >= y1 || oy1 <= y0 {
+                continue;
+            }
+            next.clear();
+            for &(ax0, ay0, ax1, ay1) in &rest {
+                let (ix0, iy0) = (ax0.max(ox0), ay0.max(oy0));
+                let (ix1, iy1) = (ax1.min(ox1), ay1.min(oy1));
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    next.push((ax0, ay0, ax1, ay1));
+                    continue;
+                }
+                // Bis zu vier Reste: oben, unten, links, rechts.
+                for r in [
+                    (ax0, ay0, ax1, iy0),
+                    (ax0, iy1, ax1, ay1),
+                    (ax0, iy0, ix0, iy1),
+                    (ix1, iy0, ax1, iy1),
+                ] {
+                    if r.0 < r.2 && r.1 < r.3 {
+                        next.push(r);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return true;
+            }
+            // Sehr zerklüftet: lieber als sichtbar werten.
+            if next.len() > MAX_COVER_PIECES {
+                return false;
+            }
+            std::mem::swap(&mut rest, &mut next);
+        }
+        false
+    }
+
+    /// Alle Textzeilen der Szene und ihrer Ebenen in Zeichenreihenfolge.
+    pub fn all_labels(&self) -> impl Iterator<Item = &Label> {
+        self.passes().into_iter().flat_map(|p| p.labels.iter())
+    }
+
     /// Verschiebt alles um `dx`, `dy` physische Pixel: Rechtecke, Unterlagen,
     /// Füllungen, Linien, Zusatzrechtecke, Hinweise und Textzeilen samt ihren
     /// Ausschnitten. Ganzzahlige Koordinaten bleiben am Rand von `i32` stehen,
@@ -428,6 +515,9 @@ impl Scene {
         }
         for t in &mut self.targets {
             shift(&mut t.rect);
+        }
+        for l in &mut self.layers {
+            l.translate(dx, dy);
         }
     }
 
@@ -518,105 +608,16 @@ impl Scene {
             }
             None => false,
         });
-    }
-
-    /// Entfernt bereits gesetzte Texte, Hinweise und UI-Symbole unter einem
-    /// überlagernden Kasten `(x0, y0, w, h)` (physisch), etwa für Menüs,
-    /// Suchlisten, Tooltips und schwebende Leisten. Nötig, weil die Grafik
-    /// allen Text nach allen Flächen zeichnet.
-    pub fn occlude_overlay(
-        &mut self,
-        rect: (i64, i64, i64, i64),
-        metrics: TextMetrics,
-        scale: f64,
-    ) {
-        let (x0, y0, w, h) = rect;
-        if w <= 0 || h <= 0 {
-            return;
+        for l in &mut self.layers {
+            l.clip_to(area);
         }
-        let (x1, y1) = (x0 + w, y0 + h);
-        let box_h = i64::from(metrics.box_height(scale));
-        let width_of = |t: &str| i64::from(metrics.box_width(t, scale));
-        let under = |left: i64, top: i64, rw: i64, rh: i64| {
-            left < x1 && left + rw > x0 && top < y1 && top + rh > y0
-        };
-        self.labels.retain(|t| {
-            !under(
-                i64::from(t.left),
-                i64::from(t.top),
-                width_of(&t.text),
-                box_h,
-            )
-        });
-        self.hints.retain(|hint| {
-            let rows = hint.text.lines().count().max(1) as i64;
-            let hw = hint.text.lines().map(width_of).max().unwrap_or(0);
-            let (cx, cy) = (hint.center_x.round() as i64, hint.center_y.round() as i64);
-            !under(cx - hw / 2, cy - rows * box_h / 2, hw, rows * box_h)
-        });
-        self.ui_strokes.retain_mut(|s| {
-            let pad = s.width * 0.5 + 1.0;
-            let clip_x0 = i64::from(s.clip.x0);
-            let clip_y0 = i64::from(s.clip.y0);
-            let clip_x1 = clip_x0 + i64::from(s.clip.width);
-            let clip_y1 = clip_y0 + i64::from(s.clip.height);
-            let sx0 = ((s.x0.min(s.x1) - pad).floor() as i64).max(clip_x0);
-            let sy0 = ((s.y0.min(s.y1) - pad).floor() as i64).max(clip_y0);
-            let sx1 = ((s.x0.max(s.x1) + pad).ceil() as i64).min(clip_x1);
-            let sy1 = ((s.y0.max(s.y1) + pad).ceil() as i64).min(clip_y1);
-            if sx1 <= sx0 || sy1 <= sy0 {
-                return false;
-            }
-            if sx1 <= x0 || sx0 >= x1 || sy1 <= y0 || sy0 >= y1 {
-                return true;
-            }
-            // Vollständig verdeckt.
-            if x0 <= sx0 && x1 >= sx1 && y0 <= sy0 && y1 >= sy1 {
-                return false;
-            }
-            // Teilweise verdeckt entlang genau einer Kante: Clip-Rechteck auf
-            // den sichtbaren Rest beschneiden, damit keine halben Symbole
-            // durchscheinen oder Linien abbrechen.
-            let mut nx0 = clip_x0;
-            let mut ny0 = clip_y0;
-            let mut nx1 = clip_x1;
-            let mut ny1 = clip_y1;
-            if x0 <= sx0 && x1 >= sx1 {
-                if y0 <= sy0 && y1 < sy1 {
-                    ny0 = ny0.max(y1);
-                } else if y0 > sy0 && y1 >= sy1 {
-                    ny1 = ny1.min(y0);
-                } else {
-                    return false;
-                }
-            } else if y0 <= sy0 && y1 >= sy1 {
-                if x0 <= sx0 && x1 < sx1 {
-                    nx0 = nx0.max(x1);
-                } else if x0 > sx0 && x1 >= sx1 {
-                    nx1 = nx1.min(x0);
-                } else {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-            if nx1 <= nx0 || ny1 <= ny0 {
-                return false;
-            }
-            s.clip = PlotRect {
-                x0: i32::try_from(nx0).unwrap_or(i32::MAX),
-                y0: i32::try_from(ny0).unwrap_or(i32::MAX),
-                width: u32::try_from(nx1 - nx0).unwrap_or(0),
-                height: u32::try_from(ny1 - ny0).unwrap_or(0),
-            };
-            true
-        });
     }
 
-    /// Hängt `other` an. Gezeichnet wird je Ebene: alle Unterlagen vor allen
+    /// Hängt `other` an. Gezeichnet wird je Art: alle Unterlagen vor allen
     /// Füllungen vor allen Kerzen vor allen Zeichnungslinien vor allen
     /// Zusatzrechtecken vor allen UI-Symbolen vor allem Text; innerhalb einer
-    /// Ebene kommt `other` nach dem, was schon da ist.
+    /// Art kommt `other` nach dem, was schon da ist. Die Ebenen von `other`
+    /// kommen hinter die vorhandenen ([`Scene::layers`]).
     pub fn append(&mut self, other: Scene) {
         let Scene {
             underlays,
@@ -628,6 +629,7 @@ impl Scene {
             ui_strokes,
             labels,
             targets,
+            layers,
         } = other;
         self.underlays.extend(underlays);
         self.fills.extend(fills);
@@ -638,6 +640,7 @@ impl Scene {
         self.ui_strokes.extend(ui_strokes);
         self.labels.extend(labels);
         self.targets.extend(targets);
+        self.layers.extend(layers);
     }
 }
 
@@ -968,7 +971,75 @@ mod tests {
                 rect: clip,
                 tag: TargetTag::RemoveIndicator(tag as usize),
             }],
+            layers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn layers_draw_in_order_and_move_and_clip_with_the_scene() {
+        let label = |text: &str, left: i32| Label {
+            text: text.into(),
+            left,
+            top: 5,
+            style: TextStyle::Normal,
+            clip: PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 100,
+                height: 100,
+            },
+        };
+        let mut a = Scene::default();
+        a.labels.push(label("unten", 10));
+        a.layer().labels.push(label("Menü", 20));
+        let mut b = Scene::default();
+        b.labels.push(label("Zelle", 30));
+        b.layer().labels.push(label("Tooltip", 40));
+        a.append(b);
+        // Inhalt von `b` geht in die Grundebene, seine Ebene hinter die von `a`.
+        let order: Vec<&str> = a.all_labels().map(|l| l.text.as_str()).collect();
+        assert_eq!(order, ["unten", "Zelle", "Menü", "Tooltip"]);
+        assert_eq!(a.passes().len(), 3);
+        // Verschachtelte Ebenen kommen direkt hinter ihre Ebene.
+        a.layers[0].layer().labels.push(label("Untermenü", 50));
+        let order: Vec<&str> = a.all_labels().map(|l| l.text.as_str()).collect();
+        assert_eq!(order, ["unten", "Zelle", "Menü", "Untermenü", "Tooltip"]);
+        a.translate(5, 0);
+        assert_eq!(a.layers[0].labels[0].left, 25);
+        assert_eq!(a.layers[0].layers[0].labels[0].left, 55);
+        assert_eq!(a.layers[0].labels[0].clip.x0, 5);
+        a.clip_to(PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 10,
+            height: 10,
+        });
+        assert_eq!(a.layers[1].labels[0].clip.width, 5);
+    }
+
+    #[test]
+    fn layer_covers_needs_the_whole_box_under_the_layers_together() {
+        let ov = |x, y, w, h| Overlay {
+            x,
+            y,
+            w,
+            h,
+            ink: Ink::PanelBack,
+        };
+        let mut s = Scene::default();
+        // Kästen der Grundebene verdecken nichts.
+        s.overlays.push(ov(0, 0, 100, 100));
+        assert!(!s.layer_covers(10, 10, 20, 10));
+        // Linke Hälfte: halb verdeckt bleibt sichtbar.
+        s.layer().overlays.push(ov(0, 0, 20, 100));
+        assert!(!s.layer_covers(10, 10, 20, 10));
+        assert!(s.layer_covers(10, 10, 10, 10));
+        // Rechte Hälfte in einer zweiten Ebene: zusammen ganz verdeckt.
+        s.layer().overlays.push(ov(20, 5, 50, 20));
+        assert!(s.layer_covers(10, 10, 20, 10));
+        // Ein Pixel unten ragt heraus.
+        assert!(!s.layer_covers(10, 10, 20, 16));
+        assert!(!s.layer_covers(10, 10, 0, 10));
     }
 
     #[test]

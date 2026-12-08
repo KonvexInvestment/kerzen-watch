@@ -45,15 +45,21 @@ impl std::fmt::Display for TextError {
 
 impl std::error::Error for TextError {}
 
-/// Schriftsystem, Atlas, Renderer und geformte Zeilen.
+/// Eine vorbereitete Zeile: Text, links, oben, Farbe, Ausschnitt.
+type Line<'a> = (&'a str, f32, f32, Srgb8, PlotRect);
+
+/// Schriftsystem, Atlas, Renderer und geformte Zeilen. Je Ebene der Szene
+/// ([`Scene::passes`]) ein eigener Renderer, damit der Text einer Ebene
+/// über den Flächen der Ebenen davor liegt; Atlas und Formen teilen sie.
 pub struct TextLayer {
     font_system: FontSystem,
     swash: SwashCache,
     viewport: glyphon::Viewport,
     atlas: TextAtlas,
-    renderer: TextRenderer,
+    renderers: Vec<TextRenderer>,
     shaped: HashMap<String, Buffer>,
-    active: bool,
+    /// Je Ebene: vorbereitet und mit Text.
+    active: Vec<bool>,
 }
 
 /// Schriftsystem nur mit der mitgelieferten Schrift.
@@ -130,13 +136,14 @@ impl TextLayer {
             swash: SwashCache::new(),
             viewport,
             atlas,
-            renderer,
+            renderers: vec![renderer],
             shaped: HashMap::new(),
-            active: false,
+            active: Vec::new(),
         }
     }
 
-    /// Bereitet die Hinweise und die Textzeilen der Szene vor.
+    /// Bereitet die Hinweise und die Textzeilen jeder Ebene vor
+    /// (`passes`, wie [`Scene::passes`] sie liefert).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -145,56 +152,71 @@ impl TextLayer {
         width: u32,
         height: u32,
         scale: f64,
-        scene: &Scene,
+        passes: &[&Scene],
         palette: &Palette,
     ) -> Result<(), TextError> {
         // Erst nach einem erfolgreichen `prepare` wieder zeichnen: scheitert
         // es (etwa Atlas voll), kann glyphon schon Teile der neuen Lage
         // gesammelt haben, während die Zeilen noch die alten sind.
-        self.active = false;
+        self.active.clear();
         let scale = scale as f32;
-        // (Text, links, oben, Farbe, Ausschnitt)
-        let mut lines: Vec<(&str, f32, f32, Srgb8, PlotRect)> = Vec::new();
-        for hint in &scene.hints {
-            let b = self
-                .shaped
-                .entry(hint.text.clone())
-                .or_insert_with(|| shape(&mut self.font_system, &hint.text));
-            let (w, h) = extent(b);
-            let left = (hint.center_x as f32 - w * scale / 2.0).round();
-            let top = (hint.center_y as f32 - h * scale / 2.0).round();
-            lines.push((&hint.text, left, top, palette.text, hint.clip));
-        }
-        for l in &scene.labels {
-            if !self.shaped.contains_key(&l.text) {
-                let b = shape(&mut self.font_system, &l.text);
-                self.shaped.insert(l.text.clone(), b);
+        let mut per_pass: Vec<Vec<Line<'_>>> = Vec::new();
+        for scene in passes {
+            let mut lines = Vec::new();
+            for hint in &scene.hints {
+                let b = self
+                    .shaped
+                    .entry(hint.text.clone())
+                    .or_insert_with(|| shape(&mut self.font_system, &hint.text));
+                let (w, h) = extent(b);
+                let left = (hint.center_x as f32 - w * scale / 2.0).round();
+                let top = (hint.center_y as f32 - h * scale / 2.0).round();
+                lines.push((hint.text.as_str(), left, top, palette.text, hint.clip));
             }
-            lines.push((
-                &l.text,
-                l.left as f32,
-                l.top as f32,
-                palette.text_of(l.style),
-                l.clip,
+            for l in &scene.labels {
+                if !self.shaped.contains_key(&l.text) {
+                    let b = shape(&mut self.font_system, &l.text);
+                    self.shaped.insert(l.text.clone(), b);
+                }
+                lines.push((
+                    l.text.as_str(),
+                    l.left as f32,
+                    l.top as f32,
+                    palette.text_of(l.style),
+                    l.clip,
+                ));
+            }
+            per_pass.push(lines);
+        }
+        while self.renderers.len() < per_pass.len() {
+            self.renderers.push(TextRenderer::new(
+                &mut self.atlas,
+                device,
+                wgpu::MultisampleState::default(),
+                None,
             ));
         }
-        if lines.is_empty() {
-            return Ok(());
+        if per_pass.iter().any(|l| !l.is_empty()) {
+            self.viewport.update(queue, Resolution { width, height });
         }
-        self.viewport.update(queue, Resolution { width, height });
-        let shaped = &self.shaped;
-        let areas = lines.iter().map(|(text, left, top, c, clip)| TextArea {
-            buffer: &shaped[*text],
-            left: *left,
-            top: *top,
-            scale,
-            bounds: bounds(*clip),
-            default_color: color(*c),
-            custom_glyphs: &[],
-        });
-        let prepared = self
-            .renderer
-            .prepare(
+        let mut result = Ok(());
+        let mut active = Vec::with_capacity(per_pass.len());
+        for (renderer, lines) in self.renderers.iter_mut().zip(&per_pass) {
+            if lines.is_empty() || result.is_err() {
+                active.push(false);
+                continue;
+            }
+            let shaped = &self.shaped;
+            let areas = lines.iter().map(|(text, left, top, c, clip)| TextArea {
+                buffer: &shaped[*text],
+                left: *left,
+                top: *top,
+                scale,
+                bounds: bounds(*clip),
+                default_color: color(*c),
+                custom_glyphs: &[],
+            });
+            match renderer.prepare(
                 device,
                 queue,
                 &mut self.font_system,
@@ -202,12 +224,19 @@ impl TextLayer {
                 &self.viewport,
                 areas,
                 &mut self.swash,
-            )
-            .map_err(|e| TextError(e.to_string()));
+            ) {
+                Ok(()) => active.push(true),
+                Err(e) => {
+                    active.push(false);
+                    result = Err(TextError(e.to_string()));
+                }
+            }
+        }
         // Auch nach einem Fehler kürzen, sonst wüchse der Speicher bei
         // wiederholten Fehlern mit wechselnden Texten (Codex S4 R1).
         if self.shaped.len() > CACHE_LIMIT {
-            let used: std::collections::HashSet<&str> = lines.iter().map(|l| l.0).collect();
+            let used: std::collections::HashSet<&str> =
+                per_pass.iter().flatten().map(|l| l.0).collect();
             let keep: HashMap<String, Buffer> = self
                 .shaped
                 .drain()
@@ -215,17 +244,18 @@ impl TextLayer {
                 .collect();
             self.shaped = keep;
         }
-        prepared?;
-        self.active = true;
+        result?;
+        self.active = active;
         Ok(())
     }
 
-    /// Zeichnet den vorbereiteten Text in den laufenden Pass.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> Result<(), TextError> {
-        if !self.active {
+    /// Zeichnet den vorbereiteten Text der Ebene `index` in den laufenden
+    /// Pass.
+    pub fn draw(&self, index: usize, pass: &mut wgpu::RenderPass<'_>) -> Result<(), TextError> {
+        if !self.active.get(index).copied().unwrap_or(false) {
             return Ok(());
         }
-        self.renderer
+        self.renderers[index]
             .render(&self.atlas, &self.viewport, pass)
             .map_err(|e| TextError(e.to_string()))
     }

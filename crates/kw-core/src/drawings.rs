@@ -1969,7 +1969,8 @@ pub fn drawing_bar_scene(
     hover: Option<DrawingBarHit>,
     scene: &mut Scene,
 ) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let clip = area(l.x0, l.y0, l.width, l.height);
     let b = l.scale.round().max(1.0) as i64;
     scene
@@ -2445,7 +2446,7 @@ mod tests {
             Some(DrawingBarHit::Delete),
             &mut scene,
         );
-        assert!(!scene.ui_strokes.is_empty());
+        assert!(scene.passes().iter().any(|p| !p.ui_strokes.is_empty()));
     }
 
     #[test]

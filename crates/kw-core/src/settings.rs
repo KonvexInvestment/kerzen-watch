@@ -573,7 +573,8 @@ impl SettingsLayout {
 /// fällt deshalb weg, sonst schiene es durch (Bildprüfung Einstellungen).
 pub fn settings_scene(l: &SettingsLayout, scene: &mut Scene) {
     let (x0, y0) = (l.x0, l.y0);
-    scene.occlude_overlay((x0, y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let clip = area(x0, y0, l.width, l.height);
     scene
         .overlays
@@ -696,8 +697,7 @@ mod tests {
         let mut scene = Scene::default();
         settings_scene(&l, &mut scene);
         let texts: Vec<(&str, TextStyle)> = scene
-            .labels
-            .iter()
+            .all_labels()
             .map(|t| (t.text.as_str(), t.style))
             .collect();
         assert_eq!(
@@ -719,7 +719,7 @@ mod tests {
             ]
         );
         // Jede Zeile trifft über die ganze Breite.
-        for (label, want) in scene.labels.iter().zip([
+        for (label, want) in scene.all_labels().zip([
             None,
             None,
             Some(SettingsHit::Theme(Theme::Standard)),
@@ -738,7 +738,7 @@ mod tests {
             let x = f64::from(label.left) + 1.0;
             assert_eq!(l.hit(x, y), want, "{}", label.text);
         }
-        let row = scene.labels[3].top as f64 + 1.0;
+        let row = scene.layers[0].labels[3].top as f64 + 1.0;
         assert_eq!(
             l.hit(l.x0 as f64 + 0.5, row),
             Some(SettingsHit::Theme(Theme::Black))
@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(l.hit(l.x0 as f64 - 0.5, row), None, "außerhalb");
         assert!(!l.contains((l.x0 + l.width) as f64, row));
         // Alles bleibt im Menü.
-        for t in &scene.labels {
+        for t in scene.all_labels() {
             let right = i64::from(t.left) + i64::from(METRICS.box_width(&t.text, 1.0));
             assert!(
                 right <= l.x0 + l.width && i64::from(t.left) >= l.x0,
@@ -774,32 +774,29 @@ mod tests {
         settings_scene(&black, &mut scene);
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text == "● Schwarz (OLED)" && t.style == TextStyle::Crosshair)
         );
         assert!(
-            scene.labels.iter().any(
+            scene.all_labels().any(
                 |t| t.text == "○ Wochenendhandel (Hyperliquid)" && t.style == TextStyle::Normal
             )
         );
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text == "● Vor-/Nachbörse Aktien (ETH)"
                     && t.style == TextStyle::Crosshair)
         );
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text == "○ Gitterlinien" && t.style == TextStyle::Normal)
         );
     }
 
     #[test]
-    fn text_under_the_menu_is_gone_and_the_rest_stays() {
+    fn text_under_the_menu_is_covered_and_the_rest_stays() {
         let l = SettingsLayout::new(1200, 700, 1.0, METRICS, &Settings::default()).unwrap();
         let text = |left: i64, top: i64| Label {
             text: "04:00".into(),
@@ -820,14 +817,27 @@ mod tests {
             clip: area(0, 0, 1200, 700),
         });
         settings_scene(&l, &mut scene);
-        let left: Vec<i32> = scene
+        // Das Menü liegt als eigene Ebene darüber: Text darunter bleibt in
+        // der Szene, wird aber ganz vom Menü verdeckt (es zeichnet seine
+        // Flächen nach allem Text davor).
+        assert_eq!(scene.layers.len(), 1);
+        let covered: Vec<bool> = scene
             .labels
             .iter()
             .filter(|t| t.text == "04:00")
-            .map(|t| t.left)
+            .map(|t| {
+                scene.layer_covers(
+                    t.left,
+                    t.top,
+                    METRICS.box_width(&t.text, 1.0),
+                    METRICS.box_height(1.0),
+                )
+            })
             .collect();
-        assert_eq!(left, [(l.x0 - 35) as i32]);
-        assert!(scene.hints.is_empty());
+        assert_eq!(covered, [true, false, false]);
+        assert!(scene.layers[0].labels.iter().all(|t| t.text != "04:00"));
+        let h = &scene.hints[0];
+        assert!(scene.layer_covers(h.center_x as i32, h.center_y as i32, 1, 1));
     }
 
     #[test]

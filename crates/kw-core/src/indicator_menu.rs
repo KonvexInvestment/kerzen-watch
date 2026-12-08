@@ -194,7 +194,8 @@ impl IndicatorMenuLayout {
 /// Zeichnet das Menü über alles Darunterliegende; `hover`: Eintrag unter
 /// der Maus.
 pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, scene: &mut Scene) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let pad = (10.0 * l.scale).round() as i64;
     let pad_y = (PAD_Y_LOGICAL * l.scale).round() as i64;

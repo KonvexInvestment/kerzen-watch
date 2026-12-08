@@ -239,7 +239,8 @@ impl ContextMenuLayout {
 
 /// Zeichnet das Rechtsklick-Kontextmenü über die bestehende Szene.
 pub fn context_menu_scene(l: &ContextMenuLayout, hover: Option<usize>, scene: &mut Scene) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let clip = PlotRect {
         x0: i32::try_from(l.x0).unwrap_or(0),
@@ -355,6 +356,6 @@ mod tests {
         assert!(short.height <= 193);
         let mut scene = Scene::default();
         context_menu_scene(&short, Some(0), &mut scene);
-        assert_eq!(scene.labels.len(), 6);
+        assert_eq!(scene.all_labels().count(), 6);
     }
 }

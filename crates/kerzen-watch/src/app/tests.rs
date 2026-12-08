@@ -548,21 +548,76 @@ fn overlay_occlusion_clears_countdown_visibility_after_window_menus() {
     assert!(w.panes[0].last_countdown_drawn);
     assert!(!w.panes[1].last_countdown_drawn);
     // Ohne verdeckendes Menü bleibt der Countdown sichtbar.
-    w.countdown_drawn =
-        redraw::refresh_countdown_visibility(&mut w.panes, &scene, &cells, &extras, true);
+    w.countdown_drawn = redraw::refresh_countdown_visibility(
+        &mut w.panes,
+        &scene,
+        &cells,
+        &extras,
+        true,
+        METRICS,
+        1.0,
+    );
     assert!(w.panes[0].last_countdown_drawn);
     assert!(w.countdown_drawn);
 
     // Einstellungsmenü mitten über die Preisachse von Zelle 0 (x ≈ 350..400) legen:
-    // `settings_scene` ruft `occlude_overlay` auf und entfernt das Countdown-Label.
+    // `settings_scene` legt eine deckende Ebene über das Countdown-Label.
     let menu = SettingsLayout::new(800, 400, 1.0, METRICS, &Settings::default()).unwrap();
     settings_scene(&menu, &mut scene);
-    w.countdown_drawn =
-        redraw::refresh_countdown_visibility(&mut w.panes, &scene, &cells, &extras, true);
+    w.countdown_drawn = redraw::refresh_countdown_visibility(
+        &mut w.panes,
+        &scene,
+        &cells,
+        &extras,
+        true,
+        METRICS,
+        1.0,
+    );
     assert!(
         !w.panes[0].last_countdown_drawn,
         "durch Einstellungsmenü verdeckter Countdown muss last_countdown_drawn löschen"
     );
+    assert!(!w.countdown_drawn);
+
+    // Ein Kasten über nur dem Anfang des Countdowns lässt die Sekunden
+    // sichtbar: der Takt läuft weiter. Erst ein Kasten über allem stoppt ihn.
+    let refresh = |w: &mut ChartWindow, cover: Option<(i32, i32, u32, u32)>| {
+        let (mut scene, _) = pane::compose(&mut w.panes, &cells, area, 0, 1.0, &extras);
+        let cd = scene
+            .labels
+            .iter()
+            .find(|l| l.text == "04:12")
+            .expect("Countdown im Bild")
+            .clone();
+        if let Some((dx, dy, cw, ch)) = cover {
+            scene.layer().overlays.push(kw_core::Overlay {
+                x: cd.left + dx,
+                y: cd.top + dy,
+                w: cw,
+                h: ch,
+                ink: kw_core::Ink::PanelBack,
+            });
+        }
+        w.countdown_drawn = redraw::refresh_countdown_visibility(
+            &mut w.panes,
+            &scene,
+            &cells,
+            &extras,
+            true,
+            METRICS,
+            1.0,
+        );
+    };
+    let text_w = METRICS.box_width("04:12", 1.0);
+    let text_h = METRICS.box_height(1.0);
+    refresh(&mut w, Some((-2, -2, text_w / 2, text_h + 4)));
+    assert!(
+        w.panes[0].last_countdown_drawn,
+        "halb verdeckt läuft weiter"
+    );
+    assert!(w.countdown_drawn);
+    refresh(&mut w, Some((-2, -2, text_w + 4, text_h + 4)));
+    assert!(!w.panes[0].last_countdown_drawn, "ganz verdeckt stoppt");
     assert!(!w.countdown_drawn);
 }
 

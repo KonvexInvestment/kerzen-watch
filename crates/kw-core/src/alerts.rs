@@ -445,7 +445,8 @@ impl AlertToastLayout {
 
 /// Zeichnet den In-App-Alarm-Toast über das Fensterbild.
 pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let accent_w = (3.0 * l.scale).round().max(2.0) as i64;
     let box_h = i64::from(l.metrics.box_height(l.scale));
@@ -780,7 +781,12 @@ mod tests {
         );
         let mut scene = Scene::default();
         alert_toast_scene(&toast, &mut scene);
-        assert!(scene.labels.iter().any(|l| l.text.contains("SPY")));
+        assert!(
+            scene.layers[0]
+                .labels
+                .iter()
+                .any(|l| l.text.contains("SPY"))
+        );
 
         // Schmaler Viewport bei 1× mit sehr langem Text: kein clamp-Panic!
         let narrow = AlertToastLayout::new(

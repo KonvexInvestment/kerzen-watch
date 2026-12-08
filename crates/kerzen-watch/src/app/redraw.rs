@@ -416,14 +416,15 @@ impl ChartWindow {
                 }
             }
             // Sichtbarkeit der Countdowns erst am fertigen Gesamtbild prüfen,
-            // nachdem Popovers, Einstellungen und Tooltips verdeckte Texte per
-            // `occlude_overlay` entfernt haben.
+            // mit den Ebenen von Popovers, Einstellungen und Tooltips.
             self.countdown_drawn = refresh_countdown_visibility(
                 &mut self.panes,
                 &scene,
                 &cells,
                 &extras,
                 visible_window,
+                metrics,
+                scale,
             );
             let mut retry = false;
             match g.renderer.prepare(
@@ -557,16 +558,21 @@ impl ChartWindow {
     }
 }
 
-/// Aktualisiert `last_countdown_drawn` je Zelle anhand der tatsächlich im
-/// fertigen Gesamtbild verbliebenen Labels (nach `occlude_overlay` durch
-/// Einstellungen, Popovers und Tooltips) und liefert das neue
-/// `countdown_drawn`-Flag des Fensters.
+/// Aktualisiert `last_countdown_drawn` je Zelle anhand der im fertigen
+/// Gesamtbild sichtbaren Labels und liefert das neue `countdown_drawn`-Flag
+/// des Fensters. Ein Label gilt nur dann als verdeckt, wenn sein ganzer
+/// sichtbarer Kasten (Text in `metrics` und `scale`, beschnitten auf seinen
+/// Ausschnitt) unter einer Ebene mit Einstellungen, Popovers oder Tooltips
+/// liegt ([`kw_core::Scene::layer_covers`]); halb verdeckte Countdowns
+/// laufen weiter.
 pub(super) fn refresh_countdown_visibility(
     panes: &mut [Pane],
     scene: &kw_core::Scene,
     cells: &[PlotRect],
     extras: &[Extras],
     visible_window: bool,
+    metrics: kw_core::TextMetrics,
+    scale: f64,
 ) -> bool {
     for p in panes.iter_mut().skip(cells.len()) {
         p.last_countdown_drawn = false;
@@ -585,8 +591,42 @@ pub(super) fn refresh_countdown_visibility(
                         && l.left < x1
                         && l.top >= y0
                         && l.top < y1
+                        && !label_hidden(scene, l, metrics, scale)
                 })
             });
     }
     visible_window && panes.iter().any(|p| p.last_countdown_drawn)
+}
+
+/// `true`, wenn vom Label nichts zu sehen ist: sein Kasten, beschnitten auf
+/// seinen Ausschnitt, ist leer oder ganz unter einer Ebene.
+fn label_hidden(
+    scene: &kw_core::Scene,
+    l: &kw_core::Label,
+    metrics: kw_core::TextMetrics,
+    scale: f64,
+) -> bool {
+    let w = i64::from(metrics.box_width(&l.text, scale));
+    let h = i64::from(metrics.box_height(scale));
+    let (cx0, cy0) = (i64::from(l.clip.x0), i64::from(l.clip.y0));
+    let (cx1, cy1) = (
+        cx0 + i64::from(l.clip.width),
+        cy0 + i64::from(l.clip.height),
+    );
+    let x0 = i64::from(l.left).max(cx0);
+    let y0 = i64::from(l.top).max(cy0);
+    let x1 = (i64::from(l.left) + w).min(cx1);
+    let y1 = (i64::from(l.top) + h).min(cy1);
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    let (Ok(x), Ok(y), Ok(bw), Ok(bh)) = (
+        i32::try_from(x0),
+        i32::try_from(y0),
+        u32::try_from(x1 - x0),
+        u32::try_from(y1 - y0),
+    ) else {
+        return false;
+    };
+    scene.layer_covers(x, y, bw, bh)
 }

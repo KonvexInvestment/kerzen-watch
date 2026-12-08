@@ -1022,7 +1022,8 @@ pub fn layout_popover_scene(
     hover: Option<LayoutPopoverHit>,
     scene: &mut Scene,
 ) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let pad = l.pad;
     let pad_y = l.pad_y;
@@ -1242,7 +1243,8 @@ pub fn search_dropdown_scene(
     hover: Option<usize>,
     scene: &mut Scene,
 ) {
-    scene.occlude_overlay((l.x0, l.y0, l.width, l.height), l.metrics, l.scale);
+    // Eigene Ebene über allem davor, auch über Text.
+    let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let clip = area(l.x0, l.y0, l.width, l.height);
     scene
@@ -1413,20 +1415,17 @@ mod tests {
         );
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text.contains("Zeitraum synchron"))
         );
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text.contains("Symbol synchron"))
         );
         assert!(
             scene
-                .labels
-                .iter()
+                .all_labels()
                 .any(|t| t.text.contains("Fadenkreuz synchron"))
         );
 
@@ -1491,6 +1490,6 @@ mod tests {
             Some(1),
             &mut scene,
         );
-        assert_eq!(scene.labels.len(), 3);
+        assert_eq!(scene.all_labels().count(), 3);
     }
 }
