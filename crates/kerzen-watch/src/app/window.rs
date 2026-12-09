@@ -899,6 +899,11 @@ impl ChartWindow {
             settings.key_levels,
             ContextAction::ToggleKeyLevels,
         ));
+        entries.push(ContextEntry::toggle(
+            kw_core::settings::POSITIONS_LABEL,
+            settings.positions,
+            ContextAction::TogglePositions,
+        ));
         if let Some(ak) = alert_key.as_deref() {
             let count = alerts.active_count(ak);
             if count > 0 {
@@ -1060,6 +1065,7 @@ impl ChartWindow {
                 Some(ListAction::SessionBreaks(!settings.session_breaks))
             }
             ContextAction::ToggleKeyLevels => Some(ListAction::KeyLevels(!settings.key_levels)),
+            ContextAction::TogglePositions => Some(ListAction::Positions(!settings.positions)),
             ContextAction::ClearSymbolAlerts => {
                 let key = alert_key?;
                 (alerts.clear_symbol(&key) > 0).then_some(ListAction::AlertsChanged)

@@ -163,6 +163,9 @@ impl ChartWindow {
                         Some(SettingsHit::KeyLevels(on)) => {
                             return Ok(Some(ListAction::KeyLevels(on)));
                         }
+                        Some(SettingsHit::Positions(on)) => {
+                            return Ok(Some(ListAction::Positions(on)));
+                        }
                         Some(SettingsHit::AlertSound(on)) => {
                             return Ok(Some(ListAction::AlertSound(on)));
                         }

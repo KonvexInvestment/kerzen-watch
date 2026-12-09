@@ -35,6 +35,9 @@ pub enum ContextAction {
     ToggleSessionBreaks,
     /// Schaltet Vortages- und Overnight-Levels (PDH/PDL/PDC) um.
     ToggleKeyLevels,
+    /// Schaltet Positionslinien und Options-Teile (Kennzahlen, ±1σ,
+    /// Verfallsmarken, Auszahlungsprofil) in allen Charts um.
+    TogglePositions,
     /// Löscht alle Alarme des aktuellen Symbols.
     ClearSymbolAlerts,
 }
@@ -337,6 +340,11 @@ mod tests {
                 false,
                 ContextAction::ToggleKeyLevels,
             ),
+            ContextEntry::toggle(
+                crate::settings::POSITIONS_LABEL,
+                false,
+                ContextAction::TogglePositions,
+            ),
         ];
         // Klick nahe der rechten unteren Ecke klappt sauber ins Fenster hinein.
         let m = ContextMenuLayout::new((1190.0, 690.0), 1200, 700, 1.0, METRICS, &entries).unwrap();
@@ -356,6 +364,30 @@ mod tests {
         assert!(short.height <= 193);
         let mut scene = Scene::default();
         context_menu_scene(&short, Some(0), &mut scene);
-        assert_eq!(scene.all_labels().count(), 6);
+        assert_eq!(scene.all_labels().count(), 7);
+        // Der Schalter „Positionen“ zeigt seinen Stand wie die Levels und
+        // trifft über seine Zeile.
+        let label = scene
+            .all_labels()
+            .find(|t| t.text == "○ Positionen")
+            .expect("Eintrag Positionen");
+        assert_eq!(label.style, TextStyle::Normal);
+        assert_eq!(
+            short.hit(f64::from(label.left), f64::from(label.top) + 1.0),
+            Some(7)
+        );
+        let on = [ContextEntry::toggle(
+            crate::settings::POSITIONS_LABEL,
+            true,
+            ContextAction::TogglePositions,
+        )];
+        let m = ContextMenuLayout::new((10.0, 10.0), 400, 300, 1.0, METRICS, &on).unwrap();
+        let mut scene = Scene::default();
+        context_menu_scene(&m, None, &mut scene);
+        let texts: Vec<(&str, TextStyle)> = scene
+            .all_labels()
+            .map(|t| (t.text.as_str(), t.style))
+            .collect();
+        assert_eq!(texts, [("● Positionen", TextStyle::Crosshair)]);
     }
 }

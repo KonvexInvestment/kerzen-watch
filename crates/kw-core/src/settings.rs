@@ -37,6 +37,8 @@ const ETH_LABEL: &str = "Vor-/Nachbörse Aktien (ETH)";
 const GRID_LABEL: &str = "Gitterlinien";
 const SESSION_BREAKS_LABEL: &str = "Sitzungsgrenzen";
 const KEY_LEVELS_LABEL: &str = "Levels: Vortag, Vorbörse, Nacht";
+/// Aufschrift des Schalters für Positionen (Menü und Kontextmenü).
+pub const POSITIONS_LABEL: &str = "Positionen";
 const ALERT_SOUND_LABEL: &str = "Alarm-Ton & Mitteilung";
 const FOOTER: &str = "Esc schließt";
 /// Schlüssel der Farben in `einstellungen.txt`.
@@ -51,6 +53,8 @@ const GRID_KEY: &str = "gitter";
 const SESSION_BREAKS_KEY: &str = "sitzungen";
 /// Schlüssel für automatische Vortages-/Overnight-Levels in `einstellungen.txt`.
 const KEY_LEVELS_KEY: &str = "levels";
+/// Schlüssel für Positionslinien und Options-Teile im Chart in `einstellungen.txt`.
+const POSITIONS_KEY: &str = "positionen";
 /// Schlüssel für Desktop-Benachrichtigung & Ton bei Preis-Alarmen.
 const ALERT_SOUND_KEY: &str = "alarm_ton";
 
@@ -104,6 +108,11 @@ pub struct Settings {
     pub session_breaks: bool,
     /// Automatische Schlüssel-Niveaus (PDH/PDL/PDC, PMH/PML, ONH/ONL).
     pub key_levels: bool,
+    /// Offene Positionen im Chart: Positionslinien, Kennzahlen der Optionen,
+    /// erwartete Bewegung (±1σ), Verfallsmarken und Auszahlungsprofil. Aus
+    /// lässt eigene Linien, Zeichnungen, Alarme, Levels und die Gruppe
+    /// „Depot“ unberührt.
+    pub positions: bool,
     /// Desktop-Benachrichtigung und Ton beim Auslösen eines Preis-Alarms.
     pub alert_sound: bool,
 }
@@ -117,6 +126,7 @@ impl Default for Settings {
             grid: true,
             session_breaks: false,
             key_levels: false,
+            positions: true,
             alert_sound: true,
         }
     }
@@ -175,6 +185,11 @@ impl Settings {
                         out.key_levels = on;
                     }
                 }
+                POSITIONS_KEY => {
+                    if let Some(on) = parse_bool_word(value) {
+                        out.positions = on;
+                    }
+                }
                 ALERT_SOUND_KEY => {
                     if let Some(on) = parse_bool_word(value) {
                         out.alert_sound = on;
@@ -202,6 +217,8 @@ impl Settings {
              {SESSION_BREAKS_KEY}={}\n\
              # {KEY_LEVELS_KEY}: an oder aus (Vortages- und Overnight-Levels)\n\
              {KEY_LEVELS_KEY}={}\n\
+             # {POSITIONS_KEY}: an oder aus (Positionslinien und Optionen im Chart)\n\
+             {POSITIONS_KEY}={}\n\
              # {ALERT_SOUND_KEY}: an oder aus (Benachrichtigung und Ton bei Alarmen)\n\
              {ALERT_SOUND_KEY}={}\n",
             Theme::ALL.map(Theme::word).join(" oder "),
@@ -211,6 +228,7 @@ impl Settings {
             on_off(self.grid),
             on_off(self.session_breaks),
             on_off(self.key_levels),
+            on_off(self.positions),
             on_off(self.alert_sound),
         )
     }
@@ -225,6 +243,7 @@ pub enum SettingsHit {
     Grid(bool),
     SessionBreaks(bool),
     KeyLevels(bool),
+    Positions(bool),
     AlertSound(bool),
     Close,
 }
@@ -300,6 +319,11 @@ impl SettingsLayout {
                 settings.key_levels,
                 KEY_LEVELS_LABEL,
                 SettingsHit::KeyLevels(!settings.key_levels),
+            ),
+            (
+                settings.positions,
+                POSITIONS_LABEL,
+                SettingsHit::Positions(!settings.positions),
             ),
             (
                 settings.alert_sound,
@@ -658,6 +682,7 @@ mod tests {
             grid: false,
             session_breaks: true,
             key_levels: true,
+            positions: false,
             alert_sound: false,
         };
         assert_eq!(Settings::parse(&black.to_text()), black);
@@ -667,6 +692,7 @@ mod tests {
         assert!(black.to_text().contains("\ngitter=aus\n"));
         assert!(black.to_text().contains("\nsitzungen=an\n"));
         assert!(black.to_text().contains("\nlevels=an\n"));
+        assert!(black.to_text().contains("\npositionen=aus\n"));
         assert!(black.to_text().contains("\nalarm_ton=aus\n"));
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::default().theme, Theme::Standard);
@@ -675,9 +701,10 @@ mod tests {
         assert!(Settings::default().grid);
         assert!(!Settings::default().session_breaks);
         assert!(!Settings::default().key_levels);
+        assert!(Settings::default().positions);
         assert!(Settings::default().alert_sound);
         let odd = Settings::parse(
-            "# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\nwochenende=aus\nwochenende=vielleicht\neth=an\ngitter=aus\nsitzungen=an\nlevels=an\nalarm_ton=aus\n",
+            "# farben=schwarz\nfarben = SCHWARZ \nneu=1\nfarben=lila\nwochenende=aus\nwochenende=vielleicht\neth=an\ngitter=aus\nsitzungen=an\nlevels=an\npositionen=AUS\npositionen=vielleicht\nalarm_ton=aus\n",
         );
         assert_eq!(odd.theme, Theme::Black, "lila ist keine Farbe");
         assert!(!odd.weekend);
@@ -685,7 +712,31 @@ mod tests {
         assert!(!odd.grid);
         assert!(odd.session_breaks);
         assert!(odd.key_levels);
+        assert!(!odd.positions);
         assert!(!odd.alert_sound);
+    }
+
+    #[test]
+    fn positions_stay_on_in_an_old_file_and_switch_off_by_word() {
+        // Eine Datei aus der Zeit vor dem Schalter hat keine Zeile
+        // `positionen=`: Die Positionen bleiben an, alles andere wie dort.
+        let old = "# kerzen-watch Einstellungen\nfarben=schwarz\nwochenende=an\neth=aus\ngitter=an\nsitzungen=aus\nlevels=an\nalarm_ton=an\n";
+        let read = Settings::parse(old);
+        assert!(read.positions);
+        assert_eq!(read.theme, Theme::Black);
+        assert!(read.key_levels);
+        assert!(!Settings::parse("positionen=aus\n").positions);
+        assert!(Settings::parse("positionen=an\n").positions);
+        // Wieder geschrieben, steht die Zeile da.
+        let text = read.to_text();
+        assert!(text.contains("\npositionen=an\n"), "{text}");
+        assert_eq!(Settings::parse(&text), read);
+        let off = Settings {
+            positions: false,
+            ..read
+        };
+        assert!(off.to_text().contains("\npositionen=aus\n"));
+        assert_eq!(Settings::parse(&off.to_text()), off);
     }
 
     #[test]
@@ -713,6 +764,7 @@ mod tests {
                 ("● Gitterlinien", TextStyle::Crosshair),
                 ("○ Sitzungsgrenzen", TextStyle::Normal),
                 ("○ Levels: Vortag, Vorbörse, Nacht", TextStyle::Normal),
+                ("● Positionen", TextStyle::Crosshair),
                 ("● Alarm-Ton & Mitteilung", TextStyle::Crosshair),
                 ("Esc schließt", TextStyle::Normal),
                 ("×", TextStyle::Strong),
@@ -730,6 +782,7 @@ mod tests {
             Some(SettingsHit::Grid(false)),
             Some(SettingsHit::SessionBreaks(true)),
             Some(SettingsHit::KeyLevels(true)),
+            Some(SettingsHit::Positions(false)),
             Some(SettingsHit::AlertSound(false)),
             None,
             Some(SettingsHit::Close),
@@ -766,6 +819,7 @@ mod tests {
                 grid: false,
                 session_breaks: true,
                 key_levels: true,
+                positions: false,
                 alert_sound: false,
             },
         )
@@ -792,6 +846,16 @@ mod tests {
             scene
                 .all_labels()
                 .any(|t| t.text == "○ Gitterlinien" && t.style == TextStyle::Normal)
+        );
+        // Positionen aus: Zeile leer, ein Klick schaltet sie wieder an.
+        let off = scene
+            .all_labels()
+            .find(|t| t.text == "○ Positionen")
+            .expect("Zeile Positionen");
+        assert_eq!(off.style, TextStyle::Normal);
+        assert_eq!(
+            black.hit(f64::from(off.left) + 1.0, f64::from(off.top) + 1.0),
+            Some(SettingsHit::Positions(true))
         );
     }
 
@@ -870,6 +934,11 @@ mod tests {
                 m.rows
                     .iter()
                     .any(|r| r.hit == Some(SettingsHit::Grid(false)))
+            );
+            assert!(
+                m.rows
+                    .iter()
+                    .any(|r| r.hit == Some(SettingsHit::Positions(false)))
             );
         }
     }

@@ -884,6 +884,48 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
         })
         .expect("AddPriceAlert-Eintrag vorhanden");
     assert!(add_alert > last_close);
+    // Schalter „Positionen“ wie die Levels: Stand aus den Einstellungen,
+    // die Wahl schaltet um.
+    let positions_entry = |w: &ChartWindow| {
+        w.context_menu.as_ref().and_then(|m| {
+            m.entries.iter().find_map(|e| match e {
+                ContextEntry::Item {
+                    label,
+                    active,
+                    action: ContextAction::TogglePositions,
+                } => Some((label.clone(), *active)),
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(
+        positions_entry(&w),
+        Some(("Positionen".to_owned(), Some(true)))
+    );
+    let off = Settings {
+        positions: false,
+        ..settings
+    };
+    w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, off);
+    assert_eq!(
+        positions_entry(&w),
+        Some(("Positionen".to_owned(), Some(false)))
+    );
+    for (now, want) in [(settings, false), (off, true)] {
+        assert_eq!(
+            w.execute_context_action(
+                0,
+                ContextAction::TogglePositions,
+                &cells,
+                1.0,
+                &mut drawings,
+                &mut alerts,
+                now,
+            ),
+            Some(ListAction::Positions(want))
+        );
+    }
+    w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, settings);
     assert_eq!(
         w.execute_context_action(
             0,
@@ -1309,10 +1351,271 @@ fn option_quotes_only_for_options_of_shown_charts() {
     let (a, b) = (chart(10), chart(20));
     // Nur Optionen, deren Basiswert ein offener Chart zeigt; ohne Charts
     // keine Abos.
-    assert_eq!(ids(option_list(&holdings, &[&a])), [1, 3]);
-    assert_eq!(ids(option_list(&holdings, &[&b, &a, &a])), [1, 2, 3]);
-    assert!(option_list(&holdings, &[]).is_empty());
-    assert!(option_list(&holdings, &[&chart(30)]).is_empty());
+    assert_eq!(ids(option_list(&holdings, &[&a], true)), [1, 3]);
+    assert_eq!(ids(option_list(&holdings, &[&b, &a, &a], true)), [1, 2, 3]);
+    assert!(option_list(&holdings, &[], true).is_empty());
+    assert!(option_list(&holdings, &[&chart(30)], true).is_empty());
+    // Schalter „Positionen“ aus: keine Abos, auch für gezeigte Charts;
+    // wieder an, kommen sie zurück.
+    assert!(option_list(&holdings, &[&b, &a], false).is_empty());
+    assert_eq!(ids(option_list(&holdings, &[&b, &a], true)), [1, 2, 3]);
+}
+
+#[test]
+fn switching_positions_off_hides_their_lines_and_option_parts_only() {
+    use kw_core::holdings::{Holding, HoldingKind, OptionTerms, Right};
+    use kw_core::{Bar, Instrument, InstrumentKind, LineKind, Navigator, OptionGreeks};
+
+    // Live-Chart mit Worker gegen einen Port ohne TWS: Nur so hat die Zelle
+    // Schlüssel für Alarme und Zeichnungen; Ereignisse gibt der Test selbst.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let hub = Arc::new(Hub::new(kw_ib::ib::Endpoint {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: 81,
+    }));
+    let spec = InstrumentSpec::parse("DEMO", None);
+    let mut live = Live::new("DEMO", BarSize::D1, None).with_request(spec.clone(), None);
+    let req = LiveRequest {
+        spec,
+        month: None,
+        bar_size: BarSize::D1,
+        extended_hours: false,
+        continuous: false,
+    };
+    live.set_worker(Worker::start(hub, req, |_| true).unwrap());
+    let instrument = Instrument {
+        con_id: 1,
+        kind: InstrumentKind::Stock,
+        symbol: "DEMO".into(),
+        local_symbol: "DEMO".into(),
+        exchange: "SMART".into(),
+        primary_exchange: None,
+        trading_class: "DEMO".into(),
+        currency: "USD".into(),
+        multiplier: None,
+        min_tick: 0.01,
+        time_zone: "US/Eastern".into(),
+        contract_month: None,
+        last_trade_date: None,
+        liquid_hours: None,
+        trading_hours: None,
+    };
+    let mut chart = live.empty_chart();
+    let mut nav = Navigator::new(chart.min_tick);
+    live.apply(
+        LiveEvent::Instrument(Box::new(instrument)),
+        &mut chart,
+        &mut nav,
+    );
+    // Tageskerzen bis heute (Börsenzeit wie `Pane::position_lines`).
+    let zone = kw_core::tz::exchange_zone("US/Eastern").unwrap();
+    let today = Timestamp::now().to_zoned_datetime(zone.clone()).date();
+    let weekday = |d: jiff::civil::Date| d.weekday().to_monday_one_offset() <= 5;
+    let mut days = Vec::new();
+    let mut d = today;
+    while days.len() < 60 {
+        if weekday(d) {
+            days.push(d);
+        }
+        d = d.yesterday().unwrap();
+    }
+    days.reverse();
+    chart.bars = days
+        .iter()
+        .enumerate()
+        .map(|(i, day)| {
+            let p = 100.0 + 4.0 * (i as f64 / 6.0).sin();
+            Bar {
+                time: day
+                    .to_zoned_datetime(zone.clone())
+                    .unwrap()
+                    .timestamp()
+                    .as_second(),
+                open: p - 0.5,
+                high: p + 1.5,
+                low: p - 1.5,
+                close: p + 0.5,
+                volume: 1.0e6,
+            }
+        })
+        .collect();
+    let last = chart.bars.last().unwrap().close;
+    let pane = Pane::new(1, chart, Some(live), METRICS);
+    assert_eq!(pane.alert_key().as_deref(), Some("DEMO"));
+
+    // Ein verkaufter Put mit einem Verfall in rund zwei Wochen: Linie mit
+    // Kennzahlen, erwartete Bewegung, Verfallsmarke und Profil.
+    let mut expiry = today.checked_add(jiff::Span::new().days(12)).unwrap();
+    while !weekday(expiry) {
+        expiry = expiry.tomorrow().unwrap();
+    }
+    let put = Holding {
+        con_id: 11,
+        kind: HoldingKind::Option,
+        symbol: "DEMO".into(),
+        quantity: -2.0,
+        avg_cost: 150.0,
+        multiplier: 100.0,
+        option: Some(OptionTerms {
+            right: Right::Put,
+            strike: (last * 0.95).round(),
+            expiry,
+        }),
+        underlying: Some(1),
+        exchange: Some("SMART".into()),
+        trading_class: Some("DEMO".into()),
+    };
+    let greek = OptionGreeks {
+        con_id: 11,
+        implied_vol: Some(0.25),
+        delta: Some(-0.2),
+        bid: Some(1.2),
+        ask: Some(1.4),
+        ..OptionGreeks::default()
+    };
+    let portfolio = Portfolio {
+        holdings: vec![put],
+        greeks: [(11, greek)].into_iter().collect(),
+    };
+    let mut alerts = AlertStore::default();
+    alerts.add_price_alert(
+        "DEMO",
+        last + 3.0,
+        AlertCondition::Crossing,
+        false,
+        String::new(),
+    );
+    let mut drawings = DrawingStore::default();
+    drawings
+        .add(
+            "DEMO",
+            DrawingShape::HorizontalLine { price: last - 2.0 },
+            DrawingColor::Blue,
+            LineStyle::Solid,
+            StrokeWidth::default(),
+        )
+        .unwrap();
+
+    let on = Settings {
+        key_levels: true,
+        ..Settings::default()
+    };
+    let off = Settings {
+        positions: false,
+        ..on
+    };
+    let now = Timestamp::now().as_second();
+    let lines = |portfolio: &Portfolio, settings: Settings| {
+        redraw::pane_lines(&pane, portfolio, &alerts, &drawings, settings, false, now)
+    };
+    let kinds = |l: &[kw_core::PriceLine]| l.iter().map(|l| l.kind).collect::<Vec<_>>();
+    let (with, with_options) = lines(&portfolio, on);
+    assert!(kinds(&with).contains(&LineKind::ShortPut), "{with:?}");
+    assert!(kinds(&with).contains(&LineKind::ExpectedMove), "{with:?}");
+    let with_options = with_options.expect("Teile der Optionen");
+    assert_eq!(with_options.expiries.len(), 1);
+    assert!(!with_options.legs.is_empty(), "Auszahlungsprofil");
+    // Aus: nur Levels und Alarme, wie ganz ohne Positionen.
+    let (without, without_options) = lines(&portfolio, off);
+    assert!(without_options.is_none());
+    assert!(
+        without
+            .iter()
+            .all(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert)),
+        "{without:?}"
+    );
+    assert!(kinds(&without).contains(&LineKind::Alert));
+    assert!(kinds(&without).contains(&LineKind::KeyLevel));
+    assert_eq!((without.clone(), None), lines(&Portfolio::default(), on));
+    // An bleiben Levels und Alarme dieselben.
+    assert_eq!(
+        with.iter()
+            .filter(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert))
+            .collect::<Vec<_>>(),
+        without.iter().collect::<Vec<_>>()
+    );
+    // Auch im Raster fehlen sie.
+    let (grid, grid_options) =
+        redraw::pane_lines(&pane, &portfolio, &alerts, &drawings, off, true, now);
+    assert!(grid_options.is_none());
+    assert!(
+        grid.iter()
+            .all(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert))
+    );
+
+    // In der Szene: aus gleicht dem Bild ohne Positionen; Zeichnung, Alarm
+    // und Levels stehen in beiden.
+    let mut w = ChartWindow::new(303, pane, None);
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: 1000,
+        height: 600,
+    };
+    let cells = vec![area];
+    // Platz rechts für den Verfall in zwei Wochen.
+    let _ = w.panes[0].view(area, 1.0);
+    let p0 = &mut w.panes[0];
+    assert!(p0.nav.pan_px(&p0.chart.bars, -300.0));
+    let scene = |w: &mut ChartWindow, portfolio: &Portfolio, settings: Settings| {
+        let (lines, options) = redraw::pane_lines(
+            &w.panes[0],
+            portfolio,
+            &alerts,
+            &drawings,
+            settings,
+            false,
+            now,
+        );
+        let extras = [Extras {
+            lines,
+            options,
+            drawings: Some(PaneDrawings {
+                bar_seconds: BarSize::D1.seconds(),
+                drawings: drawings.get("DEMO").to_vec(),
+                ..PaneDrawings::default()
+            }),
+            show_last_price: true,
+            ..Extras::default()
+        }];
+        pane::compose(&mut w.panes, &cells, area, 0, 1.0, &extras).0
+    };
+    let shown = scene(&mut w, &portfolio, on);
+    let hidden = scene(&mut w, &portfolio, off);
+    let none = scene(&mut w, &Portfolio::default(), on);
+    assert_ne!(shown, hidden);
+    assert_eq!(hidden, none);
+    let styled = |s: &kw_core::Scene, kind: LineKind| {
+        s.all_labels().any(|l| l.style == TextStyle::Line(kind))
+    };
+    for kind in [LineKind::ShortPut, LineKind::ExpectedMove] {
+        assert!(styled(&shown, kind), "{kind:?} an");
+        assert!(!styled(&hidden, kind), "{kind:?} aus");
+    }
+    for kind in [LineKind::Alert, LineKind::KeyLevel] {
+        assert!(styled(&shown, kind) && styled(&hidden, kind), "{kind:?}");
+    }
+    let expiry_mark = |s: &kw_core::Scene| s.all_labels().any(|l| l.text.starts_with("Verfall "));
+    assert!(expiry_mark(&shown));
+    assert!(!expiry_mark(&hidden));
+    assert!(shown.fills.len() > hidden.fills.len(), "Auszahlungsprofil");
+    // Die Zeichnung steht auch bei aus im Bild.
+    let bare = {
+        let (lines, options) =
+            redraw::pane_lines(&w.panes[0], &portfolio, &alerts, &drawings, off, false, now);
+        let extras = [Extras {
+            lines,
+            options,
+            show_last_price: true,
+            ..Extras::default()
+        }];
+        pane::compose(&mut w.panes, &cells, area, 0, 1.0, &extras).0
+    };
+    assert_ne!(hidden.strokes, bare.strokes, "Zeichnung bleibt");
 }
 
 #[test]

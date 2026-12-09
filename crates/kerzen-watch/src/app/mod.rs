@@ -230,6 +230,9 @@ enum ListAction {
     SessionBreaks(bool),
     /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`) umgeschaltet.
     KeyLevels(bool),
+    /// Positionslinien und Options-Teile im Chart umgeschaltet
+    /// ([`App::set_positions`]).
+    Positions(bool),
     /// Desktop-Ton und Benachrichtigung für Alarme umgeschaltet.
     AlertSound(bool),
     /// Alarme geändert: speichern (bei Live) und alle Fenster neu zeichnen.
@@ -519,6 +522,19 @@ impl App {
         self.sync_weekend_quotes();
     }
 
+    /// Nach einer Einstellung, die in allen Fenstern gilt und im
+    /// Rechtsklick-Menü steht (Gitter, Sitzungsgrenzen, Levels,
+    /// Positionen): offene Rechtsklick-Menüs schließen und alle Fenster neu
+    /// zeichnen. Ein offenes Menü zeigte sonst den alten Haken, und ein
+    /// Klick darauf kehrte die eben getroffene Wahl wieder um, weil er den
+    /// heutigen Wert umschaltet (Codex Positionen R1).
+    fn redraw_after_setting(&mut self) {
+        for w in &mut self.windows {
+            w.close_context_menu();
+            w.want_frame();
+        }
+    }
+
     /// Gitterlinien im Hintergrund umschalten, gespeichert in `einstellungen.txt`.
     fn set_grid_lines(&mut self, enabled: bool) {
         if self.settings.grid == enabled {
@@ -527,9 +543,7 @@ impl App {
         self.settings.grid = enabled;
         crate::einstellungen::save(&self.settings);
         log::info!("Gitterlinien: {}", if enabled { "ein" } else { "aus" });
-        for w in &mut self.windows {
-            w.want_frame();
-        }
+        self.redraw_after_setting();
     }
 
     /// Sitzungsgrenzen (vertikale Trennlinien) umschalten, gespeichert in `einstellungen.txt`.
@@ -540,9 +554,7 @@ impl App {
         self.settings.session_breaks = enabled;
         crate::einstellungen::save(&self.settings);
         log::info!("Sitzungsgrenzen: {}", if enabled { "ein" } else { "aus" });
-        for w in &mut self.windows {
-            w.want_frame();
-        }
+        self.redraw_after_setting();
     }
 
     /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`)
@@ -554,9 +566,23 @@ impl App {
         self.settings.key_levels = enabled;
         crate::einstellungen::save(&self.settings);
         log::info!("Levels: {}", if enabled { "ein" } else { "aus" });
-        for w in &mut self.windows {
-            w.want_frame();
+        self.redraw_after_setting();
+    }
+
+    /// Positionen im Chart umschalten (Linien der Positionen, Kennzahlen
+    /// der Optionen, erwartete Bewegung, Verfallsmarken und
+    /// Auszahlungsprofil), gespeichert in `einstellungen.txt`. Der Thread
+    /// der Positionen läuft weiter; die Abos der Kennzahlen enden bei aus
+    /// und kommen bei an wieder ([`Self::sync_option_quotes`]).
+    fn set_positions(&mut self, enabled: bool) {
+        if self.settings.positions == enabled {
+            return;
         }
+        self.settings.positions = enabled;
+        crate::einstellungen::save(&self.settings);
+        log::info!("Positionen: {}", if enabled { "ein" } else { "aus" });
+        self.sync_option_quotes();
+        self.redraw_after_setting();
     }
 
     /// Desktop-Benachrichtigung und Ton bei ausgelösten Alarmen umschalten.
@@ -985,7 +1011,7 @@ impl App {
     /// Meldet dem Wochenend-Worker alle offenen Live-Charts, wenn sich der
     /// Stand geändert hat.
     /// Optionen, deren Basiswert ein offener Chart zeigt (alle Fenster und
-    /// Zellen, [`option_list`]).
+    /// Zellen, [`option_list`]); leer, solange die Positionen aus sind.
     fn shown_option_list(&self) -> Vec<OptionListed> {
         let charts: Vec<&kw_core::Instrument> = self
             .windows
@@ -993,7 +1019,7 @@ impl App {
             .flat_map(|w| &w.panes)
             .filter_map(|p| p.live.as_ref().and_then(Live::instrument))
             .collect();
-        option_list(&self.portfolio.holdings, &charts)
+        option_list(&self.portfolio.holdings, &charts, self.settings.positions)
     }
 
     /// Gibt dem Kennzahlen-Thread die Optionen der gezeigten Charts, nur
@@ -1224,6 +1250,7 @@ impl App {
             | ListAction::Grid(_)
             | ListAction::SessionBreaks(_)
             | ListAction::KeyLevels(_)
+            | ListAction::Positions(_)
             | ListAction::AlertSound(_)
             | ListAction::FocusToast(_)
             | ListAction::Indicators
@@ -1783,8 +1810,16 @@ pub(super) struct Portfolio {
 /// solche, deren Basiswert einer der offenen Charts `charts` zeigt
 /// ([`belongs_to`]), in der Reihenfolge der Positionen. So belegen
 /// Kennzahlen Kurszeilen nur für sichtbare Charts, nicht für das ganze
-/// Depot.
-fn option_list(holdings: &[Holding], charts: &[&kw_core::Instrument]) -> Vec<OptionListed> {
+/// Depot. Bei `positions` aus (Schalter „Positionen“) keine: Die
+/// Kennzahlen stehen nur an Linien, die dann fehlen.
+fn option_list(
+    holdings: &[Holding],
+    charts: &[&kw_core::Instrument],
+    positions: bool,
+) -> Vec<OptionListed> {
+    if !positions {
+        return Vec::new();
+    }
     holdings
         .iter()
         .filter(|h| charts.iter().any(|c| belongs_to(h, c)))

@@ -1817,6 +1817,7 @@ fn snapshot_p1() {
                 grid: true,
                 session_breaks: true,
                 key_levels: true,
+                positions: true,
                 alert_sound: true,
             };
             let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
@@ -2233,6 +2234,7 @@ fn snapshot_p2a() {
             grid: true,
             session_breaks: true,
             key_levels: true,
+            positions: true,
             alert_sound: true,
         };
         let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
@@ -2465,6 +2467,138 @@ fn snapshot_optionen() {
         r.render(&mut encoder, target.view()).unwrap();
         let image = target.read(&g.device, &g.queue, encoder).unwrap();
         write_ppm(&out.join(format!("vorteil-{name}.ppm")), &image);
+    }
+
+    // Schalter „Positionen“: dieselbe Reihe mit Levels, einem Alarm und
+    // einer eigenen Linie (Zeichnung), einmal mit dem Put samt Kennzahlen,
+    // erwarteter Bewegung, Verfallsmarke und Profil, einmal ohne (so wie
+    // `app::redraw::pane_lines` die Zelle bei aus füllt), dazu ohne
+    // Positionen mit offenem Menü der Einstellungen und mit dem
+    // Kontextmenü, beide mit „○ Positionen“.
+    {
+        use kw_core::{
+            Alert, AlertCondition, AlertTarget, ContextAction, ContextEntry, ContextMenuLayout,
+            Drawing, DrawingColor, DrawingLayer, DrawingShape, LineStyle, Settings, SettingsLayout,
+            StrokeWidth, alert_lines, context_menu_scene, key_levels, settings_scene,
+        };
+        let metrics = kw_render::metrics();
+        let levels = key_levels(&bars, BarSize::D1, InstrumentKind::Stock, &zone, false);
+        let alert = Alert {
+            id: 1,
+            symbol: "DEMO".into(),
+            target: AlertTarget::Price((last * 1.03 * 100.0).round() / 100.0),
+            condition: AlertCondition::CrossingUp,
+            repeat: false,
+            enabled: true,
+            note: "Ausbruch".into(),
+            last_triggered: None,
+        };
+        let alarms = alert_lines(&[alert], "DEMO", &[], 0, &[]);
+        let own = [Drawing {
+            id: 1,
+            shape: DrawingShape::HorizontalLine {
+                price: (last * 0.975 * 100.0).round() / 100.0,
+            },
+            color: DrawingColor::Blue,
+            style: LineStyle::Solid,
+            width: StrokeWidth::default(),
+        }];
+        let layer = DrawingLayer {
+            bar_seconds: BarSize::D1.seconds(),
+            drawings: &own,
+            draft: None,
+            selected: None,
+            hovered: None,
+            measure: None,
+            magnet_snap: None,
+            hidden: false,
+        };
+        let (w, h, scale) = (2400u32, 1400u32, 2.0);
+        for (name, positions, menu) in [
+            ("positionen-an", true, None),
+            ("positionen-aus", false, None),
+            ("positionen-aus-menue", false, Some(false)),
+            ("positionen-aus-kontext", false, Some(true)),
+        ] {
+            let (mut lines, options) = if positions {
+                (put_lines.clone(), Some(&put_options))
+            } else {
+                (Vec::new(), None)
+            };
+            lines.extend(levels.iter().cloned());
+            lines.extend(alarms.iter().cloned());
+            let layout = axes.layout(w, h, scale);
+            let mut nav = Navigator::new(chart.min_tick);
+            nav.layout(&bars, layout.plot, scale);
+            nav.pan_px(&bars, -f64::from(layout.plot.width) * 0.3);
+            let view = nav.layout(&bars, layout.plot, scale);
+            let decor = Decor {
+                lines: &lines,
+                options,
+                drawings: Some(&layer),
+                ..axes.decor()
+            };
+            let mut scene = chart_scene(&bars, &view, &layout, decor, None);
+            let settings = Settings {
+                key_levels: true,
+                positions,
+                ..Settings::default()
+            };
+            match menu {
+                Some(false) => {
+                    let m = SettingsLayout::new(w, h, scale, metrics, &settings).unwrap();
+                    settings_scene(&m, &mut scene);
+                }
+                Some(true) => {
+                    let entries = [
+                        ContextEntry::command(
+                            "Alarm bei 600.00 (Alt+A)",
+                            ContextAction::AddPriceAlert(600.0),
+                        ),
+                        ContextEntry::Separator,
+                        ContextEntry::toggle(
+                            "Logarithmische Skala",
+                            false,
+                            ContextAction::ToggleLogScale,
+                        ),
+                        ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
+                        ContextEntry::toggle(
+                            "Sitzungsgrenzen",
+                            false,
+                            ContextAction::ToggleSessionBreaks,
+                        ),
+                        ContextEntry::toggle(
+                            "Levels: Vortag, Vorbörse, Nacht",
+                            settings.key_levels,
+                            ContextAction::ToggleKeyLevels,
+                        ),
+                        ContextEntry::toggle(
+                            kw_core::settings::POSITIONS_LABEL,
+                            settings.positions,
+                            ContextAction::TogglePositions,
+                        ),
+                    ];
+                    let m = ContextMenuLayout::new(
+                        (f64::from(w) * 0.45, f64::from(h) * 0.3),
+                        w,
+                        h,
+                        scale,
+                        metrics,
+                        &entries,
+                    )
+                    .unwrap();
+                    context_menu_scene(&m, Some(6), &mut scene);
+                }
+                None => {}
+            }
+            render_ppm(
+                &g,
+                (w, h, scale),
+                Palette::default(),
+                &scene,
+                &out.join(format!("{name}.ppm")),
+            );
+        }
     }
 }
 

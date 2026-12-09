@@ -65,28 +65,8 @@ impl ChartWindow {
                             .flatten()
                             .map(str::to_owned)
                     });
-                // Im Raster nur Positions- und Breakeven-Linien vereinfachen;
-                // Key-Levels (`PDH`/`PDC`) und Alarme behalten ihre Beschriftung.
-                // Verzögerte Bänder der erwarteten Bewegung fehlen dort.
-                let (mut lines, options) =
-                    p.position_lines(&portfolio.holdings, &portfolio.greeks, several);
-                if several {
-                    kw_core::plain_lines(&mut lines);
-                }
-                if settings.key_levels {
-                    lines.extend(p.key_levels());
-                }
-                if let Some(ak) = p.alert_key() {
-                    let eval_time = p
-                        .live
-                        .as_ref()
-                        .is_some_and(Live::is_live_or_weekend)
-                        .then_some(now_secs)
-                        .or_else(|| p.chart.bars.last().map(|b| b.time))
-                        .unwrap_or(now_secs);
-                    let geom = [p.alert_geom()];
-                    lines.extend(alerts.lines_for(&ak, drawings, eval_time, &geom));
-                }
+                let (lines, options) =
+                    pane_lines(p, portfolio, alerts, drawings, settings, several, now_secs);
                 let eth_active = p.is_stock_eth_active();
                 let name = if has_chrome {
                     let suffix = if eth_active { " · ETH" } else { "" };
@@ -568,6 +548,50 @@ impl ChartWindow {
         }
         Ok(())
     }
+}
+
+/// Preislinien einer Zelle und die Teile der Optionen fürs Bild, in dieser
+/// Reihenfolge: Positionen, Levels, Alarme. Einzige Stelle, an der
+/// Positionen ins Bild kommen: Bei `settings.positions` aus fehlen ihre
+/// Linien samt Kennzahlen der Optionen, die Linien der erwarteten Bewegung,
+/// Verfallsmarken und Auszahlungsprofil ([`Pane::position_lines`]); Levels
+/// (bei `settings.key_levels`) und Alarme bleiben, ebenso Zeichnungen, die
+/// eigene Wege gehen ([`PaneDrawings`]). Im Raster (`several`) werden nur
+/// Positions- und Breakeven-Linien vereinfacht; Levels (`PDH`/`PDC`) und
+/// Alarme behalten ihre Beschriftung, verzögerte Bänder der erwarteten
+/// Bewegung fehlen dort.
+pub(super) fn pane_lines(
+    p: &Pane,
+    portfolio: &Portfolio,
+    alerts: &AlertStore,
+    drawings: &DrawingStore,
+    settings: Settings,
+    several: bool,
+    now_secs: i64,
+) -> (Vec<kw_core::PriceLine>, Option<kw_core::OptionDecor>) {
+    let (mut lines, options) = if settings.positions {
+        p.position_lines(&portfolio.holdings, &portfolio.greeks, several)
+    } else {
+        (Vec::new(), None)
+    };
+    if several {
+        kw_core::plain_lines(&mut lines);
+    }
+    if settings.key_levels {
+        lines.extend(p.key_levels());
+    }
+    if let Some(ak) = p.alert_key() {
+        let eval_time = p
+            .live
+            .as_ref()
+            .is_some_and(Live::is_live_or_weekend)
+            .then_some(now_secs)
+            .or_else(|| p.chart.bars.last().map(|b| b.time))
+            .unwrap_or(now_secs);
+        let geom = [p.alert_geom()];
+        lines.extend(alerts.lines_for(&ak, drawings, eval_time, &geom));
+    }
+    (lines, options)
 }
 
 /// Aktualisiert `last_countdown_drawn` je Zelle anhand der im fertigen

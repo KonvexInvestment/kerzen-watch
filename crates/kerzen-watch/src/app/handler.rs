@@ -520,6 +520,7 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(Some(ListAction::Grid(on))) => self.set_grid_lines(on),
             Ok(Some(ListAction::SessionBreaks(on))) => self.set_session_breaks(on),
             Ok(Some(ListAction::KeyLevels(on))) => self.set_key_levels(on),
+            Ok(Some(ListAction::Positions(on))) => self.set_positions(on),
             Ok(Some(ListAction::AlertSound(on))) => self.set_alert_sound(on),
             Ok(Some(ListAction::FocusToast(symbol))) => {
                 self.next_toast();
