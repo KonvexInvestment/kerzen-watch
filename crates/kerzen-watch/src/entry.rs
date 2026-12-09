@@ -692,6 +692,9 @@ mod tests {
             Some(Wish::Indicator(Indicator::Pivots(10, 10)))
         );
         assert_eq!(parse("/pivots 0"), None);
+        assert_eq!(parse("/td"), Some(Wish::Indicator(Indicator::TdSequential)));
+        // Ohne `/` bleibt TD ein Ticker.
+        assert_eq!(parse("td"), Some(Wish::Symbol("TD".into())));
         // Ohne `/` bleiben MACD und VP Ticker.
         assert_eq!(parse("MACD"), Some(Wish::Symbol("MACD".into())));
         assert_eq!(parse("vp"), Some(Wish::Symbol("VP".into())));

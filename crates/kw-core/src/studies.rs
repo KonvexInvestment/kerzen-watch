@@ -20,6 +20,9 @@
 //!   oder einen Kasten des Charts (Fadenkreuz, Legende, Zustand, Texte der
 //!   Preislinien) verdecken würde, etwa herausgezoomt, nur ein kleiner
 //!   Punkt.
+//! - **TD Sequential** ([`Indicator::TdSequential`]): Zahlen von Setup und
+//!   Countdown an den Kerzen und gestrichelte TDST-Linien
+//!   ([`td_sequential`]); die Zahlen weichen den Pivots.
 //! - **Unterflächen** ([`ChartLayout::with_panes`]): je Art eine (alle RSI
 //!   in einer, alle ATR in einer, alle MACD in einer, [`pane_groups`]), mit
 //!   eigener Werteachse rechts: RSI fest 0 bis 100 mit Linien bei 30 und
@@ -56,6 +59,8 @@ use crate::price_format::PriceFormat;
 use crate::text::TextMetrics;
 use crate::view::{PlotRect, SUBPIXEL, Viewport};
 use crate::volume_profile::{ProfileCache, ProfileKey, volume_profile};
+
+mod td_sequential;
 
 /// Zahl der Farben für Indikatoren (Palette in `kw-render`).
 pub const STUDY_COLORS: u8 = 8;
@@ -317,7 +322,7 @@ fn draws_line(indicator: Indicator) -> bool {
     indicator.place() == Place::Price
         && !matches!(
             indicator,
-            Indicator::VolumeProfile(_) | Indicator::Pivots(..)
+            Indicator::VolumeProfile(_) | Indicator::Pivots(..) | Indicator::TdSequential
         )
 }
 
@@ -368,6 +373,12 @@ pub(crate) fn draw_plot_beside(
             );
         }
     }
+    // TDST-Linien von TD Sequential.
+    for (o, &c) in layer.outputs.iter().zip(&colors) {
+        if o.indicator == Indicator::TdSequential {
+            td_sequential::draw_levels(scene, bars.len(), view, o, Ink::Study(c));
+        }
+    }
     // Ohne Linien im Chart (etwa nur Volumen und Profil) keine Abtastung.
     if !draws_lines(layer.outputs) {
         return;
@@ -414,14 +425,46 @@ fn boxes_meet(a: PixelBox, b: PixelBox) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 
-/// Was die Pivots in den Chart zeichnen ([`pivot_marks`]), je mit seinem
+/// Texte und Punkte an Kerzen (Pivots, TD Sequential), je mit seinem
 /// Kasten, damit der Chart es mit seinen anderen Kästen abgleichen kann.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct PivotMarks {
+pub(crate) struct StudyMarks {
     /// Preise.
     pub texts: Vec<(PixelBox, Label)>,
-    /// Punkte, wo kein Preis Platz hat.
+    /// Punkte, wo kein Text Platz hat.
     pub dots: Vec<(PixelBox, Overlay)>,
+}
+
+/// Texte und Punkte aller Indikatoren an Kerzen: erst die Pivots
+/// ([`pivot_marks`]), dann TD Sequential (`td_sequential::td_marks`), das
+/// auch den Pivots weicht.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn study_marks(
+    bars: &[Bar],
+    drawn: &[Bar],
+    view: &Viewport,
+    layer: &StudyLayer<'_>,
+    metrics: TextMetrics,
+    tick: Option<Tick>,
+    taken: &[PixelBox],
+) -> StudyMarks {
+    let mut marks = pivot_marks(bars, drawn, view, layer, metrics, tick, taken);
+    if layer
+        .outputs
+        .iter()
+        .any(|o| o.indicator == Indicator::TdSequential)
+    {
+        let taken: Vec<PixelBox> = taken
+            .iter()
+            .copied()
+            .chain(marks.texts.iter().map(|(r, _)| *r))
+            .chain(marks.dots.iter().map(|(r, _)| *r))
+            .collect();
+        let td = td_sequential::td_marks(bars, drawn, view, layer.outputs, metrics, &taken);
+        marks.texts.extend(td.texts);
+        marks.dots.extend(td.dots);
+    }
+    marks
 }
 
 /// Preise oder Punkte der Pivots an den sichtbaren Kerzen, mittig über
@@ -448,8 +491,8 @@ pub(crate) fn pivot_marks(
     metrics: TextMetrics,
     tick: Option<Tick>,
     taken: &[PixelBox],
-) -> PivotMarks {
-    let mut out = PivotMarks::default();
+) -> StudyMarks {
+    let mut out = StudyMarks::default();
     if !layer
         .outputs
         .iter()
@@ -819,7 +862,7 @@ fn value_parts(
         }),
         // Das Profil hängt am sichtbaren Bereich, nicht an einer Kerze; die
         // Pivots stehen als Texte im Chart.
-        Indicator::VolumeProfile(_) | Indicator::Pivots(..) => Vec::new(),
+        Indicator::VolumeProfile(_) | Indicator::Pivots(..) | Indicator::TdSequential => Vec::new(),
     }
 }
 
@@ -1976,7 +2019,7 @@ mod tests {
         let view = plot_view(&bars);
         assert_eq!(
             pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]),
-            PivotMarks::default()
+            StudyMarks::default()
         );
     }
 

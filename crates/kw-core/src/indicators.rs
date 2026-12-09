@@ -20,6 +20,8 @@
 //!   die EMA mit dem ersten Wert begonnen), Histogramm als MACD − Signal.
 //!   Das Volumenprofil hängt am sichtbaren Bereich, nicht an der Kerze; es
 //!   wird beim Zeichnen gerechnet ([`crate::volume_profile`]).
+//!   TD Sequential ([`Indicator::TdSequential`]) mit Setup, Countdown und
+//!   TDST-Linien steht in [`td_sequential`].
 //!   Pivots ([`Indicator::Pivots`]): Ein Hoch ist ein Pivot, wenn es
 //!   mindestens so hoch ist wie die `links` Hochs davor und höher als die
 //!   `rechts` Hochs danach; ein Tief ebenso nach unten. Bei gleich hohen
@@ -42,6 +44,15 @@ use jiff::tz::TimeZone;
 use crate::bar::{Bar, BarSize, Change};
 use crate::instrument::InstrumentKind;
 use crate::volume_profile::ProfileCache;
+
+mod td_sequential;
+
+use td_sequential::TdState;
+pub use td_sequential::{
+    COUNTDOWN_BARS as TD_COUNTDOWN_BARS, DEFERRED as TD_DEFERRED, SETUP_BARS as TD_SETUP_BARS,
+    TD_BUY_COUNTDOWN, TD_BUY_SETUP, TD_LINES, TD_PERFECT, TD_RESISTANCE, TD_SELL_COUNTDOWN,
+    TD_SELL_SETUP, TD_SUPPORT,
+};
 
 /// Höchstens so viele Indikatoren je Chart.
 pub const MAX_INDICATORS: usize = 8;
@@ -90,6 +101,9 @@ pub enum Indicator {
     /// Pivot-Hochs und -Tiefs mit so vielen Kerzen links und rechts
     /// (`Pivots(10, 10)`), als Preis über dem Hoch bzw. unter dem Tief.
     Pivots(u32, u32),
+    /// TD Sequential: Setup 1 bis 9, Countdown bis 13 und TDST-Linien
+    /// ([`td_sequential`]).
+    TdSequential,
 }
 
 /// Wo ein Indikator steht.
@@ -105,7 +119,7 @@ pub enum Place {
 
 impl Indicator {
     /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
-    pub const MENU: [Indicator; 10] = [
+    pub const MENU: [Indicator; 11] = [
         Indicator::Volume,
         Indicator::Sma(20),
         Indicator::Ema(20),
@@ -116,6 +130,7 @@ impl Indicator {
         Indicator::Macd(DEFAULT_MACD.0, DEFAULT_MACD.1, DEFAULT_MACD.2),
         Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS),
         Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1),
+        Indicator::TdSequential,
     ];
 
     /// Das Volumenprofil steht auf der Preisskala, gezeichnet wird es am
@@ -128,7 +143,8 @@ impl Indicator {
             | Indicator::Vwap
             | Indicator::Bollinger(..)
             | Indicator::VolumeProfile(_)
-            | Indicator::Pivots(..) => Place::Price,
+            | Indicator::Pivots(..)
+            | Indicator::TdSequential => Place::Price,
             Indicator::Rsi(_) | Indicator::Atr(_) | Indicator::Macd(..) => Place::Pane,
         }
     }
@@ -146,6 +162,7 @@ impl Indicator {
             Indicator::Macd(..) => "MACD",
             Indicator::VolumeProfile(_) => "VP",
             Indicator::Pivots(..) => "Pivots",
+            Indicator::TdSequential => "TD Seq",
         }
     }
 
@@ -158,7 +175,9 @@ impl Indicator {
     /// `MACD 12 26 9`, `VP 24` oder `Pivots 10 10`.
     pub fn label(self) -> String {
         match self {
-            Indicator::Volume | Indicator::Vwap => self.kind_name().to_owned(),
+            Indicator::Volume | Indicator::Vwap | Indicator::TdSequential => {
+                self.kind_name().to_owned()
+            }
             Indicator::Sma(n)
             | Indicator::Ema(n)
             | Indicator::Rsi(n)
@@ -184,6 +203,7 @@ impl Indicator {
             Indicator::Macd(fast, slow, signal) => format!("macd{fast}-{slow}-{signal}"),
             Indicator::VolumeProfile(rows) => format!("vp{rows}"),
             Indicator::Pivots(left, right) => format!("piv{left}-{right}"),
+            Indicator::TdSequential => "td".into(),
         }
     }
 
@@ -215,7 +235,7 @@ impl Indicator {
     /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
     /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`, `macd 12 26 9` (mit
     /// zwei Zahlen ist das Signal 9), `vp 24`, `pivots 10 5` (mit einer
-    /// Zahl links und rechts gleich, auch `piv`); Groß- und Kleinschreibung
+    /// Zahl links und rechts gleich, auch `piv`), `td` (auch `tdseq`); Groß- und Kleinschreibung
     /// egal. Ohne Zahl gilt der Standardwert des Menüs.
     pub fn parse(text: &str) -> Option<Indicator> {
         let text = text.trim().to_ascii_lowercase();
@@ -340,6 +360,7 @@ fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
     match name {
         "vol" | "volume" | "volumen" => number.is_none().then_some(Indicator::Volume),
         "vwap" => number.is_none().then_some(Indicator::Vwap),
+        "td" | "tdseq" | "tdsequential" => number.is_none().then_some(Indicator::TdSequential),
         "sma" | "ma" => with(20, Indicator::Sma),
         "ema" => with(20, Indicator::Ema),
         "rsi" => with(14, Indicator::Rsi),
@@ -703,6 +724,7 @@ fn line_count(indicator: Indicator) -> usize {
         Indicator::Volume | Indicator::VolumeProfile(_) => 0,
         Indicator::Bollinger(..) | Indicator::Macd(..) => 3,
         Indicator::Pivots(..) => 2,
+        Indicator::TdSequential => TD_LINES,
         Indicator::Sma(_)
         | Indicator::Ema(_)
         | Indicator::Vwap
@@ -733,6 +755,8 @@ enum Carry {
     /// MACD: Werte der schnellen und der langsamen EMA und des Signals
     /// (`NaN` vor der ersten Kerze).
     Macd { fast: f64, slow: f64, signal: f64 },
+    /// TD Sequential: Zählungen, Countdowns und TDST-Linien.
+    Td(TdState),
 }
 
 impl Carry {
@@ -759,6 +783,7 @@ impl Carry {
                 slow: f64::NAN,
                 signal: f64::NAN,
             },
+            Indicator::TdSequential => Carry::Td(TdState::START),
         }
     }
 
@@ -871,6 +896,13 @@ fn step(
         Indicator::Pivots(left, right) => {
             pivots_at(bars, i, left, right, lines);
             Carry::Nothing
+        }
+        Indicator::TdSequential => {
+            let previous = match previous {
+                Carry::Td(state) => state,
+                _ => TdState::START,
+            };
+            Carry::Td(td_sequential::step(bars, i, previous, lines))
         }
     }
 }
@@ -1198,6 +1230,9 @@ mod tests {
                 "piv200-1",
                 "Pivots 200 1",
             ),
+            ("td", Indicator::TdSequential, "td", "TD Seq"),
+            ("TDSEQ", Indicator::TdSequential, "td", "TD Seq"),
+            ("tdsequential", Indicator::TdSequential, "td", "TD Seq"),
         ];
         for (typed, indicator, word, label) in cases {
             assert_eq!(Indicator::parse(typed), Some(indicator), "{typed}");
@@ -1249,6 +1284,9 @@ mod tests {
             "piv 3 201",
             "piv 1 2 3",
             "pivots x",
+            // TD Sequential hat keine Zahlen.
+            "td 9",
+            "td 9 13",
         ] {
             assert_eq!(Indicator::parse(typed), None, "{typed}");
         }
@@ -1271,6 +1309,7 @@ mod tests {
             "piv0-3",
             "piv3-201",
             "piv1-2-3",
+            "td9",
         ] {
             assert_eq!(Indicator::from_word(word), None, "{word}");
         }
@@ -1284,13 +1323,15 @@ mod tests {
         assert!(Indicator::MENU.contains(&Indicator::VolumeProfile(24)));
         // Die neuen Einträge stehen hinten im Menü.
         assert_eq!(
-            Indicator::MENU[Indicator::MENU.len() - 3..],
+            Indicator::MENU[Indicator::MENU.len() - 4..],
             [
                 Indicator::Macd(12, 26, 9),
                 Indicator::VolumeProfile(24),
-                Indicator::Pivots(10, 10)
+                Indicator::Pivots(10, 10),
+                Indicator::TdSequential
             ]
         );
+        assert_eq!(Indicator::TdSequential.place(), Place::Price);
         assert_eq!(Indicator::Pivots(10, 10).place(), Place::Price);
         assert!(Indicator::Pivots(3, 2).same_kind(Indicator::Pivots(10, 10)));
         assert!(Indicator::Macd(5, 35, 5).same_kind(Indicator::Macd(12, 26, 9)));
@@ -2089,11 +2130,63 @@ mod tests {
             Indicator::Pivots(3, 1),
             Indicator::Pivots(1, 5),
             Indicator::Pivots(10, 10),
-            Indicator::Sma(2),
+            Indicator::TdSequential,
             Indicator::Volume,
             Indicator::Vwap,
         ],
     ];
+
+    /// Lange Wellen mit Rauschen: genug Kerzen in Folge für Setups und
+    /// Countdowns in beide Richtungen.
+    fn trending_bars(count: usize) -> Vec<Bar> {
+        let t0 = at(&chicago(), 7, 12, 0);
+        (0..count)
+            .map(|i| {
+                let t = i as f64;
+                let mid = 100.0 + 8.0 * (t / 11.0).sin() + 3.0 * (t / 3.7).cos();
+                let close = (mid * 4.0).round() / 4.0;
+                let span = 0.25 * (1 + i % 4) as f64;
+                candle(
+                    t0 + 300 * i as i64,
+                    close + span,
+                    close - span,
+                    close,
+                    100.0,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn td_sequential_step_by_step_matches_a_full_run() {
+        let bars = trending_bars(240);
+        let list = [Indicator::TdSequential];
+        let lines = lines_of(Indicator::TdSequential, stock_rule(), &bars);
+        // Die Reihe enthält beide Setups und beide Countdowns bis 13.
+        let has = |k: usize, v: f64| lines[k].contains(&v);
+        assert!(has(TD_SELL_SETUP, 9.0) && has(TD_BUY_SETUP, 9.0));
+        assert!(has(TD_SELL_COUNTDOWN, 13.0) && has(TD_BUY_COUNTDOWN, 13.0));
+        assert!(lines[TD_SUPPORT].iter().any(|v| v.is_finite()));
+        assert!(lines[TD_RESISTANCE].iter().any(|v| v.is_finite()));
+        // Jede Kerze erst vorläufig angehängt, dann als laufende Kerze
+        // geändert: nach jedem Schritt wie die volle Rechnung.
+        let mut set = full(&list, stock_rule(), &bars[..1]);
+        for n in 2..=bars.len() {
+            let mut shown = bars[..n].to_vec();
+            let last = shown[n - 1];
+            shown[n - 1] = Bar {
+                high: last.high + 2.0,
+                close: last.high + 1.0,
+                ..last
+            };
+            set.update(&shown, Change::Appended);
+            let fresh = full(&list, stock_rule(), &shown);
+            assert_eq!(difference(set.outputs(), fresh.outputs()), None, "{n}");
+            set.update(&bars[..n], Change::LastBar);
+            let fresh = full(&list, stock_rule(), &bars[..n]);
+            assert_eq!(difference(set.outputs(), fresh.outputs()), None, "{n}");
+        }
+    }
 
     /// Kerzen mit wechselnden Preisen und Sitzungen (Abstände bis 10 h).
     fn mixed_bars(count: usize) -> Vec<Bar> {

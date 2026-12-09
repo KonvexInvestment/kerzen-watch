@@ -17,6 +17,7 @@ Du schreibst Doku für kerzen-watch. Lies zuerst `CLAUDE.md` im Arbeitsordner, d
   - 2 Sitzung: ID, Zeitfenster in UTC, Endpunkt (`message.id` der letzten Assistent-Nachricht der Kopie)
   - 3 Modelle und Tokens je Werkzeug, Codex-Zahlen aus dem Rollout unter `~/.codex/sessions/…`. Bei Antigravity-Protokollen tragen Zeilen vom Typ `CHECKPOINT` (Zusammenfassungen des Kontexts) eigene Tokens (`input_tokens`, `cache_read_tokens`, `output_tokens`) und zählen in der Summe mit.
   - 4 Bennetts Eingaben **wörtlich** und nummeriert, mit Zeit, je „tragend“ oder „kurze Antwort“; Karten kurz, vollständig in `entscheidungen.md`
+  - Eingefügte Fremdskripte (etwa Pine-Code für Indikatoren) nie zitieren: Die Eingabe steht umgeschrieben als Wunsch nach dem Indikator mit seinen Merkmalen und ist als „umgeschrieben“ markiert; in Abschnitt 8 steht das Skript unter „Bitte weglassen“
   - 5 Ergebnis je tragendem Prompt
   - 6 Prüfbilanz je Runde mit Lehren
   - 7 Windows-Austausch ohne Hostnamen und IPs

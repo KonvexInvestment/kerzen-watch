@@ -2153,10 +2153,11 @@ pub fn chart_scene_styled(
     line_labels
         .plot
         .retain(|(r, _)| !cross_boxes.iter().any(|c| intersects(*r, *c)));
-    // Preise und Punkte der Pivots weichen den Kästen des Fadenkreuzes, der
-    // Legende und des Zustands, den Texten der Preislinien und der Leiste
-    // oben in der Fläche; ein Preis ohne Platz wird zum Punkt.
-    let (pivot_texts, pivot_dots) = match decor.studies {
+    // Texte und Punkte an Kerzen (Pivots, TD Sequential) weichen den Kästen
+    // des Fadenkreuzes, der Legende und des Zustands, den Texten der
+    // Preislinien und der Leiste oben in der Fläche; ein Signal ohne Platz
+    // wird zum Punkt.
+    let (mark_texts, mark_dots) = match decor.studies {
         Some(layer) => {
             let taken: Vec<(i64, i64, i64, i64)> = cross_boxes
                 .iter()
@@ -2164,7 +2165,7 @@ pub fn chart_scene_styled(
                 .chain(line_labels.plot.iter().map(|(r, _)| *r))
                 .chain(std::iter::once((0, 0, pw, decor.top)))
                 .collect();
-            let marks = studies::pivot_marks(
+            let marks = studies::study_marks(
                 bars,
                 &look.drawn(bars),
                 view,
@@ -2179,7 +2180,7 @@ pub fn chart_scene_styled(
         }
         None => (Vec::new(), Vec::new()),
     };
-    let backs: Vec<Overlay> = pivot_dots
+    let backs: Vec<Overlay> = mark_dots
         .into_iter()
         .chain(axis_backs)
         .chain(
@@ -2198,7 +2199,7 @@ pub fn chart_scene_styled(
     labels.extend(draw_time_axis.into_iter().map(|(_, _, _, l)| l));
     labels.extend(scale_labels);
     labels.extend(jump_label);
-    labels.extend(pivot_texts);
+    labels.extend(mark_texts);
     labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
