@@ -21,7 +21,9 @@
 //!   Das Volumenprofil hängt am sichtbaren Bereich, nicht an der Kerze; es
 //!   wird beim Zeichnen gerechnet ([`crate::volume_profile`]).
 //!   TD Sequential ([`Indicator::TdSequential`]) mit Setup, Countdown und
-//!   TDST-Linien steht in [`td_sequential`].
+//!   TDST-Linien steht in [`td_sequential`]. Die Jahreseröffnung
+//!   ([`Indicator::YearlyOpen`]) rechnet nicht aus den Kerzen des Charts,
+//!   sondern aus Tageskerzen von IB ([`yearly_open`]).
 //!   Pivots ([`Indicator::Pivots`]): Ein Hoch ist ein Pivot, wenn es
 //!   mindestens so hoch ist wie die `links` Hochs davor und höher als die
 //!   `rechts` Hochs danach; ein Tief ebenso nach unten. Bei gleich hohen
@@ -46,6 +48,7 @@ use crate::instrument::InstrumentKind;
 use crate::volume_profile::ProfileCache;
 
 mod td_sequential;
+pub mod yearly_open;
 
 use td_sequential::TdState;
 pub use td_sequential::{
@@ -104,6 +107,9 @@ pub enum Indicator {
     /// TD Sequential: Setup 1 bis 9, Countdown bis 13 und TDST-Linien
     /// ([`td_sequential`]).
     TdSequential,
+    /// Jahreseröffnung als beschriftete Linie ([`yearly_open`]); keine
+    /// Werte aus den Kerzen des Charts.
+    YearlyOpen,
 }
 
 /// Wo ein Indikator steht.
@@ -119,7 +125,7 @@ pub enum Place {
 
 impl Indicator {
     /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
-    pub const MENU: [Indicator; 11] = [
+    pub const MENU: [Indicator; 12] = [
         Indicator::Volume,
         Indicator::Sma(20),
         Indicator::Ema(20),
@@ -131,6 +137,7 @@ impl Indicator {
         Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS),
         Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1),
         Indicator::TdSequential,
+        Indicator::YearlyOpen,
     ];
 
     /// Das Volumenprofil steht auf der Preisskala, gezeichnet wird es am
@@ -144,7 +151,8 @@ impl Indicator {
             | Indicator::Bollinger(..)
             | Indicator::VolumeProfile(_)
             | Indicator::Pivots(..)
-            | Indicator::TdSequential => Place::Price,
+            | Indicator::TdSequential
+            | Indicator::YearlyOpen => Place::Price,
             Indicator::Rsi(_) | Indicator::Atr(_) | Indicator::Macd(..) => Place::Pane,
         }
     }
@@ -163,6 +171,7 @@ impl Indicator {
             Indicator::VolumeProfile(_) => "VP",
             Indicator::Pivots(..) => "Pivots",
             Indicator::TdSequential => "TD Seq",
+            Indicator::YearlyOpen => yearly_open::YEAR_OPEN_TAG,
         }
     }
 
@@ -175,9 +184,10 @@ impl Indicator {
     /// `MACD 12 26 9`, `VP 24` oder `Pivots 10 10`.
     pub fn label(self) -> String {
         match self {
-            Indicator::Volume | Indicator::Vwap | Indicator::TdSequential => {
-                self.kind_name().to_owned()
-            }
+            Indicator::Volume
+            | Indicator::Vwap
+            | Indicator::TdSequential
+            | Indicator::YearlyOpen => self.kind_name().to_owned(),
             Indicator::Sma(n)
             | Indicator::Ema(n)
             | Indicator::Rsi(n)
@@ -204,6 +214,7 @@ impl Indicator {
             Indicator::VolumeProfile(rows) => format!("vp{rows}"),
             Indicator::Pivots(left, right) => format!("piv{left}-{right}"),
             Indicator::TdSequential => "td".into(),
+            Indicator::YearlyOpen => "yo".into(),
         }
     }
 
@@ -235,7 +246,7 @@ impl Indicator {
     /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
     /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`, `macd 12 26 9` (mit
     /// zwei Zahlen ist das Signal 9), `vp 24`, `pivots 10 5` (mit einer
-    /// Zahl links und rechts gleich, auch `piv`), `td` (auch `tdseq`); Groß- und Kleinschreibung
+    /// Zahl links und rechts gleich, auch `piv`), `td` (auch `tdseq`), `yo` (auch `jahr`); Groß- und Kleinschreibung
     /// egal. Ohne Zahl gilt der Standardwert des Menüs.
     pub fn parse(text: &str) -> Option<Indicator> {
         let text = text.trim().to_ascii_lowercase();
@@ -361,6 +372,7 @@ fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
         "vol" | "volume" | "volumen" => number.is_none().then_some(Indicator::Volume),
         "vwap" => number.is_none().then_some(Indicator::Vwap),
         "td" | "tdseq" | "tdsequential" => number.is_none().then_some(Indicator::TdSequential),
+        "yo" | "jahr" => number.is_none().then_some(Indicator::YearlyOpen),
         "sma" | "ma" => with(20, Indicator::Sma),
         "ema" => with(20, Indicator::Ema),
         "rsi" => with(14, Indicator::Rsi),
@@ -721,7 +733,7 @@ fn distinct(list: &[Indicator]) -> Vec<Indicator> {
 /// Zahl der Linien eines Indikators ([`Output::lines`]).
 fn line_count(indicator: Indicator) -> usize {
     match indicator {
-        Indicator::Volume | Indicator::VolumeProfile(_) => 0,
+        Indicator::Volume | Indicator::VolumeProfile(_) | Indicator::YearlyOpen => 0,
         Indicator::Bollinger(..) | Indicator::Macd(..) => 3,
         Indicator::Pivots(..) => 2,
         Indicator::TdSequential => TD_LINES,
@@ -767,7 +779,8 @@ impl Carry {
             | Indicator::Sma(_)
             | Indicator::Bollinger(..)
             | Indicator::VolumeProfile(_)
-            | Indicator::Pivots(..) => Carry::Nothing,
+            | Indicator::Pivots(..)
+            | Indicator::YearlyOpen => Carry::Nothing,
             Indicator::Ema(_) | Indicator::Atr(_) => Carry::Value(f64::NAN),
             Indicator::Rsi(_) => Carry::Wilder {
                 gain: f64::NAN,
@@ -843,7 +856,7 @@ fn step(
     lines: &mut [Vec<f64>],
 ) -> Carry {
     match indicator {
-        Indicator::Volume | Indicator::VolumeProfile(_) => Carry::Nothing,
+        Indicator::Volume | Indicator::VolumeProfile(_) | Indicator::YearlyOpen => Carry::Nothing,
         Indicator::Sma(n) => {
             lines[0][i] = sma(bars, i, n);
             Carry::Nothing
@@ -1233,6 +1246,8 @@ mod tests {
             ("td", Indicator::TdSequential, "td", "TD Seq"),
             ("TDSEQ", Indicator::TdSequential, "td", "TD Seq"),
             ("tdsequential", Indicator::TdSequential, "td", "TD Seq"),
+            ("yo", Indicator::YearlyOpen, "yo", "YO"),
+            ("Jahr", Indicator::YearlyOpen, "yo", "YO"),
         ];
         for (typed, indicator, word, label) in cases {
             assert_eq!(Indicator::parse(typed), Some(indicator), "{typed}");
@@ -1287,6 +1302,8 @@ mod tests {
             // TD Sequential hat keine Zahlen.
             "td 9",
             "td 9 13",
+            // Die Jahreseröffnung hat keine Zahlen.
+            "yo 2026",
         ] {
             assert_eq!(Indicator::parse(typed), None, "{typed}");
         }
@@ -1310,6 +1327,7 @@ mod tests {
             "piv3-201",
             "piv1-2-3",
             "td9",
+            "yo1",
         ] {
             assert_eq!(Indicator::from_word(word), None, "{word}");
         }
@@ -1323,15 +1341,17 @@ mod tests {
         assert!(Indicator::MENU.contains(&Indicator::VolumeProfile(24)));
         // Die neuen Einträge stehen hinten im Menü.
         assert_eq!(
-            Indicator::MENU[Indicator::MENU.len() - 4..],
+            Indicator::MENU[Indicator::MENU.len() - 5..],
             [
                 Indicator::Macd(12, 26, 9),
                 Indicator::VolumeProfile(24),
                 Indicator::Pivots(10, 10),
-                Indicator::TdSequential
+                Indicator::TdSequential,
+                Indicator::YearlyOpen
             ]
         );
         assert_eq!(Indicator::TdSequential.place(), Place::Price);
+        assert_eq!(Indicator::YearlyOpen.place(), Place::Price);
         assert_eq!(Indicator::Pivots(10, 10).place(), Place::Price);
         assert!(Indicator::Pivots(3, 2).same_kind(Indicator::Pivots(10, 10)));
         assert!(Indicator::Macd(5, 35, 5).same_kind(Indicator::Macd(12, 26, 9)));
@@ -2131,7 +2151,7 @@ mod tests {
             Indicator::Pivots(1, 5),
             Indicator::Pivots(10, 10),
             Indicator::TdSequential,
-            Indicator::Volume,
+            Indicator::YearlyOpen,
             Indicator::Vwap,
         ],
     ];

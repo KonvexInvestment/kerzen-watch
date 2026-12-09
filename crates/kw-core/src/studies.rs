@@ -61,6 +61,9 @@ use crate::view::{PlotRect, SUBPIXEL, Viewport};
 use crate::volume_profile::{ProfileCache, ProfileKey, volume_profile};
 
 mod td_sequential;
+mod yearly_open;
+
+pub(crate) use yearly_open::draw_year_pieces;
 
 /// Zahl der Farben für Indikatoren (Palette in `kw-render`).
 pub const STUDY_COLORS: u8 = 8;
@@ -322,7 +325,10 @@ fn draws_line(indicator: Indicator) -> bool {
     indicator.place() == Place::Price
         && !matches!(
             indicator,
-            Indicator::VolumeProfile(_) | Indicator::Pivots(..) | Indicator::TdSequential
+            Indicator::VolumeProfile(_)
+                | Indicator::Pivots(..)
+                | Indicator::TdSequential
+                | Indicator::YearlyOpen
         )
 }
 
@@ -862,7 +868,10 @@ fn value_parts(
         }),
         // Das Profil hängt am sichtbaren Bereich, nicht an einer Kerze; die
         // Pivots stehen als Texte im Chart.
-        Indicator::VolumeProfile(_) | Indicator::Pivots(..) | Indicator::TdSequential => Vec::new(),
+        Indicator::VolumeProfile(_)
+        | Indicator::Pivots(..)
+        | Indicator::TdSequential
+        | Indicator::YearlyOpen => Vec::new(),
     }
 }
 

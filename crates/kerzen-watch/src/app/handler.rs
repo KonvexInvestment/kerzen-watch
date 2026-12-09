@@ -264,6 +264,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             },
+            // Weckt nur die Schleife; abgeglichen wird in `about_to_wait`.
+            UserEvent::YearOpen => {}
             UserEvent::Prefetched(con_id) => {
                 if self.settings.weekend
                     && let Some(worker) = self.weekend.as_ref()
@@ -557,6 +559,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.failure.is_some() {
             return;
         }
+        self.sync_year_opens();
         let now_instant = Instant::now();
         if let Some(toast) = self.toast.as_ref()
             && now_instant.duration_since(toast.shown_at) >= TOAST_TTL

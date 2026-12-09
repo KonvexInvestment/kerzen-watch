@@ -48,6 +48,7 @@ pub fn description(indicator: Indicator) -> &'static str {
         Indicator::VolumeProfile(_) => "Volumenprofil (sichtbarer Bereich)",
         Indicator::Pivots(..) => "Pivot-Hochs und -Tiefs",
         Indicator::TdSequential => "TD Sequential: Setup 9, Countdown 13",
+        Indicator::YearlyOpen => "Jahreseröffnungen (nur live)",
     }
 }
 
@@ -389,18 +390,18 @@ mod tests {
                 assert_eq!(l.hit((x + w / 2) as f64, (y + h / 2) as f64), Some(r.entry));
             }
         }
-        // Bei 115 % braucht das volle Menü 383 px: Bei 372 fällt nur der
-        // Hinweis weg, bei 334 rücken auch die Zeilen zusammen.
+        // Bei 115 % braucht das volle Menü 412 px: Bei 401 fällt nur der
+        // Hinweis weg, bei 363 rücken auch die Zeilen zusammen.
         let menu = |h: u32| {
             IndicatorMenuLayout::new((1500, 4, 120, 32), 1840, h, 1.15, METRICS, &[]).unwrap()
         };
-        let full = menu(383);
-        assert!(full.with_hint && full.row_pad == 5 && full.height == 383);
-        let no_hint = menu(372);
+        let full = menu(412);
+        assert!(full.with_hint && full.row_pad == 5 && full.height == 412);
+        let no_hint = menu(401);
         assert!(!no_hint.with_hint && no_hint.row_pad == 5);
-        let packed = menu(334);
+        let packed = menu(363);
         assert!(!packed.with_hint && packed.row_pad < 5);
-        assert!(packed.height <= 334);
+        assert!(packed.height <= 363);
         // Darunter kein Menü.
         assert!(
             IndicatorMenuLayout::new((1500, 4, 120, 32), 1840, 200, 1.15, METRICS, &[]).is_none()

@@ -580,6 +580,8 @@ pub(super) fn pane_lines(
     if settings.key_levels {
         lines.extend(p.key_levels());
     }
+    // Ein gewählter Indikator, unabhängig vom Schalter „Levels“.
+    lines.extend(p.year_open_line());
     if let Some(ak) = p.alert_key() {
         let eval_time = p
             .live

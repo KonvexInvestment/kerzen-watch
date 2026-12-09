@@ -63,6 +63,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,7 +72,9 @@ use jiff::{SignedDuration, Timestamp};
 use kw_core::hours::MarketHours;
 use kw_core::{Bar, BarSize, CachedSeries, Instrument, InstrumentKind};
 
-use crate::cache::{DiskCache, SeriesKey, StoredChain, StoredInstrument, spec_key};
+use crate::cache::{
+    DiskCache, SeriesKey, StoredChain, StoredInstrument, StoredYearOpens, spec_key,
+};
 use crate::continuous::{self, Chain, Offsets, RollOffset, Section};
 use crate::feed::{self, Feed, Tap};
 use crate::ib::{Connecting, Endpoint, IbError, Session};
@@ -247,6 +250,10 @@ struct Inner {
     chain_claims: Vec<(FutureRoot, Instant)>,
     /// Die Ketten der Platte sind gelesen.
     chains_loaded: bool,
+    /// Jahreseröffnungen je Kontrakt ([`crate::year_open`]), beim ersten
+    /// Fragen von der Platte.
+    year_opens: Vec<StoredYearOpens>,
+    year_opens_loaded: bool,
     /// Revision je Wurzel, hochgezählt bei jeder geänderten Kette.
     chain_revisions: Vec<(FutureRoot, u64)>,
 }
@@ -463,6 +470,9 @@ pub struct Hub {
     /// eine eben verworfene Reihe nicht wieder schreibt (Gemini Leistung R1).
     series_io: Mutex<()>,
     inner: Mutex<Inner>,
+    /// Zählt jede Änderung der Jahreseröffnungen; die App vergleicht ihn
+    /// ohne Sperre ([`Self::year_opens_revision`]).
+    year_opens_revision: AtomicU64,
 }
 
 impl Hub {
@@ -473,6 +483,7 @@ impl Hub {
             cache: None,
             disk: Mutex::new(()),
             series_io: Mutex::new(()),
+            year_opens_revision: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 link: 0,
                 state: State::Down,
@@ -494,6 +505,8 @@ impl Hub {
                 chains: Vec::new(),
                 chain_claims: Vec::new(),
                 chains_loaded: false,
+                year_opens: Vec::new(),
+                year_opens_loaded: false,
                 chain_revisions: Vec::new(),
             }),
         }
@@ -927,6 +940,109 @@ impl Hub {
             .iter()
             .find(|k| k.spec == key && k.month.as_deref() == month && k.until > now)
             .map(|k| k.instrument.clone())
+    }
+
+    /// Gemerkte Jahreseröffnungen des Kontrakts `con_id`, ohne Abfrage;
+    /// was noch fehlt, plant [`crate::year_open::plan`]. Einmal geladen,
+    /// ohne die Sperre der Platte.
+    pub fn year_opens(&self, con_id: i64) -> Option<StoredYearOpens> {
+        self.load_year_opens();
+        self.inner()
+            .year_opens
+            .iter()
+            .find(|o| o.con_id == con_id)
+            .cloned()
+    }
+
+    /// Zähler der Änderungen an den Jahreseröffnungen.
+    pub fn year_opens_revision(&self) -> u64 {
+        self.year_opens_revision.load(Ordering::Acquire)
+    }
+
+    /// Merkt die Jahreseröffnungen eines Kontrakts und schreibt die Datei,
+    /// nur wenn der Eintrag noch `before` ist (so, wie er vor den Abfragen
+    /// gelesen wurde): Hat ihn inzwischen ein Verwerfen der Reihe
+    /// ([`Self::doubt_year_opens`]) geändert, gilt das Ergebnis nicht, und
+    /// der Aufrufer plant neu. Ohne Cache (`--record`) nichts.
+    pub fn commit_year_opens(
+        &self,
+        before: Option<&StoredYearOpens>,
+        opens: StoredYearOpens,
+    ) -> bool {
+        if self.cache.is_none() {
+            return false;
+        }
+        self.load_year_opens();
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut inner = self.inner();
+            let now = inner.year_opens.iter().find(|o| o.con_id == opens.con_id);
+            if now != before {
+                return false;
+            }
+            inner.year_opens.retain(|o| o.con_id != opens.con_id);
+            inner.year_opens.push(opens);
+        }
+        self.persist_year_opens(&disk);
+        true
+    }
+
+    /// Eine Reihe des Kontrakts wurde als geändert verworfen: Alle seine
+    /// Jahreseröffnungen werden nachgeprüft ([`StoredYearOpens::verify`]),
+    /// auch wenn eine Prüfung schon lief.
+    /// Der Aufrufer hält höchstens `series_io` (Reihenfolge `series_io`,
+    /// `disk`, `inner`).
+    fn doubt_year_opens(&self, con_id: i64) {
+        if self.cache.is_none() {
+            return;
+        }
+        self.load_year_opens();
+        let disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut inner = self.inner();
+            let Some(o) = inner.year_opens.iter_mut().find(|o| o.con_id == con_id) else {
+                return;
+            };
+            if o.verify && o.checked.is_empty() {
+                return;
+            }
+            o.verify = true;
+            o.checked.clear();
+        }
+        self.persist_year_opens(&disk);
+    }
+
+    fn persist_year_opens(&self, _disk: &MutexGuard<'_, ()>) {
+        let all = self.inner().year_opens.clone();
+        if let Some(cache) = self.cache.as_ref() {
+            cache.save_year_opens(&all);
+        }
+        self.year_opens_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn load_year_opens(&self) {
+        if self.inner().year_opens_loaded {
+            return;
+        }
+        let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.inner().year_opens_loaded {
+            return;
+        }
+        let stored = self
+            .cache
+            .as_ref()
+            .map(DiskCache::load_year_opens)
+            .unwrap_or_default();
+        {
+            let mut inner = self.inner();
+            for o in stored {
+                if !inner.year_opens.iter().any(|e| e.con_id == o.con_id) {
+                    inner.year_opens.push(o);
+                }
+            }
+            inner.year_opens_loaded = true;
+        }
+        self.year_opens_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Liest beim ersten Mal die Ketten von der Platte; wer zugleich fragt,
@@ -1443,6 +1559,7 @@ impl Hub {
             (epoch, rev)
         };
         cache.remove_series(key);
+        self.doubt_year_opens(key.con_id);
         Some((epoch, rev))
     }
 
@@ -1489,6 +1606,7 @@ impl Hub {
         }
         if invalidated {
             cache.remove_series(key);
+            self.doubt_year_opens(key.con_id);
         }
         self.store_series(key, series)
     }
@@ -1672,6 +1790,7 @@ impl Hub {
         if let Some(cache) = self.cache.as_ref() {
             cache.remove_series(key);
         }
+        self.doubt_year_opens(key.con_id);
         epoch
     }
 
@@ -2908,6 +3027,65 @@ mod tests {
             b,
             "lost mit alter Nummer bewirkt nichts"
         );
+    }
+
+    #[test]
+    fn a_dropped_series_wins_over_a_year_open_fetched_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let key = SeriesKey {
+            con_id: 2,
+            bar_size: BarSize::H1,
+            use_rth: true,
+            continuous: false,
+        };
+        let bar = |time, close| Bar {
+            time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 0.0,
+        };
+        let opens = |years: &[i16]| StoredYearOpens {
+            con_id: 2,
+            opens: years
+                .iter()
+                .map(|&year| kw_core::YearOpen {
+                    year,
+                    time: 0,
+                    open: 100.0,
+                })
+                .collect(),
+            ..StoredYearOpens::default()
+        };
+        let r0 = hub.year_opens_revision();
+        assert!(hub.commit_year_opens(None, opens(&[2026])));
+        assert!(hub.year_opens_revision() > r0);
+        // Der Vorlader liest, fragt IB, und währenddessen verwirft ein
+        // Auffrischen die Reihe als geändert.
+        let read = hub.year_opens(2).unwrap();
+        let old =
+            CachedSeries::new(BarSize::H1, vec![bar(1_796_200_000, 100.0)], 1_796_200_000).unwrap();
+        assert!(hub.store_series(&key, old.clone()));
+        let (_, epoch, rev) = hub.cached_series_versioned(&key).unwrap();
+        assert!(hub.refresh_series(&key, old, epoch, rev, true));
+        let doubted = hub.year_opens(2).unwrap();
+        assert!(doubted.verify && doubted.checked.is_empty());
+        // Das Ergebnis aus dem alten Stand gilt nicht, die Prüfung bleibt.
+        assert!(!hub.commit_year_opens(Some(&read), opens(&[2025, 2026])));
+        assert_eq!(hub.year_opens(2), Some(doubted.clone()));
+        // Ein neues Verwerfen während der Prüfung beginnt sie von vorn.
+        let mut halfway = doubted.clone();
+        halfway.checked.push(2026);
+        assert!(hub.commit_year_opens(Some(&doubted), halfway));
+        let (_, epoch, rev) = hub.cached_series_versioned(&key).unwrap();
+        assert!(hub.invalidate_series(&key, epoch, rev).is_some());
+        assert!(hub.year_opens(2).unwrap().checked.is_empty());
+        // Und eine neue Sitzung liest den Stand von der Platte.
+        drop(hub);
+        let again = hub_with(dir.path());
+        assert!(again.year_opens(2).unwrap().verify);
     }
 
     #[test]

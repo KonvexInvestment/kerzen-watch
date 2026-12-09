@@ -36,6 +36,7 @@ use crate::drawings::{self, DrawingLayer};
 use crate::geometry::{
     Column, Direction, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
 };
+use crate::indicators::yearly_open::YearOpen;
 use crate::instrument::InstrumentKind;
 use crate::nav::normalize_scale;
 use crate::option_view::{self, OptionDecor};
@@ -914,6 +915,9 @@ pub struct Decor<'a> {
     /// Rolls eines fortlaufenden Futures-Charts ([`crate::roll_view`]):
     /// gestrichelte Linie an der Kerzengrenze mit Text oben, etwa `Roll H7`.
     pub rolls: &'a [RollMark],
+    /// Jahreseröffnungen vergangener Jahre, je ein Stück über ihr Jahr
+    /// ([`crate::studies`]); die neueste steht in [`Self::lines`].
+    pub year_opens: &'a [YearOpen],
 }
 
 impl<'a> Decor<'a> {
@@ -941,6 +945,7 @@ impl<'a> Decor<'a> {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         }
     }
 }
@@ -1469,6 +1474,23 @@ pub fn chart_scene_styled(
     }
     // Rolls des fortlaufenden Charts: Linien hier mit den Verfallsmarken,
     // Texte unten, wenn Name, Legende und Fadenkreuz stehen.
+    // Jahreseröffnungen vergangener Jahre: Stücke über ihr Jahr, Texte
+    // weichen denen der Preislinien und der Optionen.
+    if !decor.year_opens.is_empty() {
+        let taken: Vec<(i64, i64, i64, i64)> = line_labels.plot.iter().map(|(r, _)| *r).collect();
+        let pieces = studies::draw_year_pieces(
+            &mut scene,
+            bars,
+            view,
+            layout,
+            metrics,
+            decor.index.zone(),
+            decor.year_opens,
+            decor.top + status_h,
+            &taken,
+        );
+        line_labels.plot.extend(pieces);
+    }
     let rolls_shown = roll_view::draw_roll_lines(&mut scene, bars, view, layout, decor.rolls);
     // Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
     // `(top, height, ink, price_label, countdown_label)`
@@ -2413,6 +2435,7 @@ mod tests {
                 sync_column: None,
                 options: None,
                 rolls: &[],
+                year_opens: &[],
             };
             // Auch mit Namen wie in einer Zelle des Rasters (Codex Raster R2)
             // und mit eingeblendeter „Auto“-Schaltfläche.
@@ -2567,6 +2590,7 @@ mod tests {
                 sync_column: None,
                 options: None,
                 rolls: &[],
+                year_opens: &[],
             };
             let idle = chart_scene(&data, &view, &layout, decor, None);
             assert!(idle.labels.iter().all(|l| l.style != TextStyle::Crosshair));
@@ -2641,6 +2665,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2684,6 +2709,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
         let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
@@ -2762,6 +2788,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         for (width, whole) in [(1200, true), (260, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
@@ -2811,6 +2838,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2868,6 +2896,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -2985,6 +3014,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, price_chars(&data, tick));
         let mut nav = Navigator::new(0.25);
@@ -3070,6 +3100,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let pc = price_chars(&data, tick);
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
@@ -3158,6 +3189,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3246,6 +3278,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3359,6 +3392,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3411,6 +3445,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
@@ -3496,6 +3531,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
@@ -3556,6 +3592,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let auto = scene
@@ -3674,6 +3711,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         // Volumen im unteren Fünftel der Kerzenfläche.
@@ -3765,6 +3803,7 @@ mod tests {
             sync_column: None,
             options: None,
             rolls: &[],
+            year_opens: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let right = layout.plot.x0 + layout.plot.width as i32;

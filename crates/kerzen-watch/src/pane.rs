@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use kw_core::PriceFormat;
+use kw_core::YearOpen;
 use kw_core::chart::{MAX_PRICE_CHARS, price_chars_for_range};
 use kw_core::holdings::position_lines_with;
 use kw_core::indicators::{self, Indicator, IndicatorSet};
@@ -89,6 +90,21 @@ pub struct Pane {
     /// Bei Heikin-Ashi die umgerechneten Kerzen der Reihe, sonst leer;
     /// nachgeführt wie die Indikatoren ([`Self::data_changed`]).
     heikin_ashi: Vec<Bar>,
+    /// Jahreseröffnungen des gezeigten Kontrakts aus dem Hub
+    /// ([`kw_ib::year_open`]); nur mit dem Indikator, sonst `None`
+    /// ([`crate::app`] gleicht sie in jeder Runde ab).
+    pub year_opens: Option<PaneYears>,
+}
+
+/// Jahreseröffnungen einer Zelle: Kontrakt, Stand des Hubs
+/// ([`kw_ib::hub::Hub::year_opens_revision`]), Zeit der Prüfung (Sekunden)
+/// und geltende Werte aufsteigend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneYears {
+    pub con_id: i64,
+    pub revision: u64,
+    pub checked_at: i64,
+    pub opens: Vec<YearOpen>,
 }
 
 /// `input` in Koordinaten der Zelle `cell`.
@@ -128,6 +144,7 @@ impl Pane {
         indicators.update(&chart.bars, Change::Full);
         Pane {
             indicators,
+            year_opens: None,
             targets: Vec::new(),
             last_countdown_drawn: false,
             last_axis_inner_w: None,
@@ -528,6 +545,57 @@ impl Pane {
             &self.chart.time_zone,
             self.is_stock_eth_active(),
         )
+    }
+
+    /// Kontrakt, dessen Jahreseröffnungen diese Zelle braucht, mit dem
+    /// Jahr ihrer ersten Kerze (ohne Kerzen `i16::MAX`): nur mit dem
+    /// Indikator ([`Indicator::YearlyOpen`]) und aufgelöstem Instrument.
+    pub fn year_open_target(&self) -> Option<(&kw_core::Instrument, i16)> {
+        if !self.indicators.list().contains(&Indicator::YearlyOpen) {
+            return None;
+        }
+        let instrument = self.live.as_ref().and_then(Live::instrument)?;
+        let from = self
+            .chart
+            .bars
+            .first()
+            .and_then(|b| {
+                let zone = kw_core::tz::exchange_zone(&instrument.time_zone)?;
+                kw_core::year_of(b.time, &zone)
+            })
+            .unwrap_or(i16::MAX);
+        Some((instrument, from))
+    }
+
+    /// Werte, wenn der Indikator gewählt ist und sie zum gezeigten
+    /// Kontrakt gehören. Eine Zelle ohne Live-Chart bekommt in der App nie
+    /// welche ([`crate::app`] leert sie ohne Kontrakt); nur Bildtests geben
+    /// sie dort vor.
+    fn shown_year_opens(&self) -> &[YearOpen] {
+        if !self.indicators.list().contains(&Indicator::YearlyOpen) {
+            return &[];
+        }
+        let Some(y) = &self.year_opens else {
+            return &[];
+        };
+        match &self.live {
+            None => &y.opens,
+            Some(live) if live.instrument().is_some_and(|i| i.con_id == y.con_id) => &y.opens,
+            Some(_) => &[],
+        }
+    }
+
+    /// Linie der neuesten Jahreseröffnung über den ganzen Chart
+    /// ([`kw_core::year_open_line`]).
+    pub fn year_open_line(&self) -> Option<PriceLine> {
+        kw_core::split_newest(self.shown_year_opens())
+            .0
+            .map(kw_core::year_open_line)
+    }
+
+    /// Ältere Jahreseröffnungen, je ein Stück über ihr Jahr.
+    pub fn year_open_pieces(&self) -> &[YearOpen] {
+        kw_core::split_newest(self.shown_year_opens()).1
     }
 
     /// Tick-Stufe dieser Zelle für exakte Preisformatierung.
@@ -982,6 +1050,7 @@ impl Pane {
             sync_column: sync_col,
             options: extra.options.as_ref(),
             rolls: self.live.as_ref().map_or(&[], Live::rolls),
+            year_opens: self.year_open_pieces(),
             ..self.axes.decor()
         };
         let look = SeriesLook {

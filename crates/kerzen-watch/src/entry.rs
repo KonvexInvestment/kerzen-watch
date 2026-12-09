@@ -693,6 +693,7 @@ mod tests {
         );
         assert_eq!(parse("/pivots 0"), None);
         assert_eq!(parse("/td"), Some(Wish::Indicator(Indicator::TdSequential)));
+        assert_eq!(parse("/yo"), Some(Wish::Indicator(Indicator::YearlyOpen)));
         // Ohne `/` bleibt TD ein Ticker.
         assert_eq!(parse("td"), Some(Wish::Symbol("TD".into())));
         // Ohne `/` bleiben MACD und VP Ticker.

@@ -81,6 +81,9 @@ pub use geometry::{
 pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};
 pub use indicator_menu::{IndicatorMenuLayout, indicator_menu_scene};
+pub use indicators::yearly_open::{
+    YearOpen, first_bar, split_newest, year_of, year_open_line, year_span, year_start,
+};
 pub use indicators::{Indicator, IndicatorSet, Output, Place, SessionRule};
 pub use instrument::{Instrument, InstrumentKind};
 pub use levels::{key_levels, session_break_times};

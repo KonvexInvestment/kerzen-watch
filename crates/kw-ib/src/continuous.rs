@@ -62,6 +62,7 @@ use jiff::tz::TimeZone;
 use kw_core::cache::CachedSeries;
 use kw_core::continuous::{ContractTag, RollMark, roll_offset, shift_bars};
 use kw_core::decimal::add_decimal;
+use kw_core::first_bar;
 use kw_core::tz::normalize_time_zone;
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, LiveSeries, Span};
 use serde::{Deserialize, Serialize};
@@ -692,16 +693,32 @@ pub fn chain_for(
     con_id: i64,
     wait: &mut dyn FnMut(Duration) -> bool,
 ) -> Result<Chain, ChainFailure> {
+    chain_for_paced(hub, session, root, con_id, wait, &mut |_| true)
+}
+
+/// Wie [`chain_for`]; `turn` wartet nach dem Anspruch und der Bremse direkt
+/// vor der eigenen Abfrage (etwa auf den Hintergrund-Takt) und gibt `false`
+/// zum Abbruch zurück. Wer auf die Kette eines anderen wartet, braucht
+/// keinen.
+pub fn chain_for_paced(
+    hub: &Hub,
+    session: &mut Session,
+    root: FutureRoot,
+    con_id: i64,
+    wait: &mut dyn FnMut(Duration) -> bool,
+    turn: &mut dyn FnMut(&Session) -> bool,
+) -> Result<Chain, ChainFailure> {
     match await_chain(hub, root, con_id, wait) {
         Awaited::Found(chain) => return Ok(chain),
         Awaited::Aborted => return Err(ChainFailure::Aborted),
         Awaited::Claimed => {}
     }
-    let fetched = if wait(session.wait_before_resolve(&InstrumentSpec::Future(root))) {
-        fetch_chain(session, root).map(|fresh| hub.store_chain(fresh))
-    } else {
-        Err(ChainFailure::Aborted)
-    };
+    let fetched =
+        if wait(session.wait_before_resolve(&InstrumentSpec::Future(root))) && turn(session) {
+            fetch_chain(session, root).map(|fresh| hub.store_chain(fresh))
+        } else {
+            Err(ChainFailure::Aborted)
+        };
     hub.release_chain(root);
     let chain = fetched?;
     if chain.position(con_id).is_none() {
@@ -778,20 +795,42 @@ pub fn session_fetch(
     session: &mut Session,
     bar_size: BarSize,
 ) -> impl FnMut(&Instrument, i64, IbDuration) -> Result<Page, FetchError> + '_ {
+    session_fetch_with(session, bar_size, false)
+}
+
+/// Wie [`session_fetch`], mit Wahl der Handelszeit (`use_rth`: nur
+/// regulärer Handel, für Aktien und Indizes).
+pub fn session_fetch_with(
+    session: &mut Session,
+    bar_size: BarSize,
+    use_rth: bool,
+) -> impl FnMut(&Instrument, i64, IbDuration) -> Result<Page, FetchError> + '_ {
     move |instrument, end, duration| {
-        let at = time::OffsetDateTime::from_unix_timestamp(end).map_err(|_| {
-            FetchError::Ib(IbError::Data(format!("Zeit {end} außerhalb des Bereichs")))
-        })?;
-        let request = HistoryRequest {
-            instrument: instrument.clone(),
-            bar_size,
-            use_rth: false,
-            duration,
-            end: Some(at),
-        };
-        let (asked, answer) = session.history_or_shorter_asked(&request);
-        page_of(answer, asked_from(end, asked))
+        fetch_page(session, instrument, bar_size, use_rth, end, duration)
     }
+}
+
+/// Eine Seite Historie bis `end` über `duration` (nur lesend), wie
+/// [`session_fetch_with`] sie fragt.
+pub fn fetch_page(
+    session: &mut Session,
+    instrument: &Instrument,
+    bar_size: BarSize,
+    use_rth: bool,
+    end: i64,
+    duration: IbDuration,
+) -> Result<Page, FetchError> {
+    let at = time::OffsetDateTime::from_unix_timestamp(end)
+        .map_err(|_| FetchError::Ib(IbError::Data(format!("Zeit {end} außerhalb des Bereichs"))))?;
+    let request = HistoryRequest {
+        instrument: instrument.clone(),
+        bar_size,
+        use_rth,
+        duration,
+        end: Some(at),
+    };
+    let (asked, answer) = session.history_or_shorter_asked(&request);
+    page_of(answer, asked_from(end, asked))
 }
 
 /// Schritt des Nachladens ([`Chain::next_step`]).
@@ -1087,6 +1126,122 @@ fn shift_of(
         );
     }
     Ok(shift)
+}
+
+const DAY_SECONDS: i64 = 86_400;
+
+/// Die erste Tageskerze eines Kontrakts in `[lo, hi)` ([`first_bar`]),
+/// gefragt mit einer Seite über den ganzen Zeitraum, nicht über `now`
+/// hinaus. Meldet IB einen späteren Beginn als gefragt (eine kürzere
+/// Abfrage nach einem Zeitablauf), ist das kein Ergebnis.
+pub fn first_daily_bar(
+    instrument: &Instrument,
+    (lo, hi): (i64, i64),
+    now: i64,
+    fetch: &mut Fetch<'_>,
+) -> Result<Option<Bar>, FetchError> {
+    let end = hi.min(now);
+    if end <= lo.saturating_sub(DAY_SECONDS) {
+        return Ok(None);
+    }
+    let days = (end - lo) / DAY_SECONDS + 2;
+    let duration = match i32::try_from(days) {
+        Ok(d) if d <= 365 => IbDuration::days(d),
+        _ => IbDuration::years(i32::try_from(days / 365 + 1).unwrap_or(i32::MAX)),
+    };
+    let page = fetch(instrument, end, duration)?;
+    // Erst die Abdeckung: Eine kürzere Antwort (nach einem Zeitablauf)
+    // kennt die ersten Tage nicht, ihre erste Kerze wäre zu spät.
+    if page.from.is_some_and(|from| from > lo) {
+        return Err(FetchError::Ib(IbError::Data(
+            "Antwort beginnt später als gefragt".into(),
+        )));
+    }
+    Ok(first_bar(&page.bars, (lo, hi)).copied())
+}
+
+/// Ergebnis von [`year_open`] für ein Jahr.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum YearFound {
+    /// Zeit der ersten Tageskerze und ihre Eröffnung im Preisraum von
+    /// `front`.
+    Open { time: i64, open: f64 },
+    /// Dauerhaft keine: keine Tageskerze im Jahr, keine Historie mehr, die
+    /// Kette reicht nicht bis zum Jahresbeginn oder der umgerechnete Wert
+    /// wäre nicht positiv.
+    Missing,
+}
+
+/// Jahreseröffnung im Preisraum des Kontrakts `front`, wie im fortlaufenden
+/// Tageschart: die erste Tageskerze in `year` (`[Beginn, Beginn des
+/// nächsten)`) aus dem Kontrakt, dessen Abschnitt sie enthält (Grenzen wie
+/// beim Nachladen, [`Chain::window_start`] und [`Chain::cut_at`] in `1D`),
+/// verschoben um die Versätze aller Rolls bis `front` ([`shift_of`],
+/// gemessen oder aus `offsets`). Beginnt der Abschnitt des ältesten
+/// Kontrakts im Block nach dem Jahresbeginn, reicht die Kette nicht so
+/// weit. Wie [`kw_core::continuous::shift_bars`] gilt nur eine Kerze, die
+/// umgerechnet gültig bleibt.
+///
+/// Die Tagesgrenze des Rolls in `front` muss vor `now` liegen, sonst wäre
+/// der Versatz zu früh gemessen und gemerkt: dann `Err` (später erneut).
+pub fn year_open(
+    chain: &Chain,
+    front: usize,
+    year: (i64, i64),
+    now: i64,
+    offsets: &mut dyn Offsets,
+    fetch: &mut Fetch<'_>,
+) -> Result<YearFound, String> {
+    let bar_size = BarSize::D1;
+    if chain.links.get(front).is_none() {
+        return Err(format!("Stelle {front} fehlt in der Kette"));
+    }
+    if chain.cut_at(front, bar_size).is_some_and(|cut| cut > now) {
+        return Err("Roll noch nicht über die Tagesgrenze".into());
+    }
+    let block = (0..=front)
+        .rev()
+        .find(|&i| chain.links[i].roll_in.is_none())
+        .unwrap_or(0);
+    let block_start = chain.window_start(block, bar_size).unwrap_or(i64::MIN);
+    if year.0 < block_start {
+        return Ok(YearFound::Missing);
+    }
+    for i in block..=front {
+        let start = match i == block {
+            true => block_start,
+            false => chain.cut_at(i, bar_size).unwrap_or(i64::MIN),
+        };
+        let end = match i == front {
+            true => i64::MAX,
+            false => chain.cut_at(i + 1, bar_size).unwrap_or(i64::MAX),
+        };
+        let (lo, hi) = (year.0.max(start), year.1.min(end));
+        if lo >= hi {
+            continue;
+        }
+        let instrument = &chain.links[i].instrument;
+        let bar = match first_daily_bar(instrument, (lo, hi), now, fetch) {
+            Ok(Some(bar)) => bar,
+            Ok(None) => continue,
+            Err(FetchError::Expired) => return Ok(YearFound::Missing),
+            Err(e) => return Err(e.to_string()),
+        };
+        let shift = match shift_of(chain, front, i, bar_size, offsets, fetch) {
+            Ok(shift) => shift,
+            Err(Miss::Unavailable(_)) => return Ok(YearFound::Missing),
+            Err(Miss::Failed(e)) => return Err(e),
+        };
+        let (shifted, cut) = kw_core::continuous::shift_bars(&[bar], shift);
+        return Ok(match (shifted.first(), cut) {
+            (Some(b), 0) => YearFound::Open {
+                time: b.time,
+                open: b.open,
+            },
+            _ => YearFound::Missing,
+        });
+    }
+    Ok(YearFound::Missing)
 }
 
 /// Lädt die zurückgerechneten Kerzen vor `before` (Zeit der ersten Kerze
@@ -2083,6 +2238,127 @@ pub(crate) mod tests {
             }
         }
         panic!("Nachladen endet nicht");
+    }
+
+    #[test]
+    fn the_year_opens_like_the_continuous_daily_chart() {
+        let mut world = World::new(at("2026-12-08T15:00:00Z"));
+        let chain = world.chain.clone();
+        let now = world.now;
+        let mut offsets: Vec<RollOffset> = Vec::new();
+        let year = |y: i16| (midnight(date(y, 1, 1)), midnight(date(y + 1, 1, 1)));
+        let jan = |y: i16| year(y).0;
+        let open = |k: usize, t: i64| YearFound::Open {
+            time: t,
+            open: price(k, t),
+        };
+        // 2026: am 1. Januar ist ESH6 vorn (Stelle 1); verschoben um die
+        // drei Rolls bis ESZ6 liegt die Eröffnung auf dessen Verlauf.
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        let got = year_open(&chain, 4, year(2026), now, &mut offsets, &mut f).unwrap();
+        assert_eq!(got, open(4, jan(2026)));
+        assert_eq!(price(1, jan(2026)) + 60.0, price(4, jan(2026)));
+        // Gefragt wird der Abschnitt von ESH6 im Jahr, bis zu seinem Roll.
+        assert_eq!(world.calls[0].0, chain.links()[1].instrument.con_id);
+        assert_eq!(world.calls[0].1, chain.cut_at(2, BarSize::D1).unwrap());
+        assert_eq!(offsets.len(), 3);
+        // Für einen früheren Kontrakt als `front` gilt dessen Preisraum.
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        let got = year_open(&chain, 2, year(2026), now, &mut offsets, &mut f).unwrap();
+        assert_eq!(got, open(2, jan(2026)));
+        // 2025 begann vor dem Abschnitt des ältesten Kontrakts (ESZ5 erst
+        // ab Herbst): Die Kette reicht nicht, ohne Abfrage.
+        world.calls.clear();
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        let got = year_open(&chain, 4, year(2025), now, &mut offsets, &mut f).unwrap();
+        assert_eq!(got, YearFound::Missing);
+        assert!(world.calls.is_empty());
+    }
+
+    #[test]
+    fn a_shorter_answer_gives_no_first_bar_of_the_year() {
+        let lo = midnight(date(2026, 1, 1));
+        let hi = midnight(date(2027, 1, 1));
+        let now = at("2026-12-08T15:00:00Z");
+        let march = midnight(date(2026, 3, 2));
+        let bar = Bar {
+            time: march,
+            open: 101.0,
+            high: 102.0,
+            low: 100.0,
+            close: 101.5,
+            volume: 0.0,
+        };
+        let instrument = es_chain().links()[4].instrument.clone();
+        // Nach einem Zeitablauf kürzer gefragt: ab Mitte Februar.
+        let mut short = |_: &Instrument, _: i64, _: IbDuration| -> Result<Page, FetchError> {
+            Ok(Page {
+                bars: vec![bar],
+                from: Some(midnight(date(2026, 2, 15))),
+            })
+        };
+        assert!(first_daily_bar(&instrument, (lo, hi), now, &mut short).is_err());
+        // Voll gefragt: Der Börsengang im März ist die erste Kerze.
+        let mut full = |_: &Instrument, end: i64, d: IbDuration| -> Result<Page, FetchError> {
+            assert_eq!(end, now);
+            Ok(Page {
+                bars: vec![bar],
+                from: asked_from(end, d),
+            })
+        };
+        assert_eq!(
+            first_daily_bar(&instrument, (lo, hi), now, &mut full).unwrap(),
+            Some(bar)
+        );
+    }
+
+    #[test]
+    fn a_year_open_needs_bars_history_a_past_roll_and_a_positive_price() {
+        let mut world = World::new(at("2026-12-08T15:00:00Z"));
+        let chain = world.chain.clone();
+        let now = world.now;
+        let mut offsets: Vec<RollOffset> = Vec::new();
+        let y27 = (midnight(date(2027, 1, 1)), midnight(date(2028, 1, 1)));
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        assert_eq!(
+            year_open(&chain, 4, y27, now, &mut offsets, &mut f),
+            Ok(YearFound::Missing)
+        );
+        assert!(world.calls.is_empty(), "nichts nach jetzt gefragt");
+        // Ein Kontrakt, dessen Roll noch kommt, misst keinen Versatz.
+        let y26 = (midnight(date(2026, 1, 1)), y27.0);
+        let early = at("2026-08-01T15:00:00Z");
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        assert!(year_open(&chain, 4, y26, early, &mut offsets, &mut f).is_err());
+        assert!(world.calls.is_empty() && offsets.is_empty());
+        // Ohne Historie des Kontrakts am Jahresbeginn: dauerhaft keine.
+        world.expired.push(chain.links()[1].instrument.con_id);
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        assert_eq!(
+            year_open(&chain, 4, y26, now, &mut offsets, &mut f),
+            Ok(YearFound::Missing)
+        );
+        // Ein Zeitablauf ist kein Ergebnis.
+        world.expired.clear();
+        world.failing = Some(chain.links()[1].instrument.con_id);
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        assert!(year_open(&chain, 4, y26, now, &mut offsets, &mut f).is_err());
+        // Ein Versatz, der die Kerze unter null schiebt, gilt nicht.
+        world.failing = None;
+        let cut = chain.cut_at(2, BarSize::D1).unwrap();
+        let mut low = vec![RollOffset {
+            from: chain.links()[1].instrument.con_id,
+            to: chain.links()[2].instrument.con_id,
+            bar_size: BarSize::D1,
+            offset: -1.0e6,
+            compared_at: Some(cut - DAY),
+            cut: Some(cut),
+        }];
+        let mut f = |i: &Instrument, end: i64, d: IbDuration| world.fetch(i, end, d);
+        assert_eq!(
+            year_open(&chain, 2, y26, now, &mut low, &mut f),
+            Ok(YearFound::Missing)
+        );
     }
 
     #[test]

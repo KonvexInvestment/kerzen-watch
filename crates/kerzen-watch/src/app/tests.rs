@@ -1547,6 +1547,62 @@ fn switching_positions_off_hides_their_lines_and_option_parts_only() {
             .all(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert))
     );
 
+    // Jahreseröffnung: nur mit dem Indikator, auch ohne „Levels“, und nur
+    // für den Kontrakt, den die Zelle zeigt; die neueste über den ganzen
+    // Chart, ältere als Stücke.
+    let mut pane = pane;
+    let yo = |year, open| kw_core::YearOpen {
+        year,
+        time: 0,
+        open,
+    };
+    let years = |con_id| crate::pane::PaneYears {
+        con_id,
+        revision: 0,
+        checked_at: 0,
+        opens: vec![yo(2025, 91.5), yo(2026, 97.25)],
+    };
+    pane.year_opens = Some(years(1));
+    let year_lines = |pane: &Pane, settings: Settings| {
+        let (l, _) = redraw::pane_lines(
+            pane,
+            &Portfolio::default(),
+            &alerts,
+            &drawings,
+            settings,
+            true,
+            now,
+        );
+        l.into_iter()
+            .filter(|l| l.text.starts_with("YO "))
+            .collect::<Vec<_>>()
+    };
+    assert!(year_lines(&pane, on).is_empty());
+    assert!(pane.year_open_pieces().is_empty());
+    pane.set_indicators(&[kw_core::Indicator::Volume, kw_core::Indicator::YearlyOpen]);
+    let no_levels = Settings {
+        key_levels: false,
+        ..on
+    };
+    let lines = year_lines(&pane, no_levels);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (
+            lines[0].price,
+            lines[0].text.as_str(),
+            lines[0].kind,
+            lines[0].dashed
+        ),
+        (97.25, "YO 2026", LineKind::KeyLevel, false)
+    );
+    assert_eq!(pane.year_open_pieces(), [yo(2025, 91.5)]);
+    assert_eq!(pane.year_open_target().map(|(i, _)| i.con_id), Some(1));
+    pane.year_opens = Some(years(2));
+    assert!(year_lines(&pane, on).is_empty(), "anderer Kontrakt");
+    assert!(pane.year_open_pieces().is_empty());
+    pane.year_opens = None;
+    pane.set_indicators(&[kw_core::Indicator::Volume]);
+
     // In der Szene: aus gleicht dem Bild ohne Positionen; Zeichnung, Alarm
     // und Levels stehen in beiden.
     let mut w = ChartWindow::new(303, pane, None);

@@ -146,7 +146,7 @@ use crate::input;
 use crate::live::{Live, spec_symbol};
 use crate::notify;
 use crate::pace::{self, AutoPan};
-use crate::pane::{self, Extras, Pane, PaneDrawings};
+use crate::pane::{self, Extras, Pane, PaneDrawings, PaneYears};
 use crate::timing;
 use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
 use crate::zuletzt::{ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt};
@@ -191,6 +191,10 @@ pub enum UserEvent {
     /// Vorlader hat eine IB-Cache-Reihe (`!= 1W`) für `con_id` gespeichert
     /// oder am Wochenende aufgefrischt.
     Prefetched(i64),
+    /// Vorlader hat gezeigte Jahreseröffnungen geändert
+    /// ([`kw_ib::year_open`]); die Zellen holen sie in
+    /// [`App::sync_year_opens`].
+    YearOpen,
 }
 
 /// Änderung der Watchlist oder der eigenen Linien aus einem Fenster; sie
@@ -268,6 +272,10 @@ const MAX_QUEUED_NOTICES: usize = 4;
 /// Anzeigedauer eines Alarm-Toasts, bevor er sich selbst ausblendet.
 const TOAST_TTL: Duration = Duration::from_secs(12);
 
+/// So oft (Sekunden) prüft eine Zelle, ob ihre Jahreseröffnungen noch
+/// gelten ([`App::sync_year_opens`]).
+const YEAR_OPENS_RECHECK: i64 = 60;
+
 /// Versatz eines neuen Fensters gegen seine Vorlage, in logischen Punkten.
 pub const CASCADE: f64 = 30.0;
 /// Größe eines Fensters ohne gespeicherte Größe.
@@ -326,6 +334,9 @@ pub struct App {
     backfill: Option<Backfill>,
     /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
     prefetch_sizes: Vec<BarSize>,
+    /// Kontrakte der Zellen mit Jahreseröffnung und ältestes Jahr ihrer
+    /// Charts, zuletzt dem Vorlader gegeben ([`Self::sync_year_opens`]).
+    year_open_targets: Vec<(i64, i16)>,
     /// Gemeinsame Grafik, ab dem ersten Fenster.
     gpu: Option<Rc<Gpu>>,
     /// Textmaße, einmal gemessen.
@@ -397,6 +408,7 @@ impl App {
             quotes: None,
             prefetch: None,
             prefetch_sizes: Vec::new(),
+            year_open_targets: Vec::new(),
             backfill: None,
             gpu: None,
             metrics: kw_render::metrics(),
@@ -870,12 +882,22 @@ impl App {
             && hub.has_cache()
         {
             let proxy = self.proxy.clone();
-            match Prefetcher::start_with_notify(hub, move |con_id| {
-                let _ = proxy.send_event(UserEvent::Prefetched(con_id));
-            }) {
+            let year_proxy = self.proxy.clone();
+            let started = Prefetcher::start_with(
+                hub,
+                move |con_id| {
+                    let _ = proxy.send_event(UserEvent::Prefetched(con_id));
+                },
+                move |_| {
+                    let _ = year_proxy.send_event(UserEvent::YearOpen);
+                },
+            );
+            match started {
                 Ok(p) => {
                     p.set_extended_hours(self.settings.extended_hours);
                     self.prefetch = Some(p);
+                    // Ein neuer Vorlader kennt die Kontrakte noch nicht.
+                    self.year_open_targets.clear();
                 }
                 Err(e) => log::warn!("Vorladen nicht gestartet: {e}"),
             }
@@ -1136,6 +1158,80 @@ impl App {
             let k = w.panes.iter().position(|p| p.id == id)?;
             Some((i, k))
         })
+    }
+
+    /// Jahreseröffnungen ([`kw_core::Indicator::YearlyOpen`]): Zellen mit
+    /// dem Indikator holen die geltenden Werte aus dem Hub
+    /// ([`kw_ib::year_open::valid_opens`]), sobald sich sein Stand
+    /// ([`kw_ib::hub::Hub::year_opens_revision`]) oder ihr Kontrakt ändert,
+    /// sonst alle [`YEAR_OPENS_RECHECK`] Sekunden (die Grundlage eines
+    /// Futures wechselt mit der Uhr, auch ohne Verbindung); Zellen ohne ihn
+    /// vergessen sie. Der Vorlader bekommt die Kontrakte mit
+    /// dem ältesten Jahr ihrer Charts, wenn sich die Liste geändert hat.
+    /// Billig genug für jede Runde der Ereignisschleife.
+    pub(super) fn sync_year_opens(&mut self) {
+        let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
+            return;
+        };
+        let revision = hub.year_opens_revision();
+        let now = jiff::Timestamp::now().as_second();
+        let mut wanted: Vec<(i64, i16)> = Vec::new();
+        for w in &mut self.windows {
+            let mut changed = false;
+            for p in &mut w.panes {
+                let Some((con_id, from)) = p.year_open_target().map(|(i, from)| (i.con_id, from))
+                else {
+                    p.year_opens = None;
+                    continue;
+                };
+                match wanted.iter_mut().find(|(id, _)| *id == con_id) {
+                    Some(entry) => entry.1 = entry.1.min(from),
+                    None => wanted.push((con_id, from)),
+                }
+                if p.year_opens.as_ref().is_some_and(|y| {
+                    y.con_id == con_id
+                        && y.revision == revision
+                        && now - y.checked_at < YEAR_OPENS_RECHECK
+                }) {
+                    continue;
+                }
+                let Some((instrument, _)) = p.year_open_target() else {
+                    continue;
+                };
+                let opens = kw_ib::year_open::valid_opens(&hub, instrument, now);
+                let shown = p
+                    .year_opens
+                    .as_ref()
+                    .is_some_and(|y| y.con_id == con_id && y.opens == opens);
+                p.year_opens = Some(PaneYears {
+                    con_id,
+                    revision,
+                    checked_at: now,
+                    opens,
+                });
+                changed |= !shown;
+            }
+            if changed {
+                w.want_frame();
+            }
+        }
+        if wanted == self.year_open_targets {
+            return;
+        }
+        let Some(prefetch) = self.prefetch.as_ref() else {
+            return;
+        };
+        let mut targets: Vec<(kw_core::Instrument, i16)> = Vec::new();
+        for p in self.windows.iter().flat_map(|w| &w.panes) {
+            if let Some((i, _)) = p.year_open_target()
+                && let Some(&(_, from)) = wanted.iter().find(|(id, _)| *id == i.con_id)
+                && !targets.iter().any(|(t, _)| t.con_id == i.con_id)
+            {
+                targets.push((i.clone(), from));
+            }
+        }
+        prefetch.set_year_opens(targets);
+        self.year_open_targets = wanted;
     }
 
     /// Gibt dem Vorladen Watchlist und Kerzengrößen der offenen Fenster,

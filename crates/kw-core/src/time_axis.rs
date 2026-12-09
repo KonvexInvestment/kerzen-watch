@@ -231,6 +231,11 @@ pub struct TimeIndex {
 }
 
 impl TimeIndex {
+    /// Zeitzone der Reihe.
+    pub fn zone(&self) -> &TimeZone {
+        &self.tz
+    }
+
     pub fn new(bars: &[Bar], tz: TimeZone, bar_seconds: i64) -> TimeIndex {
         let stamps: Vec<Timestamp> = bars.iter().map(|b| timestamp(b.time)).collect();
         let civil: Vec<DateTime> = stamps.iter().map(|&t| tz.to_datetime(t)).collect();

@@ -24,6 +24,10 @@
 //!   ([`Hub::adopt_series`]). Der Chart, der sie später zeigt, fragt nur
 //!   noch die Lücke ab und prüft dabei den Überlapp wie bei jedem Cache.
 //! - Scheitert eine Reihe, kommt sie nach [`RETRY`] wieder dran.
+//! - Jahreseröffnungen ([`crate::year_open`]) der Charts mit dem Indikator
+//!   ([`Prefetcher::set_year_opens`]) gehen allem anderen vor, je Abfrage
+//!   im selben Takt ([`year_open::step`]); ändert sich ein gezeigter Wert,
+//!   ruft er `on_year_open(con_id)`.
 //! - Ohne Cache (`--record`, kein Benutzerordner) lädt er nichts vor.
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +51,7 @@ use crate::ib::{HistoryRequest, Session, default_duration};
 use crate::quotes::QUIET;
 use crate::select::InstrumentSpec;
 use crate::worker::use_rth_for;
+use crate::year_open;
 
 /// Takt des Threads ohne Befehle.
 pub const TICK: Duration = Duration::from_millis(500);
@@ -72,6 +77,7 @@ const ANCHOR_SIZES: [BarSize; 7] = [
 
 enum Command {
     Wanted(Vec<InstrumentSpec>, Vec<BarSize>),
+    YearOpens(Vec<(Instrument, i16)>),
     ExtendedHours(bool),
     Weekend {
         enabled: bool,
@@ -100,10 +106,20 @@ impl Prefetcher {
         hub: Arc<Hub>,
         on_updated: impl Fn(i64) + Send + 'static,
     ) -> std::io::Result<Prefetcher> {
+        Prefetcher::start_with(hub, on_updated, |_| {})
+    }
+
+    /// Wie [`Self::start_with_notify`], dazu `on_year_open(con_id)` nach
+    /// jeder neu gemerkten Jahreseröffnung ([`Hub::year_open`]).
+    pub fn start_with(
+        hub: Arc<Hub>,
+        on_updated: impl Fn(i64) + Send + 'static,
+        on_year_open: impl Fn(i64) + Send + 'static,
+    ) -> std::io::Result<Prefetcher> {
         let (commands, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("kw-ib-vorladen".into())
-            .spawn(move || run(hub, rx, on_updated))?;
+            .spawn(move || run(hub, rx, on_updated, on_year_open))?;
         Ok(Prefetcher {
             commands,
             thread: Some(thread),
@@ -114,6 +130,12 @@ impl Prefetcher {
     /// Kerzengrößen (Reihenfolge der Fenster).
     pub fn set_wanted(&self, specs: Vec<InstrumentSpec>, sizes: Vec<BarSize>) {
         let _ = self.commands.send(Command::Wanted(specs, sizes));
+    }
+
+    /// Kontrakte der Charts mit Jahreseröffnung ([`crate::year_open`]), je
+    /// mit dem Jahr der ersten Kerze ihrer Charts.
+    pub fn set_year_opens(&self, instruments: Vec<(Instrument, i16)>) {
+        let _ = self.commands.send(Command::YearOpens(instruments));
     }
 
     /// Vor-/Nachbörse (`ETH`) für das Vorladen von Intraday-Aktienreihen.
@@ -477,8 +499,13 @@ fn refresh_weekend(
     }
 }
 
-fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
+fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_open: impl Fn(i64)) {
     let mut specs: Vec<InstrumentSpec> = Vec::new();
+    let mut year_targets: Vec<(Instrument, i16)> = Vec::new();
+    let mut year_retry: HashMap<i64, Instant> = HashMap::new();
+    // Zuletzt bedient, je Kontrakt: Bei gleicher Dringlichkeit kommt der am
+    // längsten wartende dran.
+    let mut year_served: HashMap<i64, Instant> = HashMap::new();
     let mut sizes: Vec<BarSize> = Vec::new();
     let mut extended_hours = false;
     let mut weekend_enabled = false;
@@ -510,6 +537,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
                     specs = s;
                     sizes = z;
                 }
+                Command::YearOpens(targets) => {
+                    year_targets = targets;
+                }
                 Command::ExtendedHours(on) => {
                     extended_hours = on;
                 }
@@ -526,7 +556,8 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
         }
         let has_regular = !specs.is_empty() && !sizes.is_empty();
         let has_weekend = weekend_enabled && !weekend_specs.is_empty() && !active_coins.is_empty();
-        if (!has_regular && !has_weekend) || !hub.has_cache() {
+        let has_year = !year_targets.is_empty();
+        if (!has_regular && !has_weekend && !has_year) || !hub.has_cache() {
             continue;
         }
         let now = Instant::now();
@@ -558,6 +589,32 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64)) {
         // Charts gehen vor, und der gemeinsame Hintergrund-Takt schützt die TWS
         // (START_QUIET + BACKGROUND_GAP über Vorladen, Optionen und Depot-Kurse).
         if session.idle().is_some_and(|d| d < QUIET) || !session.background_ready() {
+            continue;
+        }
+        // Jahreseröffnungen zuerst: Sie fehlen in einem offenen Chart. Erst
+        // das laufende Jahr aller Charts, dann reihum die vergangenen
+        // ([`year_open::urgency`]). Den Takt nimmt der Schritt je Abfrage
+        // selbst.
+        let wall = Timestamp::now().as_second();
+        if let Some((instrument, from)) = year_targets
+            .iter()
+            .filter(|(i, _)| !year_retry.get(&i.con_id).is_some_and(|&t| now < t))
+            .filter_map(|(i, from)| {
+                let urgency = year_open::urgency(&hub, i, *from, wall)?;
+                Some((urgency, year_served.get(&i.con_id).copied(), (i, *from)))
+            })
+            .min_by_key(|(urgency, served, _)| (*urgency, *served))
+            .map(|(_, _, (i, from))| (i.clone(), from))
+        {
+            year_served.insert(instrument.con_id, Instant::now());
+            match year_open::step(&hub, session, &instrument, from, wall) {
+                Ok(true) => on_year_open(instrument.con_id),
+                Ok(false) => {}
+                Err(e) => {
+                    log::info!("Jahreseröffnung: {e}");
+                    year_retry.insert(instrument.con_id, Instant::now() + RETRY);
+                }
+            }
             continue;
         }
         // Am Wochenende fehlende IB-Freitagsanker zuerst auffrischen, damit

@@ -13,6 +13,8 @@
 //! - `ketten.json`: je Futures-Wurzel die Kette ihrer Kontrakte, auch
 //!   abgelaufener, und die schon gerechneten Versätze an den Rolls
 //!   ([`StoredChain`], [`crate::continuous`]).
+//! - `jahresstart.json`: je Kontrakt die Jahreseröffnungen je Jahr, bei Futures mit
+//!   der Grundlage ihrer Kette ([`StoredYearOpens`], [`crate::year_open`]).
 //!
 //! Geschrieben wird atomar ([`crate::local::write_atomic`]) und nur von
 //! einem Thread zugleich. Eine kaputte oder fremde Datei zählt, als gäbe es
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Once, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
-use kw_core::{BarSize, CachedSeries, Instrument};
+use kw_core::{BarSize, CachedSeries, Instrument, YearOpen};
 use serde::{Deserialize, Serialize};
 
 use crate::continuous::RollOffset;
@@ -36,6 +38,8 @@ use crate::select::InstrumentSpec;
 pub const INSTRUMENTS_FILE: &str = "kontrakte.json";
 /// Datei der Ketten fortlaufender Futures.
 pub const CHAINS_FILE: &str = "ketten.json";
+/// Datei der Jahreseröffnungen.
+pub const YEAR_OPENS_FILE: &str = "jahresstart.json";
 /// Ordner der Reihen.
 pub const SERIES_DIR: &str = "kerzen";
 /// So lange bleibt eine Reihe ohne neues Speichern liegen.
@@ -134,6 +138,43 @@ struct ChainsFile {
     version: u32,
     chains: Vec<StoredChain>,
 }
+
+/// Jahreseröffnungen eines Kontrakts ([`crate::year_open`]).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StoredYearOpens {
+    pub con_id: i64,
+    /// Bei Futures die Grundlage der Kette, auf der die Werte gerechnet sind
+    /// ([`crate::year_open::basis_of`]); ändert sie sich, gelten sie nicht
+    /// mehr. Leer bei allen anderen und bei der eigenen Eröffnung.
+    #[serde(default)]
+    pub basis: String,
+    /// Gefundene Werte, aufsteigend nach Jahr.
+    #[serde(default)]
+    pub opens: Vec<YearOpen>,
+    /// Vergangene Jahre ohne Wert: keine Tageskerze, keine Historie mehr
+    /// oder die Kette reicht nicht bis zum Jahresbeginn.
+    #[serde(default)]
+    pub missing: Vec<i16>,
+    /// Laufendes Jahr noch ohne Kerze: Jahr und wann zuletzt gefragt.
+    #[serde(default)]
+    pub pending: Option<(i16, i64)>,
+    /// Eine Reihe des Kontrakts wurde als geändert verworfen (etwa nach
+    /// einem Split): Jedes gemerkte Jahr wird nachgerechnet, das neueste
+    /// zuerst, und abweichende Werte ersetzt.
+    #[serde(default)]
+    pub verify: bool,
+    /// Beim Nachprüfen schon nachgerechnete Jahre.
+    #[serde(default)]
+    pub checked: Vec<i16>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct YearOpensFile {
+    version: u32,
+    opens: Vec<StoredYearOpens>,
+}
+
+const YEAR_OPENS_VERSION: u32 = 1;
 
 /// 2: Abgelaufene Kontrakte ohne Zeitzone gehören jetzt in die Kette, und
 /// Versätze rechnen dezimal ([`kw_core::decimal::add_decimal`]). Ketten der
@@ -316,6 +357,38 @@ impl DiskCache {
         }
     }
 
+    /// Alle gespeicherten Jahreseröffnungen; leer ohne Datei oder bei
+    /// kaputter Datei.
+    pub fn load_year_opens(&self) -> Vec<StoredYearOpens> {
+        let Some(text) = self.read(&self.dir.join(YEAR_OPENS_FILE)) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<YearOpensFile>(&text) {
+            Ok(f) if f.version == YEAR_OPENS_VERSION => f.opens,
+            Ok(f) => {
+                log::warn!("Jahreseröffnungen verworfen: Version {}", f.version);
+                Vec::new()
+            }
+            Err(e) => {
+                log::warn!("Jahreseröffnungen verworfen: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn save_year_opens(&self, opens: &[StoredYearOpens]) {
+        let file = YearOpensFile {
+            version: YEAR_OPENS_VERSION,
+            opens: opens.to_vec(),
+        };
+        match serde_json::to_string_pretty(&file) {
+            Ok(text) => {
+                self.write(&self.dir.join(YEAR_OPENS_FILE), &text);
+            }
+            Err(e) => log::warn!("Jahreseröffnungen nicht gespeichert: {e}"),
+        }
+    }
+
     pub fn save_instruments(&self, instruments: &[StoredInstrument]) {
         let file = InstrumentsFile {
             version: INSTRUMENTS_VERSION,
@@ -444,6 +517,30 @@ pub(crate) mod tests {
         );
         std::fs::write(dir.path().join(CHAINS_FILE), old).unwrap();
         assert!(cache.load_chains().is_empty());
+    }
+
+    #[test]
+    fn year_opens_round_trip_and_a_broken_file_counts_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_path_buf());
+        assert!(cache.load_year_opens().is_empty());
+        let opens = vec![StoredYearOpens {
+            con_id: 7,
+            basis: "7:-".into(),
+            opens: vec![YearOpen {
+                year: 2026,
+                time: 1_767_330_000,
+                open: 6012.25,
+            }],
+            missing: vec![2023],
+            pending: Some((2027, 1_798_761_600)),
+            verify: true,
+            checked: vec![2026],
+        }];
+        cache.save_year_opens(&opens);
+        assert_eq!(cache.load_year_opens(), opens);
+        std::fs::write(dir.path().join(YEAR_OPENS_FILE), "{").unwrap();
+        assert!(cache.load_year_opens().is_empty());
     }
 
     #[test]

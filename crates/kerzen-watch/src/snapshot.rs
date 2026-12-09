@@ -1997,6 +1997,251 @@ fn snapshot_td() {
     println!("TD-Bilder unter {}", out.display());
 }
 
+/// Jahreseröffnungen: die neueste als Linie `YO 2026` über den ganzen
+/// Chart, ältere als Stücke über ihr Jahr. Minutenchart hell mit offenem
+/// Menü, Tageschart über drei Jahre hell und schwarz, Raster 2×2.
+/// `cargo test -p kerzen-watch -- --ignored snapshot_yo`
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/yo/ ab"]
+fn snapshot_yo() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        Bar, BarSize, Indicator, IndicatorMenuLayout, InstrumentKind, PlotRect, Theme, TopBarHit,
+        TopBarLayout, TopBarState, YearOpen, first_bar, indicator_menu_scene, topbar_scene,
+        year_span,
+    };
+
+    use crate::pane::{self, Extras, Pane, PaneYears};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/yo");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let list = [Indicator::Volume, Indicator::YearlyOpen];
+    let extra = |name: &str, p: &Pane| Extras {
+        status: None,
+        lines: p.year_open_line().into_iter().collect(),
+        name: Some(name.into()),
+        drawings: None,
+        auto_hover: false,
+        ..Extras::default()
+    };
+    let top_state = |bar_size, menu| TopBarState {
+        symbol: "DEMO",
+        search_text: None,
+        search_invalid: false,
+        bar_size: Some(bar_size),
+        extended_hours: false,
+        grid: Grid::ONE,
+        layout_open: false,
+        same_size: false,
+        list_open: false,
+        settings_open: false,
+        can_switch: true,
+        indicators_open: menu,
+        chart_style: kw_core::ChartStyle::Candles,
+        chart_style_open: false,
+        continuous: None,
+    };
+
+    // Minutenchart: nur die Linie des laufenden Jahres, mitten in den
+    // letzten 30 Kerzen.
+    let minutes = Chart::synthetic();
+    let recent = &minutes.bars[minutes.bars.len().saturating_sub(30)..];
+    let lo = recent.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+    let hi = recent
+        .iter()
+        .map(|b| b.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let minute_open = ((lo + hi) / 2.0 / minutes.min_tick).round() * minutes.min_tick;
+
+    // Tageschart vom 2.1.2024 bis 8.12.2026: Wellen mit Anstieg.
+    let zone = kw_core::tz::exchange_zone("US/Eastern").unwrap();
+    let mut d = jiff::civil::date(2024, 1, 2);
+    let mut days = Vec::new();
+    while d <= jiff::civil::date(2026, 12, 8) {
+        if d.weekday().to_monday_one_offset() <= 5 && !(d.month() == 1 && d.day() == 1) {
+            days.push(d);
+        }
+        d = d.tomorrow().unwrap();
+    }
+    let bars: Vec<Bar> = days
+        .iter()
+        .enumerate()
+        .map(|(i, day)| {
+            let t = i as f64;
+            let base = 420.0 + 0.18 * t + 28.0 * (t / 41.0).sin() + 9.0 * (t / 7.3).cos();
+            let cent = |v: f64| (v * 100.0).round() / 100.0;
+            let open = cent(base - 2.5 * (t / 1.7).sin());
+            let close = cent(base + 2.5 * (t / 1.3).cos());
+            Bar {
+                time: day
+                    .to_zoned_datetime(zone.clone())
+                    .unwrap()
+                    .timestamp()
+                    .as_second(),
+                open,
+                high: cent(open.max(close) + 3.0 + (t / 3.1).sin().abs() * 3.0),
+                low: cent(open.min(close) - 3.0 - (t / 2.7).cos().abs() * 3.0),
+                close,
+                volume: 1.0e6,
+            }
+        })
+        .collect();
+    let daily_opens: Vec<YearOpen> = [2024, 2025, 2026]
+        .into_iter()
+        .map(|year| {
+            let b = first_bar(&bars, year_span(year, &zone).unwrap()).unwrap();
+            YearOpen {
+                year,
+                time: b.time,
+                open: b.open,
+            }
+        })
+        .collect();
+    let daily = Chart {
+        title: "DEMO".into(),
+        bars,
+        min_tick: 0.01,
+        time_zone: zone.clone(),
+        bar_size: BarSize::D1,
+        kind: InstrumentKind::Stock,
+    };
+
+    let cases = [
+        (
+            "1x1-minuten",
+            Theme::Standard,
+            true,
+            &minutes,
+            vec![YearOpen {
+                year: 2026,
+                time: 0,
+                open: minute_open,
+            }],
+            0,
+        ),
+        (
+            "1x1-tage",
+            Theme::Standard,
+            false,
+            &daily,
+            daily_opens.clone(),
+            4,
+        ),
+        (
+            "1x1-tage-schwarz",
+            Theme::Black,
+            false,
+            &daily,
+            daily_opens.clone(),
+            4,
+        ),
+    ];
+    for (tag, theme, menu, chart, opens, zoom_out) in cases {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let state = top_state(chart.bar_size, menu);
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, chart.clone(), None, metrics);
+        p.set_indicators(&list);
+        p.year_opens = Some(PaneYears {
+            con_id: 1,
+            revision: 0,
+            checked_at: 0,
+            opens,
+        });
+        let layout = p.layout(cells[0], scale);
+        let (x, y) = (
+            f64::from(layout.plot.width) * 0.6,
+            f64::from(layout.plot.height) * 0.4,
+        );
+        p.input(Input::CursorMoved { x, y }, cells[0], scale);
+        for _ in 0..zoom_out {
+            p.input(Input::Pinch(-0.5), cells[0], scale);
+        }
+        let name = format!("DEMO · {}", chart.bar_size.label());
+        let extras = [extra(&name, &p)];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(
+            &topbar,
+            &state,
+            menu.then_some(TopBarHit::Indicators),
+            &mut scene,
+        );
+        if menu {
+            let m = IndicatorMenuLayout::new(
+                topbar.indicators_box.unwrap(),
+                w,
+                h,
+                scale,
+                metrics,
+                &list,
+            )
+            .unwrap();
+            indicator_menu_scene(&m, Some(Indicator::YearlyOpen), &mut scene);
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    let scale = 1.0;
+    let (w, h) = (1400, 840);
+    let grid = Grid::new(2, 2).unwrap();
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: w,
+        height: h,
+    };
+    let cells = raster::cells(area, grid, raster::separator_px(scale));
+    let mut panes: Vec<Pane> = (0..4_usize)
+        .map(|i| {
+            let mut p = Pane::new(i as u64 + 1, daily.clone(), None, metrics);
+            p.raster = true;
+            p.set_indicators(&list);
+            p.year_opens = Some(PaneYears {
+                con_id: 1,
+                revision: 0,
+                checked_at: 0,
+                opens: daily_opens.clone(),
+            });
+            for _ in 0..i {
+                p.input(Input::Pinch(-0.5), cells[i], scale);
+            }
+            p
+        })
+        .collect();
+    let extras: Vec<Extras> = panes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| extra(&format!("DEMO {i}"), p))
+        .collect();
+    let (scene, _) = pane::compose(&mut panes, &cells, area, 1, scale, &extras);
+    render_ppm(
+        &g,
+        (w, h, scale),
+        Palette::of_theme(Theme::Standard),
+        &scene,
+        &out.join("2x2.ppm"),
+    );
+    println!("YO-Bilder unter {}", out.display());
+}
+
 /// P1-Bildprüfung: Live-Preislinie + Preis-Badge + Countdown, Log-Skala,
 /// Gitterlinien, ETH-Tönung, „Zum Ende“-Button sowie 2×2-Raster mit
 /// synchronisiertem Fadenkreuz und erweitertem Layout-Popover.
