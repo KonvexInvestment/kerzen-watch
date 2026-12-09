@@ -1868,6 +1868,7 @@ pub fn chart_scene_styled(
             &axis.format,
             tick_decimals,
             top,
+            view.drawn_range(bars.len()),
         ) {
             cross_boxes.push((0, top, right, bottom - top));
             legend_right = legend_right.max(right);

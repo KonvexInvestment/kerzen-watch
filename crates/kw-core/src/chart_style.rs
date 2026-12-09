@@ -2,14 +2,21 @@
 //! Heikin-Ashi.
 //!
 //! - **Kerzen:** wie [`geometry::rects`].
-//! - **Balken:** je Spalte ein senkrechter Strich von High bis Low und je
-//!   ein waagrechter Strich auf Open (links) und auf Close (rechts), jeder so
-//!   lang wie die halbe Körperbreite ([`Viewport::body_half`]), in der Farbe
-//!   der Kerze. Es gelten die Pixelregeln der Kerzen ([`crate::geometry`]):
-//!   Spalte der Mitte, Zeile `⌊y(p)⌋`, Schnitt mit der Fläche ohne Klemmen.
-//!   Unter 4 px je Kerze ist die halbe Körperbreite 0; dann bleibt der
-//!   senkrechte Strich. Unter 1 px je Kerze gilt die Zusammenfassung je
-//!   Spalte ([`geometry::columns`]).
+//! - **Balken:** je Spalte ein senkrechter Stiel von High bis Low und je
+//!   ein waagrechter Tick auf Open (links) und auf Close (rechts), in der
+//!   Farbe der Kerze. Zusammen sind sie so breit wie der Körper einer Kerze
+//!   (`c − half ..= c + half`, [`Viewport::body_half`]); die Ticks schließen
+//!   bündig an den Stiel an. Stiel und Ticks sind `t` = [`bar_stroke`]
+//!   Pixel stark (1 bei 1×, 2 bei 2×, bei engem Abstand weniger): der Stiel
+//!   in den Spalten `c − ⌊(t − 1)/2⌋ ..= c + ⌊t/2⌋`, ein Tick auf dem Preis
+//!   `p` in den Zeilen `r(p) − ⌊(t − 1)/2⌋ ..= r(p) + ⌊t/2⌋`; bei gerader
+//!   Stärke liegt das zusätzliche Pixel also rechts bzw. unten. Der Stiel
+//!   reicht ebenso über `r(High)` und `r(Low)` hinaus, damit ein Tick auf
+//!   High oder Low nicht übersteht. Sonst gelten die Pixelregeln der Kerzen
+//!   ([`crate::geometry`]): Spalte der Mitte, Zeile `r(p) = ⌊y(p)⌋`, Schnitt
+//!   mit der Fläche ohne Klemmen. Unter 4 px je Kerze ist die halbe
+//!   Körperbreite 0; dann bleibt der Stiel, 1 px stark. Unter 1 px je Kerze
+//!   gilt die Zusammenfassung je Spalte ([`geometry::columns`]).
 //! - **Linie:** Schlusskurse als kantengeglättete Linie ([`Ink::SeriesLine`])
 //!   durch die Mitten der Pixelspalten, je Spalte der Schluss der letzten
 //!   Kerze darin; dazu je eine Kerze vor und nach den gezeichneten, damit die
@@ -200,19 +207,45 @@ impl Default for SeriesLook<'_> {
     }
 }
 
-/// Rechtecke der Balken: je Spalte erst der senkrechte Strich, dann der
-/// Strich auf Open links und der auf Close rechts (Regeln im Modulkopf).
+/// Stärke von Stiel und Ticks der Balken in physischen Pixeln: die
+/// gerundete Skala ([`Viewport::scale`], 1 bei 1×, 2 bei 2×), höchstens
+/// `⌈half / 2⌉` mit der halben Körperbreite `half` ([`Viewport::body_half`]),
+/// mindestens 1. So bleibt jeder Tick mindestens so lang, wie er stark ist,
+/// und Stiel und Ticks zusammen so breit wie ein Kerzenkörper; zwischen zwei
+/// Balken bleibt die Lücke der Kerzen. Die Stärke hängt nur von Skala und
+/// Abstand ab und wächst beim Hineinzoomen stufenweise, ohne zurückzufallen.
+pub fn bar_stroke(view: &Viewport) -> u32 {
+    // NaN wird durch `max` zu 1, sehr große Werte sättigen.
+    let wanted = view.scale.round().max(1.0).min(f64::from(u32::MAX)) as i128;
+    let cap = (view.body_half() + 1) / 2;
+    wanted.min(cap).max(1) as u32
+}
+
+/// Rechtecke der Balken: je Spalte erst der Stiel, dann der Tick auf Open
+/// links und der auf Close rechts (Regeln im Modulkopf).
 pub fn bar_rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
     if !view.plot.is_drawable() {
         return Vec::new();
     }
     let half = view.body_half();
+    // Pixel vor und nach der Spalte der Mitte bzw. der Zeile eines Preises;
+    // bei gerader Stärke liegt das zusätzliche rechts bzw. unten.
+    let stroke = i128::from(bar_stroke(view));
+    let (before, after) = ((stroke - 1) / 2, stroke / 2);
     let (x0, y0) = (i128::from(view.plot.x0), i128::from(view.plot.y0));
     let width = i128::from(view.plot.width);
-    let rect = |left: i128, right: i128, top: i64, bottom: i64, direction, part| {
+    let height = i128::from(view.plot.height);
+    // Zeilen `r(upper) − before ..= r(lower) + after`, geschnitten mit der
+    // Fläche; `None`, wenn nichts davon darin liegt.
+    let rows = |upper: f64, lower: f64| {
+        let top = (i128::from(view.local_row(upper)) - before).max(0);
+        let bottom = (i128::from(view.local_row(lower)) + after).min(height - 1);
+        (top <= bottom).then_some((top, bottom))
+    };
+    let rect = |left: i128, right: i128, top: i128, bottom: i128, direction, part| {
         Some(Rect {
             x: i32::try_from(x0 + left).ok()?,
-            y: i32::try_from(y0 + i128::from(top)).ok()?,
+            y: i32::try_from(y0 + top).ok()?,
             w: u32::try_from(right - left + 1).ok()?,
             h: u32::try_from(bottom - top + 1).ok()?,
             direction,
@@ -223,15 +256,19 @@ pub fn bar_rects(bars: &[Bar], view: &Viewport) -> Vec<Rect> {
     for col in geometry::columns(bars, view) {
         let dir = col.direction();
         let c = i128::from(col.x) - x0;
-        if (0..width).contains(&c)
-            && let Some((top, bottom)) = geometry::rows(view, col.high, col.low)
+        let (left, right) = ((c - before).max(0), (c + after).min(width - 1));
+        if left <= right
+            && let Some((top, bottom)) = rows(col.high, col.low)
         {
-            out.extend(rect(c, c, top, bottom, dir, Part::Wick));
+            out.extend(rect(left, right, top, bottom, dir, Part::Wick));
         }
-        for (left, right, price) in [(c - half, c - 1, col.open), (c + 1, c + half, col.close)] {
+        for (left, right, price) in [
+            (c - half, c - before - 1, col.open),
+            (c + after + 1, c + half, col.close),
+        ] {
             let (left, right) = (left.max(0), right.min(width - 1));
             if left <= right
-                && let Some((top, bottom)) = geometry::rows(view, price, price)
+                && let Some((top, bottom)) = rows(price, price)
             {
                 out.extend(rect(left, right, top, bottom, dir, Part::Tick));
             }
@@ -593,6 +630,141 @@ mod tests {
                 r(5, 5, 2, 1, Direction::Down, Part::Tick),
             ]
         );
+    }
+
+    #[test]
+    fn the_bar_stroke_grows_with_the_scale_but_not_into_the_ticks() {
+        // (Skala, Abstand in px, halbe Körperbreite, Stärke).
+        let cases = [
+            // 1×: immer 1, auch breit.
+            (1.0, 24.0, 9, 1),
+            // 2×, Körper 11: 2.
+            (2.0, 14.0, 5, 2),
+            // 3×, Körper 19: 3.
+            (3.0, 24.0, 9, 3),
+            // Gerundete Skala.
+            (1.5, 14.0, 5, 2),
+            (1.25, 14.0, 5, 1),
+            // Eng gezoomt: höchstens ⌈half / 2⌉.
+            (2.0, 10.0, 3, 2),
+            (2.0, 8.0, 2, 1),
+            (3.0, 10.0, 3, 2),
+            (3.0, 12.0, 4, 2),
+            (3.0, 14.0, 5, 3),
+            // half == 0: unter 4 px je Kerze und unter 1 px.
+            (2.0, 3.0, 0, 1),
+            (3.0, 0.5, 0, 1),
+        ];
+        for (scale, s, half, t) in cases {
+            let v = view(0.0, s, 64, scale);
+            assert_eq!(v.body_half(), half, "s = {s}");
+            assert_eq!(bar_stroke(&v), t, "Skala {scale}, s = {s}");
+        }
+        // Ungültige Skala: 1.
+        assert_eq!(bar_stroke(&view(0.0, 14.0, 64, f64::NAN)), 1);
+    }
+
+    #[test]
+    fn bars_at_scale_two_have_two_pixel_strokes() {
+        // s = 14, Körper 11, halbe Breite 5, Stärke 2: Stiel in den Spalten
+        // c ..= c + 1, Open-Tick c − 5 ..= c − 1 (5 px), Close-Tick
+        // c + 2 ..= c + 5 (4 px), je Tick die Zeilen r(p) ..= r(p) + 1; der
+        // Stiel reicht bis r(Low) + 1.
+        // Kerze 0 in Spalte 7: Stiel Zeilen 20..=51; Open 60 → 40..=41 in
+        // Spalten 2..=6, Close 70 → 30..=31 in 9..=12.
+        // Kerze 1 in Spalte 21, fallend: Stiel 27..=36; Open 70 → 30..=31 in
+        // 16..=20, Close 65 → 35..=36 in 23..=26.
+        let bars = [b(60.0, 80.0, 50.0, 70.0), b(70.0, 72.5, 64.5, 65.0)];
+        assert_eq!(
+            bar_rects(&bars, &view(0.0, 14.0, 32, 2.0)),
+            [
+                r(7, 20, 2, 32, Direction::Up, Part::Wick),
+                r(2, 40, 5, 2, Direction::Up, Part::Tick),
+                r(9, 30, 4, 2, Direction::Up, Part::Tick),
+                r(21, 27, 2, 10, Direction::Down, Part::Wick),
+                r(16, 30, 5, 2, Direction::Down, Part::Tick),
+                r(23, 35, 4, 2, Direction::Down, Part::Tick),
+            ]
+        );
+    }
+
+    #[test]
+    fn bars_at_scale_three_have_centered_three_pixel_strokes() {
+        // s = 24, Körper 19, halbe Breite 9, Stärke 3: Kerze 0 in Spalte 12,
+        // Stiel 11..=13 von Zeile 19 bis 51, Ticks je 8 px und 3 Zeilen um
+        // r(p).
+        let bars = [b(60.0, 80.0, 50.0, 70.0)];
+        assert_eq!(
+            bar_rects(&bars, &view(0.0, 24.0, 32, 3.0)),
+            [
+                r(11, 19, 3, 33, Direction::Up, Part::Wick),
+                r(3, 39, 8, 3, Direction::Up, Part::Tick),
+                r(14, 29, 8, 3, Direction::Up, Part::Tick),
+            ]
+        );
+    }
+
+    #[test]
+    fn thick_bars_are_clipped_at_the_edges_not_clamped() {
+        // first = 0,5625, s = 14, Skala 2: Kerze 0 mit Mitte in Spalte −1
+        // (Stiel −1..=0, nur Spalte 0; Open-Tick draußen; Close-Tick 1..=4),
+        // Kerze 1 in Spalte 13 (Close-Tick 15..=18, nur 15 bei Breite 16).
+        // Low 0,5 → Zeile 99, Stiel bis 100: geschnitten bei 99. High 101
+        // und Open 100,5 → Zeile −1: Stiel und Tick ab Zeile 0.
+        let bars = [b(50.0, 60.0, 0.5, 45.0), b(100.5, 101.0, 40.0, 55.0)];
+        assert_eq!(
+            bar_rects(&bars, &view(0.5625, 14.0, 16, 2.0)),
+            [
+                r(0, 40, 1, 60, Direction::Down, Part::Wick),
+                r(1, 55, 4, 2, Direction::Down, Part::Tick),
+                r(13, 0, 2, 62, Direction::Down, Part::Wick),
+                r(8, 0, 5, 1, Direction::Down, Part::Tick),
+                r(15, 45, 1, 2, Direction::Down, Part::Tick),
+            ]
+        );
+    }
+
+    #[test]
+    fn stem_and_ticks_fill_the_body_width_at_every_zoom() {
+        // Für jeden Abstand von 1 bis 40 px in Viertelschritten und jede
+        // Skala: Stiel so breit wie die Stärke, Ticks so hoch, bündig am
+        // Stiel, zusammen genau die Körperbreite, jeder Tick mindestens so
+        // lang wie stark. Die Stärke fällt beim Hineinzoomen nie zurück.
+        let bar = b(40.0, 80.0, 20.0, 60.0);
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            let mut before = 1;
+            for quarter in 4..=160 {
+                let s = f64::from(quarter) / 4.0;
+                // Kerze 0 mit Mitte bei 1,5 · s, weit weg von den Rändern.
+                let v = view(-1.0, s, 200, scale);
+                let t = bar_stroke(&v);
+                assert!(t >= before, "Skala {scale}, s = {s}: {t} nach {before}");
+                before = t;
+                let half = v.body_half() as i32;
+                let c = v.column_of(0) as i32;
+                let got = bar_rects(&[bar], &v);
+                let wick = got[0];
+                assert_eq!(wick.part, Part::Wick);
+                assert_eq!(wick.w, t, "Skala {scale}, s = {s}");
+                assert!(wick.x <= c && c < wick.x + t as i32);
+                if half == 0 {
+                    assert_eq!((got.len(), t), (1, 1), "s = {s}");
+                    continue;
+                }
+                let (open, close) = (got[1], got[2]);
+                assert_eq!(got.len(), 3);
+                assert_eq!((open.h, close.h), (t, t));
+                assert_eq!(open.x, c - half);
+                assert_eq!(open.x + open.w as i32, wick.x);
+                assert_eq!(close.x, wick.x + t as i32);
+                assert_eq!(close.x + close.w as i32 - 1, c + half);
+                assert!(open.w >= t && close.w >= t, "Skala {scale}, s = {s}");
+                // Der Stiel überdeckt die Zeilen beider Ticks.
+                for tick in [open, close] {
+                    assert!(wick.y <= tick.y && tick.y + tick.h as i32 <= wick.y + wick.h as i32);
+                }
+            }
+        }
     }
 
     #[test]

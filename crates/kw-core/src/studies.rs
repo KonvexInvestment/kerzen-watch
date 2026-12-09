@@ -28,7 +28,10 @@
 //!   Fadenkreuzes (sonst der letzten Kerze) und `×` zum Entfernen (eine
 //!   Klickfläche, [`TargetTag::RemoveIndicator`]): Volumen und Indikatoren
 //!   im Chart unter den Werten des Fadenkreuzes, die der Unterflächen oben
-//!   links in ihrer Fläche.
+//!   links in ihrer Fläche. Hat keine der sichtbaren Kerzen Volumen (etwa
+//!   ein Index), stehen Volumen, Volumenprofil und ein VWAP ohne Wert
+//!   gedämpft als `Name · ohne Volumen` da ([`NO_VOLUME_HINT`]); passt der
+//!   Hinweis nicht, bleibt der gedämpfte Name.
 //! - **Farben:** je Indikator außer dem Volumen die nächste Farbe in der
 //!   Reihenfolge der Auswahl ([`Ink::Study`]); der MACD nimmt zwei, die
 //!   zweite für das Signal.
@@ -61,6 +64,9 @@ pub const LINE_LOGICAL: f64 = 1.5;
 pub const RSI_GUIDES: [f64; 2] = [70.0, 30.0];
 /// Zeichen zum Entfernen eines Indikators in der Legende.
 pub const REMOVE_MARK: &str = "×";
+/// Hinweis in der Legende hinter einem Indikator, der aus dem Volumen
+/// rechnet, wenn die sichtbaren Kerzen keines haben.
+pub const NO_VOLUME_HINT: &str = "ohne Volumen";
 /// Größte Breite des Volumenprofils als Anteil der Kerzenfläche.
 pub const PROFILE_SHARE: f64 = 0.25;
 /// Deckkraft der Zeilen des Volumenprofils außerhalb und innerhalb des
@@ -766,10 +772,26 @@ fn magnitude_at(o: &Output, i: usize) -> f64 {
         .fold(0.0, |m, v| m.max(v.abs()))
 }
 
+/// `true` für Indikatoren, die aus dem Volumen rechnen: Volumen, VWAP und
+/// Volumenprofil.
+fn needs_volume(indicator: Indicator) -> bool {
+    matches!(
+        indicator,
+        Indicator::Volume | Indicator::Vwap | Indicator::VolumeProfile(_)
+    )
+}
+
+/// `true`, wenn eine der Kerzen Volumen hat (endlich und über 0).
+fn any_volume(bars: &[Bar]) -> bool {
+    bars.iter().any(|b| b.volume > 0.0 && b.volume.is_finite())
+}
+
 /// Zeilen der Indikatoren im Chart (Volumen, SMA, EMA, VWAP, Bollinger) ab
 /// `top` in der Kerzenfläche, in einem Kasten wie die Werte des
-/// Fadenkreuzes. `span`: erste und letzte Kerze der Spalte der Werte. Gibt Breite und untere Kante
-/// des Kastens zurück, `None` ohne Zeilen.
+/// Fadenkreuzes. `span`: erste und letzte Kerze der Spalte der Werte;
+/// `visible`: die gezeichneten Kerzen ([`Viewport::drawn_range`]), für den
+/// Hinweis [`NO_VOLUME_HINT`]. Gibt Breite und untere Kante des Kastens
+/// zurück, `None` ohne Zeilen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     scene: &mut Scene,
@@ -781,6 +803,7 @@ pub(crate) fn legend(
     format: &PriceFormat,
     tick_decimals: usize,
     top: i64,
+    visible: std::ops::Range<usize>,
 ) -> Option<(i64, i64)> {
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
@@ -803,6 +826,22 @@ pub(crate) fn legend(
     // Analyse R2). Passt nicht einmal der Name, steht er abgeschnitten da.
     let width_of = |t: &str| i64::from(metrics.box_width(t, layout.scale));
     let mark_w = width_of(" ") + width_of(REMOVE_MARK);
+    let row_fits = |t: &str| pad_x + width_of(t) + mark_w <= pw;
+    // Sichtbare Kerzen ohne Volumen: Volumen und Profil zeichnen nichts, der
+    // VWAP hat ohne Volumen der Sitzung keinen Wert. Ohne Kerzen (etwa beim
+    // Laden) kein Hinweis. Abgelaufen werden die sichtbaren Kerzen nur,
+    // wenn ein solcher Indikator gewählt ist, und nur bis zur ersten mit
+    // Volumen.
+    let without_volume = layer.outputs.iter().any(|o| needs_volume(o.indicator))
+        && !visible.is_empty()
+        && bars.get(visible).is_some_and(|v| !any_volume(v));
+    // Das Volumen zeigt den Wert der Kerze in `span`. Liegt sie außerhalb
+    // des Bildes (Maus außerhalb, letzte Kerze) und hat Volumen, bleibt ihr
+    // Wert stehen, auch wenn der sichtbare Ausschnitt keines hat (Codex
+    // Feinschliff R1).
+    let span_volume = span
+        .and_then(|(a, b)| bars.get(a.min(b)..=a.max(b)))
+        .is_some_and(any_volume);
     let rows: Vec<(usize, String, TextStyle)> = layer
         .outputs
         .iter()
@@ -816,8 +855,19 @@ pub(crate) fn legend(
                 })
                 .unwrap_or_default();
             let label = o.indicator.label();
-            let text =
-                fitted_row(&label, &parts, |t| pad_x + width_of(t) + mark_w <= pw).unwrap_or(label);
+            // Ein VWAP, der seinen Wert aus der Sitzung vor dem sichtbaren
+            // Bereich weiterträgt, zeigt ihn wie sonst.
+            let keeps_value = match o.indicator {
+                Indicator::Vwap => !parts.is_empty(),
+                Indicator::Volume => span_volume,
+                _ => false,
+            };
+            if without_volume && needs_volume(o.indicator) && !keeps_value {
+                let hint = format!("{label} · {NO_VOLUME_HINT}");
+                let text = if row_fits(&hint) { hint } else { label };
+                return (k, text, TextStyle::Normal);
+            }
+            let text = fitted_row(&label, &parts, row_fits).unwrap_or(label);
             let style = if o.indicator == Indicator::Volume {
                 TextStyle::Normal
             } else {
@@ -1630,6 +1680,191 @@ mod tests {
         assert_eq!(tags, [0, 1, 2]);
     }
 
+    #[test]
+    fn a_series_without_volume_says_so_in_the_legend() {
+        let list = [
+            Indicator::Volume,
+            Indicator::VolumeProfile(24),
+            Indicator::Vwap,
+            Indicator::Sma(20),
+        ];
+        let layout = ChartLayout::new(1000, 700, 1.0, METRICS, 7);
+        let chart = |bars: &[Bar]| {
+            let set = computed(&list, bars);
+            let layer = StudyLayer {
+                outputs: set.outputs(),
+            };
+            let index = TimeIndex::new(bars, ny(), 60);
+            let view = Navigator::new(0.01).layout(bars, layout.plot, 1.0);
+            let mut decor = Decor::minimal(&index, Tick::of(0.01), METRICS);
+            decor.studies = Some(&layer);
+            chart_scene(bars, &view, &layout, decor, None)
+        };
+        let style_of = |scene: &Scene, text: &str| {
+            scene
+                .labels
+                .iter()
+                .find(|l| l.text == text)
+                .map(|l| l.style)
+        };
+        let hinted = |scene: &Scene| -> Vec<String> {
+            let mut texts: Vec<String> = scene
+                .labels
+                .iter()
+                .filter(|l| l.text.contains(NO_VOLUME_HINT))
+                .map(|l| l.text.clone())
+                .collect();
+            texts.sort();
+            texts
+        };
+
+        // Index: Volumen, Profil und VWAP gedämpft mit Hinweis, der SMA wie
+        // sonst; jedes × bleibt.
+        let index: Vec<Bar> = wave(300)
+            .into_iter()
+            .map(|b| Bar { volume: 0.0, ..b })
+            .collect();
+        let scene = chart(&index);
+        assert_eq!(
+            hinted(&scene),
+            [
+                "VP 24 · ohne Volumen",
+                "VWAP · ohne Volumen",
+                "Vol · ohne Volumen"
+            ]
+        );
+        for text in hinted(&scene) {
+            assert_eq!(style_of(&scene, &text), Some(TextStyle::Normal), "{text}");
+        }
+        let sma = scene
+            .labels
+            .iter()
+            .find(|l| l.text.starts_with("SMA 20  "))
+            .expect("SMA mit Wert");
+        assert!(matches!(sma.style, TextStyle::Study(_)));
+        let removable = scene
+            .targets
+            .iter()
+            .filter(|t| matches!(t.tag, TargetTag::RemoveIndicator(_)))
+            .count();
+        assert_eq!(removable, 4);
+
+        // Mit Volumen: kein Hinweis, das Profil in seiner Farbe.
+        let bars = wave(300);
+        let scene = chart(&bars);
+        assert!(hinted(&scene).is_empty());
+        assert!(matches!(
+            style_of(&scene, "VP 24"),
+            Some(TextStyle::Study(_))
+        ));
+
+        // Volumen nur vor dem sichtbaren Bereich: Volumen und Profil zeigen
+        // nichts und sagen es; der VWAP trägt seinen Wert aus der Sitzung
+        // weiter und bleibt ohne Hinweis.
+        let first = Navigator::new(0.01)
+            .layout(&bars, layout.plot, 1.0)
+            .drawn_range(bars.len())
+            .start;
+        assert!(first > 0, "{first}");
+        let mut early = bars.clone();
+        for b in &mut early[first..] {
+            b.volume = 0.0;
+        }
+        let scene = chart(&early);
+        assert_eq!(
+            hinted(&scene),
+            ["VP 24 · ohne Volumen", "Vol · ohne Volumen"]
+        );
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|l| l.text.starts_with("VWAP  ") && matches!(l.style, TextStyle::Study(_)))
+        );
+
+        // Ohne Kerzen (etwa beim Laden) kein Hinweis.
+        let set = computed(&list, &[]);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let format = PriceFormat::Decimal(2);
+        let mut scene = Scene::default();
+        legend(
+            &mut scene,
+            &[],
+            &layer,
+            None,
+            &layout,
+            METRICS,
+            &format,
+            2,
+            0,
+            0..0,
+        );
+        assert!(hinted(&scene).is_empty());
+        assert!(style_of(&scene, "VP 24").is_some());
+
+        // In leere Historie geschoben, Maus außerhalb: Die Legende zeigt die
+        // letzte Kerze, die außerhalb des Bildes liegt und Volumen hat. Ihr
+        // Wert bleibt stehen; nur das Profil des Ausschnitts sagt, dass es
+        // dort keines gibt (Codex Feinschliff R1).
+        let mut late = bars.clone();
+        for b in &mut late[..200] {
+            b.volume = 0.0;
+        }
+        let set = computed(&list, &late);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let last = late.len() - 1;
+        assert!(late[last].volume > 0.0);
+        let mut scene = Scene::default();
+        legend(
+            &mut scene,
+            &late,
+            &layer,
+            Some((last, last)),
+            &layout,
+            METRICS,
+            &format,
+            2,
+            0,
+            50..150,
+        );
+        assert_eq!(hinted(&scene), ["VP 24 · ohne Volumen"]);
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|l| l.text.starts_with("Vol  ") && l.style == TextStyle::Normal),
+            "{:?}",
+            scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+
+        // Zu schmal für den Hinweis: nur der Name, gedämpft.
+        let set = computed(&list, &index);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let narrow = ChartLayout::new(150, 700, 1.0, METRICS, 7);
+        let last = index.len() - 1;
+        let mut scene = Scene::default();
+        legend(
+            &mut scene,
+            &index,
+            &layer,
+            Some((last, last)),
+            &narrow,
+            METRICS,
+            &format,
+            2,
+            0,
+            0..index.len(),
+        );
+        assert!(hinted(&scene).is_empty());
+        assert_eq!(style_of(&scene, "VP 24"), Some(TextStyle::Normal));
+    }
+
     // ---- Codex Analyse R1 -----------------------------------------------
 
     /// Unterfläche des MACD für `bars` in `layout`, Werte an der letzten
@@ -1987,6 +2222,7 @@ mod tests {
             &format,
             7,
             0,
+            0..bars.len(),
         );
         assert!(scene.labels.iter().any(|l| l.text == row));
     }
@@ -2017,6 +2253,7 @@ mod tests {
             &format,
             2,
             0,
+            0..bars.len(),
         );
         assert!(legend_box.is_some());
         let pw = i64::from(layout.plot.width);

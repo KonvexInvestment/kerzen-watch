@@ -2692,7 +2692,9 @@ fn snapshot_darstellung() {
 }
 
 /// Durchgehende Futures: erfundene fortlaufende Reihe `ES fortl.` in 1h mit
-/// drei Rolls (der mittlere ohne verglichene Kerze, mit Sprung), über den
+/// drei Rolls (der erste, nach M6 an Kerze 0, ohne verglichene Kerze:
+/// `compared_at` leer, daher „Roll M6 ?“; die beiden späteren nach U6 und
+/// Z6 mit verglichener Kerze und Abstand), über den
 /// Weg der App: Ereignisse des Workers in [`crate::live::Live`], Marken aus
 /// [`crate::live::Live::rolls`]. 1×1 mit Kopfleiste (Schalter „fortl.“ an)
 /// und Fadenkreuz, dazu ein Raster 2×1 mit einer Zelle im Kontrakt, hell
