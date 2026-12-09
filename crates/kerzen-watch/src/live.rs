@@ -1070,8 +1070,22 @@ impl Live {
         &self.gaps
     }
 
-    /// Übernimmt ein Ereignis des Workers in Chart und Ansicht.
+    /// Übernimmt ein Ereignis des Workers in Chart und Ansicht, angekommen
+    /// jetzt ([`Self::apply_at`]).
     pub fn apply(&mut self, event: LiveEvent, chart: &mut Chart, nav: &mut Navigator) -> Applied {
+        self.apply_at(event, chart, nav, Timestamp::now().as_second())
+    }
+
+    /// Wie [`Self::apply`] für ein Ereignis, das zur Zeit `now`
+    /// (Unix-Sekunden) ankam: Neue IB-Kerzen belegen bis dahin die Reihe
+    /// (`ib_covered_at`, Nachweis des Wochenend-Ankers).
+    pub fn apply_at(
+        &mut self,
+        event: LiveEvent,
+        chart: &mut Chart,
+        nav: &mut Navigator,
+        now: i64,
+    ) -> Applied {
         let source = match &event {
             LiveEvent::Cached { .. } => Some(Source::Cache),
             LiveEvent::Snapshot { .. } => Some(Source::Tws),
@@ -1081,14 +1095,20 @@ impl Live {
             (&event, self.awaiting),
             (LiveEvent::Switched { generation }, Some(g)) if *generation == g
         );
-        let applied = self.apply_event(event, chart, nav);
+        let applied = self.apply_event(event, chart, nav, now);
         if self.stopped.is_none() {
             self.time(source, confirmed);
         }
         applied
     }
 
-    fn apply_event(&mut self, event: LiveEvent, chart: &mut Chart, nav: &mut Navigator) -> Applied {
+    fn apply_event(
+        &mut self,
+        event: LiveEvent,
+        chart: &mut Chart,
+        nav: &mut Navigator,
+        now: i64,
+    ) -> Applied {
         if self.stopped.is_some() {
             return Applied::default();
         }
@@ -1262,11 +1282,11 @@ impl Live {
                 };
                 let mut kept = false;
                 if result.is_ok() {
-                    self.ib_covered_at = Some(Timestamp::now().as_second());
-                    let now = self.chart_spec();
+                    self.ib_covered_at = Some(now);
+                    let spec = self.chart_spec();
                     let continuous = self.continuous();
-                    if self.kept.as_ref() != Some(&now) || self.kept_continuous != continuous {
-                        self.kept = Some(now);
+                    if self.kept.as_ref() != Some(&spec) || self.kept_continuous != continuous {
+                        self.kept = Some(spec);
                         self.kept_continuous = continuous;
                         kept = true;
                     }
@@ -1305,7 +1325,7 @@ impl Live {
                         return Applied::default();
                     }
                 };
-                self.ib_covered_at = Some(Timestamp::now().as_second());
+                self.ib_covered_at = Some(now);
                 // Laufende Kerze ersetzt oder neue am Ende: an derselben
                 // Stelle ändern statt die ganze Reihe zu kopieren.
                 let last = self.series.bars().len() - 1;
@@ -2627,6 +2647,56 @@ mod tests {
             Closing::parse(&std::fs::read_to_string(rec.join(CLOSING_FILE)).unwrap()).unwrap();
         assert_eq!(closing.status, "keine Daten");
         assert!(rec.join("chart.json").exists());
+    }
+
+    #[test]
+    fn ib_data_proves_coverage_until_it_arrived() {
+        // Nachweis für den Wochenend-Anker (`ib_covered_at >= window.start`):
+        // die Ankunftszeit der IB-Kerzen, hier fest statt der Wanduhr.
+        let (mut live, mut chart, mut nav) = setup();
+        let covered = |live: &Live| live.chart_watch(1).and_then(|w| w.ib_covered_at);
+        live.apply_at(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+            10,
+        );
+        assert_eq!(covered(&live), None);
+        live.apply_at(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 600),
+                bars: vec![bar(300, 10.0), bar(600, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+            5_000,
+        );
+        assert_eq!(covered(&live), Some(5_000));
+        live.apply_at(
+            LiveEvent::Update {
+                session: 1,
+                bar: bar(900, 11.0),
+            },
+            &mut chart,
+            &mut nav,
+            5_400,
+        );
+        assert_eq!(covered(&live), Some(5_400));
+        // Ein anderer Kontrakt beginnt ohne Nachweis.
+        let other = Instrument {
+            con_id: 2,
+            ..instrument()
+        };
+        live.apply_at(
+            LiveEvent::Instrument(Box::new(other)),
+            &mut chart,
+            &mut nav,
+            6_000,
+        );
+        assert_eq!(covered(&live), None);
     }
 
     #[test]

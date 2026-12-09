@@ -481,6 +481,12 @@ struct Run<E> {
 /// gerollt ist ([`Run::follow_roll`]).
 const ROLL_CHECK_GAP: Duration = Duration::from_secs(2);
 
+/// Wanduhr in Unix-Sekunden. Gelesen wird sie nur an den Aufrufstellen;
+/// die Roll-Entscheidung ([`Run::refront`]) bekommt die Zeit übergeben.
+fn wall() -> i64 {
+    Timestamp::now().as_second()
+}
+
 impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     fn new(hub: Arc<Hub>, request: LiveRequest, emit: E) -> Run<E> {
         Run {
@@ -533,20 +539,18 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// oder, fortlaufend, den, der nach der Roll-Regel gilt.
     fn resolved(&mut self, instrument: Instrument) {
         self.raw = Some(instrument);
-        self.refront();
+        self.refront(wall());
     }
 
     /// Kontrakt des Charts aus dem aufgelösten ([`Self::raw`]): fortlaufend
-    /// mit Kette der, der jetzt nach der Roll-Regel gilt
-    /// ([`Chain::continuous_front`]), sonst der aufgelöste. Meldet ihn, wenn
-    /// er neu ist; `true`, wenn er einen anderen Kontrakt ablöst.
-    fn refront(&mut self) -> bool {
+    /// mit Kette der, der zur Zeit `now` (Unix-Sekunden) nach der Roll-Regel
+    /// gilt ([`Chain::continuous_front`]), sonst der aufgelöste. Meldet ihn,
+    /// wenn er neu ist; `true`, wenn er einen anderen Kontrakt ablöst.
+    fn refront(&mut self, now: i64) -> bool {
         let Some(raw) = self.raw.clone() else {
             return false;
         };
-        let target = self
-            .front_of(&raw, Timestamp::now().as_second())
-            .unwrap_or(raw);
+        let target = self.front_of(&raw, now).unwrap_or(raw);
         match &self.instrument {
             Some(shown) if shown.con_id == target.con_id => false,
             Some(_) => {
@@ -593,6 +597,13 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Zeigt den Cache sofort: das Instrument, falls der Hub es kennt, und
     /// die Kerzen der Reihe. Höchstens einmal je Start und Wechsel.
     fn prime(&mut self) {
+        self.prime_at(wall());
+    }
+
+    /// Wie [`Self::prime`]; der fortlaufende Chart wählt seinen Kontrakt
+    /// nach der Roll-Regel zur Zeit `now` (Unix-Sekunden), derselben wie die
+    /// Entscheidung davor ([`Self::follow_roll`]).
+    fn prime_at(&mut self, now: i64) {
         if self.primed || !self.hub.has_cache() {
             return;
         }
@@ -608,7 +619,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             return;
         }
         self.known_chain();
-        self.refront();
+        self.refront(now);
         // Ohne Kette kein Cache: Erst mit ihr steht fest, dass die Reihe die
         // fortlaufende bleibt ([`Self::plain`]). Bis dahin bleibt der Cache
         // offen; nach der Kette zeigt ihn [`Self::settle_series`] (Codex R2).
@@ -798,10 +809,11 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// der Chart dessen Cache und frischt seine Handelszeiten auf.
     fn settle_series(&mut self, session: u64, inbox: &mut Inbox) -> Result<(), bool> {
         self.ensure_chain(session, inbox)?;
-        if self.refront() {
+        let now = wall();
+        if self.refront(now) {
             self.new_front();
         }
-        self.prime();
+        self.prime_at(now);
         self.announce();
         self.send_rolls();
         if self.raw.as_ref().map(|r| r.con_id) != self.instrument.as_ref().map(|i| i.con_id)
@@ -820,11 +832,11 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         self.pending.clear();
     }
 
-    /// Während der Stream läuft: Gilt nach der Roll-Regel inzwischen der
-    /// nächste Kontrakt, verlässt der Chart den Stream und beginnt eine neue
-    /// Sitzung mit ihm, ohne neue Auflösung (Codex R3). Die Kette kommt dazu
-    /// frisch aus dem Hub. `true`, wenn das geschah.
-    fn follow_roll(&mut self) -> bool {
+    /// Während der Stream läuft: Gilt nach der Roll-Regel zur Zeit `now`
+    /// (Unix-Sekunden) der nächste Kontrakt, verlässt der Chart den Stream
+    /// und beginnt eine neue Sitzung mit ihm, ohne neue Auflösung (Codex R3).
+    /// Die Kette kommt dazu frisch aus dem Hub. `true`, wenn das geschah.
+    fn follow_roll(&mut self, now: i64) -> bool {
         let Some(root) = self.continuous_root() else {
             return false;
         };
@@ -844,13 +856,13 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         {
             self.chain = Some(fresh);
         }
-        if !self.refront() {
+        if !self.refront(now) {
             return false;
         }
         self.new_front();
         drop(self.conn.as_mut().and_then(|c| c.sub.take()));
         self.sup.switch(true);
-        self.prime();
+        self.prime_at(now);
         true
     }
 
@@ -1009,8 +1021,9 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             generation: switch.generation,
         });
         self.known_chain();
-        self.refront();
-        self.prime();
+        let now = wall();
+        self.refront(now);
+        self.prime_at(now);
     }
 
     /// Nach einem Fehler ohne Antwort der TWS (Frist, Socket): Antwortet
@@ -1109,7 +1122,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Liest Meldungen und Abo bis höchstens `until`; ein Befehl in
     /// `inbox` beendet das Lesen sofort.
     fn read(&mut self, inbox: &mut Inbox, session: u64, until: Instant) {
-        if self.follow_roll() {
+        if self.follow_roll(wall()) {
             return;
         }
         if !self.sync_hours(session, inbox, false) {
@@ -2194,6 +2207,78 @@ mod tests {
             events.lock().unwrap()[0],
             LiveEvent::Instrument(Box::new(d_known))
         );
+    }
+
+    #[test]
+    fn the_continuous_chart_takes_the_next_contract_exactly_at_the_roll() {
+        // ESZ6 auf ESH7: Roll am 09.12.2026 um 17:00 Chicago (23:00 UTC),
+        // acht Kalendertage vor dem Verfall am 18.12. Die Entscheidung des
+        // Threads bekommt die Zeit übergeben und ist ohne Wanduhr prüfbar.
+        use crate::select::FutureRoot;
+        let chain = crate::continuous::tests::es_chain();
+        let z6 = chain.position(15).unwrap();
+        let old = chain.links()[z6].instrument.clone();
+        let new = chain.links()[z6 + 1].instrument.clone();
+        assert_eq!((&*old.local_symbol, &*new.local_symbol), ("ESZ6", "ESH7"));
+        let roll = chain.roll_start(new.con_id).unwrap();
+        assert_eq!(
+            roll,
+            "2026-12-09T23:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_second()
+        );
+        let endpoint = || crate::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+            client_id: 81,
+        };
+        let hub = Arc::new(Hub::new(endpoint()));
+        let request = LiveRequest {
+            spec: InstrumentSpec::Future(FutureRoot::Es),
+            month: None,
+            bar_size: BarSize::H1,
+            extended_hours: false,
+            continuous: true,
+        };
+        let run_at = |times: &[i64]| {
+            let (events, emit) = collect();
+            let mut r = Run::new(hub.clone(), request.clone(), emit);
+            r.chain = Some(chain.clone());
+            r.raw = Some(old.clone());
+            let switched: Vec<bool> = times.iter().map(|&t| r.refront(t)).collect();
+            let seen = events.lock().unwrap().clone();
+            (switched, seen)
+        };
+        let shown = |i: &Instrument| LiveEvent::Instrument(Box::new(i.clone()));
+        // Eine Sekunde vor dem Roll ESZ6; zum Roll löst ESH7 ihn ab, danach
+        // bleibt es ohne neue Meldung bei ESH7.
+        let (switched, seen) = run_at(&[roll - 1, roll, roll + 3600]);
+        assert_eq!(switched, [false, true, false]);
+        assert_eq!(seen, [shown(&old), shown(&new)]);
+        // Ein Chart, der erst nach dem Roll startet, zeigt gleich ESH7; das
+        // ist kein Wechsel.
+        let (switched, seen) = run_at(&[roll]);
+        assert_eq!(switched, [false]);
+        assert_eq!(seen, [shown(&new)]);
+        // Mit Cache: Das Vorladen wählt den Kontrakt zur selben Zeit wie die
+        // Entscheidung davor, nicht nach der Wanduhr (Codex Audit R1). Vor
+        // und nach dem Roll geprüft, damit es zu jeder Uhrzeit greift.
+        let dir = tempfile::tempdir().unwrap();
+        let cached = Arc::new(Hub::new(endpoint()).with_cache(dir.path().to_path_buf()));
+        cached.store_chain(chain.clone());
+        let series = |i: &Instrument| LiveEvent::Series {
+            key: Hub::continuous_key(i, BarSize::H1),
+            own_from: chain.bar_cut(i.con_id, BarSize::H1),
+        };
+        for (t, front) in [(roll - 1, &old), (roll, &new)] {
+            let (events, emit) = collect();
+            let mut r = Run::new(cached.clone(), request.clone(), emit);
+            r.raw = Some(old.clone());
+            r.prime_at(t);
+            let seen = events.lock().unwrap().clone();
+            assert_eq!(seen[..2], [shown(front), series(front)], "{seen:?}");
+        }
     }
 
     #[test]
