@@ -24,7 +24,14 @@
 //!   2104). Nach 1101 (Daten verloren) wird jedes Abo neu gestellt, im
 //!   selben Abstand wie neue Abos; ein neues Abo beginnt ohne alte Werte,
 //!   damit kein neuer Kurs mit einem alten Schluss verrechnet wird.
-//! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut. Ein
+//! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut.
+//!   Beantwortet die TWS die Kontraktsuche an der laufenden Verbindung mit
+//!   „No security definition“ ([`NO_SECURITY_DEFINITION`], nicht die
+//!   Meldung „ambiguous“ mit derselben Kennung) oder ohne einen Treffer,
+//!   ruht das Symbol bis zur nächsten Verbindung (`Entry::parked`), statt
+//!   jede Minute erneut anzufragen. Alle anderen Fehler, auch 321
+//!   (ungültige Anfrage) und Fehler eines Abos, bleiben beim Takt von
+//!   [`RETRY`]. Ein
 //!   Futures-Kontrakt wird nach seinem Handelsende neu gesucht; bei einem
 //!   festen Kontrakt über seine conId ([`InstrumentSpec::Contract`]) ergibt
 //!   das einen Fehler („unbekannt“), keinen anderen Monat.
@@ -67,6 +74,21 @@ pub const QUIET: Duration = Duration::from_secs(1);
 pub const SUBSCRIBE_GAP: Duration = Duration::from_millis(250);
 /// Nach einem Fehler wird ein Symbol so viel später erneut versucht.
 pub const RETRY: Duration = Duration::from_secs(60);
+
+/// Kennung der TWS für „No security definition has been found“; dieselbe
+/// Kennung trägt auch „… is ambiguous“.
+pub const NO_SECURITY_DEFINITION: i32 = 200;
+
+/// `true`, wenn die TWS bestätigt, dass es den Kontrakt nicht gibt:
+/// [`NO_SECURITY_DEFINITION`] mit dem Text dazu, nicht „ambiguous“
+/// (Codex Kurse R2). Erkannt wird der englische Text, den die TWS hier
+/// liefert; ein übersetzter Text fällt auf den Takt von [`RETRY`] zurück,
+/// das Verhalten vor dieser Regel (Codex Kurse R3).
+fn says_no_contract(err: &IbError) -> bool {
+    matches!(err, IbError::Tws { code, message, .. }
+        if *code == NO_SECURITY_DEFINITION
+            && message.to_ascii_lowercase().contains("no security definition"))
+}
 /// Höchstens so oft geht der Stand an die Fenster.
 pub const EMIT_EVERY: Duration = Duration::from_millis(250);
 /// Abstand, in dem der Thread ohne Verbindung nach einer fragt.
@@ -410,6 +432,9 @@ struct Entry {
     background: bool,
     /// Wie [`QuoteRow::unknown`], solange `status` ein Fehler ist.
     unknown: bool,
+    /// Die TWS hat bestätigt, dass es den Kontrakt nicht gibt: keine Suche
+    /// und kein Abo mehr bis zur nächsten Verbindung ([`Self::unpark`]).
+    parked: bool,
     /// Gesammelte Echtzeit-`Last`-Kurse seit dem letzten `take_row`.
     pending_last: Vec<f64>,
     /// Wie [`QuoteRow::generation`].
@@ -432,13 +457,31 @@ impl Entry {
             forget: None,
             background: l.background,
             unknown: false,
+            parked: false,
             pending_last: Vec::new(),
             generation: 0,
         }
     }
 
     fn due(&self, now: Instant) -> bool {
-        self.retry_at.is_none_or(|t| now >= t)
+        !self.parked && self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// Kein neuer Versuch bis zur nächsten Verbindung.
+    fn park(&mut self) {
+        if !self.parked {
+            log::info!(
+                "Kurse {}: Die TWS kennt den Kontrakt nicht; neuer Versuch erst bei der nächsten Verbindung",
+                self.key
+            );
+        }
+        self.parked = true;
+        self.retry_at = None;
+    }
+
+    /// Neue Verbindung: ein ruhendes Symbol darf es noch einmal versuchen.
+    fn unpark(&mut self) {
+        self.parked = false;
     }
 
     /// Kontrakt bekannt, aber (noch) kein gültiges Abo.
@@ -450,6 +493,7 @@ impl Entry {
         self.expires = self.spec.trading_end(&instrument);
         self.instrument = Some(instrument);
         self.retry_at = None;
+        self.parked = false;
     }
 
     fn fail(&mut self, now: Instant, fault: Fault, why: &dyn std::fmt::Display) {
@@ -466,6 +510,33 @@ impl Entry {
         {
             self.expires = None;
             self.forget = Some(old.con_id);
+        }
+    }
+
+    /// Die Suche nach dem Kontrakt ist gescheitert. Bestätigt unbekannt
+    /// nur nach einer Antwort der TWS ohne Kontrakt; mehrdeutige Treffer
+    /// und eine unbekannte Zeitzone heißen nur so (Codex Raster R2). „No
+    /// security definition“ ([`says_no_contract`]) oder eine leere Antwort
+    /// an der laufenden Verbindung (`current`) gilt für die ganze
+    /// Verbindung: Das Symbol ruht. Eine Antwort aus einer früheren
+    /// Verbindung legt es nicht still (Codex Kurse R1).
+    fn lookup_failed(&mut self, now: Instant, err: &ResolveError, current: bool) {
+        let (fault, sure) = match err {
+            ResolveError::Ib(i) => (Fault::of(i.class()), true),
+            ResolveError::Select(SelectError::NoMatch { received: 0 }) => {
+                (Fault::UnknownContract, true)
+            }
+            _ => (Fault::UnknownContract, false),
+        };
+        self.fail(now, fault, err);
+        self.unknown &= sure;
+        let no_contract = match err {
+            ResolveError::Ib(i) => says_no_contract(i),
+            ResolveError::Select(SelectError::NoMatch { received: 0 }) => true,
+            _ => false,
+        };
+        if current && no_contract {
+            self.park();
         }
     }
 
@@ -571,12 +642,19 @@ impl Entry {
 struct Lookup {
     key: String,
     spec: InstrumentSpec,
+    /// Nummer der Verbindung, an der die Suche begann.
+    connection: u64,
     result: Receiver<Result<Instrument, ResolveError>>,
 }
 
 /// Startet die Suche nach `spec` an einer eigenen Session derselben
 /// Verbindung.
-fn start_lookup(session: &Session, key: &str, spec: &InstrumentSpec) -> Result<Lookup, IbError> {
+fn start_lookup(
+    session: &Session,
+    connection: u64,
+    key: &str,
+    spec: &InstrumentSpec,
+) -> Result<Lookup, IbError> {
     let mut own = session.attach()?;
     let (tx, rx) = mpsc::channel();
     let wanted = spec.clone();
@@ -589,6 +667,7 @@ fn start_lookup(session: &Session, key: &str, spec: &InstrumentSpec) -> Result<L
     Ok(Lookup {
         key: key.to_owned(),
         spec: spec.clone(),
+        connection,
         result: rx,
     })
 }
@@ -605,6 +684,9 @@ fn run(
     let mut joining: Option<u64> = None;
     let mut next_connect = Instant::now();
     let mut lookup: Option<Lookup> = None;
+    // Zählt die Verbindungen, damit eine Antwort aus einer früheren kein
+    // Symbol der laufenden stilllegt.
+    let mut connection: u64 = 0;
     let mut cursor = 0usize;
     let mut last_subscribe: Option<Instant> = None;
     // Hat zuletzt eine Suche im Hintergrund den Takt genommen?
@@ -661,21 +743,12 @@ fn run(
                     }
                     Err(err) => {
                         hub.release(&l.spec, None);
-                        // Bestätigt unbekannt nur nach einer Antwort der TWS
-                        // ohne Kontrakt; mehrdeutige Treffer und eine
-                        // unbekannte Zeitzone heißen nur so (Codex Raster R2).
-                        let (fault, sure) = match &err {
-                            ResolveError::Ib(i) => (Fault::of(i.class()), true),
-                            ResolveError::Select(SelectError::NoMatch { received: 0 }) => {
-                                (Fault::UnknownContract, true)
-                            }
-                            _ => (Fault::UnknownContract, false),
-                        };
                         match entry {
-                            Some(e) => {
-                                e.fail(Instant::now(), fault, &err);
-                                e.unknown &= sure;
-                            }
+                            Some(e) => e.lookup_failed(
+                                Instant::now(),
+                                &err,
+                                conn.is_some() && l.connection == connection,
+                            ),
                             None => log::info!("Kurse {}: {err}", l.key),
                         }
                     }
@@ -708,6 +781,10 @@ fn run(
                         // Stand der Verbindung: 1100 und gestörte Kursfarmen.
                         feed = Feed::seeded(&joined.seed);
                         conn = Some(joined.session);
+                        connection += 1;
+                        for e in &mut entries {
+                            e.unpark();
+                        }
                         joining = None;
                         dirty = true;
                     }
@@ -792,7 +869,7 @@ fn run(
                 }
                 let e = &mut entries[i];
                 if hub.claim(&e.spec, None) {
-                    match start_lookup(session, &e.key, &e.spec) {
+                    match start_lookup(session, connection, &e.key, &e.spec) {
                         Ok(l) => lookup = Some(l),
                         Err(err) => {
                             hub.release(&e.spec, None);
@@ -854,6 +931,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::ErrorClass;
     use ibapi::market_data::realtime::{TickAttribute, TickPrice, TickPriceSize, TickSize};
 
     fn price(tick_type: TickType, price: f64) -> TickTypes {
@@ -1134,6 +1212,132 @@ mod tests {
             delayed_tick(&TickTypes::MarketDataType(MarketDataType::Realtime)),
             Some(false)
         );
+    }
+
+    fn entry_of(key: &str) -> Entry {
+        Entry::new(&Listed {
+            key: key.into(),
+            spec: InstrumentSpec::parse(key, None),
+            background: true,
+        })
+    }
+
+    fn unknown_contract() -> ResolveError {
+        ResolveError::Ib(IbError::Tws {
+            code: 200,
+            message: "No security definition has been found for the request".into(),
+            class: ErrorClass::Contract,
+        })
+    }
+
+    #[test]
+    fn a_contract_the_tws_does_not_know_rests_until_the_next_connection() {
+        let t0 = Instant::now();
+        let later = t0 + RETRY * 10;
+        // Die Suche bekommt 200: Das Symbol ruht, auch lange danach.
+        let mut e = entry_of("ABC.CVR");
+        e.lookup_failed(t0, &unknown_contract(), true);
+        assert!(e.unknown);
+        assert!(!e.due(later), "kein Versuch jede Minute");
+        // Neue Verbindung: genau ein neuer Versuch.
+        e.unpark();
+        assert!(e.due(t0));
+        e.lookup_failed(t0, &unknown_contract(), true);
+        assert!(!e.due(later));
+        // Ohne Treffer nach einer Antwort ebenso.
+        let mut e = entry_of("ABC.CVR");
+        e.lookup_failed(
+            t0,
+            &ResolveError::Select(SelectError::NoMatch { received: 0 }),
+            true,
+        );
+        assert!(!e.due(later));
+        // Eine Antwort, die noch aus der vorigen Verbindung kommt, legt die
+        // neue nicht still.
+        let mut e = entry_of("ABC.CVR");
+        e.lookup_failed(t0, &unknown_contract(), false);
+        assert!(e.due(t0 + RETRY));
+    }
+
+    #[test]
+    fn unsure_or_passing_failures_keep_retrying_every_minute() {
+        let t0 = Instant::now();
+        // Mehrdeutig, unbekannte Zeitzone, Treffer weggefiltert, Pacing,
+        // Frist: nach RETRY wieder, auch mehrmals.
+        let faults = [
+            ResolveError::Select(SelectError::Ambiguous(vec!["A".into(), "B".into()])),
+            ResolveError::TimeZone("Mars/Base".into()),
+            ResolveError::Select(SelectError::NoMatch { received: 3 }),
+            ResolveError::Ib(IbError::Tws {
+                code: 162,
+                message: "pacing violation".into(),
+                class: ErrorClass::Pacing,
+            }),
+            ResolveError::Ib(IbError::Timeout("Kontraktsuche")),
+            // 200 mit „ambiguous“: Es gibt mehrere, nicht keinen.
+            ResolveError::Ib(IbError::Tws {
+                code: 200,
+                message: "The contract description specified for ABC is ambiguous.".into(),
+                class: ErrorClass::Contract,
+            }),
+            // 321: Die Anfrage war ungültig, nicht der Kontrakt unbekannt.
+            ResolveError::Ib(IbError::Tws {
+                code: 321,
+                message: "Error validating request".into(),
+                class: ErrorClass::Contract,
+            }),
+        ];
+        for err in &faults {
+            let mut e = entry_of("ABC");
+            for _ in 0..3 {
+                e.lookup_failed(t0, err, true);
+            }
+            assert!(!e.due(t0), "{err}: erst nach RETRY");
+            assert!(e.due(t0 + RETRY), "{err}: dann wieder");
+        }
+    }
+
+    #[test]
+    fn a_failing_subscription_never_parks_but_its_new_lookup_may() {
+        let t0 = Instant::now();
+        let instrument = Instrument {
+            con_id: 9,
+            kind: kw_core::InstrumentKind::Stock,
+            symbol: "ABC".into(),
+            local_symbol: "ABC".into(),
+            exchange: "SMART".into(),
+            primary_exchange: None,
+            trading_class: "ABC".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        };
+        let no_definition = IbError::Tws {
+            code: 200,
+            message: "No security definition has been found for the request".into(),
+            class: ErrorClass::Contract,
+        };
+        // Das Abo bekommt 200, auch mehrmals: Kontrakt vergessen (er kann
+        // aus dem Cache veraltet sein), nach RETRY neu suchen.
+        let mut e = entry_of("ABC");
+        for k in 0..3 {
+            e.set_instrument(instrument.clone());
+            e.fail(t0, Fault::of(no_definition.class()), &no_definition);
+            assert_eq!(e.forget.take(), Some(9), "Runde {k}");
+            assert!(e.instrument.is_none());
+            assert!(e.due(t0 + RETRY), "Runde {k}");
+        }
+        // Die neue Suche bestätigt: Das Symbol ruht.
+        e.lookup_failed(t0 + RETRY, &unknown_contract(), true);
+        assert!(!e.due(t0 + RETRY * 10));
+        // Ein Chart löst ihn auf: Das ruhende Symbol versucht das Abo.
+        e.set_instrument(instrument);
+        assert!(e.wants_subscription(t0));
     }
 
     #[test]
