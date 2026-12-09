@@ -1700,6 +1700,155 @@ fn snapshot_analyse() {
     println!("Analyse-Bilder unter {}", out.display());
 }
 
+/// Pivots im Chart: hell mit offenem Menü, schwarz, weit herausgezoomt und
+/// im Raster. `cargo test -p kerzen-watch -- --ignored snapshot_pivots`
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/pivots/ ab"]
+fn snapshot_pivots() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        BarSize, Indicator, IndicatorMenuLayout, PlotRect, Theme, TopBarHit, TopBarLayout,
+        TopBarState, indicator_menu_scene, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/pivots");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+    let extra = |name: &str| Extras {
+        status: None,
+        lines: Vec::new(),
+        name: Some(name.into()),
+        drawings: None,
+        auto_hover: false,
+        ..Extras::default()
+    };
+    let list = [
+        Indicator::Volume,
+        Indicator::Sma(20),
+        Indicator::Pivots(10, 10),
+    ];
+
+    // 1) Ein Chart: hell mit offenem Menü, schwarz, weit herausgezoomt.
+    for (tag, theme, menu, zoom_out) in [
+        ("1x1-standard", Theme::Standard, true, 0),
+        ("1x1-schwarz", Theme::Black, false, 0),
+        ("1x1-weit", Theme::Standard, false, 6),
+    ] {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let top_state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M1),
+            extended_hours: false,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: menu,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
+            continuous: None,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &top_state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let mut p = Pane::new(1, base.clone(), None, metrics);
+        p.set_indicators(&list);
+        let layout = p.layout(cells[0], scale);
+        let x = f64::from(layout.plot.width) * 0.6;
+        let y = f64::from(layout.plot.height) * 0.4;
+        p.input(Input::CursorMoved { x, y }, cells[0], scale);
+        for _ in 0..zoom_out {
+            p.input(Input::Pinch(-0.5), cells[0], scale);
+        }
+        p.input(Input::CursorMoved { x, y }, cells[0], scale);
+        let mut panes = vec![p];
+        let (mut scene, _) =
+            pane::compose(&mut panes, &cells, area, 0, scale, &[extra("DEMO · 1m")]);
+        topbar_scene(
+            &topbar,
+            &top_state,
+            menu.then_some(TopBarHit::Indicators),
+            &mut scene,
+        );
+        if menu {
+            let m = IndicatorMenuLayout::new(
+                topbar.indicators_box.unwrap(),
+                w,
+                h,
+                scale,
+                metrics,
+                &list,
+            )
+            .unwrap();
+            indicator_menu_scene(&m, Some(Indicator::Pivots(10, 10)), &mut scene);
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // 2) Raster 2×2 mit verschiedenen Seiten je Zelle.
+    let scale = 1.0;
+    let (w, h) = (1400, 840);
+    let grid = Grid::new(2, 2).unwrap();
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: w,
+        height: h,
+    };
+    let cells = raster::cells(area, grid, raster::separator_px(scale));
+    let choices: [&[Indicator]; 4] = [
+        &[Indicator::Pivots(10, 10)],
+        &[Indicator::Pivots(3, 3)],
+        &[Indicator::Volume, Indicator::Pivots(20, 5)],
+        &[
+            Indicator::Ema(20),
+            Indicator::Pivots(5, 5),
+            Indicator::Pivots(30, 30),
+        ],
+    ];
+    let mut panes: Vec<Pane> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, list)| {
+            let mut p = Pane::new(i as u64 + 1, base.clone(), None, metrics);
+            p.raster = true;
+            p.set_indicators(list);
+            p
+        })
+        .collect();
+    let extras: Vec<Extras> = (0..4).map(|i| extra(&format!("DEMO {i}"))).collect();
+    let (scene, _) = pane::compose(&mut panes, &cells, area, 1, scale, &extras);
+    render_ppm(
+        &g,
+        (w, h, scale),
+        Palette::of_theme(Theme::Standard),
+        &scene,
+        &out.join("2x2.ppm"),
+    );
+    println!("Pivot-Bilder unter {}", out.display());
+}
+
 /// P1-Bildprüfung: Live-Preislinie + Preis-Badge + Countdown, Log-Skala,
 /// Gitterlinien, ETH-Tönung, „Zum Ende“-Button sowie 2×2-Raster mit
 /// synchronisiertem Fadenkreuz und erweitertem Layout-Popover.

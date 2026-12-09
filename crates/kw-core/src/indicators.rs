@@ -20,6 +20,12 @@
 //!   die EMA mit dem ersten Wert begonnen), Histogramm als MACD − Signal.
 //!   Das Volumenprofil hängt am sichtbaren Bereich, nicht an der Kerze; es
 //!   wird beim Zeichnen gerechnet ([`crate::volume_profile`]).
+//!   Pivots ([`Indicator::Pivots`]): Ein Hoch ist ein Pivot, wenn es
+//!   mindestens so hoch ist wie die `links` Hochs davor und höher als die
+//!   `rechts` Hochs danach; ein Tief ebenso nach unten. Bei gleich hohen
+//!   Hochs zählt so das letzte ([`pivot_at`]). Bestätigt ist ein Pivot erst
+//!   mit der `rechts`-ten Kerze danach; der Wert steht an der Kerze des
+//!   Pivots, die letzten `rechts` Kerzen haben keinen.
 //! - **Inkrementell** ([`IndicatorSet::update`] mit [`Change`]): Bei einer
 //!   laufenden Kerze ([`Change::LastBar`]) wird nur der letzte Wert neu
 //!   gerechnet, bei einer neuen ([`Change::Appended`]) die beiden letzten.
@@ -51,6 +57,11 @@ pub const DEFAULT_PROFILE_ROWS: u32 = 24;
 /// Wenigste und meiste Zeilen des Volumenprofils.
 pub const MIN_PROFILE_ROWS: u32 = 2;
 pub const MAX_PROFILE_ROWS: u32 = 200;
+/// Kerzen links und rechts eines Pivots im Menü.
+pub const DEFAULT_PIVOTS: (u32, u32) = (10, 10);
+/// Meiste Kerzen auf einer Seite eines Pivots; jede Kerze prüft beide
+/// Seiten, also höchstens doppelt so viele Vergleiche.
+pub const MAX_PIVOT_BARS: u32 = 200;
 
 /// Ein Indikator mit seinen Parametern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +87,9 @@ pub enum Indicator {
     Macd(u32, u32, u32),
     /// Volumenprofil des sichtbaren Bereichs mit so vielen Zeilen.
     VolumeProfile(u32),
+    /// Pivot-Hochs und -Tiefs mit so vielen Kerzen links und rechts
+    /// (`Pivots(10, 10)`), als Preis über dem Hoch bzw. unter dem Tief.
+    Pivots(u32, u32),
 }
 
 /// Wo ein Indikator steht.
@@ -91,7 +105,7 @@ pub enum Place {
 
 impl Indicator {
     /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
-    pub const MENU: [Indicator; 9] = [
+    pub const MENU: [Indicator; 10] = [
         Indicator::Volume,
         Indicator::Sma(20),
         Indicator::Ema(20),
@@ -101,6 +115,7 @@ impl Indicator {
         Indicator::Atr(14),
         Indicator::Macd(DEFAULT_MACD.0, DEFAULT_MACD.1, DEFAULT_MACD.2),
         Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS),
+        Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1),
     ];
 
     /// Das Volumenprofil steht auf der Preisskala, gezeichnet wird es am
@@ -112,7 +127,8 @@ impl Indicator {
             | Indicator::Ema(_)
             | Indicator::Vwap
             | Indicator::Bollinger(..)
-            | Indicator::VolumeProfile(_) => Place::Price,
+            | Indicator::VolumeProfile(_)
+            | Indicator::Pivots(..) => Place::Price,
             Indicator::Rsi(_) | Indicator::Atr(_) | Indicator::Macd(..) => Place::Pane,
         }
     }
@@ -129,6 +145,7 @@ impl Indicator {
             Indicator::Atr(_) => "ATR",
             Indicator::Macd(..) => "MACD",
             Indicator::VolumeProfile(_) => "VP",
+            Indicator::Pivots(..) => "Pivots",
         }
     }
 
@@ -138,7 +155,7 @@ impl Indicator {
     }
 
     /// Anzeige in Legende und Menü, etwa `SMA 20`, `BB 20 2.5`,
-    /// `MACD 12 26 9` oder `VP 24`.
+    /// `MACD 12 26 9`, `VP 24` oder `Pivots 10 10`.
     pub fn label(self) -> String {
         match self {
             Indicator::Volume | Indicator::Vwap => self.kind_name().to_owned(),
@@ -149,11 +166,12 @@ impl Indicator {
             | Indicator::VolumeProfile(n) => format!("{} {n}", self.kind_name()),
             Indicator::Bollinger(n, k) => format!("BB {n} {}", tenths(k)),
             Indicator::Macd(fast, slow, signal) => format!("MACD {fast} {slow} {signal}"),
+            Indicator::Pivots(left, right) => format!("Pivots {left} {right}"),
         }
     }
 
     /// Schreibweise in `zuletzt.txt`, etwa `sma20`, `bb20-2.5`, `vol`,
-    /// `macd12-26-9`, `vp24`.
+    /// `macd12-26-9`, `vp24`, `piv10-10`.
     pub fn word(self) -> String {
         match self {
             Indicator::Volume => "vol".into(),
@@ -165,6 +183,7 @@ impl Indicator {
             Indicator::Bollinger(n, k) => format!("bb{n}-{}", tenths(k)),
             Indicator::Macd(fast, slow, signal) => format!("macd{fast}-{slow}-{signal}"),
             Indicator::VolumeProfile(rows) => format!("vp{rows}"),
+            Indicator::Pivots(left, right) => format!("piv{left}-{right}"),
         }
     }
 
@@ -182,6 +201,10 @@ impl Indicator {
                 _ => None,
             };
         }
+        if let Some(rest) = word.strip_prefix("piv") {
+            let (left, right) = rest.split_once('-')?;
+            return pivots(left, right);
+        }
         let split = word
             .find(|c: char| c.is_ascii_digit())
             .unwrap_or(word.len());
@@ -191,7 +214,8 @@ impl Indicator {
 
     /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
     /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`, `macd 12 26 9` (mit
-    /// zwei Zahlen ist das Signal 9), `vp 24`; Groß- und Kleinschreibung
+    /// zwei Zahlen ist das Signal 9), `vp 24`, `pivots 10 5` (mit einer
+    /// Zahl links und rechts gleich, auch `piv`); Groß- und Kleinschreibung
     /// egal. Ohne Zahl gilt der Standardwert des Menüs.
     pub fn parse(text: &str) -> Option<Indicator> {
         let text = text.trim().to_ascii_lowercase();
@@ -227,6 +251,12 @@ impl Indicator {
                     _ => None,
                 }
             }
+            "piv" | "pivot" | "pivots" => match numbers[..] {
+                [] => Some(Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1)),
+                [both] => pivots(both, both),
+                [left, right] => pivots(left, right),
+                _ => None,
+            },
             _ => {
                 if numbers.len() > 1 {
                     return None;
@@ -289,6 +319,12 @@ fn bollinger(n: &str, k: Option<&str>) -> Option<Indicator> {
 fn macd(fast: &str, slow: &str, signal: &str) -> Option<Indicator> {
     let (fast, slow, signal) = (period(fast, 1)?, period(slow, 2)?, period(signal, 1)?);
     (fast < slow).then_some(Indicator::Macd(fast, slow, signal))
+}
+
+/// Pivots aus Kerzen links und rechts, je 1 bis [`MAX_PIVOT_BARS`].
+fn pivots(left: &str, right: &str) -> Option<Indicator> {
+    let side = |text: &str| period(text, 1).filter(|&n| n <= MAX_PIVOT_BARS);
+    Some(Indicator::Pivots(side(left)?, side(right)?))
 }
 
 /// Zeilen des Volumenprofils, [`MIN_PROFILE_ROWS`] bis [`MAX_PROFILE_ROWS`].
@@ -438,8 +474,9 @@ pub struct Output {
     pub indicator: Indicator,
     /// SMA, EMA, VWAP, RSI, ATR: eine Linie; Bollinger: Mitte, oben, unten;
     /// MACD: MACD-Linie, Signal, Histogramm ([`MACD_LINE`], [`MACD_SIGNAL`],
-    /// [`MACD_HISTOGRAM`]); Volumen und Volumenprofil: keine (gezeichnet
-    /// wird [`Bar::volume`]).
+    /// [`MACD_HISTOGRAM`]); Pivots: Hochs und Tiefs ([`PIVOT_HIGH`],
+    /// [`PIVOT_LOW`]); Volumen und Volumenprofil: keine (gezeichnet wird
+    /// [`Bar::volume`]).
     pub lines: Vec<Vec<f64>>,
     /// Zuletzt gezeichnetes Volumenprofil ([`Indicator::VolumeProfile`]);
     /// [`IndicatorSet`] leert es bei jeder Änderung der Kerzen.
@@ -461,6 +498,11 @@ impl Output {
 pub const MACD_LINE: usize = 0;
 pub const MACD_SIGNAL: usize = 1;
 pub const MACD_HISTOGRAM: usize = 2;
+
+/// Linien der Pivots in [`Output::lines`]: der Preis des Hochs bzw. Tiefs
+/// an der Kerze des Pivots, sonst `NaN`.
+pub const PIVOT_HIGH: usize = 0;
+pub const PIVOT_LOW: usize = 1;
 
 /// Auswahl eines Charts mit ihren Werten.
 #[derive(Debug, Clone)]
@@ -660,6 +702,7 @@ fn line_count(indicator: Indicator) -> usize {
     match indicator {
         Indicator::Volume | Indicator::VolumeProfile(_) => 0,
         Indicator::Bollinger(..) | Indicator::Macd(..) => 3,
+        Indicator::Pivots(..) => 2,
         Indicator::Sma(_)
         | Indicator::Ema(_)
         | Indicator::Vwap
@@ -672,8 +715,8 @@ fn line_count(indicator: Indicator) -> usize {
 /// nicht im Fenster der Kerzen steht.
 #[derive(Debug, Clone, Copy)]
 enum Carry {
-    /// SMA, Bollinger, Volumen, Volumenprofil: nichts; jeder Wert kommt aus
-    /// seinem Fenster.
+    /// SMA, Bollinger, Volumen, Volumenprofil, Pivots: nichts; jeder Wert
+    /// kommt aus seinem Fenster.
     Nothing,
     /// EMA, ATR: der Wert der Kerze (`NaN` vor der Einschwingzeit).
     Value(f64),
@@ -699,7 +742,8 @@ impl Carry {
             Indicator::Volume
             | Indicator::Sma(_)
             | Indicator::Bollinger(..)
-            | Indicator::VolumeProfile(_) => Carry::Nothing,
+            | Indicator::VolumeProfile(_)
+            | Indicator::Pivots(..) => Carry::Nothing,
             Indicator::Ema(_) | Indicator::Atr(_) => Carry::Value(f64::NAN),
             Indicator::Rsi(_) => Carry::Wilder {
                 gain: f64::NAN,
@@ -758,7 +802,9 @@ fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, T
 
 /// Rechnet die Werte von Kerze `i` aus dem Stand nach Kerze `i − 1`
 /// (`previous`) und einem Fenster der Kerzen bis `i`, schreibt sie in jede
-/// Linie an `i` und gibt den Stand nach Kerze `i` zurück.
+/// Linie an `i` und gibt den Stand nach Kerze `i` zurück. Die Pivots
+/// schreiben stattdessen an `i − rechts`: Kerze `i` bestätigt den Pivot
+/// dort, und kein anderer Wert hängt an ihr.
 ///
 /// Die einzige Rechnung für den vollen und den inkrementellen Weg; deshalb
 /// sind beide bitgleich. Fenstersummen werden jedes Mal frisch gebildet,
@@ -821,6 +867,10 @@ fn step(
             lines[MACD_SIGNAL][i] = signal;
             lines[MACD_HISTOGRAM][i] = line - signal;
             Carry::Macd { fast, slow, signal }
+        }
+        Indicator::Pivots(left, right) => {
+            pivots_at(bars, i, left, right, lines);
+            Carry::Nothing
         }
     }
 }
@@ -1020,6 +1070,43 @@ fn vwap(rule: &SessionRule, bars: &[Bar], i: usize, previous: Carry) -> (Carry, 
     )
 }
 
+/// Pivots an Kerze `c = i − right`, bestätigt mit Kerze `i`: Hoch und Tief
+/// von `c`, wenn sie Pivots sind ([`pivot_at`]), sonst `NaN`. Vor der
+/// `left`-ten Kerze und bei Seite 0 nichts.
+fn pivots_at(bars: &[Bar], i: usize, left: u32, right: u32, lines: &mut [Vec<f64>]) {
+    let (Some(left), Some(right)) = (length(left), length(right)) else {
+        return;
+    };
+    let Some(c) = i.checked_sub(right) else {
+        return;
+    };
+    if c < left {
+        return;
+    }
+    let window = &bars[c - left..=i];
+    lines[PIVOT_HIGH][c] = if pivot_at(window, left, |b| b.high) {
+        bars[c].high
+    } else {
+        f64::NAN
+    };
+    lines[PIVOT_LOW][c] = if pivot_at(window, left, |b| -b.low) {
+        bars[c].low
+    } else {
+        f64::NAN
+    };
+}
+
+/// `true`, wenn `value` an `window[center]` mindestens so groß ist wie an
+/// jeder Kerze davor und größer als an jeder danach. Von gleich hohen
+/// Hochs gilt so nur das letzte; ein Tief prüft `−low`. Ein Wert, der
+/// nicht endlich ist, ist nie ein Pivot.
+fn pivot_at(window: &[Bar], center: usize, value: impl Fn(&Bar) -> f64) -> bool {
+    let v = value(&window[center]);
+    v.is_finite()
+        && window[..center].iter().all(|b| value(b) <= v)
+        && window[center + 1..].iter().all(|b| value(b) < v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1178,26 @@ mod tests {
                 "vp200",
                 "VP 200",
             ),
+            (
+                "pivots",
+                Indicator::Pivots(10, 10),
+                "piv10-10",
+                "Pivots 10 10",
+            ),
+            ("piv 5", Indicator::Pivots(5, 5), "piv5-5", "Pivots 5 5"),
+            (
+                "Pivot 10 3",
+                Indicator::Pivots(10, 3),
+                "piv10-3",
+                "Pivots 10 3",
+            ),
+            ("piv4 2", Indicator::Pivots(4, 2), "piv4-2", "Pivots 4 2"),
+            (
+                "pivots 200 1",
+                Indicator::Pivots(200, 1),
+                "piv200-1",
+                "Pivots 200 1",
+            ),
         ];
         for (typed, indicator, word, label) in cases {
             assert_eq!(Indicator::parse(typed), Some(indicator), "{typed}");
@@ -1135,6 +1242,13 @@ mod tests {
             "vp 201",
             "vp 24 2",
             "vp -3",
+            // Pivots: je Seite 1 bis 200, höchstens zwei Zahlen.
+            "piv 0",
+            "pivots 5 0",
+            "pivots 201",
+            "piv 3 201",
+            "piv 1 2 3",
+            "pivots x",
         ] {
             assert_eq!(Indicator::parse(typed), None, "{typed}");
         }
@@ -1152,6 +1266,11 @@ mod tests {
             "macd12--9",
             "vp1",
             "vp201",
+            "piv10",
+            "piv10-",
+            "piv0-3",
+            "piv3-201",
+            "piv1-2-3",
         ] {
             assert_eq!(Indicator::from_word(word), None, "{word}");
         }
@@ -1165,9 +1284,15 @@ mod tests {
         assert!(Indicator::MENU.contains(&Indicator::VolumeProfile(24)));
         // Die neuen Einträge stehen hinten im Menü.
         assert_eq!(
-            Indicator::MENU[Indicator::MENU.len() - 2..],
-            [Indicator::Macd(12, 26, 9), Indicator::VolumeProfile(24)]
+            Indicator::MENU[Indicator::MENU.len() - 3..],
+            [
+                Indicator::Macd(12, 26, 9),
+                Indicator::VolumeProfile(24),
+                Indicator::Pivots(10, 10)
+            ]
         );
+        assert_eq!(Indicator::Pivots(10, 10).place(), Place::Price);
+        assert!(Indicator::Pivots(3, 2).same_kind(Indicator::Pivots(10, 10)));
         assert!(Indicator::Macd(5, 35, 5).same_kind(Indicator::Macd(12, 26, 9)));
         assert!(!Indicator::VolumeProfile(24).same_kind(Indicator::Volume));
         // In einer Liste aus `zuletzt.txt`.
@@ -1840,6 +1965,52 @@ mod tests {
         assert_eq!(set.outputs()[0].lines.len(), 3);
         assert!(set.outputs()[0].lines.iter().all(|l| l.len() == 3));
         assert!(set.outputs()[1].lines.is_empty());
+        // Pivots: Hochs und Tiefs.
+        let lines = lines_of(Indicator::Pivots(1, 1), stock_rule(), &bars);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.len() == 3));
+    }
+
+    /// Kerzen aus Hochs und Tiefs im 5-Minuten-Takt, Schluss am Tief.
+    fn highs_lows(highs: &[f64], lows: &[f64]) -> Vec<Bar> {
+        let t0 = at(&ny(), 7, 10, 0);
+        highs
+            .iter()
+            .zip(lows)
+            .enumerate()
+            .map(|(i, (&h, &l))| candle(t0 + 300 * i as i64, h, l, l, 100.0))
+            .collect()
+    }
+
+    #[test]
+    fn pivots_need_both_sides_and_the_last_of_equal_values_counts() {
+        let highs = [1.0, 2.0, 5.0, 3.0, 2.0, 4.0, 4.0, 1.0, 3.0];
+        let lows = highs.map(|h| h - 0.5);
+        let bars = highs_lows(&highs, &lows);
+        let lines = lines_of(Indicator::Pivots(2, 2), stock_rule(), &bars);
+        // 5 an Kerze 2; von den beiden 4 an Kerze 5 und 6 zählt die
+        // spätere. Die ersten zwei und die letzten zwei haben keinen Wert.
+        assert_close(
+            &lines[PIVOT_HIGH],
+            &[NAN, NAN, 5.0, NAN, NAN, NAN, 4.0, NAN, NAN],
+        );
+        assert_close(
+            &lines[PIVOT_LOW],
+            &[NAN, NAN, NAN, NAN, 1.5, NAN, NAN, NAN, NAN],
+        );
+        // Mit sieben Kerzen ist der Pivot an Kerze 6 noch nicht bestätigt.
+        let lines = lines_of(Indicator::Pivots(2, 2), stock_rule(), &bars[..7]);
+        assert_close(&lines[PIVOT_HIGH], &[NAN, NAN, 5.0, NAN, NAN, NAN, NAN]);
+        assert_close(&lines[PIVOT_LOW], &[NAN, NAN, NAN, NAN, 1.5, NAN, NAN]);
+        // Gleiche Tiefs: das spätere zählt; links und rechts verschieden.
+        let bars = highs_lows(&[4.0, 2.0, 2.0, 4.0], &[3.0, 1.0, 1.0, 3.0]);
+        let lines = lines_of(Indicator::Pivots(1, 1), stock_rule(), &bars);
+        assert_close(&lines[PIVOT_LOW], &[NAN, NAN, 1.0, NAN]);
+        assert_close(&lines[PIVOT_HIGH], &[NAN; 4]);
+        let lines = lines_of(Indicator::Pivots(2, 1), stock_rule(), &bars);
+        assert_close(&lines[PIVOT_LOW], &[NAN, NAN, 1.0, NAN]);
+        let lines = lines_of(Indicator::Pivots(1, 2), stock_rule(), &bars);
+        assert_close(&lines[PIVOT_LOW], &[NAN; 4]);
     }
 
     #[test]
@@ -1854,6 +2025,8 @@ mod tests {
             Indicator::Atr(0),
             Indicator::Macd(0, 0, 0),
             Indicator::Macd(0, 3, 2),
+            Indicator::Pivots(0, 1),
+            Indicator::Pivots(1, 0),
         ] {
             for l in lines_of(indicator, stock_rule(), &bars) {
                 assert_close(&l, &[NAN; 3]);
@@ -1869,7 +2042,7 @@ mod tests {
 
     /// Alle Arten, auch Perioden 1 und 2, verteilt auf Auswahlen zu je
     /// höchstens [`MAX_INDICATORS`].
-    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 4] = [
+    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 5] = [
         [
             Indicator::Volume,
             Indicator::Sma(1),
@@ -1909,6 +2082,16 @@ mod tests {
             Indicator::VolumeProfile(2),
             Indicator::Ema(3),
             Indicator::Sma(3),
+        ],
+        [
+            Indicator::Pivots(1, 1),
+            Indicator::Pivots(2, 3),
+            Indicator::Pivots(3, 1),
+            Indicator::Pivots(1, 5),
+            Indicator::Pivots(10, 10),
+            Indicator::Sma(2),
+            Indicator::Volume,
+            Indicator::Vwap,
         ],
     ];
 

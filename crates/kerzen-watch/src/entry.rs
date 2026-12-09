@@ -683,6 +683,15 @@ mod tests {
             Some(Wish::Indicator(Indicator::VolumeProfile(24)))
         );
         assert_eq!(parse("/vp 1"), None);
+        assert_eq!(
+            parse("/pivots 10 5"),
+            Some(Wish::Indicator(Indicator::Pivots(10, 5)))
+        );
+        assert_eq!(
+            parse("/piv"),
+            Some(Wish::Indicator(Indicator::Pivots(10, 10)))
+        );
+        assert_eq!(parse("/pivots 0"), None);
         // Ohne `/` bleiben MACD und VP Ticker.
         assert_eq!(parse("MACD"), Some(Wish::Symbol("MACD".into())));
         assert_eq!(parse("vp"), Some(Wish::Symbol("VP".into())));

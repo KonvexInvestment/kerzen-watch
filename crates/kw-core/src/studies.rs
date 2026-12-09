@@ -14,6 +14,12 @@
 //!   Zeile mit dem größten Volumen ist [`PROFILE_SHARE`] der Breite breit.
 //!   Der Wertbereich ist kräftiger gefüllt, der Kontrollpunkt eine dünne
 //!   waagrechte Linie über die ganze Breite.
+//! - **Pivots** ([`Indicator::Pivots`]): der Preis jedes Pivots in der
+//!   Farbe des Indikators, mittig über dem Hoch bzw. unter dem Tief
+//!   ([`pivot_marks`]); wo er eine gezeichnete Kerze, einen anderen Preis
+//!   oder einen Kasten des Charts (Fadenkreuz, Legende, Zustand, Texte der
+//!   Preislinien) verdecken würde, etwa herausgezoomt, nur ein kleiner
+//!   Punkt.
 //! - **Unterflächen** ([`ChartLayout::with_panes`]): je Art eine (alle RSI
 //!   in einer, alle ATR in einer, alle MACD in einer, [`pane_groups`]), mit
 //!   eigener Werteachse rechts: RSI fest 0 bis 100 mit Linien bei 30 und
@@ -38,11 +44,14 @@
 
 use crate::bar::Bar;
 use crate::chart::ChartLayout;
+use crate::crosshair::price_format_exact;
 use crate::decimal::Tick;
 use crate::geometry::{
     Direction, Fill, Ink, Label, Overlay, Scene, Stroke, Target, TargetTag, TextStyle,
 };
-use crate::indicators::{Indicator, MACD_HISTOGRAM, MACD_LINE, MACD_SIGNAL, Output, Place};
+use crate::indicators::{
+    Indicator, MACD_HISTOGRAM, MACD_LINE, MACD_SIGNAL, Output, PIVOT_HIGH, PIVOT_LOW, Place,
+};
 use crate::price_format::PriceFormat;
 use crate::text::TextMetrics;
 use crate::view::{PlotRect, SUBPIXEL, Viewport};
@@ -80,6 +89,11 @@ pub const CONTROL_ALPHA: u8 = 0xb0;
 /// und der übrigen.
 pub const HISTOGRAM_ALPHA: u8 = 0xc0;
 pub const HISTOGRAM_FADING_ALPHA: u8 = 0x60;
+/// Abstand der Preise und Punkte der Pivots vom Hoch bzw. Tief in
+/// logischen Pixeln.
+pub const PIVOT_GAP_LOGICAL: f64 = 3.0;
+/// Kantenlänge des Punkts eines Pivots ohne Platz für den Preis, logisch.
+pub const PIVOT_DOT_LOGICAL: f64 = 3.0;
 
 /// Werte der Indikatoren eines Charts zum Zeichnen.
 #[derive(Debug, Clone, Copy)]
@@ -297,10 +311,14 @@ fn draw_volume(scene: &mut Scene, bars: &[Bar], view: &Viewport) {
 }
 
 /// `true` für Indikatoren, die Linien in die Kerzenfläche zeichnen
-/// (SMA, EMA, VWAP, Bollinger), nicht für Volumen, Profil und
+/// (SMA, EMA, VWAP, Bollinger), nicht für Volumen, Profil, Pivots und
 /// Unterflächen.
 fn draws_line(indicator: Indicator) -> bool {
-    indicator.place() == Place::Price && !matches!(indicator, Indicator::VolumeProfile(_))
+    indicator.place() == Place::Price
+        && !matches!(
+            indicator,
+            Indicator::VolumeProfile(_) | Indicator::Pivots(..)
+        )
 }
 
 /// `true`, wenn einer der Indikatoren Linien in die Kerzenfläche zeichnet
@@ -387,6 +405,164 @@ pub(crate) fn draw_plot_beside(
             polyline(scene, &points, line, y_of, width, ink, view.plot);
         }
     }
+}
+
+/// Kasten `(x, y, Breite, Höhe)` in physischen Pixeln.
+pub(crate) type PixelBox = (i64, i64, i64, i64);
+
+fn boxes_meet(a: PixelBox, b: PixelBox) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Was die Pivots in den Chart zeichnen ([`pivot_marks`]), je mit seinem
+/// Kasten, damit der Chart es mit seinen anderen Kästen abgleichen kann.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct PivotMarks {
+    /// Preise.
+    pub texts: Vec<(PixelBox, Label)>,
+    /// Punkte, wo kein Preis Platz hat.
+    pub dots: Vec<(PixelBox, Overlay)>,
+}
+
+/// Preise oder Punkte der Pivots an den sichtbaren Kerzen, mittig über
+/// jedem Hoch und unter jedem Tief ([`PIVOT_GAP_LOGICAL`] Abstand), in der
+/// Farbe des Indikators, ganz in der Kerzenfläche (am oberen oder unteren
+/// Rand rücken sie hinein). Der Preis steht genau wie gemeldet, wie im
+/// Fadenkreuz ([`crate::crosshair::price_format_exact`]).
+///
+/// Ein Preis steht nur, wo er Platz hat: höchstens so breit wie die
+/// Kerzen, die der Pivot zu jeder Seite prüft, waagrecht ganz in der
+/// Fläche, ohne eine der gezeichneten Kerzen `drawn` (etwa Heikin-Ashi),
+/// einen Preis weiter rechts oder einen der belegten Kästen `taken` zu
+/// berühren. Sonst steht dort ein kleiner Punkt ([`PIVOT_DOT_LOGICAL`]),
+/// waagrecht auf die Fläche beschnitten; einer, der den davor gesetzten
+/// derselben Seite oder einen belegten Kasten berührt, fällt weg.
+/// Herausgezoomt sind es nur Punkte; Preise werden dann gar nicht erst
+/// geschrieben.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pivot_marks(
+    bars: &[Bar],
+    drawn: &[Bar],
+    view: &Viewport,
+    layer: &StudyLayer<'_>,
+    metrics: TextMetrics,
+    tick: Option<Tick>,
+    taken: &[PixelBox],
+) -> PivotMarks {
+    let mut out = PivotMarks::default();
+    if !layer
+        .outputs
+        .iter()
+        .any(|o| matches!(o.indicator, Indicator::Pivots(..)))
+    {
+        return out;
+    }
+    let drawn = if drawn.len() == bars.len() {
+        drawn
+    } else {
+        bars
+    };
+    let p = view.plot;
+    let (left_edge, right_edge) = (i64::from(p.x0), i64::from(p.x0) + i64::from(p.width));
+    let (top_edge, bottom_edge) = (i64::from(p.y0), i64::from(p.y0) + i64::from(p.height));
+    let text_h = i64::from(metrics.box_height(view.scale));
+    let dot = ((PIVOT_DOT_LOGICAL * view.scale).round() as i64).max(1);
+    if dot > bottom_edge - top_edge {
+        return out;
+    }
+    let gap = (PIVOT_GAP_LOGICAL * view.scale).round() as i64;
+    let spacing = view.spacing as f64 / SUBPIXEL as f64;
+    let glyph = metrics.width("0", view.scale);
+    let half_body = i64::try_from(view.body_half()).unwrap_or(0);
+    let range = view.drawn_range(bars.len());
+    let colors = colors(layer.outputs);
+    // Spalten und Zeilen der gezeichneten Kerze `j`.
+    let candle = |j: usize| -> Option<PixelBox> {
+        let col = left_edge + i64::try_from(view.local_column(j)).ok()?;
+        let (hi, lo) = (
+            view.price_to_y(drawn[j].high),
+            view.price_to_y(drawn[j].low),
+        );
+        if !hi.is_finite() || !lo.is_finite() {
+            return None;
+        }
+        let (hi, lo) = (hi.floor() as i64, lo.floor() as i64);
+        Some((
+            col - half_body,
+            hi.min(lo),
+            2 * half_body + 1,
+            (lo - hi).abs() + 1,
+        ))
+    };
+    for (o, &c) in layer.outputs.iter().zip(&colors) {
+        let Indicator::Pivots(left, right) = o.indicator else {
+            continue;
+        };
+        if o.lines.len() != 2 {
+            continue;
+        }
+        let side = left.min(right) as usize;
+        // Halbe Breite, die ein Preis höchstens haben darf; reicht sie
+        // nicht einmal für ein Zeichen, gibt es nur Punkte.
+        let reach = side as f64 * spacing;
+        let texts_possible = 2.0 * reach >= glyph && text_h <= bottom_edge - top_edge;
+        let mut last_dot: [Option<PixelBox>; 2] = [None, None];
+        for i in range.clone().rev() {
+            for (k, above) in [(PIVOT_HIGH, true), (PIVOT_LOW, false)] {
+                let Some(v) = o.lines[k].get(i).copied().filter(|v| v.is_finite()) else {
+                    continue;
+                };
+                let y = view.price_to_y(v);
+                if !y.is_finite() {
+                    continue;
+                }
+                // Der Pivot selbst liegt außerhalb der Fläche: nichts.
+                let row = y.floor() as i64;
+                if row < top_edge || row >= bottom_edge {
+                    continue;
+                }
+                let Ok(center) = i64::try_from(view.local_column(i)) else {
+                    continue;
+                };
+                let center = left_edge + center;
+                let place = |h: i64| {
+                    let top = if above { row - gap - h } else { row + 1 + gap };
+                    top.clamp(top_edge, (bottom_edge - h).max(top_edge))
+                };
+                let free = |r: PixelBox| !taken.iter().any(|t| boxes_meet(r, *t));
+                if texts_possible {
+                    let text = price_format_exact(v, tick).text(v);
+                    let w = i64::from(metrics.box_width(&text, view.scale));
+                    let x = center - w / 2;
+                    let rect = (x, place(text_h), w, text_h);
+                    // Nur die Kerzen in Reichweite können unter dem Text
+                    // liegen.
+                    let near = i.saturating_sub(side + 1)..(i + side + 2).min(drawn.len());
+                    let fits = w as f64 / 2.0 <= reach
+                        && x >= left_edge
+                        && x + w <= right_edge
+                        && free(rect)
+                        && !out.texts.iter().any(|(r, _)| boxes_meet(*r, rect))
+                        && !near.filter_map(candle).any(|b| boxes_meet(b, rect));
+                    if fits && let Some(l) = label(text, x, rect.1, TextStyle::Study(c), p) {
+                        out.texts.push((rect, l));
+                        continue;
+                    }
+                }
+                let x0 = (center - dot / 2).max(left_edge);
+                let x1 = (center - dot / 2 + dot).min(right_edge);
+                let rect = (x0, place(dot), x1 - x0, dot);
+                if rect.2 <= 0 || !free(rect) || last_dot[k].is_some_and(|d| boxes_meet(d, rect)) {
+                    continue;
+                }
+                if let Some(d) = overlay(rect.0, rect.1, rect.2, rect.3, Ink::Study(c)) {
+                    out.dots.push((rect, d));
+                    last_dot[k] = Some(rect);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rechteck von `left` bis `right` und `top` bis `bottom` als Fläche.
@@ -641,8 +817,9 @@ fn value_parts(
         Indicator::Macd(..) => all([at(MACD_LINE), at(MACD_SIGNAL), at(MACD_HISTOGRAM)], &|v| {
             fixed(v, decimals)
         }),
-        // Das Profil hängt am sichtbaren Bereich, nicht an einer Kerze.
-        Indicator::VolumeProfile(_) => Vec::new(),
+        // Das Profil hängt am sichtbaren Bereich, nicht an einer Kerze; die
+        // Pivots stehen als Texte im Chart.
+        Indicator::VolumeProfile(_) | Indicator::Pivots(..) => Vec::new(),
     }
 }
 
@@ -1678,6 +1855,295 @@ mod tests {
             .collect();
         tags.sort_unstable();
         assert_eq!(tags, [0, 1, 2]);
+    }
+
+    // ---- Pivots ------------------------------------------------------------
+
+    /// Pivots der Kerzen bis `range` als `(Index, Wert, über)`.
+    fn pivots_in(o: &Output, range: std::ops::Range<usize>) -> Vec<(usize, f64, bool)> {
+        let mut out = Vec::new();
+        for i in range {
+            for (k, above) in [(PIVOT_HIGH, true), (PIVOT_LOW, false)] {
+                let v = o.lines[k][i];
+                if v.is_finite() {
+                    out.push((i, v, above));
+                }
+            }
+        }
+        out
+    }
+
+    fn cent() -> Option<Tick> {
+        Tick::of(0.01)
+    }
+
+    /// Kasten der Kerze `j` wie gezeichnet: Spalten des Körpers, Zeilen
+    /// von Hoch bis Tief.
+    fn candle_box(view: &Viewport, bars: &[Bar], j: usize) -> PixelBox {
+        let half = view.body_half() as i64;
+        let hi = view.price_to_y(bars[j].high).floor() as i64;
+        let lo = view.price_to_y(bars[j].low).floor() as i64;
+        (
+            view.local_column(j) as i64 - half,
+            hi,
+            2 * half + 1,
+            lo - hi + 1,
+        )
+    }
+
+    #[test]
+    fn pivot_prices_stand_over_highs_and_under_lows_where_they_cover_no_bar() {
+        let bars = wave(400);
+        let set = computed(&[Indicator::Sma(20), Indicator::Pivots(5, 5)], &bars);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let p = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let gap = PIVOT_GAP_LOGICAL as i64;
+        let dot = PIVOT_DOT_LOGICAL as i64;
+        // Nah, mittel und weit herausgezoomt.
+        let mut nav = Navigator::new(0.01);
+        let mut seen_texts = Vec::new();
+        for pinches in [0, 3, 10] {
+            nav.layout(&bars, p, 1.0);
+            for _ in 0..pinches {
+                nav.input(&bars, crate::nav::Input::Pinch(-0.5));
+            }
+            let view = nav.layout(&bars, p, 1.0);
+            let marks = pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]);
+            let range = view.drawn_range(bars.len());
+            let pivots = pivots_in(&set.outputs()[1], range.clone());
+            // Jeder sichtbare Pivot hat einen Preis oder einen Punkt; weit
+            // herausgezoomt fallen Punkte weg, die einander berühren.
+            let marked = marks.texts.len() + marks.dots.len();
+            assert!(marked <= pivots.len() && marked > 0);
+            if pinches == 0 {
+                assert_eq!(marked, pivots.len());
+            }
+            let spacing = view.spacing as f64 / SUBPIXEL as f64;
+            let at = |i: usize, v: f64, above: bool, h: i64| {
+                let row = view.price_to_y(v).floor() as i64;
+                let top = if above { row - gap - h } else { row + 1 + gap };
+                (view.local_column(i) as i64, top.clamp(0, 500 - h))
+            };
+            for (n, (rect, l)) in marks.texts.iter().enumerate() {
+                // Zweite Farbe (die erste hat die SMA), ganz in der Fläche,
+                // nicht breiter als fünf Kerzen je Seite, über keiner Kerze.
+                assert_eq!(l.style, TextStyle::Study(1));
+                assert_eq!(l.clip, p);
+                assert_eq!((i64::from(l.left), i64::from(l.top)), (rect.0, rect.1));
+                assert!(rect.0 >= 0 && rect.0 + rect.2 <= 800);
+                assert!(rect.1 >= 0 && rect.1 + rect.3 <= 500);
+                assert!(rect.2 as f64 / 2.0 <= 5.0 * spacing);
+                for j in range.clone() {
+                    assert!(!boxes_meet(*rect, candle_box(&view, &bars, j)), "{l:?} {j}");
+                }
+                let found = pivots.iter().any(|&(i, v, above)| {
+                    let (center, top) = at(i, v, above, rect.3);
+                    l.text == price_format_exact(v, cent()).text(v)
+                        && rect.0 == center - rect.2 / 2
+                        && rect.1 == top
+                });
+                assert!(found, "{l:?}");
+                for (other, _) in &marks.texts[n + 1..] {
+                    assert!(!boxes_meet(*rect, *other), "{rect:?} {other:?}");
+                }
+            }
+            for (rect, d) in &marks.dots {
+                assert_eq!(d.ink, Ink::Study(1));
+                assert!(rect.0 >= 0 && rect.0 + rect.2 <= 800 && rect.2 > 0);
+                let found = pivots.iter().any(|&(i, v, above)| {
+                    let (center, top) = at(i, v, above, dot);
+                    (center - dot / 2).max(0) == rect.0 && rect.1 == top
+                });
+                assert!(found, "{rect:?}");
+            }
+            seen_texts.push(marks.texts.len());
+        }
+        // Nah Preise, weit nur noch Punkte.
+        assert!(seen_texts[0] > 0, "{seen_texts:?}");
+        assert_eq!(seen_texts[2], 0, "{seen_texts:?}");
+        // Ohne Pivots in der Auswahl nichts.
+        let set = computed(&[Indicator::Sma(20)], &bars);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let view = plot_view(&bars);
+        assert_eq!(
+            pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]),
+            PivotMarks::default()
+        );
+    }
+
+    #[test]
+    fn a_pivot_price_is_exact_and_without_room_becomes_a_dot() {
+        let mut bars = wave(400);
+        let view = plot_view(&bars);
+        let range = view.drawn_range(bars.len());
+        // Ein Hoch neben dem Tick, weit über allen anderen: Pivot mit dem
+        // gemeldeten Preis, wie im Fadenkreuz.
+        let i = range.start + range.len() / 2;
+        bars[i].high = 120.125;
+        let set = computed(&[Indicator::Pivots(10, 10)], &bars);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let view = plot_view(&bars);
+        let marks = pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]);
+        let (rect, _) = marks
+            .texts
+            .iter()
+            .find(|(_, l)| l.text == "120.125")
+            .expect("Preis des Hochs");
+        // Belegt ein Kasten des Charts den linken Rand des Preises, steht
+        // dort ein Punkt.
+        let taken = [(rect.0, rect.1, 2, rect.3)];
+        let marks = pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &taken);
+        assert!(marks.texts.iter().all(|(_, l)| l.text != "120.125"));
+        let center = view.local_column(i) as i64;
+        assert!(
+            marks
+                .dots
+                .iter()
+                .any(|(r, _)| r.0 <= center && center < r.0 + r.2 && !boxes_meet(*r, taken[0]))
+        );
+        // Gezeichnet als Heikin-Ashi mit einer Kerze, die über den Preis
+        // reicht: ein Punkt statt des Preises.
+        let mut drawn = bars.clone();
+        drawn[i + 1].high = 121.0;
+        let marks = pivot_marks(&bars, &drawn, &view, &layer, METRICS, cent(), &[]);
+        assert!(marks.texts.iter().all(|(_, l)| l.text != "120.125"));
+        assert!(
+            marks
+                .dots
+                .iter()
+                .any(|(r, _)| r.0 <= center && center < r.0 + r.2)
+        );
+    }
+
+    #[test]
+    fn pivot_marks_at_the_edge_stay_in_the_plot() {
+        // Das höchste Hoch ist ein Pivot nah am oberen Rand: Preis oder
+        // Punkt rücken in die Fläche, über keiner Kerze.
+        let bars = wave(120);
+        let set = computed(&[Indicator::Pivots(3, 3)], &bars);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let p = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 300,
+        };
+        let view = Navigator::new(0.01).layout(&bars, p, 1.0);
+        let range = view.drawn_range(bars.len());
+        let pivots = pivots_in(&set.outputs()[0], range.clone());
+        let (top_i, top) = pivots
+            .iter()
+            .filter(|&&(_, _, above)| above)
+            .map(|&(i, v, _)| (i, v))
+            .fold((0, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
+        assert!(
+            (view.price_to_y(top).floor() as i64) < PIVOT_GAP_LOGICAL as i64 + 16,
+            "Testannahme: Hoch nah am Rand"
+        );
+        let marks = pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]);
+        let center = view.local_column(top_i) as i64;
+        let at_top = marks
+            .texts
+            .iter()
+            .map(|(r, _)| *r)
+            .chain(marks.dots.iter().map(|(r, _)| *r))
+            .any(|r| r.0 <= center && center < r.0 + r.2 && r.1 >= 0);
+        assert!(at_top);
+        for (r, _) in &marks.texts {
+            assert!(r.1 >= 0 && r.1 + r.3 <= 300);
+            for j in range.clone() {
+                assert!(!boxes_meet(*r, candle_box(&view, &bars, j)));
+            }
+        }
+        assert!(marks.dots.iter().all(|(r, _)| r.1 >= 0 && r.1 + r.3 <= 300));
+    }
+
+    #[test]
+    fn pivot_prices_yield_to_the_legend_in_the_chart() {
+        let layout = ChartLayout::new(1000, 700, 1.0, METRICS, 7);
+        // Ein Pivot ganz oben links, wo die Legende steht.
+        let mut bars = wave(400);
+        let first = Navigator::new(0.01)
+            .layout(&bars, layout.plot, 1.0)
+            .drawn_range(bars.len())
+            .start;
+        let spike = &mut bars[first + 3];
+        spike.high += 20.0;
+        let list = [
+            Indicator::Volume,
+            Indicator::Sma(20),
+            Indicator::Pivots(2, 2),
+        ];
+        let set = computed(&list, &bars);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let index = TimeIndex::new(&bars, ny(), 60);
+        let view = Navigator::new(0.01).layout(&bars, layout.plot, 1.0);
+        let mut decor = Decor::minimal(&index, Tick::of(0.01), METRICS);
+        decor.studies = Some(&layer);
+        let cursor = Some((300.0, 200.0));
+        let scene = chart_scene(&bars, &view, &layout, decor, cursor);
+        let price_texts: Vec<&Label> = scene
+            .labels
+            .iter()
+            .filter(|l| l.style == TextStyle::Study(1) && !l.text.starts_with("Pivots"))
+            .collect();
+        let dots: Vec<&Overlay> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::Study(1))
+            .collect();
+        let free = pivot_marks(&bars, &bars, &view, &layer, METRICS, cent(), &[]);
+        assert!(price_texts.len() + dots.len() > 0);
+        // Weniger als ohne Legende und Fadenkreuz, und keiner auf einem
+        // Kasten in der Fläche.
+        assert!(price_texts.len() + dots.len() < free.texts.len() + free.dots.len());
+        let boxes: Vec<PixelBox> = scene
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::LabelBack)
+            .map(|o| {
+                (
+                    i64::from(o.x),
+                    i64::from(o.y),
+                    i64::from(o.w),
+                    i64::from(o.h),
+                )
+            })
+            .collect();
+        assert!(!boxes.is_empty());
+        let h = i64::from(METRICS.box_height(1.0));
+        let rects = price_texts
+            .iter()
+            .map(|l| {
+                let w = i64::from(METRICS.box_width(&l.text, 1.0));
+                (i64::from(l.left), i64::from(l.top), w, h)
+            })
+            .chain(dots.iter().map(|o| {
+                (
+                    i64::from(o.x),
+                    i64::from(o.y),
+                    i64::from(o.w),
+                    i64::from(o.h),
+                )
+            }));
+        for r in rects {
+            assert!(boxes.iter().all(|b| !boxes_meet(r, *b)), "{r:?}");
+        }
     }
 
     #[test]
