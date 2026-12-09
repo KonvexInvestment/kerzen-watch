@@ -35,6 +35,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::bar::{Bar, BarSize};
+use crate::decimal::add_decimal;
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -261,22 +262,39 @@ pub fn roll_offset(old: &[Bar], new: &[Bar], roll: i64) -> (Option<i64>, f64) {
     let end = old.partition_point(|b| b.time < roll);
     for b in old[..end].iter().rev() {
         if let Ok(j) = new.binary_search_by_key(&b.time, |x| x.time) {
-            return (Some(b.time), new[j].close - b.close);
+            return (Some(b.time), add_decimal(new[j].close, -b.close));
         }
     }
     (None, 0.0)
 }
 
+/// Kerze um `shift` verschoben, je Preis als Dezimalsumme
+/// ([`add_decimal`]). Wäre die gerundete Kerze ungültig, die einfache
+/// Summe aber nicht (ein Feld mit Rundungsrest wird nicht gerundet, die
+/// anderen schon), gilt für alle vier Preise die einfache Summe: Sie hält
+/// die Reihenfolge von Hoch, Tief, Eröffnung und Schluss.
 fn shifted(b: &Bar, shift: f64) -> Bar {
     if shift == 0.0 {
         return *b;
     }
-    Bar {
+    let rounded = Bar {
+        open: add_decimal(b.open, shift),
+        high: add_decimal(b.high, shift),
+        low: add_decimal(b.low, shift),
+        close: add_decimal(b.close, shift),
+        ..*b
+    };
+    let plain = Bar {
         open: b.open + shift,
         high: b.high + shift,
         low: b.low + shift,
         close: b.close + shift,
         ..*b
+    };
+    if rounded.validate().is_err() && plain.validate().is_ok() {
+        plain
+    } else {
+        rounded
     }
 }
 
@@ -339,7 +357,7 @@ pub fn back_adjust_onto(segments: &[Segment], base: f64) -> Result<Adjusted, Adj
         .collect();
     let mut shifts = vec![base; n];
     for i in (0..rolls.len()).rev() {
-        shifts[i] = shifts[i + 1] + offsets[i].1;
+        shifts[i] = add_decimal(shifts[i + 1], offsets[i].1);
     }
     let mut bars = Vec::new();
     for (i, s) in segments.iter().enumerate() {
@@ -635,6 +653,72 @@ mod tests {
         .unwrap();
         assert_eq!(onto.marks[0].shift, 10.0);
         assert_eq!(onto.bars[0], shifted(&a[0], 10.0));
+    }
+
+    /// Erfundene Kurse mit Tick 0.05, deren Differenz in `f64` Reste
+    /// trägt (`31.15 - 28.7` ist `2.4499999999999993`): Versatz,
+    /// Verschiebung und verschobene Kurse bleiben auf dem Dezimalraster,
+    /// sonst zeigt das Fadenkreuz Rundungsreste.
+    #[test]
+    fn shifted_prices_carry_no_rounding_residue() {
+        let vx = |time: i64, close: f64| Bar {
+            time,
+            open: close,
+            high: add_decimal(close, 0.35),
+            low: add_decimal(close, -0.15),
+            close,
+            volume: 10.0,
+        };
+        let rolls = [10 * D, 20 * D];
+        let a: Vec<Bar> = (0..10).map(|i| vx(i * D, 28.7)).collect();
+        let b: Vec<Bar> = (5..20).map(|i| vx(i * D, 31.15)).collect();
+        let c: Vec<Bar> = (15..25).map(|i| vx(i * D, 30.6)).collect();
+        let out = back_adjust(&[
+            seg(1, "A", a, Some(rolls[0])),
+            seg(2, "B", b, Some(rolls[1])),
+            seg(3, "C", c, None),
+        ])
+        .unwrap();
+        let offsets: Vec<f64> = out.marks.iter().map(|m| m.offset).collect();
+        let shifts: Vec<f64> = out.marks.iter().map(|m| m.shift).collect();
+        assert_eq!(offsets, [2.45, -0.55]);
+        assert_eq!(shifts, [1.9, -0.55]);
+        for b in &out.bars {
+            for v in [b.open, b.high, b.low, b.close] {
+                assert!(
+                    crate::decimal::shortest_decimals(v) <= 2,
+                    "{v} bei {}",
+                    b.time
+                );
+            }
+        }
+        assert_eq!(out.bars[0].close, 30.6);
+    }
+
+    /// Rundet die Dezimalsumme eine gültige Kerze ungültig (ein Feld mit
+    /// Rundungsrest behält die `f64`-Summe, die übrigen werden gerundet),
+    /// gilt für die ganze Kerze die `f64`-Summe, die die Reihenfolge hält;
+    /// sonst fiele sie samt aller älteren weg (Codex Abgelaufene R1).
+    #[test]
+    fn shifting_keeps_a_bar_with_mixed_precision_valid() {
+        let noisy = Bar {
+            time: 0,
+            open: 0.1,
+            // Der nächste `f64` über 0.1: `0.10000000000000002`.
+            high: f64::from_bits(0.1f64.to_bits() + 1),
+            low: 0.1,
+            close: 0.1,
+            volume: 1.0,
+        };
+        assert!(noisy.high > noisy.open && noisy.validate().is_ok());
+        let older = Bar { time: -D, ..noisy };
+        let (out, cut) = shift_bars(&[older, noisy], 0.7);
+        assert_eq!(cut, 0);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|b| b.validate().is_ok()));
+        // Saubere Kerzen werden weiter gerundet.
+        let (clean, _) = shift_bars(&[bar(0, 28.7)], 1.9);
+        assert_eq!(clean[0].close, 30.6);
     }
 
     #[test]

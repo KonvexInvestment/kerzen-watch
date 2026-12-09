@@ -135,7 +135,12 @@ struct ChainsFile {
     chains: Vec<StoredChain>,
 }
 
-const CHAINS_VERSION: u32 = 1;
+/// 2: Abgelaufene Kontrakte ohne Zeitzone gehören jetzt in die Kette, und
+/// Versätze rechnen dezimal ([`kw_core::decimal::add_decimal`]). Ketten der
+/// Version 1 fehlen diese Kontrakte und tragen Versätze mit Rundungsresten;
+/// sie werden verworfen, und mit ihrer Kennung ([`StoredChain::id`]) die
+/// fortlaufenden Reihen auf ihrer Grundlage (Codex Abgelaufene R1).
+const CHAINS_VERSION: u32 = 2;
 
 /// Der Ordner des Caches.
 #[derive(Debug)]
@@ -419,6 +424,26 @@ pub(crate) mod tests {
         assert_eq!(cache.load_instruments(), vec![stored]);
         std::fs::write(dir.path().join("cache").join(INSTRUMENTS_FILE), "{").unwrap();
         assert!(cache.load_instruments().is_empty());
+    }
+
+    #[test]
+    fn chains_of_an_older_version_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_path_buf());
+        let chains = vec![StoredChain {
+            root: "ES".into(),
+            contracts: vec![instrument()],
+            offsets: Vec::new(),
+            id: Some(7),
+        }];
+        cache.save_chains(&chains);
+        assert_eq!(cache.load_chains(), chains);
+        let old = format!(
+            "{{\"version\":1,\"chains\":{}}}",
+            serde_json::to_string(&chains).unwrap()
+        );
+        std::fs::write(dir.path().join(CHAINS_FILE), old).unwrap();
+        assert!(cache.load_chains().is_empty());
     }
 
     #[test]

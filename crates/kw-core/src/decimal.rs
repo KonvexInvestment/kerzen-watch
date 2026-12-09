@@ -75,6 +75,36 @@ pub fn shortest_decimals(x: f64) -> u32 {
         .map_or(0, |(_, frac)| u32::try_from(frac.len()).unwrap_or(u32::MAX))
 }
 
+/// Höchstens so viele Nachkommastellen rundet [`add_decimal`].
+const ADD_DECIMALS_MAX: u32 = 10;
+
+/// `a + b` als Dezimalsumme: gerundet auf die größere Zahl von
+/// Nachkommastellen der beiden ([`shortest_decimals`]), also der `f64`, der
+/// dem Dezimalwert der Summe am nächsten liegt. So bleibt die Summe zweier
+/// Preise auf dem Raster ihrer Ticks: `16.4 + 1.65` ist `18.05`, nicht
+/// `18.049999999999997`, und die Anzeige zeigt keine Rundungsreste. Haben
+/// die Summanden schon mehr als 10 Stellen (Rundungsreste) oder ist die
+/// Summe nicht endlich, bleibt sie, wie `f64` sie rechnet.
+pub fn add_decimal(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    let d = shortest_decimals(a).max(shortest_decimals(b));
+    if !sum.is_finite() || d > ADD_DECIMALS_MAX {
+        return sum;
+    }
+    let p = 10f64.powi(d as i32);
+    // Ab 2⁵⁰ Einheiten trägt `sum · p` die Einheit nicht mehr sicher; dann
+    // ist die Summe schon der nächste `f64` (Codex Abgelaufene R1).
+    if sum.abs() * p >= 2f64.powi(50) {
+        return sum;
+    }
+    let rounded = (sum * p).round() / p;
+    if rounded.is_finite() && (rounded - sum).abs() <= 1e-9 * sum.abs().max(1.0) {
+        rounded
+    } else {
+        sum
+    }
+}
+
 /// `x` mit genau `decimals` Nachkommastellen. Reicht die kürzeste
 /// Darstellung (der Rohwert), wird sie nur mit Nullen aufgefüllt und bleibt
 /// Ziffer für Ziffer erhalten. Hat sie mehr Stellen, wird diese
@@ -255,6 +285,30 @@ mod tests {
         assert_eq!(shortest_decimals(1e21), 0);
         assert_eq!(shortest_decimals(0.1 + 0.2), 17);
         assert_eq!(shortest_decimals(f64::NAN), 0);
+    }
+
+    #[test]
+    fn decimal_sums_stay_on_the_decimal_grid() {
+        // Erfundene Kurse mit Tick 0.05: Differenz und Summe ohne
+        // Rundungsreste (`31.15 - 28.7` ist in `f64` `2.4499999999999993`).
+        assert_eq!(add_decimal(31.15, -28.7), 2.45);
+        assert_eq!(shortest_decimals(add_decimal(31.15, -28.7)), 2);
+        assert_eq!(add_decimal(13.4, 2.45), 15.85);
+        assert_eq!(add_decimal(0.1, 0.2), 0.3);
+        assert_eq!(add_decimal(2183.4, -0.1), 2183.3);
+        // Binär exakte Ticks ändern sich nicht.
+        assert_eq!(add_decimal(6487.25, 65.5), 6552.75);
+        assert_eq!(add_decimal(-1.45, 1.45), 0.0);
+        // Schon verrauschte Summanden: Summe wie `f64` sie rechnet.
+        let noisy = 0.1 + 0.2;
+        assert_eq!(add_decimal(noisy, 1.0), noisy + 1.0);
+        assert!(add_decimal(f64::MAX, f64::MAX).is_infinite());
+        // Zu viele Einheiten für eine sichere Skalierung: die Summe selbst.
+        assert_eq!(
+            add_decimal(1_000_000.0, 0.000_000_000_1),
+            1_000_000.0 + 0.000_000_000_1
+        );
+        assert!(add_decimal(f64::NAN, 1.0).is_nan());
     }
 
     #[test]

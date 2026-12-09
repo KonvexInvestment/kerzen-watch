@@ -61,6 +61,7 @@ use ibapi::market_data::historical::Duration as IbDuration;
 use jiff::tz::TimeZone;
 use kw_core::cache::CachedSeries;
 use kw_core::continuous::{ContractTag, RollMark, roll_offset, shift_bars};
+use kw_core::decimal::add_decimal;
 use kw_core::tz::normalize_time_zone;
 use kw_core::{Bar, BarSize, Instrument, InstrumentKind, LiveSeries, Span};
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,20 @@ fn month_index(i: &Instrument) -> Option<i32> {
     })
 }
 
+/// Zeitzone, die alle Kontrakte mit Angabe teilen (nach
+/// [`normalize_time_zone`]); `None`, wenn keiner eine bekannte hat oder sie
+/// sich widersprechen.
+fn shared_time_zone(candidates: &[&Candidate]) -> Option<String> {
+    let mut zones = candidates
+        .iter()
+        .filter(|c| !c.time_zone.trim().is_empty())
+        .map(|c| normalize_time_zone(&c.time_zone));
+    let first = zones.next()??;
+    zones
+        .all(|z| z.as_deref() == Some(first.as_str()))
+        .then_some(first)
+}
+
 /// Ob `next` im Takt der Wurzel direkt auf `prev` folgt.
 fn follows(prev: &Instrument, next: &Instrument, cycle_months: i32) -> bool {
     match (month_index(prev), month_index(next)) {
@@ -162,16 +177,31 @@ impl Chain {
     /// Kette aus den Treffern einer Kontraktsuche der Wurzel: Filter wie bei
     /// der Wahl ([`future_filter`]); Kontrakte ohne letzten Handelstag oder
     /// mit unbekannter Zeitzone fehlen.
+    ///
+    /// Abgelaufene Kontrakte meldet die TWS ohne Zeitzone (live 2026-12-09:
+    /// ESZ4 bis ESU6 mit leerem `timeZoneId`, die laufenden mit
+    /// `US/Central`). Ein Kontrakt ohne Angabe übernimmt die Zeitzone der
+    /// übrigen Kontrakte der Wurzel, die alle an derselben Börse handeln,
+    /// wenn diese sich einig sind ([`shared_time_zone`]). Ein Name, den
+    /// [`normalize_time_zone`] nicht kennt, bleibt ein Ausschluss.
     pub fn from_candidates(
         root: FutureRoot,
         candidates: &[Candidate],
     ) -> Result<Chain, ChainError> {
-        let instruments: Vec<Instrument> = candidates
+        let ours: Vec<&Candidate> = candidates
             .iter()
             .filter(|c| future_filter(root, c))
+            .collect();
+        let shared = shared_time_zone(&ours);
+        let instruments: Vec<Instrument> = ours
+            .into_iter()
             .filter_map(|c| {
                 let mut i = c.to_instrument(InstrumentKind::Future);
-                i.time_zone = normalize_time_zone(&i.time_zone)?;
+                i.time_zone = if i.time_zone.trim().is_empty() {
+                    shared.clone()?
+                } else {
+                    normalize_time_zone(&i.time_zone)?
+                };
                 Some(i)
             })
             .collect();
@@ -1051,7 +1081,10 @@ fn shift_of(
 ) -> Result<f64, Miss> {
     let mut shift = 0.0;
     for newer in (index + 1..=front).rev() {
-        shift += offset_into(chain, newer, bar_size, offsets, fetch)?.offset;
+        shift = add_decimal(
+            shift,
+            offset_into(chain, newer, bar_size, offsets, fetch)?.offset,
+        );
     }
     Ok(shift)
 }
@@ -1190,7 +1223,7 @@ pub fn roll_marks(
         };
         let matched = o.compared_at.is_some();
         if matched {
-            shift += o.offset;
+            shift = add_decimal(shift, o.offset);
         }
         marks.push(RollMark {
             time,
@@ -1732,6 +1765,78 @@ pub(crate) mod tests {
             .map(|l| l.roll_in.is_some())
             .collect();
         assert_eq!(rolls, [false, true, false]);
+    }
+
+    /// Live 2026-12-09: Die TWS meldet abgelaufene Kontrakte ohne
+    /// Zeitzone. Sie gehören trotzdem in die Kette, mit der Zeitzone der
+    /// laufenden; ohne einige Angabe der übrigen fehlen sie wie bisher.
+    #[test]
+    fn expired_contracts_without_a_time_zone_take_the_roots() {
+        let mut answer = es_candidates();
+        for c in &mut answer {
+            if c.last_trade_date < Some(date(2026, 12, 1)) {
+                c.time_zone = String::new();
+            }
+        }
+        let chain = Chain::from_candidates(FutureRoot::Es, &answer).unwrap();
+        let names: Vec<&str> = chain
+            .links()
+            .iter()
+            .map(|l| l.instrument.local_symbol.as_str())
+            .collect();
+        assert_eq!(names, ["ESZ5", "ESH6", "ESM6", "ESU6", "ESZ6", "ESH7"]);
+        assert!(
+            chain
+                .links()
+                .iter()
+                .all(|l| l.instrument.time_zone == "America/Chicago"),
+            "{:?}",
+            chain
+                .links()
+                .iter()
+                .map(|l| &l.instrument.time_zone)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(chain, es_chain());
+
+        // Widersprechen sich die übrigen, bleibt ein Kontrakt ohne Angabe
+        // draußen; ein unbekannter Name ebenso.
+        let mut split = answer.clone();
+        for c in &mut split {
+            if c.local_symbol == "ESH7" {
+                c.time_zone = "US/Eastern".into();
+            }
+        }
+        let chain = Chain::from_candidates(FutureRoot::Es, &split).unwrap();
+        let names: Vec<&str> = chain
+            .links()
+            .iter()
+            .map(|l| l.instrument.local_symbol.as_str())
+            .collect();
+        assert_eq!(names, ["ESZ6", "ESH7"]);
+        let mut unknown = es_candidates();
+        for c in &mut unknown {
+            if c.local_symbol == "ESZ5" {
+                c.time_zone = "Mars/Olympus".into();
+            }
+        }
+        let chain = Chain::from_candidates(FutureRoot::Es, &unknown).unwrap();
+        assert!(
+            chain
+                .links()
+                .iter()
+                .all(|l| l.instrument.local_symbol != "ESZ5")
+        );
+
+        // Keiner mit Angabe: keine Kette.
+        let mut none = es_candidates();
+        for c in &mut none {
+            c.time_zone = String::new();
+        }
+        assert_eq!(
+            Chain::from_candidates(FutureRoot::Es, &none),
+            Err(ChainError::Empty { received: 8 })
+        );
     }
 
     #[test]
