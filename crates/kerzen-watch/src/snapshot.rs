@@ -878,7 +878,7 @@ fn snapshot_layout_drawings() {
         }),
         SidebarEntry::Row(SidebarRow {
             symbol: "DEMO".into(),
-            price: "560.25".into(),
+            price: format!("{:.2}", base.bars.last().unwrap().close),
             change: "+0.84%".into(),
             direction: Direction::Up,
             current: true,
@@ -1118,7 +1118,7 @@ fn snapshot_layout_drawings() {
             &mut scene,
         );
         // Tooltip direkt neben Trendlinie in der linken Leiste.
-        let tip_y = (topbar.height as f64) + 56.0 * scale;
+        let tip_y = (topbar.height as f64) + 85.0 * scale;
         if let Some((anchor, tip)) = toolrail.tooltip_at(18.0 * scale, tip_y, rail_state) {
             tooltip_scene(
                 anchor,
@@ -1131,6 +1131,72 @@ fn snapshot_layout_drawings() {
                 &mut scene,
             );
         }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // Arbeitsansicht ohne Maus und Menüs in der Standardgröße und auf
+    // einem breiten OLED-Bildschirm. Beide mit künstlichen Werten.
+    for (tag, theme, lw, lh, scale) in [
+        ("start-standard", Theme::Standard, 1200, 700, 1.0),
+        ("start-schwarz", Theme::Black, 1600, 900, 2.0),
+    ] {
+        let (w, h) = (
+            (f64::from(lw) * scale) as u32,
+            (f64::from(lh) * scale) as u32,
+        );
+        let state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M5),
+            extended_hours: false,
+            grid: Grid::ONE,
+            layout_open: false,
+            same_size: false,
+            list_open: true,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+            chart_style: kw_core::ChartStyle::Candles,
+            chart_style_open: false,
+            continuous: None,
+        };
+        let bar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let rail = ToolRailLayout::new(w, h, bar.height, scale).unwrap();
+        let list = SidebarLayout::with_top(w, h, bar.height, scale, metrics).unwrap();
+        let area = PlotRect {
+            x0: rail.width as i32,
+            y0: bar.height as i32,
+            width: list.chart_width() - rail.width as u32,
+            height: h - bar.height as u32,
+        };
+        let extras = Extras {
+            name: Some("DEMO · 5m".into()),
+            show_grid: true,
+            show_log: true,
+            show_last_price: true,
+            ..Extras::default()
+        };
+        let mut panes = [Pane::new(1, base.clone(), None, metrics)];
+        let (mut scene, _) = pane::compose(&mut panes, &[area], area, 0, scale, &[extras]);
+        topbar_scene(&bar, &state, None, &mut scene);
+        toolrail_scene(&rail, RailState::default(), None, &mut scene);
+        sidebar_scene_hover(
+            &list,
+            crate::watchlist::TITLE,
+            &entries,
+            0,
+            Some(crate::watchlist::HINT),
+            None,
+            &mut scene,
+        );
+        add_mark_scene(&list, false, &mut scene);
         render_ppm(
             &g,
             (w, h, scale),
@@ -3016,7 +3082,7 @@ fn snapshot_optionen() {
     // erwarteter Bewegung, Verfallsmarke und Profil, einmal ohne (so wie
     // `app::redraw::pane_lines` die Zelle bei aus füllt), dazu ohne
     // Positionen mit offenem Menü der Einstellungen und mit dem
-    // Kontextmenü, beide mit „○ Positionen“.
+    // Kontextmenü, jeweils mit ausgeschaltetem Positionsschalter.
     {
         use kw_core::{
             Alert, AlertCondition, AlertTarget, ContextAction, ContextEntry, ContextMenuLayout,

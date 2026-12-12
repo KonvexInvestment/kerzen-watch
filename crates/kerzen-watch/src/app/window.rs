@@ -116,6 +116,7 @@ pub(super) struct ChartWindow {
     pub(super) hover_rail: Option<RailHit>,
     pub(super) hover_layout: Option<LayoutPopoverHit>,
     pub(super) hover_indicator: Option<Indicator>,
+    pub(super) hover_settings: Option<SettingsHit>,
     pub(super) hover_context: Option<usize>,
     pub(super) hover_search: Option<usize>,
     pub(super) hover_draw_bar: Option<DrawingBarHit>,
@@ -190,6 +191,7 @@ impl ChartWindow {
             hover_rail: None,
             hover_layout: None,
             hover_indicator: None,
+            hover_settings: None,
             hover_context: None,
             hover_search: None,
             hover_draw_bar: None,
@@ -372,10 +374,19 @@ impl ChartWindow {
         let window = &self.gfx.as_ref()?.window;
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let rail =
-            ToolRailLayout::with_scroll(size.width, size.height, top_h, scale, self.rail_scroll)?;
-        let remain = i64::from(size.width) - rail.width;
-        (remain as f64 / scale + 0.5 >= self.chart_min_size().0).then_some(rail)
+        let free = i64::from(size.width) - ((self.chart_min_size().0 - 0.5) * scale).ceil() as i64;
+        let side = (sidebar_width_logical(self.panes[0].axes.metrics) * scale).ceil() as i64;
+        let reserve = self.list
+            && self.can_switch()
+            && free - side >= (toolrail_width_logical() * scale).round() as i64;
+        ToolRailLayout::fitting(
+            size.width,
+            size.height,
+            top_h,
+            scale,
+            self.rail_scroll,
+            if reserve { free - side } else { free },
+        )
     }
 
     /// Lage der Watchlist-Leiste; `None`, wenn sie fehlt: ausgeblendet,

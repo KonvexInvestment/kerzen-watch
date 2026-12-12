@@ -240,6 +240,9 @@ pub enum Ink {
     Grid,
     /// Aktuelle Preislinie und ihr Preiskasten an der Achse (in Kerzenrichtung).
     LastPrice(Direction),
+    /// Sekundäre Symbole und abgesetzte Kursänderungen.
+    Icon,
+    Change(Direction),
     /// Ruhiger Chrom-Hintergrund für Kopfleiste, Werkzeugleiste und Watchlist.
     PanelBack,
     /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
@@ -266,6 +269,8 @@ pub enum Ink {
 /// Zusatzrechteck in physischen Pixeln, über den Kerzen gezeichnet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overlay {
+    /// Eckenradius in physischen Pixeln. Null für pixelgenaue Chartflächen.
+    pub radius: u16,
     pub x: i32,
     pub y: i32,
     pub w: u32,
@@ -352,10 +357,24 @@ pub enum TargetTag {
     JumpToLatest,
 }
 
+/// Schrift und Ausrichtung innerhalb eines Textausschnitts. Die
+/// Preisskala und alle berechneten Zahlenbreiten bleiben nichtproportional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Face {
+    #[default]
+    Mono,
+    Body,
+    Title,
+    Caption,
+    Button,
+    Tool,
+}
+
 /// Eine Textzeile. `left`, `top` ist die linke obere Ecke ihres Kastens in
 /// physischen Pixeln; gezeichnet wird nur innerhalb von `clip`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Label {
+    pub face: Face,
     pub text: String,
     pub left: i32,
     pub top: i32,
@@ -432,9 +451,25 @@ impl Scene {
         // je Rechteck wiederverwendet.
         let mut rest = vec![(x0, y0, x1, y1)];
         let mut next = Vec::new();
-        for o in self.passes().into_iter().skip(1).flat_map(|p| &p.overlays) {
-            let (ox0, oy0) = (i64::from(o.x), i64::from(o.y));
-            let (ox1, oy1) = (ox0 + i64::from(o.w), oy0 + i64::from(o.h));
+        // Bei runden Flächen decken zwei Streifen die geraden Kanten.
+        // Ein zusätzliches inneres Rechteck erfasst die diagonalen Ecken
+        // bis auf einen konservativen Rand von einem Drittel des Radius.
+        let opaque = |o: &Overlay| {
+            let (x, y) = (i64::from(o.x), i64::from(o.y));
+            let (right, bottom) = (x + i64::from(o.w), y + i64::from(o.h));
+            let r = i64::from(o.radius);
+            let d = (r + 2) / 3;
+            std::iter::once((x, y + r, right, bottom - r))
+                .chain((r > 0).then_some((x + r, y, right - r, bottom)))
+                .chain((r > 0).then_some((x + d, y + d, right - d, bottom - d)))
+        };
+        for (ox0, oy0, ox1, oy1) in self
+            .passes()
+            .into_iter()
+            .skip(1)
+            .flat_map(|p| &p.overlays)
+            .flat_map(opaque)
+        {
             // Rechtecke neben dem Kasten ändern nichts.
             if ox0 >= x1 || ox1 <= x0 || oy0 >= y1 || oy1 <= y0 {
                 continue;
@@ -914,6 +949,7 @@ mod tests {
             height: 40,
         };
         let o = |ink| Overlay {
+            radius: 0,
             x: tag,
             y: tag + 1,
             w: 3,
@@ -966,6 +1002,7 @@ mod tests {
                 clip,
             }],
             labels: vec![Label {
+                face: Default::default(),
                 text: format!("Text {tag}"),
                 left: tag + 3,
                 top: tag + 4,
@@ -983,6 +1020,7 @@ mod tests {
     #[test]
     fn layers_draw_in_order_and_move_and_clip_with_the_scene() {
         let label = |text: &str, left: i32| Label {
+            face: Default::default(),
             text: text.into(),
             left,
             top: 5,
@@ -1023,8 +1061,25 @@ mod tests {
     }
 
     #[test]
+    fn rounded_layer_keeps_corners_visible() {
+        let mut scene = Scene::default();
+        scene.layer().overlays.push(Overlay {
+            x: 10,
+            y: 15,
+            w: 60,
+            h: 35,
+            ink: Ink::Axis,
+            radius: 12,
+        });
+        assert!(!scene.layer_covers(10, 15, 2, 2));
+        assert!(scene.layer_covers(14, 19, 52, 27));
+        assert!(scene.layer_covers(22, 15, 36, 35));
+    }
+
+    #[test]
     fn layer_covers_needs_the_whole_box_under_the_layers_together() {
         let ov = |x, y, w, h| Overlay {
+            radius: 0,
             x,
             y,
             w,
@@ -1056,6 +1111,7 @@ mod tests {
             height: 50,
         };
         let o = |x, y, w, h| Overlay {
+            radius: 0,
             x,
             y,
             w,
@@ -1073,6 +1129,7 @@ mod tests {
             overlays: vec![o(20, 5, 30, 20), o(200, 30, 5, 5), o(60, 60, 100, 100)],
             labels: vec![
                 Label {
+                    face: Default::default(),
                     text: "über dem Rand".into(),
                     left: 20,
                     top: 5,
@@ -1080,6 +1137,7 @@ mod tests {
                     clip: clip(0, 0, 200, 30),
                 },
                 Label {
+                    face: Default::default(),
                     text: "draußen".into(),
                     left: 20,
                     top: 0,

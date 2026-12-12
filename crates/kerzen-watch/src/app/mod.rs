@@ -109,8 +109,8 @@ use kw_core::{
     SidebarLayout, StrokeWidth, TargetTag, TextMetrics, TextStyle, Theme, Tick, ToolRailLayout,
     TooltipSide, TopBarHit, TopBarLayout, TopBarState, TriggeredAlert, add_mark_scene,
     alert_toast_scene, context_menu_scene, drawing_bar_scene, layout_popover_scene,
-    search_dropdown_scene, settings_scene, sidebar_scene_hover, supports_drawing_alert,
-    toolrail_scene, toolrail_width_logical, tooltip_scene, topbar_height_logical, topbar_scene,
+    search_dropdown_scene, sidebar_scene_hover, supports_drawing_alert, toolrail_scene,
+    toolrail_width_logical, tooltip_scene, topbar_height_logical, topbar_scene,
 };
 use kw_core::{ChartStyle, ChartStyleMenuHit, ChartStyleMenuLayout, chart_style_menu_scene};
 use kw_core::{

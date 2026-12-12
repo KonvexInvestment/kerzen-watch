@@ -1,7 +1,5 @@
-//! Text über glyphon mit der mitgelieferten Schrift Fira Mono (SIL Open Font
-//! License 1.1, `assets/FiraMono-LICENSE`). Fira Mono hat gleich breite
-//! Zeichen und sieht auf macOS und Windows gleich aus, weil keine
-//! Systemschrift geladen wird.
+//! Fira Mono für Chartwerte, Inter für die Bedienoberfläche. Beide
+//! Schriften werden mitgeliefert, Systemschriften werden nicht geladen.
 //!
 //! Gezeichnet werden die Hinweise und alle Textzeilen einer
 //! [`kw_core::Scene`] (Achsen, Fadenkreuz). Geformte Zeilen bleiben über
@@ -15,7 +13,7 @@ use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
     TextArea, TextAtlas, TextBounds, TextRenderer,
 };
-use kw_core::{PlotRect, Scene, TextMetrics};
+use kw_core::{Face, PlotRect, Scene, TextMetrics};
 
 use crate::color::{Palette, Srgb8};
 
@@ -24,6 +22,8 @@ pub const FONT: &[u8] = include_bytes!("../assets/FiraMono-Medium.ttf");
 /// Urheberrecht und SIL Open Font License 1.1 der Schrift; wird mit dem
 /// Programm ausgeliefert (`kerzen-watch --lizenzen`).
 pub const FONT_LICENSE: &str = include_str!("../assets/FiraMono-LICENSE");
+const INTER: &[u8] = include_bytes!("../assets/InterVariable.ttf");
+pub const INTER_LICENSE: &str = include_str!("../assets/Inter-LICENSE");
 /// Familienname in der Schriftdatei.
 pub const FONT_FAMILY: &str = "Fira Mono";
 /// Schriftgröße und Zeilenhöhe in logischen Pixeln.
@@ -46,7 +46,7 @@ impl std::fmt::Display for TextError {
 impl std::error::Error for TextError {}
 
 /// Eine vorbereitete Zeile: Text, links, oben, Farbe, Ausschnitt.
-type Line<'a> = (&'a str, f32, f32, Srgb8, PlotRect);
+type Line<'a> = (Face, &'a str, f32, f32, Srgb8, PlotRect);
 
 /// Schriftsystem, Atlas, Renderer und geformte Zeilen. Je Ebene der Szene
 /// ([`Scene::passes`]) ein eigener Renderer, damit der Text einer Ebene
@@ -57,27 +57,46 @@ pub struct TextLayer {
     viewport: glyphon::Viewport,
     atlas: TextAtlas,
     renderers: Vec<TextRenderer>,
-    shaped: HashMap<String, Buffer>,
+    shaped: HashMap<Face, HashMap<String, Buffer>>,
     /// Je Ebene: vorbereitet und mit Text.
     active: Vec<bool>,
 }
 
-/// Schriftsystem nur mit der mitgelieferten Schrift.
+/// Schriftsystem nur mit den mitgelieferten Schriften.
 pub fn font_system() -> FontSystem {
     let mut db = glyphon::fontdb::Database::new();
     db.load_font_data(FONT.to_vec());
     db.set_monospace_family(FONT_FAMILY);
-    db.set_sans_serif_family(FONT_FAMILY);
+    db.load_font_data(INTER.to_vec());
+    db.set_sans_serif_family("Inter Variable");
     FontSystem::new_with_locale_and_db("de-DE".to_string(), db)
 }
 
 /// Eine Zeile, geformt in logischen Pixeln.
 fn shape(font_system: &mut FontSystem, text: &str) -> Buffer {
-    let mut b = Buffer::new(font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+    shape_face(font_system, text, Face::Mono)
+}
+
+fn shape_face(font_system: &mut FontSystem, text: &str, face: Face) -> Buffer {
+    use glyphon::Weight;
+    let (size, weight) = match face {
+        Face::Mono => (FONT_SIZE, Weight::MEDIUM),
+        Face::Title => (15.0, Weight::BOLD),
+        Face::Body => (13.0, Weight::MEDIUM),
+        Face::Button => (13.0, Weight::SEMIBOLD),
+        Face::Caption => (11.5, Weight::SEMIBOLD),
+        Face::Tool => (10.5, Weight::MEDIUM),
+    };
+    let family = if face == Face::Mono {
+        Family::Name(FONT_FAMILY)
+    } else {
+        Family::SansSerif
+    };
+    let mut b = Buffer::new(font_system, Metrics::new(size, LINE_HEIGHT));
     b.set_size(None, None);
     b.set_text(
         text,
-        &Attrs::new().family(Family::Name(FONT_FAMILY)),
+        &Attrs::new().family(family).weight(weight),
         Shaping::Advanced,
         None,
     );
@@ -166,21 +185,40 @@ impl TextLayer {
             for hint in &scene.hints {
                 let b = self
                     .shaped
+                    .entry(Face::Mono)
+                    .or_default()
                     .entry(hint.text.clone())
                     .or_insert_with(|| shape(&mut self.font_system, &hint.text));
                 let (w, h) = extent(b);
                 let left = (hint.center_x as f32 - w * scale / 2.0).round();
                 let top = (hint.center_y as f32 - h * scale / 2.0).round();
-                lines.push((hint.text.as_str(), left, top, palette.text, hint.clip));
+                lines.push((
+                    Face::Mono,
+                    hint.text.as_str(),
+                    left,
+                    top,
+                    palette.text,
+                    hint.clip,
+                ));
             }
             for l in &scene.labels {
-                if !self.shaped.contains_key(&l.text) {
-                    let b = shape(&mut self.font_system, &l.text);
-                    self.shaped.insert(l.text.clone(), b);
+                let cache = self.shaped.entry(l.face).or_default();
+                if !cache.contains_key(&l.text) {
+                    let b = shape_face(&mut self.font_system, &l.text, l.face);
+                    cache.insert(l.text.clone(), b);
                 }
+                // Für proportional gesetzte Schaltflächen zählt die wirklich
+                // geformte Breite, auch bei unterschiedlicher Skalierung.
+                let left = if matches!(l.face, Face::Button | Face::Tool) {
+                    let w = extent(&cache[&l.text]).0 * scale;
+                    l.clip.x0 as f32 + ((l.clip.width as f32 - w) * 0.5).max(0.0).round()
+                } else {
+                    l.left as f32
+                };
                 lines.push((
+                    l.face,
                     l.text.as_str(),
-                    l.left as f32,
+                    left,
                     l.top as f32,
                     palette.text_of(l.style),
                     l.clip,
@@ -207,15 +245,17 @@ impl TextLayer {
                 continue;
             }
             let shaped = &self.shaped;
-            let areas = lines.iter().map(|(text, left, top, c, clip)| TextArea {
-                buffer: &shaped[*text],
-                left: *left,
-                top: *top,
-                scale,
-                bounds: bounds(*clip),
-                default_color: color(*c),
-                custom_glyphs: &[],
-            });
+            let areas = lines
+                .iter()
+                .map(|(face, text, left, top, c, clip)| TextArea {
+                    buffer: &shaped[face][*text],
+                    left: *left,
+                    top: *top,
+                    scale,
+                    bounds: bounds(*clip),
+                    default_color: color(*c),
+                    custom_glyphs: &[],
+                });
             match renderer.prepare(
                 device,
                 queue,
@@ -234,15 +274,12 @@ impl TextLayer {
         }
         // Auch nach einem Fehler kürzen, sonst wüchse der Speicher bei
         // wiederholten Fehlern mit wechselnden Texten (Codex S4 R1).
-        if self.shaped.len() > CACHE_LIMIT {
-            let used: std::collections::HashSet<&str> =
-                per_pass.iter().flatten().map(|l| l.0).collect();
-            let keep: HashMap<String, Buffer> = self
-                .shaped
-                .drain()
-                .filter(|(k, _)| used.contains(k.as_str()))
-                .collect();
-            self.shaped = keep;
+        if self.shaped.values().map(HashMap::len).sum::<usize>() > CACHE_LIMIT {
+            let used: std::collections::HashSet<_> =
+                per_pass.iter().flatten().map(|l| (l.0, l.1)).collect();
+            for (&face, cache) in &mut self.shaped {
+                cache.retain(|text, _| used.contains(&(face, text.as_str())));
+            }
         }
         result?;
         self.active = active;
@@ -304,10 +341,17 @@ mod tests {
     }
 
     #[test]
-    fn bundled_font_is_the_only_font_and_has_equal_digit_widths() {
+    fn both_fonts_are_bundled_and_chart_digits_have_equal_widths() {
         let mut fs = font_system();
-        assert_eq!(fs.db().len(), 1);
-        let face = fs.db().faces().next().unwrap();
+        assert_eq!(fs.db().len(), 2);
+        let inter = fs.db().faces().find(|f| !f.monospaced).unwrap().id;
+        let ui = shape_face(&mut fs, "Größe", Face::Button);
+        assert!(
+            ui.layout_runs()
+                .flat_map(|run| run.glyphs)
+                .all(|g| g.font_id == inter && g.glyph_id != 0)
+        );
+        let face = fs.db().faces().find(|f| f.monospaced).unwrap();
         assert!(
             face.families.iter().any(|(name, _)| name == FONT_FAMILY),
             "{:?}",
@@ -322,6 +366,56 @@ mod tests {
         }
         assert!(widths[0] > 0.0);
         assert!(widths.iter().all(|w| *w == widths[0]), "{widths:?}");
+    }
+
+    #[test]
+    fn proportional_buttons_fit_their_clips() {
+        use kw_core::{
+            BarSize, ChartStyle, Grid, RailState, ToolRailLayout, TopBarLayout, TopBarState,
+            toolrail_scene, topbar_scene,
+        };
+        let mut fs = font_system();
+        let metrics = metrics();
+        let state = TopBarState {
+            symbol: "DEMO",
+            search_text: None,
+            search_invalid: false,
+            bar_size: Some(BarSize::M15),
+            grid: Grid::new(2, 2).unwrap(),
+            layout_open: false,
+            same_size: false,
+            list_open: true,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: false,
+            extended_hours: false,
+            chart_style: ChartStyle::HeikinAshi,
+            chart_style_open: false,
+            continuous: None,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for width in [460, 750, 990, 1040, 1200, 1440, 1600] {
+                let w = (f64::from(width) * scale).round() as u32;
+                let h = (800.0 * scale).round() as u32;
+                let bar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+                let rail = ToolRailLayout::new(w, h, bar.height, scale).unwrap();
+                let mut scene = Scene::default();
+                topbar_scene(&bar, &state, None, &mut scene);
+                toolrail_scene(&rail, RailState::default(), None, &mut scene);
+                for label in &scene.labels {
+                    if matches!(label.face, Face::Button | Face::Tool) {
+                        let shaped = shape_face(&mut fs, &label.text, label.face);
+                        let needed = (extent(&shaped).0 * scale as f32).round() as u32;
+                        assert!(
+                            needed <= label.clip.width,
+                            "{} at {width} × {scale}: {needed} > {}",
+                            label.text,
+                            label.clip.width
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -334,6 +334,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -344,6 +345,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
 
 fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
     Some(Label {
+        face: Default::default(),
         text: text.to_owned(),
         left: i32::try_from(left).ok()?,
         top: i32::try_from(top).ok()?,

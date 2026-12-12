@@ -1,57 +1,22 @@
-//! Watchlist-Leiste rechts im Fenster (Funktion „Watchlist“).
-//!
-//! ```text
-//! ┌──────────────────────┬──────────────────────────┐
-//! │ Chart (ChartLayout)  │ Watchlist                │
-//! │                      ├──────────────────────────┤
-//! │                      │ ▼ Depot                2 │
-//! │                      │ SPY ●    598.12  P -4.2% │
-//! │                      │ ES ●    6012.25 ▒P -1.8%▒│ ← nah: Kasten
-//! │                      ├──────────────────────────┤
-//! │                      │▌▼ Indizes              3 │ ← aktive Gruppe
-//! │                      │ SPY      598.12   +0.41% │
-//! │                      │▒VX▒▒▒▒▒▒▒▒17.85▒▒▒-2.10%▒│ ← aktueller Chart
-//! │                      │ RTY     2401.3    +0.05% │
-//! │                      ├──────────────────────────┤
-//! │                      │ ► Futures              4 │ ← eingeklappt
-//! │                      │ + aufnehmen  - entfernen │
-//! └──────────────────────┴──────────────────────────┘
-//! ```
-//!
-//! Die Leiste ist [`SIDEBAR_CHARS`] Zeichen breit, mit 1 px Trennlinie
-//! links. Je Eintrag ([`SidebarEntry`]) eine Zeile gleicher Höhe:
-//! - Kopfzeile einer Gruppe: Pfeil und Titel betont, rechts die Zahl der
-//!   Symbole; darüber eine Trennlinie. Die aktive Gruppe (dorthin nimmt `+`
-//!   auf) hat links einen schmalen Balken.
-//! - Symbol: Symbol links, Kurs und Änderung rechts bündig, die Änderung
-//!   grün oder rot; ein veralteter Kurs ist gedimmt. Ist die Zeile
-//!   hervorgehoben ([`SidebarRow::alert`]), steht die Änderung auf einem
-//!   Kasten in der Farbe verkaufter Puts.
-//!
-//! Passen nicht alle Einträge, zeigt die Leiste ab dem Eintrag `first`
-//! ([`SidebarLayout::first_row`]); Treffer einer Maus:
-//! [`SidebarLayout::row_at`]. Beide zählen Einträge, Kopfzeilen
-//! eingeschlossen.
-
-use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
-use crate::geometry::{Direction, Ink, Label, Overlay, Scene, TextStyle};
+//! Watchlist mit festen Zahlenspalten, Gruppen und einer optionalen
+//! Spaltenüberschrift. Zeichnen, Scrollen und Treffer verwenden den
+//! gemeinsamen Zeilenanfang aus SidebarLayout::header_h.
+use crate::geometry::{Direction, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_lines::LineKind;
 use crate::text::TextMetrics;
-use crate::view::PlotRect;
+use crate::topbar::{area, label, overlay, push_ui_line};
+use crate::{Face, ui};
+#[cfg(test)]
+use crate::{Label, Overlay};
 
 /// Breite der Leiste in Zeichen.
-pub const SIDEBAR_CHARS: usize = 24;
+pub const SIDEBAR_CHARS: usize = 28;
+const SIDE_PAD: f64 = 16.0;
 /// Breite der Spalte der Änderung in Zeichen, etwa `+12.34%`.
 pub const CHANGE_CHARS: usize = 7;
 /// Markierung eines Symbols mit offener Position.
 pub const HELD_MARK: &str = "●";
-/// Pfeil einer offenen Gruppe. Die mitgelieferte Schrift Fira Mono hat
-/// `▾` und `▸` nicht (in ihrer Zeichentabelle geprüft), wohl aber `▼` und
-/// `►`, gleich breit wie die übrigen Zeichen.
-pub const EXPANDED_MARK: &str = "▼";
-/// Pfeil einer eingeklappten Gruppe.
-pub const COLLAPSED_MARK: &str = "►";
 /// Breite des Balkens der aktiven Gruppe in logischen Pixeln.
 const ACTIVE_BAR_LOGICAL: f64 = 2.0;
 
@@ -77,8 +42,7 @@ pub struct SidebarHeader {
     pub title: String,
     /// Zahl der Symbole der Gruppe, auch wenn sie eingeklappt ist.
     pub count: usize,
-    /// Die Symbole der Gruppe sind ausgeblendet: Pfeil [`COLLAPSED_MARK`]
-    /// statt [`EXPANDED_MARK`].
+    /// Eingeklappt zeigt die Pfeilspitze nach rechts.
     pub collapsed: bool,
     /// Hierhin nimmt `+` auf: schmaler Balken links.
     pub active: bool,
@@ -111,7 +75,7 @@ pub struct SidebarLayout {
 
 /// Breite der Leiste in logischen Pixeln.
 pub fn sidebar_width_logical(metrics: TextMetrics) -> f64 {
-    (SIDEBAR_CHARS as f64 * metrics.advance).ceil() + 2.0 * PAD_X_LOGICAL + 1.0
+    (SIDEBAR_CHARS as f64 * metrics.advance).ceil() + 2.0 * SIDE_PAD + 1.0
 }
 
 impl SidebarLayout {
@@ -133,7 +97,7 @@ impl SidebarLayout {
         let w = (sidebar_width_logical(metrics) * scale).ceil() as i64;
         let (width, avail_h) = (i64::from(width), i64::from(height) - top_y);
         let box_h = i64::from(metrics.box_height(scale));
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let pad_y = (8.0 * scale).round() as i64;
         (w < width && avail_h > 0).then_some(SidebarLayout {
             x0: width - w,
             y0: top_y,
@@ -141,7 +105,7 @@ impl SidebarLayout {
             height: avail_h,
             row_h: box_h + 2 * pad_y,
             box_h,
-            pad_x: (PAD_X_LOGICAL * scale).round() as i64,
+            pad_x: (SIDE_PAD * scale).round() as i64,
             pad_y,
             scale,
             metrics,
@@ -158,9 +122,18 @@ impl SidebarLayout {
         x >= self.x0 as f64 && x < (self.x0 + self.width) as f64
     }
 
+    /// Die Spaltenüberschriften weichen bei sehr geringer Höhe den Kursen.
+    fn header_h(&self) -> i64 {
+        if self.height >= 6 * self.row_h {
+            2 * self.row_h
+        } else {
+            self.row_h
+        }
+    }
+
     /// So viele von `rows` Zeilen passen zwischen Kopf und Hinweis.
     pub fn visible_rows(&self, rows: usize) -> usize {
-        let room = (self.height - 2 * self.row_h).max(0) / self.row_h.max(1);
+        let room = (self.height - self.header_h() - self.row_h).max(0) / self.row_h.max(1);
         rows.min(usize::try_from(room).unwrap_or(0))
     }
 
@@ -197,7 +170,7 @@ impl SidebarLayout {
     /// Feld des `+`-Knopfs im Kopf der Watchlist (Symbol aufnehmen): linker
     /// Rand und Breite, physisch.
     pub fn add_field(&self) -> (i64, i64) {
-        let w = self.text_width("+") + 2 * self.pad_x;
+        let w = (108.0 * self.scale).round() as i64;
         (self.x0 + self.width - w, w)
     }
 
@@ -212,7 +185,7 @@ impl SidebarLayout {
     /// Leiste ab Zeile `first` zeigt; `None` außerhalb der gezeigten
     /// Zeilen.
     pub fn row_at(&self, x: f64, y: f64, rows: usize, first: usize) -> Option<usize> {
-        let start_y = (self.y0 + self.row_h) as f64;
+        let start_y = (self.y0 + self.header_h()) as f64;
         if !self.contains(x) || y < start_y {
             return None;
         }
@@ -244,39 +217,6 @@ impl SidebarLayout {
     }
 }
 
-fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
-    PlotRect {
-        x0: i32::try_from(x0).unwrap_or(i32::MAX),
-        y0: i32::try_from(y0).unwrap_or(i32::MAX),
-        width: u32::try_from(width.max(0)).unwrap_or(0),
-        height: u32::try_from(height.max(0)).unwrap_or(0),
-    }
-}
-
-fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some(Overlay {
-        x: i32::try_from(x).ok()?,
-        y: i32::try_from(y).ok()?,
-        w: u32::try_from(w).ok()?,
-        h: u32::try_from(h).ok()?,
-        ink,
-    })
-}
-
-fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
-    (!text.is_empty()).then_some(())?;
-    Some(Label {
-        text: text.to_owned(),
-        left: i32::try_from(left).ok()?,
-        top: i32::try_from(top).ok()?,
-        style,
-        clip,
-    })
-}
-
 /// Hängt die Leiste an `scene` an: Trennlinie, Kopf `title`, die Einträge
 /// ab `first`, die passen, und unten `hint`, wenn Platz ist.
 pub fn sidebar_scene(
@@ -301,8 +241,9 @@ pub fn sidebar_scene_hover(
     hover: Option<usize>,
     scene: &mut Scene,
 ) {
+    let total = entries.len();
+    let hover_entry = hover.and_then(|i| entries.get(i));
     let entries = entries.get(first..).unwrap_or_default();
-    let whole = area(l.inner_x(), l.y0, l.inner_w(), l.height);
     scene.overlays.extend(overlay(
         l.inner_x(),
         l.y0,
@@ -313,17 +254,37 @@ pub fn sidebar_scene_hover(
     scene
         .overlays
         .extend(overlay(l.x0, l.y0, 1, l.height, Ink::Axis));
-    // Kopf mit Linie darunter.
-    scene.labels.extend(label(
+    let x = l.inner_x() + l.pad_x;
+    let header = l.header_h();
+    ui::text(
+        scene,
+        (x, l.y0, l.add_field().0 - x, l.row_h),
+        l.box_h,
         title,
-        l.inner_x() + l.pad_x,
-        l.y0 + l.pad_y,
+        Face::Title,
         TextStyle::Strong,
-        whole,
-    ));
+    );
+    if header > l.row_h {
+        let y = l.y0 + l.row_h;
+        let price_right = l.right() - l.chars_width(CHANGE_CHARS + 1);
+        for (left, name) in [
+            (x, "Symbol"),
+            (price_right - (26.0 * l.scale).round() as i64, "Kurs"),
+            (l.right() - (47.0 * l.scale).round() as i64, "Tag in %"),
+        ] {
+            ui::text(
+                scene,
+                (left, y, l.right() - left, l.row_h),
+                l.box_h,
+                name,
+                Face::Caption,
+                TextStyle::Normal,
+            );
+        }
+    }
     scene.overlays.extend(overlay(
         l.inner_x(),
-        l.y0 + l.row_h - 1,
+        l.y0 + header - 1,
         l.inner_w(),
         1,
         Ink::Axis,
@@ -333,7 +294,7 @@ pub fn sidebar_scene_hover(
         .take(l.visible_rows(entries.len()))
         .enumerate()
     {
-        let y = l.y0 + l.row_h * (1 + k as i64);
+        let y = l.y0 + header + l.row_h * k as i64;
         let is_hover = hover == Some(first + k);
         match entry {
             // Über dem ersten gezeigten Eintrag liegt schon die Linie
@@ -342,20 +303,53 @@ pub fn sidebar_scene_hover(
             SidebarEntry::Row(row) => row_scene(l, row, y, is_hover, scene),
         }
     }
+    // Der Scrollstand bleibt im freien Rand neben der Änderung sichtbar.
+    let visible = l.visible_rows(total);
+    if visible > 0 && total > visible {
+        let track = l.height - header - l.row_h;
+        let thumb = ((track as f64 * visible as f64 / total as f64).round() as i64).max(l.box_h);
+        let offset = ((track - thumb) as f64 * first.min(total - visible) as f64
+            / (total - visible) as f64)
+            .round() as i64;
+        let w = (3.0 * l.scale).round().max(1.0) as i64;
+        ui::surface(
+            scene,
+            (l.x0 + l.width - w - 1, l.y0 + header + offset, w, thumb),
+            l.scale,
+            2.0,
+            Ink::Crosshair,
+        );
+    }
     if let Some(hint) = hint
         && l.height >= 3 * l.row_h
     {
+        let hint = match hover_entry {
+            Some(SidebarEntry::Header(h)) if h.collapsed => "Gruppe ausklappen",
+            Some(SidebarEntry::Header(_)) => "Gruppe einklappen",
+            Some(SidebarEntry::Row(row)) if row.price == "..." => "Kurs wird geladen",
+            Some(SidebarEntry::Row(row)) if row.change == "verz." => "Verzögerter Kurs",
+            Some(SidebarEntry::Row(row)) if row.held && row.stale => {
+                "Im Depot · Kurs evtl. veraltet"
+            }
+            Some(SidebarEntry::Row(row)) if row.stale => "Kurs eventuell veraltet",
+            Some(SidebarEntry::Row(row)) if row.price.starts_with('~') => {
+                "~ Berechneter Wochenendkurs"
+            }
+            Some(SidebarEntry::Row(row)) if row.held => "Oranger Punkt · Position im Depot",
+            _ => hint,
+        };
         let y = l.y0 + l.height - l.row_h;
         scene
             .overlays
             .extend(overlay(l.inner_x(), y, l.inner_w(), 1, Ink::Axis));
-        scene.labels.extend(label(
+        ui::text(
+            scene,
+            (x, y, l.inner_w() - 2 * l.pad_x, l.row_h),
+            l.box_h,
             hint,
-            l.inner_x() + l.pad_x,
-            y + l.pad_y,
+            Face::Caption,
             TextStyle::Normal,
-            whole,
-        ));
+        );
     }
 }
 
@@ -381,23 +375,27 @@ pub fn menu_mark_scene(l: &SidebarLayout, open: bool, scene: &mut Scene) {
 /// aktive Gruppe aufnehmen), mit Hover-Hervorhebung.
 pub fn add_mark_scene(l: &SidebarLayout, hover: bool, scene: &mut Scene) {
     let (left, w) = l.add_field();
-    if hover {
-        scene
-            .overlays
-            .extend(overlay(left, l.y0, w, l.row_h - 1, Ink::HoverBack));
-    }
-    let style = if hover {
-        TextStyle::Crosshair
-    } else {
-        TextStyle::Strong
-    };
-    scene.labels.extend(label(
-        "+",
-        left + l.pad_x,
-        l.y0 + l.pad_y,
-        style,
-        area(left, l.y0, w, l.row_h),
-    ));
+    let unit = l.scale.round().max(1.0) as i64;
+    let btn = (left, l.y0 + 4 * unit, w - l.pad_x / 2, l.row_h - 6 * unit);
+    ui::surface(
+        scene,
+        btn,
+        l.scale,
+        7.0,
+        if hover { Ink::Accent } else { Ink::ActiveCell },
+    );
+    ui::text(
+        scene,
+        btn,
+        l.box_h,
+        "+ Aufnehmen",
+        Face::Button,
+        if hover {
+            TextStyle::OnLine
+        } else {
+            TextStyle::Accent
+        },
+    );
 }
 
 /// Kopfzeile einer Gruppe mit oberer Kante `y`; `separator`: Trennlinie
@@ -438,20 +436,35 @@ fn header_scene(
     }
     let count = h.count.to_string();
     let count_left = l.right() - l.text_width(&count);
-    let mark = if h.collapsed {
-        COLLAPSED_MARK
-    } else {
-        EXPANDED_MARK
-    };
-    // Ein langer Titel endet vor der Zahl.
-    let title_clip = area(inner_x, y, count_left - l.chars_width(1) - inner_x, l.row_h);
-    scene.labels.extend(label(
-        &format!("{mark} {}", h.title),
-        inner_x + l.pad_x,
-        top,
+    let x = inner_x + l.pad_x;
+    let cx = x as f64 + 5.0 * l.scale;
+    let cy = y as f64 + l.row_h as f64 / 2.0;
+    for sign in [-1.0, 1.0] {
+        let (x0, y0, x1, y1) = if h.collapsed {
+            (-2.0, 3.8 * sign, 2.0, 0.0)
+        } else {
+            (3.8 * sign, -2.0, 0.0, 2.0)
+        };
+        push_ui_line(
+            scene,
+            cx + x0 * l.scale,
+            cy + y0 * l.scale,
+            cx + x1 * l.scale,
+            cy + y1 * l.scale,
+            (1.6 * l.scale) as f32,
+            if h.active { Ink::Accent } else { Ink::Icon },
+            area(inner_x, y, inner_w, l.row_h),
+        );
+    }
+    let left = x + (18.0 * l.scale).round() as i64;
+    ui::text(
+        scene,
+        (left, y, count_left - l.chars_width(1) - left, l.row_h),
+        l.box_h,
+        &h.title,
+        Face::Body,
         TextStyle::Strong,
-        title_clip,
-    ));
+    );
     scene.labels.extend(label(
         &count,
         count_left,
@@ -464,14 +477,38 @@ fn header_scene(
 /// Zeile eines Symbols mit oberer Kante `y`.
 fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &mut Scene) {
     let (inner_x, inner_w, right) = (l.inner_x(), l.inner_w(), l.right());
-    if row.current {
-        scene
-            .overlays
-            .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::LabelBack));
-    } else if hover {
-        scene
-            .overlays
-            .extend(overlay(inner_x, y, inner_w, l.row_h, Ink::HoverBack));
+    if row.current || hover {
+        let inset = (6.0 * l.scale).round() as i64;
+        let rect = ui::inset(
+            (inner_x, y, inner_w, l.row_h),
+            inset,
+            l.scale.round() as i64,
+        );
+        ui::surface(
+            scene,
+            rect,
+            l.scale,
+            7.0,
+            if row.current {
+                Ink::ActiveCell
+            } else {
+                Ink::HoverBack
+            },
+        );
+        if row.current {
+            ui::surface(
+                scene,
+                (
+                    inner_x + inset,
+                    y + l.pad_y,
+                    (2.5 * l.scale).round() as i64,
+                    l.box_h,
+                ),
+                l.scale,
+                1.5,
+                Ink::Accent,
+            );
+        }
     }
     let top = y + l.pad_y;
     let row_clip = area(inner_x, y, inner_w, l.row_h);
@@ -513,6 +550,23 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
         .labels
         .extend(label(&row.price, price_left, top, price_style, row_clip));
     let change_left = right - change_width;
+    if !row.stale && row.change.ends_with('%') && row.direction != Direction::Flat {
+        let extra = (5.0 * l.scale).round() as i64;
+        let dy = (3.0 * l.scale).round() as i64;
+        let width = change_width.max(l.chars_width(CHANGE_CHARS));
+        ui::surface(
+            scene,
+            (
+                right - width - extra,
+                top - dy,
+                width + 2 * extra,
+                l.box_h + 2 * dy,
+            ),
+            l.scale,
+            6.0,
+            Ink::Change(row.direction),
+        );
+    }
     let change_style = match row.direction {
         _ if row.stale => TextStyle::Normal,
         Direction::Up => TextStyle::Up,
@@ -610,20 +664,23 @@ mod tests {
             texts,
             [
                 ("Watchlist", TextStyle::Strong),
-                ("▼ Depot", TextStyle::Strong),
+                ("Symbol", TextStyle::Normal),
+                ("Kurs", TextStyle::Normal),
+                ("Tag in %", TextStyle::Normal),
+                ("Depot", TextStyle::Strong),
                 ("1", TextStyle::Normal),
                 ("SPY", TextStyle::Normal),
                 ("598.12", TextStyle::Strong),
                 ("+0.41%", TextStyle::Up),
-                ("► Indizes", TextStyle::Strong),
+                ("Indizes", TextStyle::Strong),
                 ("3", TextStyle::Normal),
             ]
         );
         // Je Eintrag eine Zeile gleicher Höhe.
         let top = |text: &str| i64::from(find(&scene, text).top);
-        assert_eq!(top("▼ Depot"), l.row_h + l.pad_y);
-        assert_eq!(top("SPY"), 2 * l.row_h + l.pad_y);
-        assert_eq!(top("► Indizes"), 3 * l.row_h + l.pad_y);
+        assert_eq!(top("Depot"), l.header_h() + l.pad_y);
+        assert_eq!(top("SPY"), l.header_h() + l.row_h + l.pad_y);
+        assert_eq!(top("Indizes"), l.header_h() + 2 * l.row_h + l.pad_y);
         // Die Zahl steht rechtsbündig wie die Änderung.
         let right = l.x0 + l.width - l.pad_x;
         assert_eq!(end(find(&scene, "1")), right);
@@ -636,11 +693,11 @@ mod tests {
             .filter(|o| o.ink == Ink::Axis && o.h == 1)
             .map(|o| i64::from(o.y))
             .collect();
-        assert_eq!(lines, [l.row_h - 1, 3 * l.row_h]);
+        assert_eq!(lines, [l.header_h() - 1, l.header_h() + 2 * l.row_h]);
         // Klicks treffen Kopfzeilen wie Symbole.
         let h = l.row_h as f64;
-        assert_eq!(l.row_at(1000.0, h * 1.5, list.len(), 0), Some(0));
-        assert_eq!(l.row_at(1000.0, h * 3.5, list.len(), 0), Some(2));
+        assert_eq!(l.row_at(1000.0, h * 2.5, list.len(), 0), Some(0));
+        assert_eq!(l.row_at(1000.0, h * 4.5, list.len(), 0), Some(2));
     }
 
     #[test]
@@ -672,7 +729,7 @@ mod tests {
             assert_eq!(x, l.x0 + 1);
             assert_eq!(bw, (2.0 * scale) as i64);
             assert!(bw < l.pad_x);
-            assert_eq!((y, bh), (2 * l.row_h + l.pad_y, l.box_h));
+            assert_eq!((y, bh), (l.header_h() + l.row_h + l.pad_y, l.box_h));
         }
     }
 
@@ -682,7 +739,7 @@ mod tests {
         let mut scene = Scene::default();
         let list = [header("Eine sehr lange Gruppe", 12, false, false)];
         sidebar_scene(&l, "W", &list, 0, None, &mut scene);
-        let title = find(&scene, "▼ Eine sehr lange Gruppe");
+        let title = find(&scene, "Eine sehr lange Gruppe");
         let count = find(&scene, "12");
         assert!(clip_end(title) < i64::from(count.left));
     }
@@ -716,15 +773,13 @@ mod tests {
     #[test]
     fn the_bar_sits_at_the_right_edge_and_leaves_the_rest_to_the_chart() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
-        // 24 Zeichen à 7,8 = 187,2 → 188, dazu 2 × 8 Rand und 1 Linie.
-        assert_eq!(l.width, 205);
-        assert_eq!(l.chart_width(), 995);
-        assert!(l.contains(995.0) && l.contains(1199.5) && !l.contains(994.9));
-        // Doppelte Skalierung: doppelt so breit.
+        // 28 Zeichen à 7,8 = 218,4, dazu 2 × 16 Rand und 1 Linie.
+        assert_eq!(l.width, 252);
+        assert_eq!(l.chart_width(), 948);
+        assert!(l.contains(948.0) && l.contains(1199.5) && !l.contains(947.9));
         let l2 = SidebarLayout::new(2400, 1400, 2.0, METRICS).unwrap();
-        assert_eq!(l2.width, 410);
-        // Zu schmales Fenster: keine Leiste.
-        assert_eq!(SidebarLayout::new(205, 700, 1.0, METRICS), None);
+        assert_eq!(l2.width, 2 * l.width);
+        assert_eq!(SidebarLayout::new(252, 700, 1.0, METRICS), None);
     }
 
     #[test]
@@ -732,10 +787,11 @@ mod tests {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
         let h = l.row_h as f64;
         assert_eq!(l.row_at(1000.0, h * 0.5, 3, 0), None, "Kopf");
-        assert_eq!(l.row_at(1000.0, h * 1.5, 3, 0), Some(0));
-        assert_eq!(l.row_at(1000.0, h * 3.99, 3, 0), Some(2));
-        assert_eq!(l.row_at(1000.0, h * 4.5, 3, 0), None, "unter der letzten");
-        assert_eq!(l.row_at(900.0, h * 1.5, 3, 0), None, "im Chart");
+        assert_eq!(l.row_at(1000.0, h * 1.5, 3, 0), None, "Spalten");
+        assert_eq!(l.row_at(1000.0, h * 2.5, 3, 0), Some(0));
+        assert_eq!(l.row_at(1000.0, h * 4.99, 3, 0), Some(2));
+        assert_eq!(l.row_at(1000.0, h * 5.5, 3, 0), None, "unter der letzten");
+        assert_eq!(l.row_at(900.0, h * 2.5, 3, 0), None, "im Chart");
         // Kleines Fenster: nur so viele Zeilen, wie zwischen Kopf und
         // Hinweis passen.
         let small = SidebarLayout::new(1200, (l.row_h * 4) as u32, 1.0, METRICS).unwrap();
@@ -800,6 +856,9 @@ mod tests {
             texts,
             [
                 ("Watchlist", TextStyle::Strong),
+                ("Symbol", TextStyle::Normal),
+                ("Kurs", TextStyle::Normal),
+                ("Tag in %", TextStyle::Normal),
                 ("SPY", TextStyle::Normal),
                 ("598.12", TextStyle::Strong),
                 ("+0.41%", TextStyle::Up),
@@ -836,10 +895,51 @@ mod tests {
         let back: Vec<&Overlay> = scene
             .overlays
             .iter()
-            .filter(|o| o.ink == Ink::LabelBack)
+            .filter(|o| o.ink == Ink::ActiveCell)
             .collect();
         assert_eq!(back.len(), 1);
-        assert_eq!(i64::from(back[0].y), 2 * l.row_h);
+        assert_eq!(i64::from(back[0].y), l.header_h() + l.row_h + 1);
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == Ink::Change(Direction::Down))
+        );
+    }
+
+    #[test]
+    fn scroll_indicator_tracks_limits_and_the_footer_explains_holdings() {
+        let l = SidebarLayout::new(1200, 320, 1.0, METRICS).unwrap();
+        let mut held = row("T", false);
+        held.held = true;
+        let list = entries(vec![held; 40]);
+        let last = list.len() - l.visible_rows(list.len());
+        for first in [0, last] {
+            let mut scene = Scene::default();
+            sidebar_scene_hover(
+                &l,
+                "Watchlist",
+                &list,
+                first,
+                Some("Tasten"),
+                Some(first),
+                &mut scene,
+            );
+            assert!(scene.labels.last().unwrap().text.contains("Depot"));
+            let scroll = scene
+                .overlays
+                .iter()
+                .find(|o| o.ink == Ink::Crosshair)
+                .unwrap();
+            if first == 0 {
+                assert_eq!(i64::from(scroll.y), l.header_h());
+            } else {
+                assert_eq!(
+                    i64::from(scroll.y) + i64::from(scroll.h),
+                    l.height - l.row_h
+                );
+            }
+        }
     }
 
     #[test]
@@ -854,11 +954,11 @@ mod tests {
             None,
             &mut scene,
         );
-        let symbol = &scene.labels[1];
-        let price = &scene.labels[2];
+        let symbol = find(&scene, "BRK.B@NYSEXYZ");
+        let price = find(&scene, "598.12");
         let clip_end = i64::from(symbol.clip.x0) + i64::from(symbol.clip.width);
         assert!(clip_end < i64::from(price.left));
         // Ohne Hinweis kein Text unten.
-        assert_eq!(scene.labels.len(), 4);
+        assert_eq!(scene.labels.len(), 7);
     }
 }

@@ -336,6 +336,7 @@ fn every_byte_survives_the_rectangle_path() {
     let mut rects = RectRenderer::new(&g.device, TARGET_FORMAT);
     let items: Vec<ColoredRect> = (0..256)
         .map(|i| ColoredRect {
+            radius: 0,
             x: i as i32,
             y: 0,
             w: 1,
@@ -412,6 +413,7 @@ fn a_layer_covers_text_below_and_shows_its_own() {
         height: h,
     };
     let label = |text: &str, left: i32| Label {
+        face: Default::default(),
         text: text.into(),
         left,
         top: 20,
@@ -424,6 +426,7 @@ fn a_layer_covers_text_below_and_shows_its_own() {
     scene.labels.push(label("WWWW", 120));
     let layer = scene.layer();
     layer.overlays.push(Overlay {
+        radius: 0,
         x: 110,
         y: 10,
         w: 90,
@@ -464,4 +467,26 @@ fn a_layer_covers_text_below_and_shows_its_own() {
             );
         }
     }
+}
+
+#[test]
+fn rounded_controls_have_smooth_corners_and_opaque_centres() {
+    let palette = Palette::default();
+    let mut scene = Scene::default();
+    scene.overlays.push(kw_core::Overlay {
+        x: 0,
+        y: 0,
+        w: 32,
+        h: 24,
+        radius: 8,
+        ink: kw_core::Ink::Accent,
+    });
+    let image = render(32, 24, 1.0, &scene);
+    assert_eq!(image.at(0, 0), palette.background.rgba());
+    assert_eq!(image.at(16, 0), palette.accent.rgba());
+    assert_eq!(image.at(16, 12), palette.accent.rgba());
+    assert!((0..8).any(|x| {
+        let c = image.at(x, 0);
+        c != palette.accent.rgba() && c != palette.background.rgba() && c[3] == 255
+    }));
 }

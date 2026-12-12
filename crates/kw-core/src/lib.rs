@@ -46,6 +46,7 @@ pub mod toolbar;
 pub mod toolrail;
 pub mod topbar;
 pub mod tz;
+mod ui;
 pub mod view;
 pub mod volume_profile;
 pub mod weekend;
@@ -75,8 +76,8 @@ pub use drawings::{
 };
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
 pub use geometry::{
-    Column, Direction, DrawingColor, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene, Stroke,
-    Target, TargetTag, TextStyle,
+    Column, Direction, DrawingColor, Face, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene,
+    Stroke, Target, TargetTag, TextStyle,
 };
 pub use holdings::{DepotKey, DepotTarget, Holding, HoldingKind, OptionTerms, Right};
 pub use hours::{MarketHours, MarketStatus};

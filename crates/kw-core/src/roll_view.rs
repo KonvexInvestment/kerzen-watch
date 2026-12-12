@@ -169,6 +169,7 @@ pub(crate) fn place_roll_labels(
         out.push((
             rect,
             Label {
+                face: Default::default(),
                 text,
                 left: p.x0.saturating_add(l),
                 top: p.y0.saturating_add(t),

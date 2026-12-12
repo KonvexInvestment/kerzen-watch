@@ -140,6 +140,15 @@ impl ChartWindow {
             }
         }
 
+        let settings_hit = menu
+            .as_ref()
+            .zip(self.mouse)
+            .and_then(|(m, (x, y))| m.hit(x, y));
+        if settings_hit != self.hover_settings {
+            self.hover_settings = settings_hit;
+            self.want_frame();
+        }
+
         // 1. Modales Menü der Einstellungen: Klick darin wählt, Klick daneben
         //    schließt; Rad und Pinch darüber bewegen keinen Chart.
         if let Some(m) = menu.as_ref() {
@@ -635,7 +644,8 @@ impl ChartWindow {
                 CursorIcon::Default
             }
         } else if on_menu || on_layout || on_ind_menu || on_style_menu || on_search {
-            if self.hover_layout.is_some()
+            if settings_hit.is_some()
+                || self.hover_layout.is_some()
                 || self.hover_indicator.is_some()
                 || self.hover_chart_style.is_some()
                 || self.hover_search.is_some()

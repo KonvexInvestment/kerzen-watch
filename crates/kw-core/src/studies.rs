@@ -159,6 +159,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -169,6 +170,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
 
 fn label(text: String, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
     Some(Label {
+        face: Default::default(),
         text,
         left: i32::try_from(left).ok()?,
         top: i32::try_from(top).ok()?,
@@ -1119,7 +1121,8 @@ pub(crate) fn legend(
     }
     let right = right.min(pw);
     let height = rows.len() as i64 * box_h + 2 * pad_y;
-    if let Some(o) = overlay(0, top, right, height, Ink::LabelBack) {
+    if let Some(mut o) = overlay(0, top, right, height, Ink::PanelBack) {
+        o.radius = (5.0 * layout.scale).round() as u16;
         scene.overlays.insert(backs_at, o);
     }
     Some((right, top + height))
@@ -1396,14 +1399,15 @@ pub(crate) fn draw_panes(
             }
         }
         if rows > 0
-            && let Some(o) = overlay(
+            && let Some(mut o) = overlay(
                 0,
                 i64::from(rect.y0),
                 right.min(pw),
                 pad_y + rows as i64 * box_h,
-                Ink::LabelBack,
+                Ink::PanelBack,
             )
         {
+            o.radius = (5.0 * layout.scale).round() as u16;
             scene.overlays.insert(backs_at, o);
         }
     }
@@ -2167,7 +2171,7 @@ mod tests {
         let boxes: Vec<PixelBox> = scene
             .overlays
             .iter()
-            .filter(|o| o.ink == Ink::LabelBack)
+            .filter(|o| matches!(o.ink, Ink::LabelBack | Ink::PanelBack))
             .map(|o| {
                 (
                     i64::from(o.x),
