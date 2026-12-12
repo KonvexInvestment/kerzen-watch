@@ -29,6 +29,12 @@
 //!   abgelaufenen Kontrakten, Roll-Zeiten, Versätze und Verschiebungen,
 //!   Kerzen je Abschnitt; nur auf dem Bildschirm, ohne Mitschnitt, ohne
 //!   Cache.
+//! - `kw-probe formula 'SPY/QQQ' BARSIZE [--duration] [--last N] [--host --port --client-id]`:
+//!   Formel wie im Symbolfeld der App (`kw_core::formula`): je Ticker
+//!   Auflösung und Historie wie ein Chart (Futures der vordere Kontrakt,
+//!   Handelszeit nach `use_rth_for` ohne Vor-/Nachbörse), dann die
+//!   gemeinsamen Kerzen, der Tick der Formel und die letzten Formelkerzen
+//!   auf ihn gerundet; nur auf dem Bildschirm, ohne Mitschnitt, ohne Cache.
 //!
 //! Nur lesend. Jede Ausgabe (stdout, stderr, Bericht, auch Fehler der
 //! Kommandozeile) läuft durch [`redact`], das Kontonummern und IPv4-Adressen
@@ -50,10 +56,13 @@ use ibapi::market_data::realtime::TickTypes;
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
+use jiff::tz::TimeZone;
+use kw_core::decimal::format_fixed;
+use kw_core::price_lines::snap;
 use kw_core::tz::normalize_time_zone;
 use kw_core::{
-    Bar, BarSize, Fixture, Holding, HoldingKind, Instrument, MarketHours, MarketStatus,
-    SCHEMA_VERSION, Series,
+    Bar, BarSize, Fixture, Formula, FormulaSymbol, Holding, HoldingKind, Instrument, MarketHours,
+    MarketStatus, PartBars, SCHEMA_VERSION, Series, Tick, combine, formula_tick,
 };
 use kw_ib::classify::{ErrorClass, classify};
 use kw_ib::continuous::{self, Chain, Older, RollOffset};
@@ -73,7 +82,7 @@ use kw_ib::replay::{
 };
 use kw_ib::select::{FutureRoot, InstrumentSpec, expires_at, future_filter, select_stock};
 use kw_ib::stream_check::{StreamCheck, StreamEvent, StreamLimits, Verdict};
-use kw_ib::worker::use_rth;
+use kw_ib::worker::{use_rth, use_rth_for};
 
 /// Eigene Client-ID je Plattform (Plan: 81 am Mac, 82 unter Windows).
 const DEFAULT_CLIENT_ID: i32 = if cfg!(windows) { 82 } else { 81 };
@@ -207,6 +216,26 @@ enum Command {
         /// Abschnitte (Kontrakte) einschließlich des aktuellen.
         #[arg(long, default_value_t = 3)]
         segments: usize,
+        #[command(flatten)]
+        conn: Conn,
+    },
+    /// Formel aus Tickern wie im Symbolfeld der App: je Ticker Auflösung
+    /// und Historie, dann die gemeinsamen Kerzen und die letzten
+    /// Formelkerzen; ohne Mitschnitt.
+    Formula {
+        /// Formel in Anführungszeichen, etwa 'SPY/QQQ', 'ES-NQ',
+        /// '(AAPL+MSFT)/2', 'GLD*10+5' oder '1/VIX'. Beginnt sie mit einem
+        /// Minus, vorher `--`: `formula -- '-ES+NQ' 5m`.
+        formula: String,
+        /// 1m, 5m, 15m, 30m, 1h, 4h, 1d oder 1w.
+        bar_size: BarSize,
+        /// Dauer im IB-Format je Ticker, etwa „2 D“; ohne Angabe die der
+        /// App für diese Kerzengröße.
+        #[arg(long)]
+        duration: Option<String>,
+        /// So viele Formelkerzen vom Ende zeigen.
+        #[arg(long, default_value_t = 10)]
+        last: usize,
         #[command(flatten)]
         conn: Conn,
     },
@@ -1216,7 +1245,8 @@ fn main() -> ExitCode {
         | Command::Positions { conn }
         | Command::Search { conn, .. }
         | Command::OptionQuote { conn, .. }
-        | Command::Continuous { conn, .. } => {
+        | Command::Continuous { conn, .. }
+        | Command::Formula { conn, .. } => {
             // Antworten der Positionen enthalten das Konto: nie mitschneiden.
             if conn.record {
                 warn("--record gilt nur für check und fetch");
@@ -1285,6 +1315,13 @@ fn main() -> ExitCode {
             segments,
             conn,
         } => run_continuous(root, *bar_size, *segments, conn),
+        Command::Formula {
+            formula,
+            bar_size,
+            duration,
+            last,
+            conn,
+        } => run_formula(formula, *bar_size, duration.as_deref(), *last, conn),
     }
 }
 
@@ -2039,6 +2076,337 @@ fn run_option_quote(contract: &str, secs: u64, conn: &Conn) -> ExitCode {
             warn(why);
             ExitCode::from(1)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formeln
+
+/// Ein Ticker der Formel nach Auflösung und Historie.
+struct FormulaPart {
+    /// Ticker wie in der Formel: `SPY`, `SAP@IBIS` oder `#756733`.
+    label: String,
+    instrument: Instrument,
+    /// Börsenzeitzone; `None`, wenn IB eine unbekannte nennt. Dann gilt
+    /// UTC wie im Chart der App.
+    zone: Option<TimeZone>,
+    use_rth: bool,
+    bars: Vec<Bar>,
+    rejected: u32,
+}
+
+impl FormulaPart {
+    fn new(
+        symbol: &FormulaSymbol,
+        instrument: Instrument,
+        use_rth: bool,
+        bars: Vec<Bar>,
+        rejected: u32,
+    ) -> FormulaPart {
+        FormulaPart {
+            label: symbol_label(symbol),
+            zone: instrument.exchange_time_zone(),
+            instrument,
+            use_rth,
+            bars,
+            rejected,
+        }
+    }
+
+    fn zone(&self) -> TimeZone {
+        self.zone.clone().unwrap_or(TimeZone::UTC)
+    }
+}
+
+/// Ticker in der Schreibweise der Formel.
+fn symbol_label(symbol: &FormulaSymbol) -> String {
+    match &symbol.exchange {
+        Some(x) => format!("{}@{x}", symbol.symbol),
+        None => symbol.symbol.clone(),
+    }
+}
+
+/// Liest die Formel; der Fehler mit dem Text des [`kw_core::FormulaError`].
+fn read_formula(text: &str) -> Result<Formula, String> {
+    Formula::parse(text).map_err(|e| format!("Formel „{}“: {e}", text.trim()))
+}
+
+/// Zeit einer Kerze in `zone`: Tages- und Wochenkerzen nur mit Datum (IB
+/// datiert sie auf Mitternacht), sonst mit Uhrzeit und Kürzel der Zone.
+fn zoned_time(time: i64, zone: &TimeZone, dated: bool) -> String {
+    let Ok(ts) = Timestamp::from_second(time) else {
+        return format!("{time}?");
+    };
+    let at = ts.to_zoned_datetime(zone.clone());
+    match dated {
+        true => at.strftime("%Y-%m-%d").to_string(),
+        false => at.strftime("%Y-%m-%d %H:%M %Z").to_string(),
+    }
+}
+
+/// Zeile je Ticker: lokaler Name, Zone, Tick, Handelszeit, Zahl der Kerzen,
+/// erste und letzte Zeit in seiner Börsenzeit.
+fn part_line(part: &FormulaPart, bar_size: BarSize) -> String {
+    let i = &part.instrument;
+    let zone = match part.zone {
+        Some(_) => i.time_zone.clone(),
+        None => format!("{} unbekannt, UTC", i.time_zone),
+    };
+    let rejected = match part.rejected {
+        0 => String::new(),
+        n => format!(", {n} abgewiesen"),
+    };
+    let span = match (part.bars.first(), part.bars.last()) {
+        (Some(first), Some(last)) => {
+            let z = part.zone();
+            let dated = bar_size.is_dated();
+            format!(
+                ", {} bis {}",
+                zoned_time(first.time, &z, dated),
+                zoned_time(last.time, &z, dated)
+            )
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{}: {} conId {} Zone {zone} Tick {}, {}, {} {} {}{rejected}{span}",
+        part.label,
+        i.local_symbol,
+        i.con_id,
+        i.min_tick,
+        if part.use_rth {
+            "reguläre Handelszeit"
+        } else {
+            "volle Handelszeit"
+        },
+        part.bars.len(),
+        candles(part.bars.len()),
+        bar_size.as_str(),
+    )
+}
+
+/// „Kerze“ oder „Kerzen“ nach der Zahl.
+fn candles(n: usize) -> &'static str {
+    match n {
+        1 => "Kerze",
+        _ => "Kerzen",
+    }
+}
+
+/// Ergebnis der Zusammenlegung für die Ausgabe.
+struct FormulaOutcome {
+    lines: Vec<String>,
+    /// Zahl der Formelkerzen (gemeinsame Kerzen aller Ticker).
+    common: usize,
+}
+
+/// Zusammenlegung wie im Formelchart der App, ohne TWS: [`combine`] in der
+/// Zone des ersten Tickers, [`formula_tick`] aus den Ticks der Teile und
+/// den Formelkerzen, dann die letzten `last` Kerzen mit Zeit in dieser
+/// Börsenzeit und O/H/L/C auf den Tick gerundet ([`snap`]). `parts[i]`
+/// gehört zu `formula.symbols()[i]`.
+/// Zahl der Zeiten, an denen jeder Ticker von `formula` eine Kerze hat:
+/// [`combine`] mit der Summe der Ticker, die dort immer einen Wert hat.
+fn matched_times(
+    formula: &Formula,
+    parts: &[PartBars<'_>],
+    bar_size: BarSize,
+    zone: &TimeZone,
+) -> usize {
+    let terms: Vec<String> = formula
+        .symbols()
+        .iter()
+        .map(|s| match &s.exchange {
+            Some(x) => format!("{}@{x}", s.symbol),
+            None => s.symbol.clone(),
+        })
+        .collect();
+    match Formula::parse(&format!("{}+0", terms.join("+"))) {
+        Ok(sum) if sum.symbols() == formula.symbols() => combine(&sum, parts, bar_size, zone).len(),
+        _ => 0,
+    }
+}
+
+fn formula_lines(
+    formula: &Formula,
+    bar_size: BarSize,
+    parts: &[FormulaPart],
+    last: usize,
+) -> FormulaOutcome {
+    let zones: Vec<TimeZone> = parts.iter().map(FormulaPart::zone).collect();
+    let zone = zones.first().cloned().unwrap_or(TimeZone::UTC);
+    let zone_name = parts.first().map_or_else(
+        || "UTC".to_owned(),
+        |p| match p.zone {
+            Some(_) => p.instrument.time_zone.clone(),
+            None => "UTC".to_owned(),
+        },
+    );
+    let input: Vec<PartBars<'_>> = parts
+        .iter()
+        .zip(&zones)
+        .map(|(p, zone)| PartBars {
+            bars: &p.bars,
+            zone,
+        })
+        .collect();
+    let bars = combine(formula, &input, bar_size, &zone);
+    let ticks: Vec<f64> = parts.iter().map(|p| p.instrument.min_tick).collect();
+    let tick = formula_tick(&ticks, &bars);
+    // `formula_tick` liefert immer einen Tick, den `Tick::of` annimmt.
+    let decimals = Tick::of(tick).map_or(8, |t| t.decimals());
+    let price = |x: f64| format_fixed(snap(x, tick), decimals);
+    let mut lines = vec![format!(
+        "Formel {} {}: {} gemeinsame {} in Zone {zone_name}, Tick {}",
+        formula.text(),
+        bar_size.as_str(),
+        bars.len(),
+        candles(bars.len()),
+        format_fixed(tick, decimals)
+    )];
+    // Zeiten, an denen alle Ticker eine Kerze haben: die Summe der Ticker
+    // hat dort immer einen Wert. Fehlen Formelkerzen darunter, hat die
+    // Formel dort keinen (etwa Division durch null; Codex Formeln R2).
+    let matched = matched_times(formula, &input, bar_size, &zone);
+    if matched > bars.len() {
+        lines.push(format!(
+            "{} von {matched} gemeinsamen Zeiten ohne Wert der Formel (etwa Division durch null).",
+            matched - bars.len()
+        ));
+    }
+    if matched == 0 {
+        lines.push(
+            "keine gemeinsamen Kerzen: Die Ticker haben keine Kerze zur selben Zeit (bei Tages- und Wochenkerzen am selben Datum)."
+                .to_owned(),
+        );
+    }
+    let shown = &bars[bars.len() - last.min(bars.len())..];
+    let what = match shown.len() {
+        0 => None,
+        1 => Some("Letzte Formelkerze".to_owned()),
+        n => Some(format!("Letzte {n} Formelkerzen")),
+    };
+    if let Some(what) = what {
+        lines.push(format!(
+            "{what} (Börsenzeit {zone_name}, auf den Tick gerundet):"
+        ));
+    }
+    let dated = bar_size.is_dated();
+    for b in shown {
+        lines.push(format!(
+            "  {}  O {}  H {}  L {}  C {}",
+            zoned_time(b.time, &zone, dated),
+            price(b.open),
+            price(b.high),
+            price(b.low),
+            price(b.close)
+        ));
+    }
+    FormulaOutcome {
+        common: bars.len(),
+        lines,
+    }
+}
+
+/// Ein Ticker wie ein Chart der App: Auflösung (Futures der vordere
+/// Kontrakt, kein Monat, nicht fortlaufend), Handelszeit nach
+/// [`use_rth_for`] ohne Vor-/Nachbörse, Historie (TRADES) über die Bremse
+/// der Sitzung.
+fn load_formula_part(
+    session: &mut Session,
+    symbol: &FormulaSymbol,
+    bar_size: BarSize,
+    duration: IbDuration,
+) -> Result<FormulaPart, String> {
+    let spec = InstrumentSpec::parse(&symbol.symbol, symbol.exchange.as_deref());
+    let instrument = session
+        .resolve(&spec, None, None)
+        .map_err(|e| format!("Auflösung: {e}"))?;
+    let use_rth = use_rth_for(&instrument, bar_size, false);
+    let history = session
+        .history(&HistoryRequest {
+            instrument: instrument.clone(),
+            bar_size,
+            use_rth,
+            duration,
+            end: None,
+        })
+        .map_err(|e| format!("Historie {}: {e}", instrument.local_symbol))?;
+    Ok(FormulaPart::new(
+        symbol,
+        instrument,
+        use_rth,
+        history.series.bars().to_vec(),
+        history.rejected,
+    ))
+}
+
+fn run_formula(
+    text: &str,
+    bar_size: BarSize,
+    duration: Option<&str>,
+    last: usize,
+    conn: &Conn,
+) -> ExitCode {
+    let formula = match read_formula(text) {
+        Ok(f) => f,
+        Err(e) => {
+            warn(e);
+            return ExitCode::from(2);
+        }
+    };
+    let duration = match duration {
+        Some(text) => match text.parse::<IbDuration>() {
+            Ok(d) => d,
+            Err(e) => {
+                warn(format!("--duration: {e}"));
+                return ExitCode::from(2);
+            }
+        },
+        None => default_duration(bar_size),
+    };
+    let Some(mut session) = open_session(conn) else {
+        return ExitCode::from(1);
+    };
+    say(format!(
+        "Formel {} {}: {} Ticker, Dauer je Ticker {duration}",
+        formula.text(),
+        bar_size.as_str(),
+        formula.symbols().len()
+    ));
+    // Alle Ticker, auch nach einem Fehler: So zeigt ein Lauf jedes Problem.
+    let mut parts = Vec::new();
+    let mut failed = 0;
+    for symbol in formula.symbols() {
+        match load_formula_part(&mut session, symbol, bar_size, duration) {
+            Ok(part) => {
+                say(part_line(&part, bar_size));
+                parts.push(part);
+            }
+            Err(e) => {
+                failed += 1;
+                warn(format!("{}: {e}", symbol_label(symbol)));
+            }
+        }
+    }
+    session.disconnect();
+    for w in take_warnings() {
+        warn(format!("Meldung aus dem ibapi-Log: {w}"));
+    }
+    if failed > 0 {
+        warn(format!(
+            "{failed} von {} Tickern ohne Kerzen, keine Formelreihe",
+            formula.symbols().len()
+        ));
+        return ExitCode::from(1);
+    }
+    let outcome = formula_lines(&formula, bar_size, &parts, last);
+    for line in &outcome.lines {
+        say(line);
+    }
+    match outcome.common {
+        0 => ExitCode::from(1),
+        _ => ExitCode::SUCCESS,
     }
 }
 
@@ -2921,6 +3289,370 @@ mod tests {
                 ("A".to_owned(), 3, Some(1)),
                 ("B".to_owned(), 4, Some(4)),
                 ("C".to_owned(), 3, Some(8)),
+            ]
+        );
+    }
+
+    fn instrument(
+        con_id: i64,
+        symbol: &str,
+        local: &str,
+        kind: kw_core::InstrumentKind,
+        tick: f64,
+        zone: &str,
+    ) -> Instrument {
+        Instrument {
+            con_id,
+            kind,
+            symbol: symbol.into(),
+            local_symbol: local.into(),
+            exchange: "SMART".into(),
+            primary_exchange: None,
+            trading_class: symbol.into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: tick,
+            time_zone: zone.into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        }
+    }
+
+    fn ohlc(time: i64, [open, high, low, close]: [f64; 4]) -> Bar {
+        Bar {
+            time,
+            open,
+            high,
+            low,
+            close,
+            volume: 1000.0,
+        }
+    }
+
+    /// Erfundene Aktie mit regulärer Handelszeit.
+    fn stock_part(
+        formula: &Formula,
+        i: usize,
+        con_id: i64,
+        zone: &str,
+        bars: Vec<Bar>,
+    ) -> FormulaPart {
+        let symbol = &formula.symbols()[i];
+        let inst = instrument(
+            con_id,
+            &symbol.symbol,
+            &symbol.symbol,
+            kw_core::InstrumentKind::Stock,
+            0.01,
+            zone,
+        );
+        FormulaPart::new(symbol, inst, true, bars, 0)
+    }
+
+    /// Mitternacht eines Tages in einer IB-Zone, wie IB Tageskerzen datiert.
+    fn midnight_in(zone: &str, day: Date) -> i64 {
+        let zone = kw_core::tz::exchange_zone(zone).unwrap();
+        zone.to_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+            .unwrap()
+            .as_second()
+    }
+
+    #[test]
+    fn formula_parses_its_arguments() {
+        let cli = Cli::try_parse_from(["kw-probe", "formula", "SPY/QQQ", "5m"]).unwrap();
+        match cli.command {
+            Command::Formula {
+                formula,
+                bar_size,
+                duration,
+                last,
+                conn,
+            } => {
+                assert_eq!(formula, "SPY/QQQ");
+                assert_eq!(bar_size, BarSize::M5);
+                assert_eq!(duration, None);
+                assert_eq!(last, 10);
+                assert_eq!(conn.client_id, DEFAULT_CLIENT_ID);
+                assert_eq!(conn.port, 7496);
+                assert!(!conn.record);
+            }
+            _ => panic!(),
+        }
+        let cli = Cli::try_parse_from([
+            "kw-probe",
+            "formula",
+            "(AAPL+MSFT)/2",
+            "1d",
+            "--duration",
+            "2 D",
+            "--last",
+            "3",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "7496",
+            "--client-id",
+            "81",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Formula {
+                formula,
+                bar_size,
+                duration,
+                last,
+                conn,
+            } => {
+                assert_eq!(formula, "(AAPL+MSFT)/2");
+                assert_eq!(bar_size, BarSize::D1);
+                assert_eq!(duration.as_deref(), Some("2 D"));
+                assert!(duration.unwrap().parse::<IbDuration>().is_ok());
+                assert_eq!(last, 3);
+                assert_eq!(conn.client_id, 81);
+            }
+            _ => panic!(),
+        }
+        // Vorangestelltes Minus nur hinter `--`, sonst hielte clap es für
+        // eine Option.
+        let cli = Cli::try_parse_from(["kw-probe", "formula", "--", "-ES+NQ", "5m"]).unwrap();
+        let Command::Formula { formula, .. } = cli.command else {
+            panic!()
+        };
+        let symbols: Vec<String> = read_formula(&formula)
+            .unwrap()
+            .symbols()
+            .iter()
+            .map(symbol_label)
+            .collect();
+        assert_eq!(symbols, ["ES", "NQ"]);
+        assert!(Cli::try_parse_from(["kw-probe", "formula", "-ES+NQ", "5m"]).is_err());
+        assert!(Cli::try_parse_from(["kw-probe", "formula", "SPY/QQQ"]).is_err());
+        assert!(Cli::try_parse_from(["kw-probe", "formula", "SPY/QQQ", "2d"]).is_err());
+        assert!(
+            Cli::try_parse_from(["kw-probe", "formula", "SPY/QQQ", "5m", "--last", "-1"]).is_err()
+        );
+    }
+
+    #[test]
+    fn formula_errors_name_the_reason() {
+        assert_eq!(
+            read_formula("SPY+").err().as_deref(),
+            Some("Formel „SPY+“: Formel endet zu früh")
+        );
+        assert_eq!(
+            read_formula(" SPY ").err().as_deref(),
+            Some("Formel „SPY“: keine Formel: es fehlt ein Rechenzeichen")
+        );
+        assert_eq!(
+            read_formula("(SPY/QQQ").err().as_deref(),
+            Some("Formel „(SPY/QQQ“: Klammern passen nicht zusammen")
+        );
+        let f = read_formula("sap@ibis / spy").unwrap();
+        assert_eq!(f.text(), "SAP@IBIS/SPY");
+        let labels: Vec<String> = f.symbols().iter().map(symbol_label).collect();
+        assert_eq!(labels, ["SAP@IBIS", "SPY"]);
+    }
+
+    #[test]
+    fn formula_lines_show_common_bars_rounded_to_the_tick() {
+        let f = read_formula("SPY/QQQ").unwrap();
+        let m5 = 300;
+        let spy = stock_part(
+            &f,
+            0,
+            756_733,
+            "US/Eastern",
+            vec![
+                ohlc(OPEN, [600.0, 601.0, 599.0, 600.5]),
+                ohlc(OPEN + m5, [600.5, 600.7, 600.3, 600.4]),
+                ohlc(OPEN + 2 * m5, [600.5, 600.9, 600.1, 600.2]),
+            ],
+        );
+        // QQQ ohne 9:35, dafür mit 9:45: gemeinsam sind 9:30 und 9:40.
+        let qqq = stock_part(
+            &f,
+            1,
+            320_227_571,
+            "US/Eastern",
+            vec![
+                ohlc(OPEN, [500.0, 502.0, 498.0, 501.0]),
+                ohlc(OPEN + 2 * m5, [501.0, 501.5, 500.5, 500.8]),
+                ohlc(OPEN + 3 * m5, [500.8, 501.0, 500.0, 500.2]),
+            ],
+        );
+        assert_eq!(
+            part_line(&spy, BarSize::M5),
+            "SPY: SPY conId 756733 Zone US/Eastern Tick 0.01, reguläre Handelszeit, \
+             3 Kerzen 5m, 2026-12-01 09:30 EST bis 2026-12-01 09:40 EST"
+        );
+        let parts = [spy, qqq];
+        let out = formula_lines(&f, BarSize::M5, &parts, 10);
+        assert_eq!(out.common, 2);
+        // Je Wert getrennt gerechnet, Hoch und Tief danach geordnet:
+        // 600/500, 601/502, 599/498, 600.5/501 → Hoch aus dem Tief der Teile.
+        assert_eq!(
+            out.lines,
+            [
+                "Formel SPY/QQQ 5m: 2 gemeinsame Kerzen in Zone US/Eastern, Tick 0.0001",
+                "Letzte 2 Formelkerzen (Börsenzeit US/Eastern, auf den Tick gerundet):",
+                "  2026-12-01 09:30 EST  O 1.2000  H 1.2028  L 1.1972  C 1.1986",
+                "  2026-12-01 09:40 EST  O 1.1986  H 1.1990  L 1.1982  C 1.1985",
+            ]
+        );
+        let out = formula_lines(&f, BarSize::M5, &parts, 1);
+        assert_eq!(
+            out.lines[1..],
+            [
+                "Letzte Formelkerze (Börsenzeit US/Eastern, auf den Tick gerundet):",
+                "  2026-12-01 09:40 EST  O 1.1986  H 1.1990  L 1.1982  C 1.1985",
+            ]
+        );
+        // `--last 0`: nur die Zusammenfassung.
+        let out = formula_lines(&f, BarSize::M5, &parts, 0);
+        assert_eq!(out.common, 2);
+        assert_eq!(out.lines.len(), 1);
+    }
+
+    #[test]
+    fn formula_lines_match_daily_bars_by_date_across_zones() {
+        // ES (Chicago) und SPY (New York): Tageskerzen um Mitternacht der
+        // eigenen Zone, verglichen über das Datum, gezeigt in Chicago.
+        let f = read_formula("ES/SPY").unwrap();
+        let chicago = |d| midnight_in("US/Central", d);
+        let new_york = |d| midnight_in("US/Eastern", d);
+        let es_inst = instrument(
+            2,
+            "ES",
+            "ESZ6",
+            kw_core::InstrumentKind::Future,
+            0.25,
+            "US/Central",
+        );
+        let use_rth = use_rth_for(&es_inst, BarSize::D1, false);
+        assert!(!use_rth, "Futures in voller Handelszeit");
+        let es = FormulaPart::new(
+            &f.symbols()[0],
+            es_inst,
+            use_rth,
+            vec![
+                ohlc(
+                    chicago(date(2026, 11, 30)),
+                    [5990.0, 6010.0, 5980.0, 6000.0],
+                ),
+                ohlc(chicago(date(2026, 12, 1)), [6000.0, 6060.0, 5940.0, 6030.0]),
+                ohlc(chicago(date(2026, 12, 2)), [6030.0, 6100.0, 6000.0, 6090.0]),
+            ],
+            0,
+        );
+        let spy = stock_part(
+            &f,
+            1,
+            756_733,
+            "US/Eastern",
+            vec![
+                ohlc(new_york(date(2026, 12, 1)), [600.0, 606.0, 594.0, 603.0]),
+                ohlc(new_york(date(2026, 12, 2)), [603.0, 605.0, 601.0, 604.0]),
+                ohlc(new_york(date(2026, 12, 3)), [604.0, 606.0, 602.0, 605.0]),
+            ],
+        );
+        assert_eq!(
+            part_line(&es, BarSize::D1),
+            "ES: ESZ6 conId 2 Zone US/Central Tick 0.25, volle Handelszeit, \
+             3 Kerzen 1d, 2026-11-30 bis 2026-12-02"
+        );
+        let out = formula_lines(&f, BarSize::D1, &[es, spy], 10);
+        assert_eq!(out.common, 2);
+        assert_eq!(
+            out.lines,
+            [
+                "Formel ES/SPY 1d: 2 gemeinsame Kerzen in Zone US/Central, Tick 0.001",
+                "Letzte 2 Formelkerzen (Börsenzeit US/Central, auf den Tick gerundet):",
+                "  2026-12-01  O 10.000  H 10.000  L 10.000  C 10.000",
+                "  2026-12-02  O 10.000  H 10.083  L 9.983  C 10.083",
+            ]
+        );
+    }
+
+    #[test]
+    fn formula_lines_without_common_bars_or_known_zone() {
+        let f = read_formula("SPY-QQQ").unwrap();
+        let spy = stock_part(
+            &f,
+            0,
+            756_733,
+            "US/Eastern",
+            vec![ohlc(OPEN, [600.0, 601.0, 599.0, 600.5])],
+        );
+        let qqq = stock_part(
+            &f,
+            1,
+            320_227_571,
+            "US/Eastern",
+            vec![ohlc(OPEN + 300, [500.0, 502.0, 498.0, 501.0])],
+        );
+        let out = formula_lines(&f, BarSize::M5, &[spy, qqq], 10);
+        assert_eq!(out.common, 0);
+        assert_eq!(
+            out.lines[0],
+            "Formel SPY-QQQ 5m: 0 gemeinsame Kerzen in Zone US/Eastern, Tick 0.01"
+        );
+        assert!(out.lines[1].starts_with("keine gemeinsamen Kerzen"));
+        assert_eq!(out.lines.len(), 2);
+        // Gleiche Zeiten, aber ohne Wert (1/0): nicht „keine Kerze zur
+        // selben Zeit“ (Codex Formeln R2).
+        let undefined = read_formula("1/(SPY-QQQ)").unwrap();
+        let same = |k: usize, con_id: i64| {
+            stock_part(
+                &undefined,
+                k,
+                con_id,
+                "US/Eastern",
+                vec![ohlc(OPEN, [600.0, 601.0, 599.0, 600.5])],
+            )
+        };
+        let out = formula_lines(
+            &undefined,
+            BarSize::M5,
+            &[same(0, 756_733), same(1, 320_227_571)],
+            10,
+        );
+        assert_eq!(out.common, 0);
+        assert_eq!(
+            out.lines[1],
+            "1 von 1 gemeinsamen Zeiten ohne Wert der Formel (etwa Division durch null)."
+        );
+        assert_eq!(out.lines.len(), 2);
+        // Unbekannte Zone: UTC wie im Chart der App, kenntlich gemacht.
+        let odd = stock_part(
+            &f,
+            0,
+            756_733,
+            "Mars/Olympus",
+            vec![ohlc(OPEN, [600.0, 601.0, 599.0, 600.5])],
+        );
+        assert_eq!(
+            part_line(&odd, BarSize::M5),
+            "SPY: SPY conId 756733 Zone Mars/Olympus unbekannt, UTC Tick 0.01, \
+             reguläre Handelszeit, 1 Kerze 5m, 2026-12-01 14:30 UTC bis 2026-12-01 14:30 UTC"
+        );
+        let qqq = stock_part(
+            &f,
+            1,
+            320_227_571,
+            "US/Eastern",
+            vec![ohlc(OPEN, [500.0, 502.0, 498.0, 501.0])],
+        );
+        let out = formula_lines(&f, BarSize::M5, &[odd, qqq], 10);
+        assert_eq!(
+            out.lines,
+            [
+                // 600−500, 601−502, 599−498, 600,5−501: Hoch aus dem Tief
+                // von SPY; Tick aus der Größe um 100.
+                "Formel SPY-QQQ 5m: 1 gemeinsame Kerze in Zone UTC, Tick 0.001",
+                "Letzte Formelkerze (Börsenzeit UTC, auf den Tick gerundet):",
+                "  2026-12-01 14:30 UTC  O 100.000  H 101.000  L 99.000  C 99.500",
             ]
         );
     }

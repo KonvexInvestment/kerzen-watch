@@ -31,6 +31,7 @@ mod chart;
 mod drawings_store;
 mod einstellungen;
 mod entry;
+mod formula_chart;
 mod frame;
 mod input;
 mod lines;
@@ -280,16 +281,29 @@ fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
             host: cli.host.clone().unwrap_or_else(|| last.host.clone()),
             port: cli.port.unwrap_or(last.port),
             windows: vec![Saved {
-                chart: ChartSpec {
-                    symbol: symbol.to_ascii_uppercase(),
-                    exchange: cli.exchange.as_deref().map(str::to_ascii_uppercase),
-                    bar_size,
-                },
+                chart: cli_chart(symbol, cli.exchange.as_deref(), bar_size),
                 ..Saved::default()
             }],
         });
     }
     (cli.file.is_none() && !cli.synthetic).then(|| last.clone())
+}
+
+/// Chart von der Kommandozeile: eine Formel wie `SPY/QQQ` (auch mit
+/// Kennzeichen `=`) in ihrer Normalform mit Kennzeichen, sonst das Symbol.
+fn cli_chart(symbol: &str, exchange: Option<&str>, bar_size: BarSize) -> ChartSpec {
+    match cli_formula(symbol).and_then(Result::ok) {
+        Some(f) if exchange.is_none() => ChartSpec {
+            symbol: zuletzt::formula_mark(&f),
+            exchange: None,
+            bar_size,
+        },
+        _ => ChartSpec {
+            symbol: symbol.to_ascii_uppercase(),
+            exchange: exchange.map(str::to_ascii_uppercase),
+            bar_size,
+        },
+    }
 }
 
 /// Windows: Ohne Konsolenfenster gebaut; aus einer Konsole gestartet,
@@ -410,29 +424,43 @@ fn main() -> ExitCode {
         let mut record = record;
         for w in t.windows {
             // Höchstens `MAX_CHARTS` Charts über alle Fenster.
-            if app.charts() >= app::MAX_CHARTS {
+            if app.charts() + app::spec_streams(&w.chart.symbol) > app::MAX_CHARTS {
                 log::warn!(
                     "Höchstens {} Charts, weitere Fenster bleiben zu",
                     app::MAX_CHARTS
                 );
                 break;
             }
-            let spec = InstrumentSpec::parse(&w.chart.symbol, w.chart.exchange.as_deref());
-            let month = cli.month.clone().filter(|_| from_cli);
-            let extended_hours = !recording && loaded_settings.extended_hours;
-            let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
-                .with_request(spec.clone(), month.clone())
-                .with_extended_hours(extended_hours)
-                .with_continuous(w.continuous_panes.contains(&0))
-                .with_kept((!from_cli).then(|| w.chart.clone()));
-            let request = LiveRequest {
-                spec,
-                month,
-                bar_size: w.chart.bar_size,
-                extended_hours,
-                continuous: live.continuous(),
+            // Eine gespeicherte Formel (Funktion „Formeln“); nie beim
+            // Mitschnitt.
+            let added = if !recording && zuletzt::marked_formula(&w.chart.symbol).is_some() {
+                // Von der Kommandozeile gilt sie erst, wenn alle Ticker
+                // geladen haben (Codex Formeln R1).
+                app.add_formula(
+                    &w.chart,
+                    (!from_cli).then(|| w.chart.clone()),
+                    w.frame,
+                    w.list,
+                )
+            } else {
+                let spec = InstrumentSpec::parse(&w.chart.symbol, w.chart.exchange.as_deref());
+                let month = cli.month.clone().filter(|_| from_cli);
+                let extended_hours = !recording && loaded_settings.extended_hours;
+                let live = Live::new(&w.chart.symbol, w.chart.bar_size, record.take())
+                    .with_request(spec.clone(), month.clone())
+                    .with_extended_hours(extended_hours)
+                    .with_continuous(w.continuous_panes.contains(&0))
+                    .with_kept((!from_cli).then(|| w.chart.clone()));
+                let request = LiveRequest {
+                    spec,
+                    month,
+                    bar_size: w.chart.bar_size,
+                    extended_hours,
+                    continuous: live.continuous(),
+                };
+                app.add_live(live, request, w.frame, w.list)
             };
-            if let Err(e) = app.add_live(live, request, w.frame, w.list) {
+            if let Err(e) = added {
                 eprintln!("{}", error_line(&e));
                 return ExitCode::FAILURE;
             }
@@ -524,6 +552,10 @@ fn parse_cli() -> Result<Cli, ExitCode> {
 /// Kerzen mit Uhrzeit (1m bis 4h). Tages- und Wochenkerzen tragen bei IB
 /// nur ein Datum, das der Nachbau von Beweis 10 nicht in eine Zeit umrechnet
 /// (Codex Laufzeiten R1).
+///
+/// Eine Formel muss lesbar sein und geht nicht mit `--record`, `--month`
+/// und `--exchange`: Futures in ihr sind der vordere Kontrakt, die Börse
+/// steht je Ticker in ihr (Codex Formeln R2).
 fn checked(cli: Cli) -> Result<Cli, clap::Error> {
     if cli.record && cli.bar_size.is_some_and(BarSize::is_dated) {
         return Err(Cli::command().error(
@@ -531,7 +563,36 @@ fn checked(cli: Cli) -> Result<Cli, clap::Error> {
             "--record geht nur mit 1m bis 4h, nicht mit Tages- oder Wochenkerzen",
         ));
     }
+    if let Some(formula) = cli.symbol.as_deref().and_then(cli_formula) {
+        if let Err(e) = formula {
+            return Err(Cli::command().error(ErrorKind::InvalidValue, format!("Formel: {e}")));
+        }
+        let conflict = if cli.record {
+            Some("--record geht nicht mit einer Formel")
+        } else if cli.month.is_some() {
+            Some("--month geht nicht mit einer Formel: Futures in ihr sind der vordere Kontrakt")
+        } else if cli.exchange.is_some() {
+            Some(
+                "--exchange geht nicht mit einer Formel: die Börse steht je Ticker in ihr (SPY@ARCA/QQQ)",
+            )
+        } else {
+            None
+        };
+        if let Some(text) = conflict {
+            return Err(Cli::command().error(ErrorKind::ArgumentConflict, text));
+        }
+    }
     Ok(cli)
+}
+
+/// Eine Formel von der Kommandozeile, mit Kennzeichen `=` oder ohne;
+/// `None`, wenn der Text keine sein will.
+fn cli_formula(symbol: &str) -> Option<Result<kw_core::Formula, kw_core::FormulaError>> {
+    let text = symbol.strip_prefix(zuletzt::FORMULA_MARK);
+    match text {
+        Some(text) => Some(kw_core::Formula::parse(text)),
+        None => kw_core::Formula::looks_like(symbol).then(|| kw_core::Formula::parse(symbol)),
+    }
 }
 
 fn setup_recording(record: bool) -> Result<Option<PathBuf>, String> {
@@ -619,6 +680,34 @@ mod tests {
         // den letzten Live-Chart (Codex Alltag R1).
         assert!(parse(&["--auto-pan", "10"]).is_err());
         assert!(parse(&["--synthetic", "--auto-pan", "10"]).is_ok());
+    }
+
+    #[test]
+    fn a_formula_from_the_command_line_gets_its_mark() {
+        let symbol = |s: &str, x: Option<&str>| cli_chart(s, x, BarSize::M5).symbol;
+        assert_eq!(symbol("spy/qqq", None), "=SPY/QQQ");
+        assert_eq!(symbol("=es-nq", None), "=ES-NQ");
+        assert_eq!(symbol("spy", None), "SPY");
+        assert_eq!(symbol("spy", Some("arca")), "SPY");
+    }
+
+    #[test]
+    fn a_formula_from_the_command_line_must_be_readable_and_alone() {
+        assert!(parse(&["SPY/QQQ", "5m"]).is_ok());
+        assert!(parse(&["=ES-NQ", "1h"]).is_ok());
+        // Unlesbar, mit Mitschnitt, Monat oder Börse: abgelehnt, bevor
+        // etwas verbindet (Codex Formeln R2).
+        for args in [
+            &["SPY/", "5m"][..],
+            &["=SPY", "5m"],
+            &["SPY/QQQ", "5m", "--record"],
+            &["ES-NQ", "5m", "--month", "2026-12"],
+            &["SPY/QQQ", "5m", "--exchange", "ARCA"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        // Ein Symbol mit Monat bleibt, wie es war.
+        assert!(parse(&["ES", "5m", "--month", "2026-12"]).is_ok());
     }
 
     #[test]

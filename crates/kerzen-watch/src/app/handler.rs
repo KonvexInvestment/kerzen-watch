@@ -108,7 +108,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Instrument aufgelöst oder gewechselt: Kennzahlen nur für
                 // gezeigte Basiswerte. Nicht je Kurs-Update.
                 let refresh_options = !matches!(event, LiveEvent::Update { .. });
-                if self.windows[i].live_event(k, event) {
+                if self.windows[i].live_event(k, chart, event) {
                     self.save();
                 }
                 if self.persist_alerts {
@@ -388,6 +388,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(i) = self.windows.iter().position(|w| w.is_window(id)) else {
             return;
         };
+        self.windows[i].room = MAX_CHARTS.saturating_sub(self.charts());
         match &event {
             WindowEvent::CloseRequested => {
                 self.close_window(event_loop, i);
@@ -401,9 +402,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let w = &mut self.windows[i];
                 w.gfx = None;
                 for p in &mut w.panes {
-                    if let Some(live) = p.live.as_mut() {
-                        live.stop();
-                    }
+                    p.halt();
                 }
                 if self.windows.iter().all(|w| w.gfx.is_none()) {
                     event_loop.exit();

@@ -341,14 +341,15 @@ impl PriceStats {
         (self.lo <= self.hi).then_some((self.lo, self.hi))
     }
 
-    /// Wie [`legend_part_chars`].
+    /// Wie [`legend_part_chars`]. Reicht ein Tief unter 0, zählt ein Minus
+    /// dazu (Bildprüfung Formeln).
     pub fn legend_part_chars(&self) -> usize {
         let d = self.decimals.unwrap_or(MAX_DECIMALS);
         let format = match self.parts {
             Some(parts) if !self.off_grid => PriceFormat::ThirtySeconds { parts },
             _ => PriceFormat::Decimal(d),
         };
-        2 + format.chars(self.top) + 1
+        2 + format.chars(self.top) + usize::from(self.lo < 0.0) + 1
     }
 }
 
@@ -608,6 +609,30 @@ mod tests {
             legend(&one(4500.25, 4501.0, 4499.75, 4500.5), Tick::of(0.25)),
             "O 4500.25  H 4501.00  L 4499.75  C 4500.50"
         );
+    }
+
+    #[test]
+    fn a_negative_low_counts_its_minus() {
+        // Formelreihen können negativ sein: „L -200.50“ sind 2 + 1 + 6, dazu
+        // ein Zeichen Reserve (Bildprüfung Formeln).
+        let bars = vec![b(-150.0, 200.0, -200.5, -100.25)];
+        let n = legend_part_chars(&bars, Tick::of(0.01));
+        assert_eq!(n, 10);
+        let one = Column {
+            x: 0,
+            first: 0,
+            last: 0,
+            open: -150.0,
+            high: 200.0,
+            low: -200.5,
+            close: -100.25,
+        };
+        for p in legend_parts(&one, Tick::of(0.01)) {
+            assert!(p.chars().count() < n, "{p}");
+        }
+        // Ohne negatives Tief wie bisher.
+        let up = vec![b(150.0, 200.5, 100.0, 180.25)];
+        assert_eq!(legend_part_chars(&up, Tick::of(0.01)), 9);
     }
 
     proptest! {
