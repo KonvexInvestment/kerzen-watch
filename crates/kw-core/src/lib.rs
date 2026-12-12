@@ -47,7 +47,7 @@ pub mod toolbar;
 pub mod toolrail;
 pub mod topbar;
 pub mod tz;
-mod ui;
+pub mod ui;
 pub mod view;
 pub mod volume_profile;
 pub mod weekend;

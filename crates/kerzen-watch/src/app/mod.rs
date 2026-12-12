@@ -155,11 +155,15 @@ use crate::zuletzt::{
     ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt, marked_formula,
 };
 
+mod alarms;
+mod dashboard;
 mod draw_tools;
 mod events;
 mod gfx;
 mod handler;
 mod keys;
+mod market;
+mod panel;
 mod redraw;
 #[cfg(test)]
 mod tests;
@@ -177,9 +181,15 @@ use window::ChartWindow;
 pub enum UserEvent {
     /// Das Grafikgerät ist verloren: das gemeinsame (`None`) oder das
     /// eigene des Fensters mit der Nummer `chart`.
-    DeviceLost { chart: Option<u64>, reason: String },
+    DeviceLost {
+        chart: Option<u64>,
+        reason: String,
+    },
     /// Vom Worker des Live-Charts mit der Nummer `chart`.
-    Live { chart: u64, event: LiveEvent },
+    Live {
+        chart: u64,
+        event: LiveEvent,
+    },
     /// Stand der Kurse der Watchlist.
     Quotes(Vec<QuoteRow>),
     /// Ältere Kerzen für ein Fenster (Funktion „Schneller“).
@@ -195,6 +205,7 @@ pub enum UserEvent {
     /// Vorlader hat eine IB-Cache-Reihe (`!= 1W`) für `con_id` gespeichert
     /// oder am Wochenende aufgefrischt.
     Prefetched(i64),
+    Market(kw_ib::prefetch::market::Update),
     /// Vorlader hat gezeigte Jahreseröffnungen geändert
     /// ([`kw_ib::year_open`]); die Zellen holen sie in
     /// [`App::sync_year_opens`].
@@ -776,15 +787,27 @@ impl App {
 
     /// Verarbeitet gerade ausgelöste Alarme: speichern, Toast anzeigen,
     /// optional Desktop-Ton/Mitteilung senden und alle Fenster neu zeichnen.
-    fn handle_triggered_alerts(&mut self, fired: Vec<TriggeredAlert>, tick: Option<Tick>) {
+    fn handle_triggered_alerts(
+        &mut self,
+        source: PriceSource,
+        fired: Vec<TriggeredAlert>,
+        tick: Option<Tick>,
+    ) {
         if fired.is_empty() {
             return;
         }
+        self.alerts.record(&fired, source, tick);
         self.save_alerts();
         let first = &fired[0];
-        let text = first.message(tick);
+        let origin = if source.weekend() {
+            "Wochenende ~"
+        } else {
+            "IB"
+        };
+        let text = format!("{origin} · {}", first.message(tick));
         for a in &fired {
-            log::info!("{}", a.message(tick));
+            // Freitext aus der Alarmzentrale gehört nicht ins Log.
+            log::info!("{origin} · Alarm {} ausgelöst", a.alert_id);
         }
         let now = Instant::now();
         let live = self
@@ -836,7 +859,7 @@ impl App {
             &self.drawings,
             &geoms,
         );
-        self.handle_triggered_alerts(fired, tick);
+        self.handle_triggered_alerts(source, fired, tick);
     }
 
     fn evaluate_quote_price(
@@ -861,7 +884,7 @@ impl App {
             let tick = min_tick
                 .and_then(Tick::of)
                 .or_else(|| tick_for_symbol(&self.windows, symbol));
-            self.handle_triggered_alerts(fired, tick);
+            self.handle_triggered_alerts(source, fired, tick);
         }
     }
 
@@ -889,13 +912,17 @@ impl App {
         {
             let proxy = self.proxy.clone();
             let year_proxy = self.proxy.clone();
-            let started = Prefetcher::start_with(
+            let market_proxy = self.proxy.clone();
+            let started = Prefetcher::start_with_market(
                 hub,
                 move |con_id| {
                     let _ = proxy.send_event(UserEvent::Prefetched(con_id));
                 },
                 move |_| {
                     let _ = year_proxy.send_event(UserEvent::YearOpen);
+                },
+                move |update| {
+                    let _ = market_proxy.send_event(UserEvent::Market(update));
                 },
             );
             match started {
@@ -1270,6 +1297,7 @@ impl App {
         p.set_wanted(specs, sizes.clone());
         self.prefetch_sizes = sizes;
         if list {
+            self.sync_market();
             self.sync_weekend_prefetch();
         }
     }
@@ -1369,6 +1397,16 @@ impl App {
         );
         if !changed {
             return;
+        }
+        for w in &mut self.windows {
+            if w.dashboard.page == Some(panel::Page::Market) {
+                if matches!(action, ListAction::Toggle(_)) {
+                    w.dashboard.hits = Default::default();
+                } else {
+                    w.dashboard.reset_rows();
+                }
+                w.want_frame();
+            }
         }
         self.watchlist.save();
         self.refresh_quotes();
@@ -1980,6 +2018,12 @@ impl App {
             close_pane(p);
         }
         log::info!("Fenster {} geschlossen", w.id);
+        self.sync_market();
+        for other in &mut self.windows {
+            if other.dashboard.page.is_some() {
+                other.want_frame();
+            }
+        }
         self.save();
         self.sync_prefetch(false);
         self.sync_weekend_charts();

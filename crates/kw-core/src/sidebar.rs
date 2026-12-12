@@ -131,6 +131,27 @@ impl SidebarLayout {
         }
     }
 
+    /// Klickbereiche der sichtbaren Spaltentitel von links nach rechts.
+    pub fn column_fields(&self) -> Option<[crate::topbar::UiBox; 3]> {
+        if self.header_h() == self.row_h {
+            return None;
+        }
+        let y = self.y0 + self.row_h;
+        let price_right = self.right() - self.chars_width(CHANGE_CHARS + 1);
+        let price_start = price_right - (58. * self.scale).round() as i64;
+        let change_start = price_right + (3. * self.scale).round() as i64;
+        Some([
+            (self.x0, y, price_start - self.x0, self.row_h),
+            (price_start, y, change_start - price_start, self.row_h),
+            (
+                change_start,
+                y,
+                self.x0 + self.width - change_start,
+                self.row_h,
+            ),
+        ])
+    }
+
     /// So viele von `rows` Zeilen passen zwischen Kopf und Hinweis.
     pub fn visible_rows(&self, rows: usize) -> usize {
         let room = (self.height - self.header_h() - self.row_h).max(0) / self.row_h.max(1);

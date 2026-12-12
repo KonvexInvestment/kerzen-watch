@@ -225,6 +225,7 @@ impl ChartWindow {
                     TooltipSide::Above,
                 ))
             });
+        let alarm_symbol = self.current().alert_key();
         let mouse = self.mouse;
         let on_toast = toast_box
             .as_ref()
@@ -324,6 +325,7 @@ impl ChartWindow {
                     &mut scene,
                 );
                 add_mark_scene(&l, hover_list_add, &mut scene);
+                dashboard::dock(&l, mouse, alerts, &list.view, &mut scene);
             }
             // Schwebende Kontextleiste der markierten Zeichnung.
             if let Some((ref bar_l, _, ref bar_d)) = draw_bar {
@@ -409,6 +411,16 @@ impl ChartWindow {
                     );
                 }
             }
+            self.dashboard.draw(
+                &mut scene,
+                (g.config.width, g.config.height, scale),
+                metrics,
+                mouse,
+                alerts,
+                list,
+                alarm_symbol.is_some(),
+                settings.weekend,
+            );
             // Sichtbarkeit der Countdowns erst am fertigen Gesamtbild prüfen,
             // mit den Ebenen von Popovers, Einstellungen und Tooltips.
             self.countdown_drawn = refresh_countdown_visibility(

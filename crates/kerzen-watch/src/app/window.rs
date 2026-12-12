@@ -13,6 +13,7 @@ pub(super) struct OpenContextMenu {
 /// Ein Fenster mit Kopfleiste, Werkzeugleiste links, Charts im Raster und
 /// Watchlist rechts.
 pub(super) struct ChartWindow {
+    pub(super) dashboard: dashboard::Dashboard,
     /// Nummer des Fensters (eigene Grafik bei verlorenem Gerät).
     pub(super) id: u64,
     /// Charts in Lesereihenfolge; immer so viele, wie das Raster Zellen
@@ -155,6 +156,7 @@ impl ChartWindow {
             sync_crosshair: true,
             occluded: false,
             countdown_drawn: false,
+            dashboard: dashboard::Dashboard::default(),
             settings_open: false,
             context_menu: None,
             chart_style_open: false,
@@ -409,7 +411,7 @@ impl ChartWindow {
         let l = SidebarLayout::with_top(
             size.width,
             size.height,
-            top_h,
+            top_h + dashboard::dock_height(scale),
             scale,
             self.panes[0].axes.metrics,
         )?;

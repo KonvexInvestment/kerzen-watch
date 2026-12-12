@@ -675,7 +675,13 @@ impl Pane {
 
     /// Eindeutige Datenquelle dieser Zelle für die Alarm-Auswertung.
     pub fn alert_price_source(&self) -> Option<PriceSource> {
-        self.live.is_some().then_some(PriceSource::Chart(self.id))
+        self.live.as_ref().map(|l| {
+            if l.weekend_from().is_some() {
+                PriceSource::WeekendChart(self.id)
+            } else {
+                PriceSource::Chart(self.id)
+            }
+        })
     }
 
     /// Sitzungs- und Zeitrahmen-Kontext dieser Zelle für Kerzenende und Fadenkreuz-Sync.

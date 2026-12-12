@@ -39,6 +39,15 @@ use kw_ib::select::InstrumentSpec;
 use crate::entry::{self, Wish};
 use crate::zuletzt::{ChartSpec, FORMULA_MARK, dir, formula_mark, marked_formula, plain};
 
+pub mod market;
+
+pub struct AlarmQuote {
+    pub price: Option<f64>,
+    pub weekend: bool,
+    pub tick: Option<f64>,
+    pub problem: &'static str,
+}
+
 pub const FILE: &str = "watchlist.txt";
 /// Name der automatischen Gruppe der Positionen.
 pub const DEPOT: &str = "Depot";
@@ -291,6 +300,8 @@ impl Item {
 /// Die Liste samt letztem Stand der Kurse.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Watchlist {
+    pub view: market::View,
+    stats: std::collections::HashMap<String, market::Stats>,
     /// Eigene Gruppen; leer nur vor dem ersten Lesen.
     groups: Vec<Group>,
     /// Gruppe, in die `+` aufnimmt.
@@ -324,6 +335,9 @@ impl Watchlist {
     /// Gruppe gibt es eine leere Gruppe „Watchlist“.
     pub fn parse(text: &str) -> Watchlist {
         let mut list = Watchlist::default();
+        if let Some(view) = text.lines().find_map(|s| s.strip_prefix("# Ansicht ")) {
+            list.view = serde_json::from_str(view).unwrap_or_default();
+        }
         // Ziel der folgenden Symbole; `None` in `[Depot]`.
         let mut target: Option<usize> = None;
         // Symbole vor jeder Überschrift gehören zur Gruppe „Watchlist“, nach
@@ -393,6 +407,11 @@ impl Watchlist {
 
     pub fn to_text(&self) -> String {
         let mut text = HEADER.to_owned();
+        if self.view != market::View::default()
+            && let Ok(json) = serde_json::to_string(&self.view)
+        {
+            text.push_str(&format!("# Ansicht {json}\n"));
+        }
         for (g, group) in self.groups.iter().enumerate() {
             text.push('[');
             text.push_str(&group.name);
@@ -460,7 +479,6 @@ impl Watchlist {
         }
     }
 
-    #[cfg(test)]
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }
@@ -471,7 +489,6 @@ impl Watchlist {
         self.active
     }
 
-    #[cfg(test)]
     pub fn depot_collapsed(&self) -> bool {
         self.depot_collapsed
     }
@@ -642,7 +659,7 @@ impl Watchlist {
 
     /// Zeilen der Leiste: Überschrift je Gruppe, darunter ihre Symbole,
     /// solange sie nicht eingeklappt ist. „Depot“ nur mit Positionen.
-    pub fn slots(&self) -> Vec<Slot> {
+    fn unsorted_slots(&self) -> Vec<Slot> {
         let mut out = Vec::new();
         let shown = self.depot_shown();
         if !shown.is_empty() {
@@ -821,6 +838,39 @@ impl Watchlist {
             .any(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
     }
 
+    pub fn alarm_quote(&self, key: &str, weekend: bool) -> AlarmQuote {
+        if weekend
+            && let Some(q) = self
+                .weekend_quotes
+                .iter()
+                .find(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
+        {
+            return AlarmQuote {
+                price: Some(q.price),
+                tick: Some(q.min_tick),
+                weekend: true,
+                problem: "",
+            };
+        }
+        let q = self.quotes.iter().find(|q| q.key.eq_ignore_ascii_case(key));
+        let problem = match q {
+            Some(q) if q.stale => "Kurs veraltet",
+            Some(q) if q.delayed => "Nur verzögert",
+            Some(q) if q.status == QuoteStatus::Live && q.quote.last.is_some() => "",
+            Some(QuoteRow {
+                status: QuoteStatus::Failed(reason),
+                ..
+            }) => reason,
+            _ => "Wartet auf Kurs",
+        };
+        AlarmQuote {
+            price: q.filter(|_| problem.is_empty()).and_then(|q| q.quote.last),
+            tick: q.and_then(|q| q.min_tick),
+            weekend: false,
+            problem,
+        }
+    }
+
     /// Symbole mit offener Position, bei Optionen das des Basiswerts.
     pub fn set_held(&mut self, symbols: Vec<String>) {
         self.held = symbols;
@@ -830,12 +880,25 @@ impl Watchlist {
     /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen wie alle
     /// die Tagesänderung, nur ohne Punkt für die Position.
     pub fn entries(&self, current: Option<&Item>) -> Vec<SidebarEntry> {
-        self.slots()
-            .into_iter()
-            .filter_map(|slot| match slot {
+        let slots = self.slots();
+        let count = |index: usize, total, collapsed| {
+            if collapsed || self.view.filter == market::Filter::All {
+                total
+            } else {
+                slots[index + 1..]
+                    .iter()
+                    .take_while(|s| matches!(s, Slot::Item(..)))
+                    .count()
+            }
+        };
+        slots
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, slot)| match slot {
                 Slot::Header(GroupId::Depot) => Some(SidebarEntry::Header(SidebarHeader {
                     title: DEPOT.to_owned(),
-                    count: self.depot_shown().len(),
+                    count: count(i, self.depot_shown().len(), self.depot_collapsed),
                     collapsed: self.depot_collapsed,
                     active: false,
                 })),
@@ -843,7 +906,7 @@ impl Watchlist {
                     let group = self.groups.get(g)?;
                     Some(SidebarEntry::Header(SidebarHeader {
                         title: group.name.clone(),
-                        count: group.items.len(),
+                        count: count(i, group.items.len(), group.collapsed),
                         collapsed: group.collapsed,
                         // Nur bei mehreren eigenen Gruppen gibt es etwas zu
                         // unterscheiden.
@@ -1035,6 +1098,7 @@ fn formula_quote(formula: &Formula, rows: &[QuoteRow]) -> Option<QuoteRow> {
         name: None,
         unknown: false,
         last_ticks: Vec::new(),
+        con_id: None,
         generation: 0,
     })
 }
@@ -1154,6 +1218,7 @@ mod tests {
             name: None,
             unknown: false,
             last_ticks: Vec::new(),
+            con_id: None,
             generation: 0,
         }
     }
@@ -1411,6 +1476,7 @@ mod tests {
                 name: None,
                 unknown: false,
                 last_ticks: Vec::new(),
+                con_id: None,
                 generation: 0,
             },
         ]);

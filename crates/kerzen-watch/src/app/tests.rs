@@ -1270,6 +1270,7 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
         name: None,
         unknown: false,
         last_ticks: Vec::new(),
+        con_id: None,
         generation: 0,
     };
     let alert_only = vec!["IWM".to_owned(), "#756733".to_owned()];

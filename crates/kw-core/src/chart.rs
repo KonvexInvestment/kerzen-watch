@@ -750,7 +750,7 @@ const MAX_SESSION_FOR_DATE: i64 = 24 * 3600;
 /// Quellen): wie [`trading_date_for`] samt Wochenendüberlagerung, deren
 /// Tageskerzen nach dem Ortsdatum gebildet sind (Codex Abschluss R1); in der
 /// Wartungspause der US-Futures das Ortsdatum.
-fn intraday_trading_date(time: i64, ctx: &BarContext<'_>) -> Option<Date> {
+pub fn intraday_trading_date(time: i64, ctx: &BarContext<'_>) -> Option<Date> {
     trading_date_for(time, ctx, true).or_else(|| {
         Timestamp::from_second(time)
             .ok()

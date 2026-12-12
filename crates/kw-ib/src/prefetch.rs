@@ -75,7 +75,10 @@ const ANCHOR_SIZES: [BarSize; 7] = [
     BarSize::D1,
 ];
 
+pub mod market;
+
 enum Command {
+    Market(Vec<crate::quotes::Listed>, market::Needs),
     Wanted(Vec<InstrumentSpec>, Vec<BarSize>),
     YearOpens(Vec<(Instrument, i16)>),
     ExtendedHours(bool),
@@ -116,14 +119,27 @@ impl Prefetcher {
         on_updated: impl Fn(i64) + Send + 'static,
         on_year_open: impl Fn(i64) + Send + 'static,
     ) -> std::io::Result<Prefetcher> {
+        Self::start_with_market(hub, on_updated, on_year_open, |_| {})
+    }
+
+    pub fn start_with_market(
+        hub: Arc<Hub>,
+        on_updated: impl Fn(i64) + Send + 'static,
+        on_year_open: impl Fn(i64) + Send + 'static,
+        on_market: impl Fn(market::Update) + Send + 'static,
+    ) -> std::io::Result<Prefetcher> {
         let (commands, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("kw-ib-vorladen".into())
-            .spawn(move || run(hub, rx, on_updated, on_year_open))?;
+            .spawn(move || run(hub, rx, on_updated, on_year_open, on_market))?;
         Ok(Prefetcher {
             commands,
             thread: Some(thread),
         })
+    }
+
+    pub fn market(&self, list: Vec<crate::quotes::Listed>, needs: market::Needs) {
+        let _ = self.commands.send(Command::Market(list, needs));
     }
 
     /// Neue Wunschliste: Symbole (Reihenfolge der Watchlist) und
@@ -354,7 +370,7 @@ fn is_confirmed_mismatch(mismatch: &Mismatch, rejected: u32) -> bool {
     }
 }
 
-/// Frischt eine reine IB-Reihe für einen fehlenden Wochenendanker auf:
+/// Frischt eine reine IB-Reihe für Wochenendanker oder Marktübersicht auf:
 /// bei vorhandenem Cache möglichst nur die kurze Lücke (`cache::plan` +
 /// `cache::merge`), sonst voll (mit `force_full` nach einem Delta-Mismatch
 /// auf einem eigenen `background_turn`). Vermischt niemals Hyperliquid-Daten.
@@ -362,7 +378,7 @@ fn is_confirmed_mismatch(mismatch: &Mismatch, rejected: u32) -> bool {
 ///   wird der Cache sofort verworfen (`Hub::invalidate_series`), noch bevor
 ///   das volle Nachladen im nächsten Takt läuft (wie `feed.rs`).
 /// - Eine leere Voll-Antwort überschreibt niemals einen vorhandenen Cache.
-fn refresh_weekend(
+fn refresh_history(
     hub: &Hub,
     session: &mut Session,
     instrument: Instrument,
@@ -397,10 +413,7 @@ fn refresh_weekend(
     let history = match history {
         Ok(h) => h,
         Err(e) => {
-            log::info!(
-                "Wochenend-Auffrischung {key} ({}): {e}",
-                instrument.local_symbol
-            );
+            log::info!("Historienabgleich {key} ({}): {e}", instrument.local_symbol);
             return RefreshOutcome::Failed;
         }
     };
@@ -419,14 +432,14 @@ fn refresh_weekend(
                     // nächsten gemeinsamen Hintergrund-Takt senden.
                     if is_confirmed_mismatch(&mismatch, history.rejected) {
                         log::warn!(
-                            "Wochenend-Auffrischung {key}: Cache verworfen ({mismatch}), lade im nächsten Takt voll"
+                            "Historienabgleich {key}: Cache verworfen ({mismatch}), lade im nächsten Takt voll"
                         );
                         if hub.invalidate_series(&key, epoch, rev).is_none() {
                             return RefreshOutcome::Skipped;
                         }
                     } else {
                         log::warn!(
-                            "Wochenend-Auffrischung {key}: {mismatch} ({} abgewiesen), lade im nächsten Takt voll",
+                            "Historienabgleich {key}: {mismatch} ({} abgewiesen), lade im nächsten Takt voll",
                             history.rejected
                         );
                     }
@@ -438,7 +451,7 @@ fn refresh_weekend(
             let bars = history.series.bars().to_vec();
             if bars.is_empty() {
                 log::warn!(
-                    "Wochenend-Auffrischung {key} ({}): keine nutzbaren Kerzen, behalte Cache",
+                    "Historienabgleich {key} ({}): keine nutzbaren Kerzen, behalte Cache",
                     instrument.local_symbol
                 );
                 return RefreshOutcome::Failed;
@@ -448,7 +461,7 @@ fn refresh_weekend(
                 Err(mismatch) if is_confirmed_mismatch(&mismatch, history.rejected) => true,
                 Err(mismatch) => {
                     log::warn!(
-                        "Wochenend-Auffrischung {key} ({}): unklare Abweichung bei {} abgewiesenen Kerzen ({mismatch}), behalte Cache",
+                        "Historienabgleich {key} ({}): unklare Abweichung bei {} abgewiesenen Kerzen ({mismatch}), behalte Cache",
                         instrument.local_symbol,
                         history.rejected
                     );
@@ -465,7 +478,7 @@ fn refresh_weekend(
             let bars = history.series.bars().to_vec();
             if bars.is_empty() {
                 log::info!(
-                    "Wochenend-Auffrischung {key} ({}): noch keine Kerzen",
+                    "Historienabgleich {key} ({}): noch keine Kerzen",
                     instrument.local_symbol
                 );
                 return RefreshOutcome::Failed;
@@ -485,21 +498,28 @@ fn refresh_weekend(
     };
     if stored {
         log::info!(
-            "Wochenend-Auffrischung {key} ({}): {count} Kerzen in {} ms",
+            "Historienabgleich {key} ({}): {count} Kerzen in {} ms",
             instrument.local_symbol,
             started.elapsed().as_millis()
         );
         RefreshOutcome::Stored
     } else {
         log::info!(
-            "Wochenend-Auffrischung {key} ({}): übersprungen (Stream aktiv oder neuerer Stand)",
+            "Historienabgleich {key} ({}): übersprungen (Stream aktiv oder neuerer Stand)",
             instrument.local_symbol
         );
         RefreshOutcome::Skipped
     }
 }
 
-fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_open: impl Fn(i64)) {
+fn run(
+    hub: Arc<Hub>,
+    rx: Receiver<Command>,
+    on_updated: impl Fn(i64),
+    on_year_open: impl Fn(i64),
+    on_market: impl Fn(market::Update),
+) {
+    let mut market = market::Queue::default();
     let mut specs: Vec<InstrumentSpec> = Vec::new();
     let mut year_targets: Vec<(Instrument, i16)> = Vec::new();
     let mut year_retry: HashMap<i64, Instant> = HashMap::new();
@@ -532,6 +552,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_o
         };
         while let Some(c) = command.take().or_else(|| rx.try_recv().ok()) {
             match c {
+                Command::Market(list, needs) => market.set(list, needs),
                 Command::Close => break 'run,
                 Command::Wanted(s, z) => {
                     specs = s;
@@ -557,7 +578,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_o
         let has_regular = !specs.is_empty() && !sizes.is_empty();
         let has_weekend = weekend_enabled && !weekend_specs.is_empty() && !active_coins.is_empty();
         let has_year = !year_targets.is_empty();
-        if (!has_regular && !has_weekend && !has_year) || !hub.has_cache() {
+        if (!has_regular && !has_weekend && !has_year && market.idle()) || !hub.has_cache() {
             continue;
         }
         let now = Instant::now();
@@ -652,7 +673,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_o
                     continue;
                 }
                 let force_full = weekend_force_full.remove(&key);
-                let outcome = refresh_weekend(&hub, session, instrument.clone(), key, force_full);
+                let outcome = refresh_history(&hub, session, instrument.clone(), key, force_full);
                 if outcome == RefreshOutcome::NeedFull {
                     weekend_force_full.insert(key);
                     continue;
@@ -672,6 +693,9 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, on_updated: impl Fn(i64), on_year_o
                 }
                 continue;
             }
+        }
+        if market.step(&hub, session, &on_market) {
+            continue;
         }
         if !has_regular {
             continue;

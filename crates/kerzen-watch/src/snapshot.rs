@@ -329,7 +329,7 @@ fn snapshot_watchlist() {
 
 /// Zeichnet `scene` offscreen in `w × h` physischen Pixeln und schreibt
 /// das Bild nach `path`.
-fn render_ppm(
+pub(crate) fn render_ppm(
     g: &Headless,
     (w, h, scale): (u32, u32, f64),
     palette: Palette,
@@ -2724,6 +2724,7 @@ fn snapshot_p2a() {
             target: AlertTarget::Price(506.25),
             condition: AlertCondition::CrossingUp,
             repeat: false,
+            weekend: true,
             enabled: true,
             note: "Ausbruch".into(),
             last_triggered: None,
@@ -3097,6 +3098,7 @@ fn snapshot_optionen() {
             target: AlertTarget::Price((last * 1.03 * 100.0).round() / 100.0),
             condition: AlertCondition::CrossingUp,
             repeat: false,
+            weekend: true,
             enabled: true,
             note: "Ausbruch".into(),
             last_triggered: None,
@@ -3999,6 +4001,7 @@ fn snapshot_formeln() {
         name: None,
         unknown: false,
         last_ticks: Vec::new(),
+        con_id: None,
         generation: 0,
     };
     list.set_quotes(vec![
