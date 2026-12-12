@@ -58,7 +58,7 @@ impl ChartWindow {
                 let status = fallback_typed
                     .clone()
                     .filter(|_| i == self.active)
-                    .or_else(|| p.live.as_ref().and_then(Live::overlay_text))
+                    .or_else(|| p.overlay_text())
                     .or_else(|| {
                         (has_chrome && i == self.active)
                             .then_some(tool_hint)
@@ -76,11 +76,11 @@ impl ChartWindow {
                         p.bar_size_effective().label()
                     ))
                 } else {
-                    p.live.as_ref().filter(|_| several).map(|l| {
+                    (several && (p.live.is_some() || p.formula.is_some())).then(|| {
                         if eth_active {
-                            format!("{} · ETH", l.name())
+                            format!("{} · ETH", p.display_name())
                         } else {
-                            l.name().to_owned()
+                            p.display_name()
                         }
                     })
                 };
@@ -113,7 +113,9 @@ impl ChartWindow {
                     name,
                     drawings: pane_drawings,
                     auto_hover: self.hover_auto == Some(i),
-                    show_log: has_chrome,
+                    // Eine Formel mit Werten bis null oder darunter hat keine
+                    // Log-Skala ([`Pane::set_log_scale`]), also keinen Knopf.
+                    show_log: p.shows_log(has_chrome),
                     log_hover: self.hover_log == Some(i),
                     show_grid: settings.grid,
                     show_session_breaks: settings.session_breaks,
@@ -177,7 +179,7 @@ impl ChartWindow {
                 }
                 let (bx, by, bw, bh) = pane
                     .layout(cell, scale)
-                    .scale_buttons(true, has_chrome)
+                    .scale_buttons(true, pane.shows_log(has_chrome))
                     .auto?;
                 Some((
                     (bx + i64::from(cell.x0), by + i64::from(cell.y0), bw, bh),
@@ -191,7 +193,7 @@ impl ChartWindow {
                 let pane = self.panes.get(i)?;
                 let (bx, by, bw, bh) = pane
                     .layout(cell, scale)
-                    .scale_buttons(pane.nav.manual_price(), has_chrome)
+                    .scale_buttons(pane.nav.manual_price(), pane.shows_log(has_chrome))
                     .log?;
                 let text = if pane.log_scale() {
                     "Logarithmische Preisskala (ein)"
@@ -223,6 +225,7 @@ impl ChartWindow {
                     TooltipSide::Above,
                 ))
             });
+        let alarm_symbol = self.current().alert_key();
         let mouse = self.mouse;
         let on_toast = toast_box
             .as_ref()
@@ -322,6 +325,7 @@ impl ChartWindow {
                     &mut scene,
                 );
                 add_mark_scene(&l, hover_list_add, &mut scene);
+                dashboard::dock(&l, mouse, alerts, &list.view, &mut scene);
             }
             // Schwebende Kontextleiste der markierten Zeichnung.
             if let Some((ref bar_l, _, ref bar_d)) = draw_bar {
@@ -407,6 +411,16 @@ impl ChartWindow {
                     );
                 }
             }
+            self.dashboard.draw(
+                &mut scene,
+                (g.config.width, g.config.height, scale),
+                metrics,
+                mouse,
+                alerts,
+                list,
+                alarm_symbol.is_some(),
+                settings.weekend,
+            );
             // Sichtbarkeit der Countdowns erst am fertigen Gesamtbild prüfen,
             // mit den Ebenen von Popovers, Einstellungen und Tooltips.
             self.countdown_drawn = refresh_countdown_visibility(

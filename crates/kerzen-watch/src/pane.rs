@@ -35,10 +35,12 @@ use kw_ib::worker::LiveEvent;
 use crate::alerts_store::PriceSource;
 use crate::chart::{Axes, Change, Chart};
 use crate::entry::Wish;
+use crate::formula_chart::{FormulaChart, Starter};
 use crate::input;
 use crate::live::Live;
 use crate::pace::AutoPan;
 use crate::watchlist::Item;
+use crate::zuletzt::{ChartSpec, formula_mark};
 
 /// Spalte, Zeile und Preisstufe des Fadenkreuzes; `None` ohne.
 pub type CrossKey = Option<(usize, usize, i64)>;
@@ -69,8 +71,15 @@ pub struct Pane {
     /// `--auto-pan`: Verschieben in jedem Bild (nur Fenster mit einem
     /// festen Chart).
     pub auto_pan: Option<AutoPan>,
-    /// Live-Chart; `None` bei Testdatei und künstlicher Reihe.
+    /// Live-Chart; `None` bei Testdatei, künstlicher Reihe und Formel.
     pub live: Option<Live>,
+    /// Chart einer Formel ([`crate::formula_chart`]); dann ist `live`
+    /// `None`.
+    pub formula: Option<FormulaChart>,
+    /// Legt Worker an der gemeinsamen Verbindung an: für Formeln und den
+    /// Weg zurück zu einem Symbol. `None` ohne Verbindung und beim
+    /// Mitschnitt.
+    pub starter: Option<Starter>,
     /// Zelle in einem Raster mit mehreren Charts: Es gilt die kleinere
     /// Mindestgröße einer Zelle ([`crate::chart::Axes::min_cell`]).
     pub raster: bool,
@@ -155,6 +164,8 @@ impl Pane {
             chart,
             auto_pan: None,
             live,
+            formula: None,
+            starter: None,
             raster: false,
             style: ChartStyle::default(),
             heikin_ashi: Vec::new(),
@@ -165,6 +176,7 @@ impl Pane {
     /// Mitschnitt, keine Testdatei).
     pub fn can_switch(&self) -> bool {
         self.live.as_ref().is_some_and(Live::can_switch)
+            || (self.formula.is_some() && self.starter.is_some())
     }
 
     /// Schlüssel der Zeichnungen: bei Live-Charts das Symbol in der
@@ -172,6 +184,9 @@ impl Pane {
     /// (`--file`, `--synthetic` ohne `--auto-pan`) `"_OFFLINE"` nur im
     /// Speicher, bei Mitschnitten (`--record`) `None`.
     pub fn drawing_key(&self) -> Option<String> {
+        if let Some(f) = self.formula.as_ref() {
+            return Some(formula_mark(f.formula()));
+        }
         if let Some(live) = self.live.as_ref() {
             live.can_switch()
                 .then(|| Item::of(&live.chart_spec()).key())
@@ -184,8 +199,11 @@ impl Pane {
 
     /// Schlüssel der Preis- und Linien-Alarme: bei Live-Charts nur vordere
     /// Kontrakte (kein `--month`, kein `--record`), bei Offline-Charts
-    /// `"_OFFLINE"` nur im Speicher.
+    /// `"_OFFLINE"` nur im Speicher; Formeln haben keine Alarme.
     pub fn alert_key(&self) -> Option<String> {
+        if self.formula.is_some() {
+            return None;
+        }
         if self.live.is_some() {
             self.can_switch()
                 .then(|| self.current_item().map(|it| it.key()))
@@ -199,6 +217,9 @@ impl Pane {
 
     /// Kurzer Anzeigename des Charts für Kopfleiste und Legende.
     pub fn display_name(&self) -> String {
+        if let Some(f) = self.formula.as_ref() {
+            return f.name().to_owned();
+        }
         if let Some(live) = self.live.as_ref() {
             return live.name().to_owned();
         }
@@ -208,6 +229,16 @@ impl Pane {
             .strip_prefix("kerzen-watch – ")
             .unwrap_or(&self.chart.title);
         raw.split_whitespace().next().unwrap_or(raw).to_owned()
+    }
+
+    /// Zustand im Bild, außer bei „live“ ([`Live::overlay_text`],
+    /// [`FormulaChart::overlay_text`]).
+    pub fn overlay_text(&self) -> Option<String> {
+        match (self.formula.as_ref(), self.live.as_ref()) {
+            (Some(f), _) => f.overlay_text(),
+            (None, Some(live)) => live.overlay_text(),
+            (None, None) => None,
+        }
     }
 
     /// Effektive Kerzengröße (Live-Anfrage oder aus der geladenen Reihe).
@@ -448,6 +479,9 @@ impl Pane {
 
     /// Kerzengröße des Charts.
     pub fn bar_size(&self) -> Option<BarSize> {
+        if let Some(f) = self.formula.as_ref() {
+            return Some(f.bar_size());
+        }
         self.live.as_ref().map(|l| l.request().2)
     }
 
@@ -455,6 +489,9 @@ impl Pane {
     /// Kontraktmonat (`--month`), denn die Liste zeigt den vorderen
     /// Kontrakt (Codex Watchlist R1).
     pub fn current_item(&self) -> Option<Item> {
+        if let Some(f) = self.formula.as_ref() {
+            return Some(Item::of_formula(f.formula()));
+        }
         let live = self.live.as_ref()?;
         if live.request().1.is_some() {
             return None;
@@ -491,6 +528,9 @@ impl Pane {
     /// Schaltet die logarithmische Preisskala ein oder aus und passt die
     /// Ansicht an. `true`, wenn sich der Zustand änderte.
     pub fn set_log_scale(&mut self, cell: PlotRect, scale: f64, on: bool) -> bool {
+        if on && !self.positive() {
+            return false;
+        }
         let (nav, fit) = self.nav_fit();
         let changed = nav.set_log_scale(fit, on);
         if changed {
@@ -504,6 +544,19 @@ impl Pane {
     pub fn set_log_scale_initial(&mut self, on: bool) {
         let (nav, fit) = self.nav_fit();
         nav.set_log_scale(fit, on);
+    }
+
+    /// Alle Kerzen über null: Nur dann gibt es eine logarithmische Skala
+    /// (eine Formel wie `ES-NQ` wird negativ).
+    pub fn positive(&self) -> bool {
+        self.chart.bars.iter().all(|b| b.low > 0.0)
+    }
+
+    /// Der Knopf „Log“ steht da (mit Leisten `chrome`): nicht bei einer
+    /// Formel mit Werten bis null. Gilt für Bild, Treffer und Tooltip
+    /// gleich (Codex Formeln R2).
+    pub fn shows_log(&self, chrome: bool) -> bool {
+        chrome && (self.formula.is_none() || self.positive())
     }
 
     /// `true`, wenn die letzte Kerze aktuell sichtbar ist (kein Sprung-Button).
@@ -526,6 +579,10 @@ impl Pane {
     /// Vor-/Nachbörse (`ETH`) zeigt.
     pub fn is_stock_eth_active(&self) -> bool {
         self.live.as_ref().is_some_and(Live::is_stock_eth_active)
+            || self
+                .formula
+                .as_ref()
+                .is_some_and(FormulaChart::is_stock_eth_active)
     }
 
     /// Automatische Schlüssel-Niveaus (`PDH`, `PDL`, `PDC`, `PMH`/`PML`, `ONH`/`ONL`),
@@ -618,7 +675,13 @@ impl Pane {
 
     /// Eindeutige Datenquelle dieser Zelle für die Alarm-Auswertung.
     pub fn alert_price_source(&self) -> Option<PriceSource> {
-        self.live.is_some().then_some(PriceSource::Chart(self.id))
+        self.live.as_ref().map(|l| {
+            if l.weekend_from().is_some() {
+                PriceSource::WeekendChart(self.id)
+            } else {
+                PriceSource::Chart(self.id)
+            }
+        })
     }
 
     /// Sitzungs- und Zeitrahmen-Kontext dieser Zelle für Kerzenende und Fadenkreuz-Sync.
@@ -778,6 +841,17 @@ impl Pane {
     /// änderte; das Fenster führt dann seine nach.
     pub fn data_changed(&mut self, change: Change) -> bool {
         let before = (self.axes.min_window, self.axes.min_cell);
+        // Werte bis null (Formel): zurück auf die lineare Skala.
+        let below = match change {
+            Change::Full => !self.positive(),
+            Change::LastBar | Change::Appended => {
+                self.chart.bars.last().is_some_and(|b| b.low <= 0.0)
+            }
+        };
+        if below && self.nav.log_scale() {
+            let (nav, fit) = self.nav_fit();
+            nav.set_log_scale(fit, false);
+        }
         self.axes.update(&self.chart, change);
         // Indikatoren: bei der laufenden oder einer neuen Kerze nur die
         // letzten Werte; ein anderes Instrument oder eine andere
@@ -802,21 +876,140 @@ impl Pane {
     /// Neuer leerer Chart für Symbol oder Kerzengröße; die Maus und die
     /// Skalenwahl (`Log`) bleiben erhalten. `true`, wenn gewechselt wurde.
     pub fn switch(&mut self, wish: Wish) -> bool {
-        let Some(chart) = self.live.as_mut().and_then(|l| l.switch(wish)) else {
+        let formula = self.formula.is_some();
+        let chart = match wish {
+            Wish::Formula(text) => self.start_formula(&text),
+            Wish::BarSize(size) if formula => {
+                self.formula.as_mut().and_then(|f| f.switch_size(size))
+            }
+            Wish::Symbol(symbol) if formula => {
+                self.start_live(InstrumentSpec::parse(&symbol, None), None)
+            }
+            Wish::Listed { symbol, exchange } if formula => {
+                self.start_live(InstrumentSpec::parse(&symbol, exchange.as_deref()), None)
+            }
+            _ if formula => None,
+            wish => self.live.as_mut().and_then(|l| l.switch(wish)),
+        };
+        let Some(chart) = chart else {
             return false;
         };
         self.reset_after_switch(chart);
         true
     }
 
+    /// Ersetzt den Chart durch die Formel `text` mit derselben
+    /// Kerzengröße; die Worker der Teile legt [`Self::starter`] an. `None`,
+    /// wenn sie schon gezeigt wird oder nicht startet.
+    fn start_formula(&mut self, text: &str) -> Option<Chart> {
+        let starter = self.starter.clone()?;
+        let formula = kw_core::Formula::parse(text).ok()?;
+        if self
+            .formula
+            .as_ref()
+            .is_some_and(|f| f.formula().text() == formula.text())
+        {
+            return None;
+        }
+        let bar_size = self.bar_size()?;
+        let extended_hours = self
+            .live
+            .as_ref()
+            .map_or_else(|| self.formula_extended_hours(), Live::extended_hours);
+        // Bis die Formel geladen hat, gilt der zuletzt bestätigte Chart
+        // (ein Tippfehler in einem Ticker ersetzt ihn nicht).
+        let kept = self.kept().cloned();
+        let continuous = self.saved_continuous();
+        let chart = match FormulaChart::start(formula, bar_size, extended_hours, &starter) {
+            Ok(f) => {
+                let f = f.with_kept(kept).with_kept_continuous(continuous);
+                let chart = f.empty_chart();
+                self.drop_charts();
+                self.formula = Some(f);
+                chart
+            }
+            Err(e) => {
+                log::error!("Formel nicht gestartet: {e}");
+                return None;
+            }
+        };
+        Some(chart)
+    }
+
+    /// Vor-/Nachbörse der Formel (für den Weg zur nächsten).
+    fn formula_extended_hours(&self) -> bool {
+        self.formula
+            .as_ref()
+            .is_some_and(FormulaChart::extended_hours)
+    }
+
+    /// Von einer Formel zurück zu einem Symbol: neuer Live-Chart mit
+    /// eigenem Worker und neuer Nummer der Zelle, damit späte Ereignisse
+    /// der Teile ihn nicht erreichen.
+    fn start_live(&mut self, spec: InstrumentSpec, month: Option<String>) -> Option<Chart> {
+        let starter = self.starter.clone()?;
+        let bar_size = self.bar_size()?;
+        let extended_hours = self.formula_extended_hours();
+        let symbol = crate::live::spec_symbol(&spec);
+        let mut live = Live::new(&symbol, bar_size, None)
+            .with_request(spec.clone(), month.clone())
+            .with_extended_hours(extended_hours)
+            .with_kept(self.kept().cloned())
+            .with_kept_continuous(self.saved_continuous());
+        let request = kw_ib::worker::LiveRequest {
+            spec,
+            month,
+            bar_size,
+            extended_hours,
+            continuous: live.continuous(),
+        };
+        let (id, worker) = match starter(request) {
+            Ok(started) => started,
+            Err(e) => {
+                log::error!("Chart nicht gestartet: {e}");
+                return None;
+            }
+        };
+        live.set_worker(worker);
+        let chart = live.empty_chart();
+        self.drop_charts();
+        self.id = id;
+        self.live = Some(live);
+        Some(chart)
+    }
+
+    /// Nimmt Live-Chart und Formel heraus und hält ihre Worker an (vor
+    /// einem Wechsel der Art).
+    fn drop_charts(&mut self) {
+        if let Some(mut live) = self.live.take() {
+            live.stop();
+        }
+        if let Some(mut f) = self.formula.take() {
+            f.stop();
+        }
+    }
+
+    /// Hält die Worker der Zelle an; der Chart bleibt für `zuletzt.txt`.
+    pub fn halt(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.stop();
+        }
+        if let Some(f) = self.formula.as_mut() {
+            f.stop();
+        }
+    }
+
     /// Wechselt auf eine volle Instrument-Anfrage samt Kontraktmonat und behält
     /// die eigene Kerzengröße (für Symbol-Sync im Raster).
     pub fn switch_to_spec(&mut self, spec: InstrumentSpec, month: Option<String>) -> bool {
-        let Some(chart) = self
-            .live
-            .as_mut()
-            .and_then(|l| l.switch_to_spec(spec, month))
-        else {
+        let chart = match self.formula {
+            Some(_) => self.start_live(spec, month),
+            None => self
+                .live
+                .as_mut()
+                .and_then(|l| l.switch_to_spec(spec, month)),
+        };
+        let Some(chart) = chart else {
             return false;
         };
         self.reset_after_switch(chart);
@@ -847,12 +1040,19 @@ impl Pane {
     /// Ob der gespeicherte Chart der Zelle fortlaufend ist
     /// ([`Live::saved_continuous`]).
     pub fn saved_continuous(&self) -> bool {
-        self.live.as_ref().is_some_and(Live::saved_continuous)
+        match self.formula.as_ref() {
+            Some(f) => f.saved_continuous(),
+            None => self.live.as_ref().is_some_and(Live::saved_continuous),
+        }
     }
 
     /// Schaltet Vor-/Nachbörse (`ETH`) um; `true`, wenn der Chart neu lädt.
     pub fn set_extended_hours(&mut self, on: bool) -> bool {
-        let Some(chart) = self.live.as_mut().and_then(|l| l.set_extended_hours(on)) else {
+        let chart = match self.formula.as_mut() {
+            Some(f) => f.set_extended_hours(on),
+            None => self.live.as_mut().and_then(|l| l.set_extended_hours(on)),
+        };
+        let Some(chart) = chart else {
             return false;
         };
         self.reset_after_switch(chart);
@@ -871,6 +1071,21 @@ impl Pane {
         }
         self.drawn_cross = None;
         self.data_changed(Change::Full);
+    }
+
+    /// Ereignis des Workers `id`: ein Teil der Formel oder der Live-Chart.
+    pub fn event_from(&mut self, id: u64, event: LiveEvent) -> Changed {
+        let Some(f) = self.formula.as_mut() else {
+            return self.live_event(event);
+        };
+        let applied = f.apply(id, event, &mut self.chart, &mut self.nav);
+        let min_size = applied.data.is_some_and(|c| self.data_changed(c));
+        Changed {
+            min_size,
+            title: applied.title,
+            frame: applied.frame,
+            kept: applied.kept,
+        }
     }
 
     /// Ereignis des Workers.
@@ -924,17 +1139,57 @@ impl Pane {
     }
 
     /// Anfrage nach älteren Kerzen, wenn die Ansicht nah am Anfang ist.
-    pub fn older_request(&mut self) -> Option<OlderRequest> {
+    pub fn older_requests(&mut self) -> Vec<OlderRequest> {
         let near = self.nav.near_start(&self.chart.bars);
-        self.live.as_mut()?.older_request(self.id, near)
+        if let Some(f) = self.formula.as_mut() {
+            return f.older_requests(near, &self.chart);
+        }
+        let id = self.id;
+        self.live
+            .as_mut()
+            .and_then(|l| l.older_request(id, near))
+            .into_iter()
+            .collect()
+    }
+
+    /// Der Chart, der zuletzt geladen hat (Formel oder Symbol).
+    pub fn kept(&self) -> Option<&ChartSpec> {
+        match (self.formula.as_ref(), self.live.as_ref()) {
+            (Some(f), _) => f.kept(),
+            (None, Some(live)) => live.kept(),
+            (None, None) => None,
+        }
+    }
+
+    /// Was die Zelle gerade zeigen soll; `None` ohne Live-Chart.
+    pub fn chart_spec(&self) -> Option<ChartSpec> {
+        match (self.formula.as_ref(), self.live.as_ref()) {
+            (Some(f), _) => Some(f.chart_spec()),
+            (None, Some(live)) => Some(live.chart_spec()),
+            (None, None) => None,
+        }
+    }
+
+    /// `true`, wenn Ereignisse des Workers `id` in diese Zelle gehören.
+    pub fn owns(&self, id: u64) -> bool {
+        self.id == id || self.formula.as_ref().is_some_and(|f| f.owns(id))
+    }
+
+    /// Zahl der Reihen, die die Zelle bei IB abonniert (eine Formel eine je
+    /// Ticker).
+    pub fn streams(&self) -> usize {
+        self.formula.as_ref().map_or(1, |f| f.part_keys().len())
     }
 
     /// Ältere Kerzen in den Chart.
     pub fn older(&mut self, answer: OlderBars) -> Changed {
-        let Some(live) = self.live.as_mut() else {
+        let applied = if let Some(f) = self.formula.as_mut() {
+            f.older(answer, &mut self.chart, &mut self.nav)
+        } else if let Some(live) = self.live.as_mut() {
+            live.older(answer, &mut self.chart, &mut self.nav)
+        } else {
             return Changed::default();
         };
-        let applied = live.older(answer, &mut self.chart, &mut self.nav);
         let min_size = applied.data.is_some_and(|c| self.data_changed(c));
         Changed {
             min_size,

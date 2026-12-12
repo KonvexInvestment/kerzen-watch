@@ -92,9 +92,9 @@ impl ChartWindow {
             .as_ref()
             .zip(self.mouse)
             .is_some_and(|((b, ..), (x, y))| b.contains(x, y));
-        let on_list = sidebar
-            .zip(self.mouse)
-            .is_some_and(|(l, (x, y))| l.contains(x) && y >= l.y0 as f64);
+        let on_list = sidebar.zip(self.mouse).is_some_and(|(l, (x, y))| {
+            l.contains(x) && y >= (l.y0 - dashboard::dock_height(l.scale)) as f64
+        });
 
         let press = matches!(
             event,
@@ -673,7 +673,7 @@ impl ChartWindow {
                 CursorIcon::Default
             }
         } else if on_list {
-            if self.hover_list_row.is_some() || self.hover_list_add {
+            if self.hover_list_row.is_some() || self.hover_list_add || self.dock_hit().is_some() {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Default

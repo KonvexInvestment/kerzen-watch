@@ -1270,6 +1270,7 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
         name: None,
         unknown: false,
         last_ticks: Vec::new(),
+        con_id: None,
         generation: 0,
     };
     let alert_only = vec!["IWM".to_owned(), "#756733".to_owned()];
@@ -1728,7 +1729,8 @@ fn the_continuous_switch_belongs_to_a_futures_cell_restarts_it_and_is_saved() {
         use kw_core::{Bar, Span};
         use kw_ib::worker::LiveEvent;
         let generation = w.panes[1].live.as_ref().unwrap().generation();
-        w.live_event(1, LiveEvent::Switched { generation });
+        let id = w.panes[1].id;
+        w.live_event(1, id, LiveEvent::Switched { generation });
         let bar = Bar {
             time: 1_800_000_000,
             open: 1.0,
@@ -1739,6 +1741,7 @@ fn the_continuous_switch_belongs_to_a_futures_cell_restarts_it_and_is_saved() {
         };
         w.live_event(
             1,
+            id,
             LiveEvent::Snapshot {
                 session: 1,
                 span: Span {

@@ -33,6 +33,11 @@ use crate::{Face, ui};
 const BAR_PAD_Y_LOGICAL: f64 = 18.0;
 /// Mindestbreite des Symbolfelds in Zeichen (inkl. Suchsymbol).
 const SYMBOL_MIN_CHARS: usize = 10;
+/// Höchstbreite des Symbolfelds in Zeichen: Ein längerer Name (etwa eine
+/// Formel) endet mit `…`. Die Breite folgt nur dem Namen des Charts, nicht
+/// dem getippten Text, damit die Kerzengrößen daneben beim Klick ins Feld
+/// und beim Tippen nicht springen (Bildprüfung Formeln).
+const SYMBOL_MAX_CHARS: usize = 18;
 /// Breite des Symbolfelds in Zeichen, bis zu der es zugunsten der aktiven
 /// Kerzengröße schrumpft.
 const SYMBOL_SHORT_CHARS: usize = 5;
@@ -391,14 +396,16 @@ impl TopBarLayout {
 
         // --- Linke Gruppe (Symbolfeld, dann Kerzengrößen) ---
         let mut left = start;
-        let sym_display = match state.search_text {
-            Some("") => "Symbol...",
-            Some(t) => t,
-            None => state.symbol,
-        };
-        let sym_text_w = text_w(sym_display).max(chars_w(if wide { 13 } else { SYMBOL_MIN_CHARS }));
+        let min_chars = if wide { 13 } else { SYMBOL_MIN_CHARS };
+        let sym_text_w = chars_w(
+            state
+                .symbol
+                .chars()
+                .count()
+                .clamp(min_chars, SYMBOL_MAX_CHARS),
+        );
         // Das Feld schrumpft bis auf `sym_short`, damit die aktive
-        // Kerzengröße daneben passt; längere Texte werden abgeschnitten.
+        // Kerzengröße daneben passt; längere Texte werden gekürzt.
         let sym_room = (right_edge - left).max(0);
         let sym_w = (pad_x + search_icon_w + sym_text_w + pad_x)
             .min((sym_room - tail).max(sym_short))
@@ -733,7 +740,9 @@ pub fn topbar_scene(
                 },
             ),
             None => (
-                state.symbol.to_owned(),
+                crate::sidebar::shortened(state.symbol, room, |t| {
+                    i64::from(l.metrics.box_width(t, s))
+                }),
                 if l.roomy && state.symbol.chars().count() <= 7 {
                     Face::Title
                 } else {
@@ -1736,6 +1745,122 @@ mod tests {
         assert_eq!(tail_fit("abc_", 8, METRICS, 1.0), "_");
         assert_eq!(tail_fit("abc_", 32, METRICS, 1.0), "abc_");
         assert_eq!(tail_fit("abcdef_", 32, METRICS, 1.0), "…ef_");
+    }
+
+    /// Felder der Kerzengrößen mit linkem Rand.
+    fn size_fields(l: &TopBarLayout) -> Vec<(i64, BarSize)> {
+        l.fields
+            .iter()
+            .filter_map(|f| match f.4 {
+                TopBarHit::BarSize(s) => Some((f.0, s)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_formula_keeps_the_sizes_in_place_at_rest_and_while_typing() {
+        // Bildprüfung Formeln: Das Feld wuchs mit dem Namen, verdrängte die
+        // Kerzengrößen bis auf `1m` und `5m` und sprang beim Klick ins Feld
+        // (leere Eingabe) und beim Tippen. Jetzt höchstens
+        // `SYMBOL_MAX_CHARS` Zeichen, in Ruhe und beim Tippen gleich breit.
+        let formula = "(AAPL+MSFT+GOOGL+AMZN+META+NVDA)/6*0.1234+1000.5";
+        for scale in [1.0, 2.0] {
+            let w = (900.0 * scale) as u32;
+            let rest = TopBarState {
+                symbol: formula,
+                ..state(Grid::ONE)
+            };
+            let l = TopBarLayout::new(w, 1400, scale, METRICS, &rest).unwrap();
+            let chars_w = |n: usize| (n as f64 * METRICS.advance * scale).ceil() as i64;
+            let field = 2 * l.pad_x
+                + (if l.roomy { 24.0 } else { 18.0 } * scale).round() as i64
+                + chars_w(SYMBOL_MAX_CHARS);
+            assert_eq!(l.symbol_box.2, field, "{scale}");
+            let sizes = size_fields(&l);
+            let shown: Vec<BarSize> = sizes.iter().map(|s| s.1).collect();
+            assert_eq!(shown, BarSize::ALL, "{scale}");
+            for typed in [
+                "",
+                "S",
+                "SPY",
+                "SEHR LANGER SUCHTEXT MIT VIELEN ZEICHEN",
+                formula,
+            ] {
+                let typing = TopBarState {
+                    search_text: Some(typed),
+                    ..rest.clone()
+                };
+                let t = TopBarLayout::new(w, 1400, scale, METRICS, &typing).unwrap();
+                assert_eq!(t.symbol_box, l.symbol_box, "{scale} {typed:?}");
+                assert_eq!(size_fields(&t), sizes, "{scale} {typed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_normal_symbol_keeps_its_field_while_typing() {
+        // Bis `SYMBOL_MIN_CHARS` Zeichen wie bisher: das Feld für 10
+        // Zeichen; auch ein langer getippter Text verschiebt nichts.
+        for scale in [1.0, 2.0] {
+            let w = (1200.0 * scale) as u32;
+            for symbol in ["SPY", "BRK B", "ESZ6@CME", "ABCDEFGHIJ"] {
+                let rest = TopBarState {
+                    symbol,
+                    ..state(Grid::new(2, 2).unwrap())
+                };
+                let l = TopBarLayout::new(w, 1400, scale, METRICS, &rest).unwrap();
+                let chars_w = |n: usize| (n as f64 * METRICS.advance * scale).ceil() as i64;
+                let field = 2 * l.pad_x
+                    + (if l.roomy { 24.0 } else { 18.0 } * scale).round() as i64
+                    + chars_w(if l.wide { 13 } else { 10 });
+                assert_eq!(l.symbol_box.2, field, "{scale} {symbol}");
+                let mut scene = Scene::default();
+                topbar_scene(&l, &rest, None, &mut scene);
+                assert!(scene.labels.iter().any(|t| t.text == symbol), "{symbol}");
+                let typing = TopBarState {
+                    search_text: Some("/macd 12 26 9 und noch mehr"),
+                    ..rest.clone()
+                };
+                let t = TopBarLayout::new(w, 1400, scale, METRICS, &typing).unwrap();
+                assert_eq!(t.symbol_box, l.symbol_box, "{scale} {symbol}");
+                assert_eq!(size_fields(&t), size_fields(&l), "{scale} {symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_symbol_at_rest_ends_with_an_ellipsis() {
+        // Bildprüfung Formeln: In Ruhe stand der Name abgeschnitten mitten
+        // im Zeichen. Jetzt vorn behalten und hinten `…`, ganz im Feld.
+        let formula = "(AAPL+MSFT+GOOGL+AMZN+META+NVDA)/6*0.1234+1000.5";
+        for (lw, scale) in [(900.0, 1.0), (900.0, 2.0), (398.0, 1.0)] {
+            let st = TopBarState {
+                symbol: formula,
+                ..state(Grid::new(1, 2).unwrap())
+            };
+            let l = TopBarLayout::new((lw * scale) as u32, 1400, scale, METRICS, &st).unwrap();
+            let mut scene = Scene::default();
+            topbar_scene(&l, &st, None, &mut scene);
+            let name = scene
+                .labels
+                .iter()
+                .find(|t| t.style == TextStyle::Strong && t.text.starts_with('('))
+                .expect("Name im Feld");
+            assert!(formula.starts_with(name.text.trim_end_matches('…')));
+            assert!(name.text.ends_with('…'), "{lw} {scale}: {}", name.text);
+            let right = i64::from(name.clip.x0) + i64::from(name.clip.width);
+            let text_w = i64::from(METRICS.box_width(&name.text, scale));
+            assert!(i64::from(name.left) + text_w <= right, "{lw} {scale}");
+            // Ein Zeichen mehr passte nicht mehr.
+            let one_more: String = formula
+                .chars()
+                .take(name.text.chars().count())
+                .chain(['…'])
+                .collect();
+            let more_w = i64::from(METRICS.box_width(&one_more, scale));
+            assert!(i64::from(name.left) + more_w > right, "{lw} {scale}");
+        }
     }
 
     #[test]

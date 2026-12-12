@@ -68,6 +68,7 @@ use std::path::{Path, PathBuf};
 
 use kw_core::BarSize;
 use kw_core::ChartStyle;
+use kw_core::Formula;
 use kw_core::indicators::{self, Indicator};
 use kw_core::raster::Grid;
 use kw_ib::select::parse_con_id;
@@ -222,8 +223,34 @@ fn plain_symbol(word: &str) -> bool {
 
 impl ChartSpec {
     fn is_plain(&self) -> bool {
+        if self.exchange.is_none() && formula_word(&self.symbol).is_some() {
+            return true;
+        }
         plain_symbol(&self.symbol) && self.exchange.as_deref().is_none_or(plain)
     }
+}
+
+/// Kennzeichen einer Formel in [`ChartSpec::symbol`], `zuletzt.txt`,
+/// `watchlist.txt` und `zeichnungen.json` (`=SPY/QQQ`, Funktion „Formeln“):
+/// Ein Symbol beginnt nie damit, ein altes Wort wie `ABC-A` oder `ABC@X-Y`
+/// bleibt so ein Symbol (Codex Formeln R1).
+pub const FORMULA_MARK: char = '=';
+
+/// Die Formel eines Worts mit Kennzeichen ([`FORMULA_MARK`]).
+pub fn marked_formula(word: &str) -> Option<Formula> {
+    Formula::parse(word.strip_prefix(FORMULA_MARK)?).ok()
+}
+
+/// Die Formel mit Kennzeichen in ihrer Normalform, wie `=SPY@ARCA/QQQ`.
+pub fn formula_mark(formula: &Formula) -> String {
+    format!("{FORMULA_MARK}{}", formula.text())
+}
+
+/// Eine Formel mit Kennzeichen in ihrer Normalform: ein Wort ohne
+/// Leerzeichen und `:`, die Börsen in ihr.
+fn formula_word(word: &str) -> Option<String> {
+    let text = formula_mark(&marked_formula(word)?);
+    (!text[1..].contains([' ', ':', '='])).then_some(text)
 }
 
 /// Symbol und Börse wie `SPY@ARCA`.
@@ -237,11 +264,13 @@ pub fn chart_word(c: &ChartSpec) -> String {
 fn parse_window(value: &str) -> Option<Saved> {
     let mut words = value.split_whitespace();
     let first = words.next()?;
+    let formula = formula_word(first);
     let (symbol, exchange) = match first.split_once('@') {
+        _ if formula.is_some() => (first, None),
         Some((s, x)) => (s, Some(x)),
         None => (first, None),
     };
-    if !plain_symbol(symbol) || exchange.is_some_and(|x| !plain(x)) {
+    if formula.is_none() && (!plain_symbol(symbol) || exchange.is_some_and(|x| !plain(x))) {
         return None;
     }
     let bar_size: BarSize = words.next()?.parse().ok()?;
@@ -329,7 +358,7 @@ fn parse_window(value: &str) -> Option<Saved> {
         styles,
         list,
         chart: ChartSpec {
-            symbol: symbol.to_ascii_uppercase(),
+            symbol: formula.unwrap_or_else(|| symbol.to_ascii_uppercase()),
             exchange: exchange.map(str::to_ascii_uppercase),
             bar_size,
         },
@@ -378,6 +407,9 @@ fn pane_word(key: &str, panes: &[usize], grid: Grid) -> String {
 
 /// Symbol und Kerzengröße wie `SPY@ARCA` und `5m`.
 fn split_chart_word(word: &str) -> Option<(String, Option<String>)> {
+    if let Some(text) = formula_word(word) {
+        return Some((text, None));
+    }
     let (symbol, exchange) = match word.split_once('@') {
         Some((s, x)) => (s, Some(x)),
         None => (word, None),
@@ -865,6 +897,45 @@ mod tests {
         assert!(!single.sync_symbol);
         assert!(single.sync_crosshair);
         assert_eq!(single.log_panes, vec![0]);
+    }
+
+    #[test]
+    fn formulas_are_kept_as_one_word_with_their_exchanges() {
+        let z = Zuletzt {
+            host: "h".into(),
+            port: 7496,
+            windows: vec![Saved {
+                chart: chart("=SPY@ARCA/QQQ", None, BarSize::M5),
+                grid: Grid::new(2, 1).unwrap(),
+                cells: vec![Some(chart("=(AAPL+MSFT)/2", None, BarSize::H1))],
+                ..Saved::default()
+            }],
+        };
+        let text = z.to_text();
+        assert!(text.contains("fenster==SPY@ARCA/QQQ 5m "), "{text}");
+        assert!(text.contains(" zelle==(AAPL+MSFT)/2:1h"), "{text}");
+        assert_eq!(Zuletzt::parse(&text), z);
+        // Von Hand geschrieben: in Normalform gelesen.
+        let typed = Zuletzt::parse("fenster==spy@arca/qqq 5m raster=2x1 zelle==es-nq:1h\n");
+        assert_eq!(typed.windows[0].chart.symbol, "=SPY@ARCA/QQQ");
+        assert_eq!(typed.windows[0].chart.exchange, None);
+        assert_eq!(
+            typed.windows[0].cells,
+            vec![Some(chart("=ES-NQ", None, BarSize::H1))]
+        );
+        // Ohne Kennzeichen ist ein Wort keine Formel: Alte Zeilen wie
+        // `ABC-A` und `ABC@X-Y` bleiben Symbole (Codex Formeln R1).
+        let old = Zuletzt::parse("fenster=ABC-A 5m raster=2x1 zelle=ABC@X-Y:1h\n");
+        assert_eq!(old.windows[0].chart, chart("ABC-A", None, BarSize::M5));
+        assert_eq!(
+            old.windows[0].cells,
+            vec![Some(chart("ABC", Some("X-Y"), BarSize::H1))]
+        );
+        assert_eq!(marked_formula("ABC-A"), None);
+        // Eine kaputte Formel ist kein Fenster: Es gilt der Standard.
+        let broken = Zuletzt::parse("fenster==SPY/ 5m\n");
+        assert_eq!(broken.windows.len(), 1);
+        assert_eq!(broken.windows[0].chart, ChartSpec::default());
     }
 
     #[test]
