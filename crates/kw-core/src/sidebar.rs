@@ -213,7 +213,12 @@ impl SidebarLayout {
     }
 
     fn chars_width(&self, n: usize) -> i64 {
-        (n as f64 * self.metrics.advance * self.scale).ceil() as i64
+        self.chars_exact(n).ceil() as i64
+    }
+
+    /// Breite von `n` Zeichen in physischen Pixeln, gebrochen.
+    fn chars_exact(&self, n: usize) -> f64 {
+        n as f64 * self.metrics.advance * self.scale
     }
 }
 
@@ -512,30 +517,42 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
     }
     let top = y + l.pad_y;
     let row_clip = area(inner_x, y, inner_w, l.row_h);
-    let gap = l.chars_width(1);
-    // Ein Text breiter als die Spalte der Änderung, etwa `P -12.3%`,
-    // schiebt den Kurs nach links, statt ihn zu verdecken.
-    let change_width = l.text_width(&row.change);
-    let price_right = right - change_width.max(l.chars_width(CHANGE_CHARS)) - gap;
-    let price_left = price_right - l.text_width(&row.price);
-    // Das Symbol endet vor dem Kurs; ein langes wird abgeschnitten.
-    let symbol_clip = area(inner_x, y, price_left - gap - inner_x, l.row_h);
+    // Kurs und Symbol stehen in Zeichen ab dem rechten Rand: die Spalte der
+    // Änderung, ein Zeichen Abstand, der Kurs, ein Zeichen Abstand. Jeder
+    // linke Rand wird einmal über die ganze Strecke gerundet; aufgerundete
+    // Teile summiert fehlte bei Faktor 1 ein Pixel, und ein Symbol, das genau
+    // passt (`GLD*10+5` neben `3005.00`), endete mit `…` (Bildprüfung
+    // Formeln). Ein Text breiter als die Spalte der Änderung, etwa
+    // `P -12.3%`, schiebt den Kurs nach links, statt ihn zu verdecken.
+    let chars = |t: &str| t.chars().count();
+    let price_from = chars(&row.change).max(CHANGE_CHARS) + 1 + chars(&row.price);
+    let price_left = right - l.chars_width(price_from);
+    // Das Symbol endet ein Zeichen vor dem Kurs; ein langes (etwa eine
+    // Formel) wird gekürzt und endet mit `…`. Verglichen wird gebrochen,
+    // der Ausschnitt endet am ersten ganzen Pixel dahinter.
+    let symbol_left = inner_x + l.pad_x;
+    // Dazu ein Hauch gegen Rundungsfehler der Gleitkommazahlen, wenn die
+    // Zeichen die Leiste genau füllen.
+    let room = (right - symbol_left) as f64 - l.chars_exact(price_from + 1) + 1e-6;
+    let symbol_clip = area(
+        inner_x,
+        y,
+        symbol_left + room.ceil() as i64 - inner_x,
+        l.row_h,
+    );
     let style = if row.current {
         TextStyle::Crosshair
     } else {
         TextStyle::Normal
     };
-    scene.labels.extend(label(
-        &row.symbol,
-        inner_x + l.pad_x,
-        top,
-        style,
-        symbol_clip,
-    ));
+    let symbol = shortened(&row.symbol, room, |t| l.metrics.width(t, l.scale));
+    scene
+        .labels
+        .extend(label(&symbol, symbol_left, top, style, symbol_clip));
     if row.held {
         scene.labels.extend(label(
             HELD_MARK,
-            inner_x + l.pad_x + l.text_width(&row.symbol) + l.chars_width(1) / 2,
+            symbol_left + l.text_width(&symbol) + l.chars_width(1) / 2,
             top,
             TextStyle::Line(LineKind::ShortPut),
             symbol_clip,
@@ -549,6 +566,7 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
     scene
         .labels
         .extend(label(&row.price, price_left, top, price_style, row_clip));
+    let change_width = l.text_width(&row.change);
     let change_left = right - change_width;
     if !row.stale && row.change.ends_with('%') && row.direction != Direction::Flat {
         let extra = (5.0 * l.scale).round() as i64;
@@ -576,6 +594,25 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
     scene
         .labels
         .extend(label(&row.change, change_left, top, change_style, row_clip));
+}
+
+/// `text`, wenn sein Kasten in `room` passt; sonst so viele Zeichen wie
+/// passen und `…` (mindestens ein Zeichen). `width` misst in derselben
+/// Einheit wie `room`, ganze oder gebrochene Pixel.
+pub(crate) fn shortened<W: PartialOrd>(text: &str, room: W, width: impl Fn(&str) -> W) -> String {
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 1 {
+        n -= 1;
+        let short: String = chars[..n].iter().collect::<String>() + "…";
+        if width(&short) <= room {
+            return short;
+        }
+    }
+    chars.first().map_or_else(String::new, |c| format!("{c}…"))
 }
 
 #[cfg(test)]
@@ -761,7 +798,11 @@ mod tests {
         let prices: Vec<&Label> = scene.labels.iter().filter(|t| t.text == "598.12").collect();
         let change = find(&scene, "+123.45%");
         assert_eq!(end(change), l.x0 + l.width - l.pad_x);
-        assert!(end(prices[0]) + l.chars_width(1) <= i64::from(change.left));
+        // Ein Zeichen Abstand zwischen Kurs und Änderung, auf einen Pixel
+        // genau: Die Lage rechnet in Zeichen ab dem rechten Rand und rundet
+        // je Text einmal.
+        let gap = f64::from(change.left) - f64::from(prices[0].left) - METRICS.width("598.12", 1.0);
+        assert!(gap > METRICS.advance - 1.0, "{gap}");
         // Die übrigen Zeilen behalten ihre Spalte.
         assert_eq!(
             end(prices[1]),
@@ -960,5 +1001,80 @@ mod tests {
         assert!(clip_end < i64::from(price.left));
         // Ohne Hinweis kein Text unten.
         assert_eq!(scene.labels.len(), 7);
+    }
+
+    #[test]
+    fn a_long_formula_ends_with_an_ellipsis_before_the_price() {
+        let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
+        let mut scene = Scene::default();
+        sidebar_scene(
+            &l,
+            "W",
+            &entries([row("(AAPL+MSFT+GOOGL)/3", false)]),
+            0,
+            None,
+            &mut scene,
+        );
+        let symbol = &scene.labels[4];
+        let price = &scene.labels[5];
+        assert!(symbol.text.ends_with('…'), "{}", symbol.text);
+        assert!(symbol.text.starts_with("(AAPL"));
+        let right = i64::from(symbol.left) + l.text_width(&symbol.text);
+        assert!(right < i64::from(price.left));
+        // Ein kurzes bleibt ganz.
+        assert_eq!(
+            shortened("SPY", 100, |t| 10 * t.chars().count() as i64),
+            "SPY"
+        );
+        assert_eq!(
+            shortened("ABCDEFG", 40, |t| 10 * t.chars().count() as i64),
+            "ABC…"
+        );
+    }
+
+    #[test]
+    fn a_symbol_that_just_fits_stays_whole_at_every_scale() {
+        // 12 Zeichen Symbol, ein Zeichen Abstand, 7 Zeichen Kurs, ein Zeichen
+        // Abstand und 7 Zeichen Spalte der Änderung: genau die 28 Zeichen
+        // der Leiste. Bei Faktor 1 fehlte durch das Aufrunden jedes Teils
+        // ein Pixel, und `GLD*10+5` endete mit `…` (Bildprüfung Formeln).
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (w, h) = ((1200.0 * scale) as u32, (700.0 * scale) as u32);
+            let l = SidebarLayout::new(w, h, scale, METRICS).unwrap();
+            let mut fits = row("GLD*10+50000", false);
+            fits.price = "3005.00".into();
+            let mut scene = Scene::default();
+            sidebar_scene(&l, "W", &entries([fits.clone()]), 0, None, &mut scene);
+            let (symbol, price) = (&scene.labels[4], &scene.labels[5]);
+            assert_eq!(symbol.text, "GLD*10+50000", "{scale}");
+            // Ganz im Ausschnitt, der vor dem Kurs endet, und fast ein
+            // Zeichen Abstand zum Kurs.
+            let end = f64::from(symbol.left) + METRICS.width(&symbol.text, scale);
+            assert!(end <= clip_end(symbol) as f64, "{scale}");
+            assert!(clip_end(symbol) < i64::from(price.left), "{scale}");
+            let gap = f64::from(price.left) - end;
+            assert!(gap > METRICS.advance * scale - 1.0, "{scale}: {gap}");
+            // Der Kurs bleibt rechts in seiner Spalte, ein Zeichen vor der
+            // Spalte der Änderung, auf einen Pixel genau.
+            let price_end = f64::from(price.left) + METRICS.width(&price.text, scale);
+            let column = (l.x0 + l.width - l.pad_x) as f64 - METRICS.width("1234567 ", scale);
+            assert!(
+                (price_end - column).abs() < 1.0,
+                "{scale}: {price_end} {column}"
+            );
+            // Ein Zeichen mehr passt nicht.
+            let mut long = fits;
+            long.symbol = "GLD*10+500000".into();
+            let mut scene = Scene::default();
+            sidebar_scene(&l, "W", &entries([long]), 0, None, &mut scene);
+            assert_eq!(scene.labels[4].text, "GLD*10+5000…", "{scale}");
+        }
+    }
+
+    #[test]
+    fn shortening_also_works_with_fractional_widths() {
+        let width = |t: &str| 7.8 * t.chars().count() as f64;
+        assert_eq!(shortened("GLD*10+5", 63.2, width), "GLD*10+5");
+        assert_eq!(shortened("GLD*10+5", 62.0, width), "GLD*10…");
     }
 }

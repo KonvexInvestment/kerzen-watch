@@ -3741,3 +3741,850 @@ fn snapshot_futures() {
         );
     }
 }
+
+/// Formeln: Verhältnis, Spread unter null, eine wartende Formel und
+/// Formelzeilen der Watchlist, über den Weg der App (Ereignisse der Teile
+/// in [`crate::pane::Pane::event_from`]).
+/// `cargo test -p kerzen-watch -- --ignored --nocapture snapshot_formeln`
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/formeln/ ab"]
+fn snapshot_formeln() {
+    use kw_core::raster::{self, Grid};
+    use kw_core::{
+        Bar, BarSize, Formula, Instrument, InstrumentKind, PlotRect, SidebarLayout, Span, Theme,
+        TopBarLayout, TopBarState, sidebar_scene, topbar_scene,
+    };
+    use kw_ib::quotes::{Quote, QuoteRow, QuoteStatus};
+    use kw_ib::worker::LiveEvent;
+
+    use crate::formula_chart;
+    use crate::pane::{self, Extras, Pane};
+    use crate::watchlist::{Item, Watchlist};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = root.join("captures/formeln");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+
+    let instrument = |con_id: i64, symbol: &str, future: bool| {
+        LiveEvent::Instrument(Box::new(Instrument {
+            con_id,
+            kind: if future {
+                InstrumentKind::Future
+            } else {
+                InstrumentKind::Stock
+            },
+            symbol: symbol.into(),
+            local_symbol: if future {
+                format!("{symbol}Z6")
+            } else {
+                symbol.into()
+            },
+            exchange: if future { "CME" } else { "SMART" }.into(),
+            primary_exchange: None,
+            trading_class: symbol.into(),
+            currency: "USD".into(),
+            multiplier: future.then_some(50.0),
+            min_tick: if future { 0.25 } else { 0.01 },
+            time_zone: if future { "US/Central" } else { "US/Eastern" }.into(),
+            contract_month: future.then(|| "202612".into()),
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        }))
+    };
+    // Kerzen ab Montag, 7.12.2026 14:30 UTC, Wellen um `base`.
+    let t0 = 1_796_653_800;
+    let series = |n: i64, step: i64, base: f64, amp: f64, period: f64, tick: f64| {
+        let snap = |v: f64| (v / tick).round() * tick;
+        (0..n)
+            .map(|i| {
+                let t = i as f64;
+                let mid = base + amp * (t / period).sin() + amp * 0.3 * (t / 3.7).cos();
+                let open = snap(mid - amp * 0.05 * (t / 1.9).sin());
+                let close = snap(mid + amp * 0.05 * (t / 1.3).cos());
+                Bar {
+                    time: t0 + step * i,
+                    open,
+                    high: snap(open.max(close) + amp * 0.04),
+                    low: snap(open.min(close) - amp * 0.04),
+                    close,
+                    volume: 1000.0,
+                }
+            })
+            .collect::<Vec<Bar>>()
+    };
+    let snapshot = |bars: Vec<Bar>| LiveEvent::Snapshot {
+        session: 1,
+        span: Span {
+            from: bars.first().map_or(t0, |b| b.time),
+            to: bars.last().map_or(t0, |b| b.time + 300),
+        },
+        bars,
+        rejected: 0,
+        epoch: 0,
+    };
+    let live = || LiveEvent::Status(kw_ib::live::Status::Live);
+    let formula_pane = |text: &str, bar_size: BarSize, first_id: u64| {
+        let f = formula_chart::offline(Formula::parse(text).unwrap(), bar_size, first_id);
+        let mut p = Pane::new(first_id, f.empty_chart(), None, metrics);
+        p.formula = Some(f);
+        p
+    };
+
+    // SPY/QQQ in 5 Minuten, QQQ mit 20 Kerzen später beginnend.
+    let ratio = || {
+        let mut p = formula_pane("SPY/QQQ", BarSize::M5, 10);
+        p.event_from(10, instrument(1, "SPY", false));
+        p.event_from(10, snapshot(series(240, 300, 600.0, 6.0, 23.0, 0.01)));
+        p.event_from(10, live());
+        p.event_from(11, instrument(2, "QQQ", false));
+        let qqq: Vec<Bar> = series(240, 300, 520.0, 9.0, 31.0, 0.01)
+            .into_iter()
+            .skip(20)
+            .collect();
+        p.event_from(11, snapshot(qqq));
+        p.event_from(11, live());
+        p
+    };
+    // ES-NQ in einer Stunde: dauerhaft unter null.
+    let spread = || {
+        let mut p = formula_pane("ES-NQ", BarSize::H1, 20);
+        p.event_from(20, instrument(3, "ES", true));
+        p.event_from(20, snapshot(series(160, 3600, 6000.0, 60.0, 17.0, 0.25)));
+        p.event_from(20, live());
+        p.event_from(21, instrument(4, "NQ", true));
+        p.event_from(21, snapshot(series(160, 3600, 21000.0, 220.0, 13.0, 0.25)));
+        p.event_from(21, live());
+        p
+    };
+    // Eine Formel, deren zweiter Ticker noch lädt.
+    let waiting = || {
+        let mut p = formula_pane("(AAPL+MSFT)/2", BarSize::M5, 30);
+        p.event_from(30, instrument(5, "AAPL", false));
+        p.event_from(30, snapshot(series(120, 300, 230.0, 3.0, 11.0, 0.01)));
+        p.event_from(30, live());
+        p
+    };
+    let r = ratio();
+    let s = spread();
+    let w = waiting();
+    println!(
+        "SPY/QQQ: {} Kerzen, letzter Schluss {:.4}, Tick {}; ES-NQ: {} Kerzen, letzter Schluss {:.2}, \
+         Tick {}, Log {}; wartend: {} Kerzen, Zustand {:?}",
+        r.chart.bars.len(),
+        r.chart.bars.last().unwrap().close,
+        r.chart.min_tick,
+        s.chart.bars.len(),
+        s.chart.bars.last().unwrap().close,
+        s.chart.min_tick,
+        s.log_scale(),
+        w.chart.bars.len(),
+        w.overlay_text(),
+    );
+    assert_eq!(r.chart.bars.len(), 220, "nur gemeinsame Kerzen");
+    assert!(s.chart.bars.iter().all(|b| b.close < 0.0));
+    assert!(w.chart.bars.is_empty() && w.overlay_text().is_some());
+
+    let top_state = |symbol: &'static str, bar_size| TopBarState {
+        symbol,
+        search_text: None,
+        search_invalid: false,
+        bar_size: Some(bar_size),
+        extended_hours: false,
+        grid: Grid::ONE,
+        layout_open: false,
+        same_size: false,
+        list_open: false,
+        settings_open: false,
+        can_switch: true,
+        indicators_open: false,
+        chart_style: kw_core::ChartStyle::Candles,
+        chart_style_open: false,
+        continuous: None,
+    };
+    let extra = |p: &Pane, several: bool| Extras {
+        status: p.overlay_text(),
+        name: Some(if several {
+            p.display_name()
+        } else {
+            format!("{} · {}", p.display_name(), p.bar_size_effective().label())
+        }),
+        drawings: None,
+        auto_hover: false,
+        ..Extras::default()
+    };
+
+    // Einzeln mit Kopfleiste: Verhältnis mit Fadenkreuz, wartende Formel.
+    for (tag, mut p, symbol) in [
+        ("1x1-verhaeltnis", ratio(), "SPY/QQQ"),
+        ("1x1-wartet", waiting(), "(AAPL+MSFT)/2"),
+    ] {
+        let (lw, lh, scale) = (1400.0, 840.0, 2.0);
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let state = top_state(symbol, p.bar_size_effective());
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let area = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+        let layout = p.layout(cells[0], scale);
+        p.input(
+            Input::CursorMoved {
+                x: f64::from(layout.plot.width) * 0.62,
+                y: f64::from(layout.plot.height) * 0.45,
+            },
+            cells[0],
+            scale,
+        );
+        let extras = [extra(&p, false)];
+        let mut panes = vec![p];
+        let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+        topbar_scene(&topbar, &state, None, &mut scene);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(Theme::Standard),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // Raster 2 × 1: Verhältnis und Spread, hell und schwarz.
+    for (tag, theme) in [
+        ("2x1-standard", Theme::Standard),
+        ("2x1-schwarz", Theme::Black),
+    ] {
+        let scale = 2.0;
+        let (w, h) = (2800, 1400);
+        let area = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: w,
+            height: h,
+        };
+        let grid = Grid::new(2, 1).unwrap();
+        let cells = raster::cells(area, grid, raster::separator_px(scale));
+        let mut panes = vec![ratio(), spread()];
+        for p in &mut panes {
+            p.raster = true;
+        }
+        let extras: Vec<Extras> = panes.iter().map(|p| extra(p, true)).collect();
+        let (scene, _) = pane::compose(&mut panes, &cells, area, 1, scale, &extras);
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
+        );
+    }
+
+    // Watchlist mit Formelzeilen; die aktive ist die gezeigte Formel.
+    let mut list = Watchlist::parse("SPY\n=SPY/QQQ\n=ES-NQ\n=(AAPL+MSFT)/2\n=GLD*10+5\n");
+    let quote = |key: &str, last: f64, close: f64, tick: f64| QuoteRow {
+        key: key.into(),
+        quote: Quote {
+            last: Some(last),
+            close: Some(close),
+        },
+        min_tick: Some(tick),
+        status: QuoteStatus::Live,
+        stale: false,
+        delayed: false,
+        name: None,
+        unknown: false,
+        last_ticks: Vec::new(),
+        generation: 0,
+    };
+    list.set_quotes(vec![
+        quote("SPY", 603.12, 598.40, 0.01),
+        quote("QQQ", 521.77, 523.10, 0.01),
+        quote("ES", 6041.25, 6012.50, 0.25),
+        quote("NQ", 21104.50, 21170.00, 0.25),
+        quote("AAPL", 231.40, 229.95, 0.01),
+        quote("GLD", 241.18, 242.02, 0.01),
+    ]);
+    let current = Item::parse("=SPY/QQQ");
+    let entries = list.entries(current.as_ref());
+    for e in &entries {
+        if let kw_core::SidebarEntry::Row(r) = e {
+            println!("Zeile {:<16} {:>12} {:>8}", r.symbol, r.price, r.change);
+        }
+    }
+    let scale = 2.0;
+    let (w, h) = (2400, 1200);
+    let sidebar = SidebarLayout::new(w, h, scale, metrics).expect("Leiste passt");
+    let area = PlotRect {
+        x0: 0,
+        y0: 0,
+        width: sidebar.chart_width(),
+        height: h,
+    };
+    let cells = raster::cells(area, Grid::ONE, raster::separator_px(scale));
+    let mut panes = vec![ratio()];
+    let extras = [extra(&panes[0], false)];
+    let (mut scene, _) = pane::compose(&mut panes, &cells, area, 0, scale, &extras);
+    sidebar_scene(
+        &sidebar,
+        crate::watchlist::TITLE,
+        &entries,
+        0,
+        Some(crate::watchlist::HINT),
+        &mut scene,
+    );
+    render_ppm(
+        &g,
+        (w, h, scale),
+        Palette::of_theme(Theme::Standard),
+        &scene,
+        &out.join("watchlist.ppm"),
+    );
+
+    // Grenzfälle (Bildprüfung „Formeln“): ganze Fenster wie in der App
+    // ([`formula_shot`]) mit langer Formel, Spread um null, kleinen Werten,
+    // Raster 3 × 2 und schwarzem Farbschema.
+    let index = |con_id: i64, symbol: &str| {
+        LiveEvent::Instrument(Box::new(Instrument {
+            con_id,
+            kind: InstrumentKind::Index,
+            symbol: symbol.into(),
+            local_symbol: symbol.into(),
+            exchange: "CBOE".into(),
+            primary_exchange: None,
+            trading_class: symbol.into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Central".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        }))
+    };
+    // Längste Eingabe: 48 Zeichen, sechs Ticker.
+    let long_text = "(AAPL+MSFT+GOOGL+AMZN+META+NVDA)/6*0.1234+1000.5";
+    assert_eq!(long_text.chars().count(), crate::entry::MAX_FORMULA_LEN);
+    let long = || {
+        let mut p = formula_pane(long_text, BarSize::M5, 40);
+        let parts = [
+            ("AAPL", 230.0, 3.0, 11.0),
+            ("MSFT", 430.0, 5.0, 13.0),
+            ("GOOGL", 175.0, 2.5, 17.0),
+            ("AMZN", 210.0, 3.5, 19.0),
+            ("META", 610.0, 8.0, 23.0),
+            ("NVDA", 140.0, 4.0, 29.0),
+        ];
+        for (k, (symbol, base, amp, period)) in parts.into_iter().enumerate() {
+            let id = 40 + k as u64;
+            p.event_from(id, instrument(100 + k as i64, symbol, false));
+            p.event_from(id, snapshot(series(200, 300, base, amp, period, 0.01)));
+            p.event_from(id, live());
+        }
+        p
+    };
+    // NQ-ES*3.5 in 15 Minuten: pendelt um null, Tausender mit Minus.
+    let crossing = || {
+        let mut p = formula_pane("NQ-ES*3.5", BarSize::M15, 50);
+        p.event_from(50, instrument(6, "NQ", true));
+        p.event_from(50, snapshot(series(200, 900, 21000.0, 800.0, 19.0, 0.25)));
+        p.event_from(50, live());
+        p.event_from(51, instrument(7, "ES", true));
+        p.event_from(51, snapshot(series(200, 900, 6000.0, 40.0, 11.0, 0.25)));
+        p.event_from(51, live());
+        p
+    };
+    // 1/VIX um 0,05 mit feinem Tick.
+    let inverse = || {
+        let mut p = formula_pane("1/VIX", BarSize::M5, 60);
+        p.event_from(60, index(8, "VIX"));
+        p.event_from(60, snapshot(series(200, 300, 19.0, 2.5, 21.0, 0.01)));
+        p.event_from(60, live());
+        p
+    };
+    let scaled = || {
+        let mut p = formula_pane("GLD*10+5", BarSize::H1, 70);
+        p.event_from(70, instrument(9, "GLD", false));
+        p.event_from(70, snapshot(series(160, 3600, 241.0, 2.0, 15.0, 0.01)));
+        p.event_from(70, live());
+        p
+    };
+    for p in [long(), crossing(), inverse(), scaled(), spread()] {
+        let (lo, hi) = p
+            .chart
+            .bars
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), b| {
+                (lo.min(b.low), hi.max(b.high))
+            });
+        println!(
+            "{}: {} Kerzen, {lo} bis {hi}, letzter Schluss {}, Tick {}, Achse {} Zeichen, \
+             Mindestgröße Fenster {:?}, Zelle {:?}",
+            p.display_name(),
+            p.chart.bars.len(),
+            p.chart.bars.last().unwrap().close,
+            p.chart.min_tick,
+            p.axes.price_chars,
+            p.axes.min_window,
+            p.axes.min_cell,
+        );
+    }
+
+    // Watchlist mit langer Formel (aktiv) und den Formeln der Grenzfälle.
+    let mut list = Watchlist::parse(&format!(
+        "SPY\n={long_text}\n=NQ-ES*3.5\n=1/VIX\n=ES-NQ\n=GLD*10+5\n"
+    ));
+    list.set_quotes(vec![
+        quote("SPY", 603.12, 598.40, 0.01),
+        quote("ES", 6041.25, 6012.50, 0.25),
+        quote("NQ", 21104.50, 21170.00, 0.25),
+        quote("AAPL", 231.40, 229.95, 0.01),
+        quote("MSFT", 431.05, 433.20, 0.01),
+        quote("GOOGL", 176.12, 175.30, 0.01),
+        quote("AMZN", 211.48, 209.90, 0.01),
+        quote("META", 612.75, 608.10, 0.01),
+        quote("NVDA", 141.33, 139.02, 0.01),
+        quote("VIX", 18.42, 19.10, 0.01),
+        quote("GLD", 241.18, 242.02, 0.01),
+    ]);
+    let entries_long = list.entries(Item::parse(&format!("={long_text}")).as_ref());
+    for e in &entries_long {
+        if let kw_core::SidebarEntry::Row(r) = e {
+            println!(
+                "Zeile {:<50} {:>12} {:>8} aktiv {}",
+                r.symbol, r.price, r.change, r.current
+            );
+        }
+    }
+    let entries_spread = list.entries(Item::parse("=NQ-ES*3.5").as_ref());
+
+    let one = |logical, scale, cursor, search, list, theme| FormulaShot {
+        logical,
+        scale,
+        grid: Grid::ONE,
+        active: 0,
+        theme,
+        search,
+        list,
+        cursor,
+        drag_axis: 0.0,
+    };
+    let light = Theme::Standard;
+    let none: Option<&[kw_core::SidebarEntry]> = None;
+    // Kopfleiste mit langer Formel: breit, mittel, schmal und beim Tippen.
+    let typed = "(AAPL+MSFT+GOOGL+AMZN+META+NVDA)/6*0,1234+1000,5";
+    for (tag, logical, scale, search) in [
+        ("lang-breit", (1400.0, 840.0), 2.0, None),
+        ("lang-mittel", (900.0, 560.0), 2.0, None),
+        ("lang-schmal", (0.0, 0.0), 1.5, None),
+        ("lang-schmal-1x", (0.0, 0.0), 1.0, None),
+        ("lang-tippen-leer", (900.0, 560.0), 2.0, Some("")),
+        ("lang-tippen", (900.0, 560.0), 2.0, Some(typed)),
+        ("lang-tippen-schmal", (0.0, 0.0), 1.5, Some(typed)),
+    ] {
+        let mut panes = vec![long()];
+        let shot = one(logical, scale, Some((0.55, 0.5)), search, none, light);
+        formula_shot(&g, &mut panes, &shot, &out.join(format!("1x1-{tag}.ppm")));
+    }
+    // Spread um null und ES-NQ bei schmaler Preisachse, mit und ohne
+    // Fadenkreuz, dazu manuell gestaucht (breitere Achse).
+    for (tag, make, logical, scale, cursor, drag) in [
+        ("spread-null-breit", 0, (1200.0, 700.0), 2.0, None, 0.0),
+        (
+            "spread-null-kreuz",
+            0,
+            (1200.0, 700.0),
+            2.0,
+            Some((0.4, 0.8)),
+            0.0,
+        ),
+        (
+            "spread-null-schmal",
+            0,
+            (0.0, 0.0),
+            1.5,
+            Some((0.7, 0.3)),
+            0.0,
+        ),
+        ("spread-null-schmal-1x", 0, (0.0, 0.0), 1.0, None, 0.0),
+        ("spread-null-gestaucht", 0, (900.0, 560.0), 2.0, None, 0.35),
+        (
+            "spread-minus-kreuz",
+            1,
+            (1200.0, 700.0),
+            2.0,
+            Some((0.5, 0.6)),
+            0.0,
+        ),
+        (
+            "spread-minus-schmal",
+            1,
+            (0.0, 0.0),
+            1.5,
+            Some((0.3, 0.2)),
+            0.0,
+        ),
+        (
+            "spread-minus-schmal-1x",
+            1,
+            (0.0, 0.0),
+            1.0,
+            Some((0.6, 0.7)),
+            0.0,
+        ),
+    ] {
+        let mut panes = vec![if make == 0 { crossing() } else { spread() }];
+        let shot = FormulaShot {
+            drag_axis: drag,
+            ..one(logical, scale, cursor, None, none, light)
+        };
+        formula_shot(&g, &mut panes, &shot, &out.join(format!("1x1-{tag}.ppm")));
+    }
+    // Kleine Werte: 1/VIX.
+    for (tag, logical, scale, cursor) in [
+        ("kehrwert-breit", (1200.0, 700.0), 2.0, Some((0.6, 0.4))),
+        ("kehrwert-schmal", (0.0, 0.0), 1.5, Some((0.5, 0.5))),
+        ("kehrwert-schmal-1x", (0.0, 0.0), 1.0, None),
+    ] {
+        let mut panes = vec![inverse()];
+        let shot = one(logical, scale, cursor, None, none, light);
+        formula_shot(&g, &mut panes, &shot, &out.join(format!("1x1-{tag}.ppm")));
+    }
+    // Raster 3 × 2: lange Formel, Spreads, wartende, Kehrwert, Faktor.
+    let grid32 = Grid::new(3, 2).unwrap();
+    for (tag, logical, scale, active, cursor, theme, with_list) in [
+        ("3x2-gross", (1600.0, 900.0), 2.0, 1, None, light, true),
+        (
+            "3x2-kreuz",
+            (1600.0, 900.0),
+            2.0,
+            1,
+            Some((0.5, 0.7)),
+            light,
+            true,
+        ),
+        (
+            "3x2-kreuz-lang",
+            (1600.0, 900.0),
+            2.0,
+            2,
+            Some((0.5, 0.5)),
+            light,
+            true,
+        ),
+        ("3x2-klein", (0.0, 0.0), 1.5, 0, None, light, false),
+        (
+            "3x2-klein-1x",
+            (0.0, 0.0),
+            1.0,
+            4,
+            Some((0.4, 0.4)),
+            light,
+            false,
+        ),
+        (
+            "3x2-schwarz",
+            (1600.0, 900.0),
+            2.0,
+            2,
+            None,
+            Theme::Black,
+            true,
+        ),
+    ] {
+        let mut panes = vec![ratio(), crossing(), long(), waiting(), inverse(), spread()];
+        for p in &mut panes {
+            p.raster = true;
+        }
+        let shot = FormulaShot {
+            grid: grid32,
+            active,
+            ..one(
+                logical,
+                scale,
+                cursor,
+                None,
+                with_list.then_some(if active == 2 {
+                    &entries_long[..]
+                } else {
+                    &entries_spread[..]
+                }),
+                theme,
+            )
+        };
+        formula_shot(&g, &mut panes, &shot, &out.join(format!("{tag}.ppm")));
+    }
+    // Schwarzes Farbschema mit Watchlist: aktive lange Formel mit `…`.
+    for (tag, logical, scale, cursor) in [
+        ("watchlist-schwarz", (1400.0, 760.0), 2.0, None),
+        (
+            "watchlist-schwarz-kreuz",
+            (1400.0, 760.0),
+            2.0,
+            Some((0.5, 0.4)),
+        ),
+        ("watchlist-schwarz-1x", (1100.0, 640.0), 1.0, None),
+    ] {
+        let mut panes = vec![long()];
+        let shot = one(
+            logical,
+            scale,
+            cursor,
+            None,
+            Some(&entries_long[..]),
+            Theme::Black,
+        );
+        formula_shot(&g, &mut panes, &shot, &out.join(format!("{tag}.ppm")));
+    }
+    // Ein Raster mit nur dem Kehrwert und `GLD*10+5` (Name und Legende).
+    let mut panes = vec![inverse(), scaled()];
+    for p in &mut panes {
+        p.raster = true;
+    }
+    let shot = FormulaShot {
+        grid: Grid::new(1, 2).unwrap(),
+        ..one((0.0, 0.0), 2.0, Some((0.5, 0.5)), None, none, light)
+    };
+    formula_shot(&g, &mut panes, &shot, &out.join("1x2-klein.ppm"));
+    println!("Formel-Bilder unter {}", out.display());
+}
+
+/// Ein Fenster der Bildprüfung „Formeln“ ([`formula_shot`]).
+struct FormulaShot<'a> {
+    /// Gewünschte Größe in logischen Pixeln; kleinere wachsen wie in
+    /// `ChartWindow::apply_min_size` auf die Mindestgröße.
+    logical: (f64, f64),
+    scale: f64,
+    grid: kw_core::Grid,
+    /// Aktive Zelle (Kopfleiste, Watchlist, Maus).
+    active: usize,
+    theme: kw_core::Theme,
+    /// Getippter Text im Symbolfeld.
+    search: Option<&'a str>,
+    /// Einträge der Watchlist rechts.
+    list: Option<&'a [kw_core::SidebarEntry]>,
+    /// Maus in der aktiven Zelle als Anteil der Kerzenfläche.
+    cursor: Option<(f64, f64)>,
+    /// Ziehen an der Preisachse nach unten um diesen Anteil der Höhe
+    /// (manuelle Preisskala); 0 ohne.
+    drag_axis: f64,
+}
+
+/// Zeichnet `panes` als Fenster wie `ChartWindow::redraw`: Kopfleiste über
+/// die volle Breite, Werkzeugleiste links, Watchlist rechts (wenn den
+/// Charts ihre Mindestbreite bleibt), Zellen aus `raster::cells` und
+/// Extras wie in der App (Name mit Kerzengröße, Zustand, Preislinie,
+/// Gitter, Log, »). Meldet Größe, Lage des Symbolfelds und je Zelle die
+/// Achse.
+fn formula_shot(
+    g: &Headless,
+    panes: &mut [crate::pane::Pane],
+    shot: &FormulaShot<'_>,
+    path: &Path,
+) {
+    use kw_core::chart::MIN_WINDOW_LOGICAL;
+    use kw_core::raster;
+    use kw_core::{
+        PlotRect, RailState, SidebarLayout, ToolRailLayout, TopBarHit, TopBarLayout, TopBarState,
+        add_mark_scene, sidebar_scene_hover, sidebar_width_logical, toolrail_scene,
+        toolrail_width_logical, topbar_height_logical, topbar_scene,
+    };
+
+    use crate::pane::{self, Extras};
+
+    let metrics = panes[0].axes.metrics;
+    let scale = shot.scale;
+    // Mindestgröße wie `ChartWindow::chart_min_size` und `min_size`.
+    let (cw, ch) = if shot.grid == kw_core::Grid::ONE {
+        panes[0].axes.min_window
+    } else {
+        let (w, h) = panes.iter().fold((0.0_f64, 0.0_f64), |(w, h), p| {
+            (w.max(p.axes.min_cell.0), h.max(p.axes.min_cell.1))
+        });
+        let (cols, rows) = (f64::from(shot.grid.cols), f64::from(shot.grid.rows));
+        (
+            (cols * w + (cols - 1.0) * 2.0).max(MIN_WINDOW_LOGICAL.0),
+            (rows * h + (rows - 1.0) * 2.0).max(MIN_WINDOW_LOGICAL.1),
+        )
+    };
+    let list_w = shot.list.map_or(0.0, |_| sidebar_width_logical(metrics));
+    let min_w = cw + toolrail_width_logical() + list_w;
+    let min_h = ch + topbar_height_logical(metrics);
+    let (lw, lh) = (shot.logical.0.max(min_w), shot.logical.1.max(min_h));
+    let (w, h) = ((lw * scale).round() as u32, (lh * scale).round() as u32);
+
+    let active = &panes[shot.active];
+    let name = active.display_name();
+    let state = TopBarState {
+        symbol: &name,
+        search_text: shot.search,
+        search_invalid: false,
+        bar_size: Some(active.bar_size_effective()),
+        extended_hours: false,
+        grid: shot.grid,
+        layout_open: false,
+        same_size: false,
+        list_open: shot.list.is_some(),
+        settings_open: false,
+        can_switch: true,
+        indicators_open: false,
+        chart_style: kw_core::ChartStyle::Candles,
+        chart_style_open: false,
+        continuous: None,
+    };
+    let topbar = TopBarLayout::new(w, h, scale, metrics, &state).expect("Kopfleiste");
+    let top_h = topbar.height;
+    let rail = ToolRailLayout::new(w, h, top_h, scale)
+        .filter(|r| (i64::from(w) - r.width) as f64 / scale + 0.5 >= cw);
+    let rail_w = rail.as_ref().map_or(0, |r| r.width);
+    let sidebar = shot.list.and_then(|_| {
+        SidebarLayout::with_top(w, h, top_h, scale, metrics)
+            .filter(|l| (i64::from(l.chart_width()) - rail_w) as f64 / scale + 0.5 >= cw)
+    });
+    let right = sidebar
+        .as_ref()
+        .map_or(i64::from(w), |l| i64::from(l.chart_width()));
+    let area = PlotRect {
+        x0: rail_w as i32,
+        y0: top_h as i32,
+        width: (right - rail_w).max(0) as u32,
+        height: (i64::from(h) - top_h).max(0) as u32,
+    };
+    let cells = raster::cells(area, shot.grid, raster::separator_px(scale));
+
+    // Maus und Ziehen an der Preisachse in der aktiven Zelle.
+    let cell = cells[shot.active];
+    let p = &mut panes[shot.active];
+    let plot = p.layout(cell, scale).plot;
+    let (pw, ph) = (f64::from(plot.width), f64::from(plot.height));
+    if shot.drag_axis > 0.0 {
+        let x = pw + 12.0 * scale;
+        p.input(Input::CursorMoved { x, y: ph * 0.5 }, cell, scale);
+        p.input(Input::Press, cell, scale);
+        p.input(
+            Input::CursorMoved {
+                x,
+                y: ph * (0.5 + shot.drag_axis),
+            },
+            cell,
+            scale,
+        );
+        p.input(Input::Release, cell, scale);
+        p.input(Input::CursorLeft, cell, scale);
+    }
+    if let Some((fx, fy)) = shot.cursor {
+        let plot = p.layout(cell, scale).plot;
+        let (pw, ph) = (f64::from(plot.width), f64::from(plot.height));
+        p.input(
+            Input::CursorMoved {
+                x: pw * fx,
+                y: ph * fy,
+            },
+            cell,
+            scale,
+        );
+    }
+
+    let several = cells.len() > 1;
+    let extras: Vec<Extras> = panes
+        .iter()
+        .map(|p| Extras {
+            status: p.overlay_text(),
+            name: Some(format!(
+                "{} · {}",
+                p.display_name(),
+                p.bar_size_effective().label()
+            )),
+            // Wie `ChartWindow::redraw`: kein Log-Knopf bei Werten bis null.
+            show_log: p.shows_log(true),
+            show_grid: true,
+            show_last_price: true,
+            show_jump: true,
+            ..Extras::default()
+        })
+        .collect();
+    let (mut scene, _) = pane::compose(panes, &cells, area, shot.active, scale, &extras);
+    topbar_scene(&topbar, &state, None, &mut scene);
+    if let Some(r) = rail.as_ref() {
+        toolrail_scene(r, RailState::default(), None, &mut scene);
+    }
+    if let (Some(l), Some(entries)) = (sidebar.as_ref(), shot.list) {
+        sidebar_scene_hover(
+            l,
+            crate::watchlist::TITLE,
+            entries,
+            0,
+            Some(crate::watchlist::HINT),
+            None,
+            &mut scene,
+        );
+        add_mark_scene(l, false, &mut scene);
+    }
+    render_ppm(
+        g,
+        (w, h, scale),
+        Palette::of_theme(shot.theme),
+        &scene,
+        path,
+    );
+
+    // Bericht: Größe, Symbolfeld und die Kerzengrößen daneben, je Zelle
+    // Kerzenfläche, Achse und ob das Fadenkreuz passt.
+    let (sx, _, sw, _) = topbar.symbol_box;
+    let y = topbar.height as f64 / 2.0;
+    let sizes: Vec<String> = (0..w)
+        .step_by(2)
+        .filter_map(|x| match topbar.hit(f64::from(x), y) {
+            Some(TopBarHit::BarSize(s)) => Some((x, s)),
+            _ => None,
+        })
+        .fold(Vec::<(u32, kw_core::BarSize)>::new(), |mut acc, (x, s)| {
+            if acc.last().is_none_or(|&(_, l)| l != s) {
+                acc.push((x, s));
+            }
+            acc
+        })
+        .into_iter()
+        .map(|(x, s)| format!("{}@{x}", s.label()))
+        .collect();
+    println!(
+        "{}: {lw:.0}×{lh:.0} logisch bei {scale} ({w}×{h}), Mindestgröße {min_w:.0}×{min_h:.0}, \
+         Werkzeugleiste {}, Watchlist {}, Symbolfeld x {sx}..{} für {:?}, Kerzengrößen {}",
+        path.file_name().unwrap().to_string_lossy(),
+        if rail.is_some() { "ja" } else { "nein" },
+        if sidebar.is_some() { "ja" } else { "nein" },
+        sx + sw,
+        shot.search.unwrap_or(&name),
+        sizes.join(" "),
+    );
+    for (k, (p, cell)) in panes.iter().zip(&cells).enumerate() {
+        let layout = p.layout(*cell, scale);
+        println!(
+            "  Zelle {k} {}: {}×{} ({:.0}×{:.0} logisch), Fläche {}, Achse {} px, passt {}, \
+             Mindestgröße {:?}{}",
+            p.display_name(),
+            cell.width,
+            cell.height,
+            f64::from(cell.width) / scale,
+            f64::from(cell.height) / scale,
+            layout.plot.width,
+            layout.width - layout.plot.width,
+            p.fits(*cell, scale),
+            if several {
+                p.axes.min_cell
+            } else {
+                p.axes.min_window
+            },
+            if p.nav.manual_price() {
+                ", manuelle Preisskala"
+            } else {
+                ""
+            },
+        );
+    }
+}

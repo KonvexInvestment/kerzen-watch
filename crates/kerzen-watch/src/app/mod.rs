@@ -92,6 +92,7 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use kw_core::Formula;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
 use kw_core::holdings::{belongs_to, depot_targets, held_symbols};
@@ -141,6 +142,7 @@ use crate::alerts_store::{AlertStore, PriceSource};
 use crate::chart::Chart;
 use crate::drawings_store::DrawingStore;
 use crate::entry::{Entry, INDICATOR_MARK, Wish, choice_of};
+use crate::formula_chart::{FormulaChart, Starter};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
 use crate::live::{Live, spec_symbol};
@@ -149,7 +151,9 @@ use crate::pace::{self, AutoPan};
 use crate::pane::{self, Extras, Pane, PaneDrawings, PaneYears};
 use crate::timing;
 use crate::watchlist::{self, GroupId, Item, Slot, Watchlist};
-use crate::zuletzt::{ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt};
+use crate::zuletzt::{
+    ChartSpec, DEFAULT_SYMBOL, Frame, MAX_WINDOWS, Saved, Zuletzt, marked_formula,
+};
 
 mod draw_tools;
 mod events;
@@ -322,7 +326,9 @@ pub struct App {
     /// Ohne: Testdatei oder künstliche Reihe, nur ein Fenster.
     setup: Option<LiveSetup>,
     failure: Option<String>,
-    next_chart: u64,
+    /// Nächste Nummer für Fenster und Worker; geteilt mit dem
+    /// [`Starter`] der Zellen, die Formeln anlegen.
+    ids: Rc<std::cell::Cell<u64>>,
     started: bool,
     /// Watchlist aller Fenster.
     watchlist: Watchlist,
@@ -402,7 +408,7 @@ impl App {
             proxy,
             setup: None,
             failure: None,
-            next_chart: 1,
+            ids: Rc::new(std::cell::Cell::new(1)),
             started: false,
             watchlist: Watchlist::default(),
             quotes: None,
@@ -1141,7 +1147,7 @@ impl App {
             return;
         };
         for p in &mut w.panes {
-            if let Some(r) = p.older_request() {
+            for r in p.older_requests() {
                 b.request(r);
             }
         }
@@ -1149,13 +1155,17 @@ impl App {
 
     /// Charts in allen Fenstern.
     pub fn charts(&self) -> usize {
-        self.windows.iter().map(|w| w.panes.len()).sum()
+        self.windows
+            .iter()
+            .flat_map(|w| &w.panes)
+            .map(Pane::streams)
+            .sum()
     }
 
     /// Fenster und Zelle des Charts mit der Nummer `id`.
     fn find_pane(&self, id: u64) -> Option<(usize, usize)> {
         self.windows.iter().enumerate().find_map(|(i, w)| {
-            let k = w.panes.iter().position(|p| p.id == id)?;
+            let k = w.panes.iter().position(|p| p.owns(id))?;
             Some((i, k))
         })
     }
@@ -1410,6 +1420,22 @@ impl App {
         Ok(())
     }
 
+    /// Fenster mit einer Formel (Start aus `zuletzt.txt` mit ihr als
+    /// gespeicherter, von der Kommandozeile ohne).
+    pub fn add_formula(
+        &mut self,
+        spec: &ChartSpec,
+        kept: Option<ChartSpec>,
+        place: Option<Frame>,
+        list: bool,
+    ) -> Result<(), String> {
+        let pane = self.formula_pane(spec, kept)?;
+        let mut w = ChartWindow::new(self.next_id(), pane, place);
+        w.list = list;
+        self.windows.push(w);
+        Ok(())
+    }
+
     /// Chart mit seinem Worker an der gemeinsamen Verbindung.
     fn live_pane(&mut self, mut live: Live, request: LiveRequest) -> Result<Pane, String> {
         let Some(hub) = self.setup.as_ref().map(|s| s.hub.clone()) else {
@@ -1430,12 +1456,42 @@ impl App {
         .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
         live.set_worker(worker);
         let chart = live.empty_chart();
-        Ok(Pane::new(id, chart, Some(live), self.metrics))
+        let mut pane = Pane::new(id, chart, Some(live), self.metrics);
+        pane.starter = self.starter();
+        Ok(pane)
+    }
+
+    /// Zelle mit der Formel `spec.symbol` (aus `zuletzt.txt`, der Watchlist
+    /// oder als Kopie); bis zum ersten vollständigen Laden gilt `kept` als
+    /// die gespeicherte (bei einer neuen Formel von der Kommandozeile
+    /// keine).
+    fn formula_pane(&mut self, spec: &ChartSpec, kept: Option<ChartSpec>) -> Result<Pane, String> {
+        let starter = self
+            .starter()
+            .ok_or_else(|| "Formel ohne Verbindung oder beim Mitschnitt".to_owned())?;
+        let formula = marked_formula(&spec.symbol)
+            .ok_or_else(|| format!("Formel {} nicht lesbar", spec.symbol))?;
+        let f = FormulaChart::start(
+            formula,
+            spec.bar_size,
+            self.settings.extended_hours,
+            &starter,
+        )?
+        .with_kept(kept);
+        let chart = f.empty_chart();
+        let id = self.next_id();
+        let mut pane = Pane::new(id, chart, None, self.metrics);
+        pane.formula = Some(f);
+        pane.starter = Some(starter);
+        Ok(pane)
     }
 
     /// Chart für `spec` (aus `zuletzt.txt` oder der Watchlist), vorderer
     /// Kontrakt; mit `continuous` die fortlaufende Reihe, wo sie gilt.
     fn spec_pane(&mut self, spec: &ChartSpec, continuous: bool) -> Result<Pane, String> {
+        if marked_formula(&spec.symbol).is_some() {
+            return self.formula_pane(spec, Some(spec.clone()));
+        }
         let instrument = InstrumentSpec::parse(&spec.symbol, spec.exchange.as_deref());
         let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec.symbol, spec.bar_size, None)
@@ -1457,7 +1513,10 @@ impl App {
     /// `continuous` die fortlaufende Reihe, wo sie gilt (neues Fenster mit
     /// demselben Chart). Neue Zellen im Raster zeigen den Kontrakt.
     fn copy_pane(&mut self, pane: PaneRequest, continuous: bool) -> Result<Pane, String> {
-        let (spec, month, bar_size, kept) = pane;
+        let (spec, month, bar_size, kept, formula) = pane;
+        if let Some(f) = formula {
+            return self.formula_pane(&ChartSpec { bar_size, ..f }, kept);
+        }
         let extended_hours = self.settings.extended_hours;
         let live = Live::new(&spec_symbol(&spec), bar_size, None)
             .with_request(spec.clone(), month.clone())
@@ -1497,18 +1556,31 @@ impl App {
         if grid == Grid::ONE || !self.windows[i].can_switch() {
             return Ok(());
         }
-        if self.charts() + grid.count() - 1 > MAX_CHARTS {
+        let first = pane_request(&self.windows[i].panes[0]);
+        // Eine Formel zählt je Ticker.
+        let needed: usize = (1..grid.count())
+            .map(|k| {
+                cells
+                    .get(k - 1)
+                    .and_then(Option::as_ref)
+                    .map_or_else(|| request_streams(&first), |c| spec_streams(&c.symbol))
+            })
+            .sum();
+        if self.charts() + needed > MAX_CHARTS {
             log::warn!(
                 "Höchstens {MAX_CHARTS} Charts: Raster {} nicht wiederhergestellt",
                 grid.label()
             );
             return Ok(());
         }
-        let first = pane_request(&self.windows[i].panes[0]);
         for k in 1..grid.count() {
             let cell = cells.get(k - 1).and_then(Option::as_ref);
             let continuous = continuous_panes.contains(&k);
-            let pane = if sync_symbol {
+            // Eine Formel steht für sich, auch bei `sym=alle`: Sie gilt nur
+            // der Zelle, in die sie getippt wurde; ist die erste Zelle eine,
+            // tragen die anderen ihr eigenes Symbol (Codex Formeln R1).
+            let formula_cell = cell.is_some_and(|c| marked_formula(&c.symbol).is_some());
+            let pane = if sync_symbol && !formula_cell && first.4.is_none() {
                 // Mit `sym=alle` gilt das Symbol samt Monat der ersten Zelle:
                 // Wurde das Fenster vor allen Snapshots geschlossen, können die
                 // gespeicherten `kept`-Einträge noch voneinander abweichen.
@@ -1522,7 +1594,7 @@ impl App {
                     ..c.clone()
                 });
                 self.copy_pane(
-                    (first.0.clone(), first.1.clone(), bar_size, kept),
+                    (first.0.clone(), first.1.clone(), bar_size, kept, None),
                     continuous,
                 )?
             } else {
@@ -1617,13 +1689,6 @@ impl App {
         }
         let (n, have) = (grid.count(), w.panes.len());
         if n > have {
-            if self.charts() + n - have > MAX_CHARTS {
-                log::warn!(
-                    "Höchstens {MAX_CHARTS} Charts: Raster {} geht nicht",
-                    grid.label()
-                );
-                return;
-            }
             let active = w.current();
             let bar_size = active.bar_size().unwrap_or(BarSize::M5);
             let sync_symbol = w.sync_symbol;
@@ -1635,16 +1700,25 @@ impl App {
                     .fill(active.current_item().as_ref(), &shown, n - have)
             };
             let copy = pane_request(active);
+            // Eine Formel zählt je Ticker.
+            let needed: usize = (0..n - have)
+                .map(|k| {
+                    items.get(k).map_or_else(
+                        || request_streams(&copy),
+                        |it| it.formula().map_or(1, |f| f.symbols().len()),
+                    )
+                })
+                .sum();
+            if self.charts() + needed > MAX_CHARTS {
+                log::warn!(
+                    "Höchstens {MAX_CHARTS} Charts: Raster {} geht nicht",
+                    grid.label()
+                );
+                return;
+            }
             for k in 0..n - have {
                 let pane = match items.get(k) {
-                    Some(item) => self.spec_pane(
-                        &ChartSpec {
-                            symbol: item.symbol.clone(),
-                            exchange: item.exchange.clone(),
-                            bar_size,
-                        },
-                        false,
-                    ),
+                    Some(item) => self.spec_pane(&item.chart_spec(bar_size), false),
                     None => self.copy_pane(copy.clone(), false),
                 };
                 match pane {
@@ -1711,9 +1785,38 @@ impl App {
     }
 
     fn next_id(&mut self) -> u64 {
-        let id = self.next_chart;
-        self.next_chart += 1;
+        let id = self.ids.get();
+        self.ids.set(id + 1);
         id
+    }
+
+    /// Legt Worker an der gemeinsamen Verbindung an, mit neuer Nummer: für
+    /// die Teile einer Formel und den Weg zurück zu einem Symbol. `None`
+    /// ohne Verbindung und beim Mitschnitt.
+    fn starter(&self) -> Option<Starter> {
+        let hub = self.setup.as_ref().map(|s| s.hub.clone())?;
+        if hub.is_exclusive() {
+            return None;
+        }
+        let proxy = self.proxy.clone();
+        let ids = self.ids.clone();
+        Some(Rc::new(move |request: LiveRequest| {
+            let id = ids.get();
+            ids.set(id + 1);
+            log::info!(
+                "Chart {id}: {} {}",
+                spec_symbol(&request.spec),
+                request.bar_size.as_str()
+            );
+            let proxy = proxy.clone();
+            let worker = Worker::start(hub.clone(), request, move |event| {
+                proxy
+                    .send_event(UserEvent::Live { chart: id, event })
+                    .is_ok()
+            })
+            .map_err(|e| format!("Live-Thread nicht gestartet: {e}"))?;
+            Ok((id, worker))
+        }))
     }
 
     /// Speichert alle Live-Fenster nach `zuletzt.txt`, beendet ihre Worker
@@ -1744,6 +1847,9 @@ impl App {
         }
         let mut result = Ok(());
         for p in self.windows.iter_mut().flat_map(|w| &mut w.panes) {
+            if let Some(f) = p.formula.as_mut() {
+                f.stop();
+            }
             if let Some(live) = p.live.as_mut()
                 && let Err(e) = live.close()
             {
@@ -1811,10 +1917,6 @@ impl App {
             log::warn!("Höchstens {MAX_WINDOWS} Fenster");
             return;
         }
-        if self.charts() >= MAX_CHARTS {
-            log::warn!("Höchstens {MAX_CHARTS} Charts");
-            return;
-        }
         let source = &self.windows[i];
         if !source.can_switch() {
             return;
@@ -1823,6 +1925,10 @@ impl App {
         // (Tippfehler von der Kommandozeile) gilt das neue Fenster erst mit
         // seinem ersten Snapshot (Codex Mehrere Charts R1).
         let copy = pane_request(source.current());
+        if self.charts() + request_streams(&copy) > MAX_CHARTS {
+            log::warn!("Höchstens {MAX_CHARTS} Charts");
+            return;
+        }
         let continuous = source.current().continuous();
         let place = source.frame.map(|f| Frame {
             x: f.x + CASCADE,
@@ -1861,9 +1967,7 @@ impl App {
             // Fenster sofort zugeht (Codex S5 R1).
             let w = &mut self.windows[i];
             for p in &mut w.panes {
-                if let Some(live) = p.live.as_mut() {
-                    live.stop();
-                }
+                p.halt();
             }
             w.gfx = None;
             event_loop.exit();
@@ -1982,27 +2086,58 @@ fn on_screen(event_loop: &ActiveEventLoop, f: &Frame) -> bool {
     })
 }
 
-/// Anfrage eines Charts zum Kopieren: Instrument, Monat, Kerzengröße und
-/// der Chart zum Speichern.
-type PaneRequest = (InstrumentSpec, Option<String>, BarSize, Option<ChartSpec>);
+/// Anfrage eines Charts zum Kopieren: Instrument, Monat, Kerzengröße, der
+/// Chart zum Speichern und bei einer Formel ihr Chart (dann gelten
+/// Instrument und Monat nicht).
+type PaneRequest = (
+    InstrumentSpec,
+    Option<String>,
+    BarSize,
+    Option<ChartSpec>,
+    Option<ChartSpec>,
+);
 
 fn pane_request(p: &Pane) -> PaneRequest {
+    if let Some(f) = p.formula.as_ref() {
+        return (
+            InstrumentSpec::parse(DEFAULT_SYMBOL, None),
+            None,
+            f.bar_size(),
+            f.kept().cloned(),
+            Some(f.chart_spec()),
+        );
+    }
     match p.live.as_ref() {
         Some(live) => {
             let (spec, month, bar_size) = live.request();
-            (spec, month, bar_size, live.kept().cloned())
+            (spec, month, bar_size, live.kept().cloned(), None)
         }
         None => (
             InstrumentSpec::parse(DEFAULT_SYMBOL, None),
             None,
             BarSize::M5,
             None,
+            None,
         ),
     }
 }
 
+/// Reihen bei IB für einen Chart `symbol` ([`ChartSpec::symbol`]): eine je
+/// Ticker einer Formel.
+pub(super) fn spec_streams(symbol: &str) -> usize {
+    marked_formula(symbol).map_or(1, |f| f.symbols().len())
+}
+
+/// Reihen bei IB für eine Kopie von `copy`.
+fn request_streams(copy: &PaneRequest) -> usize {
+    copy.4.as_ref().map_or(1, |f| spec_streams(&f.symbol))
+}
+
 /// Beendet den Worker eines Charts, ohne zu warten.
 fn close_pane(p: &mut Pane) {
+    if let Some(f) = p.formula.as_mut() {
+        f.stop();
+    }
     if let Some(live) = p.live.as_mut()
         && let Err(e) = live.close()
     {

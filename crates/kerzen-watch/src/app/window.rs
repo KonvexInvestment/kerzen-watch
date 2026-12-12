@@ -73,6 +73,10 @@ pub(super) struct ChartWindow {
     pub(super) frame: Option<Frame>,
     /// Watchlist-Leiste eingeblendet.
     pub(super) list: bool,
+    /// Freie Reihen bei IB über alle Fenster (`MAX_CHARTS` weniger
+    /// `App::charts`), gesetzt von der App vor jedem Ereignis des Fensters;
+    /// eine Formel braucht je Ticker eine.
+    pub(super) room: usize,
     /// Letzte Mausposition im Fenster, physisch; `None` draußen.
     pub(super) mouse: Option<(f64, f64)>,
     /// Mausposition beim Verlassen des Fensters.
@@ -167,6 +171,7 @@ impl ChartWindow {
             place,
             frame: place,
             list: true,
+            room: usize::MAX,
             mouse: None,
             left_at: None,
             cursor_icon: CursorIcon::Crosshair,
@@ -1152,7 +1157,8 @@ impl ChartWindow {
         }
         let (lx, ly) = pane::local_point(self.mouse?, cell);
         let layout = self.panes[i].layout(cell, scale);
-        let (bx, by, bw, bh) = layout.scale_buttons(true, self.has_chrome()).auto?;
+        let show_log = self.panes[i].shows_log(self.has_chrome());
+        let (bx, by, bw, bh) = layout.scale_buttons(true, show_log).auto?;
         let hit =
             lx >= bx as f64 && lx < (bx + bw) as f64 && ly >= by as f64 && ly < (by + bh) as f64;
         hit.then_some((
@@ -1169,10 +1175,10 @@ impl ChartWindow {
         cells: &[PlotRect],
         scale: f64,
     ) -> Option<(usize, PlotRect, kw_core::topbar::UiBox)> {
-        if !self.has_chrome() {
+        let (i, cell) = self.under_mouse(cells)?;
+        if !self.panes[i].shows_log(self.has_chrome()) {
             return None;
         }
-        let (i, cell) = self.under_mouse(cells)?;
         let (lx, ly) = pane::local_point(self.mouse?, cell);
         let layout = self.panes[i].layout(cell, scale);
         let (bx, by, bw, bh) = layout
@@ -1416,29 +1422,22 @@ impl ChartWindow {
         } else {
             None
         };
+        // Eine Formel behält ihren Text; Symbol-Sync gilt den Symbolen.
         let apply_sync = |mut c: ChartSpec| -> ChartSpec {
-            if let Some((ref sym, ref exch)) = sync_confirmed {
+            if let Some((ref sym, ref exch)) = sync_confirmed
+                && marked_formula(&c.symbol).is_none()
+            {
                 c.symbol.clone_from(sym);
                 c.exchange.clone_from(exch);
             }
             c
         };
-        let spec = |p: &Pane| {
-            let live = p.live.as_ref()?;
-            Some(apply_sync(
-                live.kept().cloned().unwrap_or_else(|| live.chart_spec()),
-            ))
-        };
-        let first = self.panes.first()?.live.as_ref()?;
+        let spec = |p: &Pane| Some(apply_sync(p.kept().cloned().or_else(|| p.chart_spec())?));
+        let first = self.panes.first()?;
         let chart = match first.kept() {
             Some(c) => apply_sync(c.clone()),
-            None if self.grid != Grid::ONE
-                && self
-                    .panes
-                    .iter()
-                    .any(|p| p.live.as_ref().is_some_and(|l| l.kept().is_some())) =>
-            {
-                apply_sync(first.chart_spec())
+            None if self.grid != Grid::ONE && self.panes.iter().any(|p| p.kept().is_some()) => {
+                apply_sync(first.chart_spec()?)
             }
             None => return None,
         };
@@ -1781,9 +1780,27 @@ impl ChartWindow {
         let Some(pane) = self.panes.get_mut(i) else {
             return;
         };
+        // Eine Formel zählt je Ticker gegen `MAX_CHARTS`; die Zelle gibt
+        // ihre bisherigen Reihen frei (Codex Formeln R1).
+        let (freed, needed) = match &wish {
+            Wish::Formula(text) => (
+                pane.streams(),
+                Formula::parse(text).map_or(1, |f| f.symbols().len()),
+            ),
+            Wish::Symbol(_) | Wish::Listed { .. } => (pane.streams(), 1),
+            _ => (0, 0),
+        };
+        if needed > self.room.saturating_add(freed) {
+            log::warn!(
+                "Höchstens {} Charts: Formel nicht geöffnet",
+                super::MAX_CHARTS
+            );
+            return;
+        }
         if !pane.switch(wish) {
             return;
         }
+        self.room = self.room.saturating_add(freed) - needed;
         self.after_pane_switched(i);
     }
 
@@ -1834,12 +1851,13 @@ impl ChartWindow {
 
     /// Ereignis des Workers der Zelle `i`; `true`, wenn der Chart zum
     /// Speichern neu ist.
-    pub(super) fn live_event(&mut self, i: usize, event: LiveEvent) -> bool {
+    pub(super) fn live_event(&mut self, i: usize, chart: u64, event: LiveEvent) -> bool {
         let Some(pane) = self.panes.get_mut(i) else {
             return false;
         };
-        let changed = pane.live_event(event);
-        if changed.kept && self.sync_symbol {
+        let changed = pane.event_from(chart, event);
+        // Eine Formel ist kein Symbol für den Sync.
+        if changed.kept && self.sync_symbol && pane.formula.is_none() {
             self.synced_symbol_kept = pane
                 .live
                 .as_ref()

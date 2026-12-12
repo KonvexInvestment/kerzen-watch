@@ -20,7 +20,7 @@
 //!   Eingabe bleibt stehen und ist als ungültig markiert.
 
 use kw_core::raster::Grid;
-use kw_core::{BarSize, Indicator};
+use kw_core::{BarSize, Formula, Indicator};
 use kw_ib::ib::SymbolMatch;
 use kw_ib::select::InstrumentSpec;
 
@@ -31,6 +31,8 @@ pub const INDICATOR_MARK: char = '/';
 /// Längste Eingabe eines Indikators, etwa `/bollinger 200 2.5` (Codex
 /// Indikatoren R1).
 pub const MAX_INDICATOR_LEN: usize = 24;
+/// Längste Eingabe einer Formel, etwa `(AAPL+MSFT+GOOGL)/3`.
+pub const MAX_FORMULA_LEN: usize = 48;
 /// Höchstens so viele Treffer der Suche unter der Eingabe.
 pub const MAX_CHOICES: usize = 8;
 
@@ -132,6 +134,9 @@ pub enum Wish {
     /// ([`Indicator::parse`]); `/` trennt sie von Tickern wie `ATR` oder
     /// `BB`.
     Indicator(Indicator),
+    /// Formel aus Tickern und Zahlen, etwa `SPY/QQQ` oder `(AAPL+MSFT)/2`
+    /// ([`kw_core::Formula`]), in ihrer Normalform.
+    Formula(String),
 }
 
 /// Liest eine fertige Eingabe; `None`, wenn sie nichts davon ist.
@@ -142,11 +147,19 @@ pub fn parse(text: &str) -> Option<Wish> {
             exchange: None,
         });
     }
-    if let Some(name) = text.trim().strip_prefix('#') {
+    if let Some(name) = text.trim().strip_prefix('#')
+        && !starts_with_contract_term(text)
+    {
         return crate::watchlist::group_name(name).map(Wish::Group);
     }
     if let Some(rest) = text.trim().strip_prefix(INDICATOR_MARK) {
         return Indicator::parse(rest).map(Wish::Indicator);
+    }
+    // Vor Raster und Kerzengröße: `2*SPY` und `1/VIX` beginnen mit Ziffern.
+    if Formula::looks_like(text) {
+        return Formula::parse(text)
+            .ok()
+            .map(|f| Wish::Formula(f.text().to_owned()));
     }
     let text = text.trim().to_ascii_lowercase();
     let first = text.chars().next()?;
@@ -168,8 +181,24 @@ pub fn parse(text: &str) -> Option<Wish> {
         return Some(Wish::BarSize(bar_size));
     }
     let symbol_char = |c: char| c.is_ascii_alphanumeric() || c == '.';
-    (first.is_ascii_alphabetic() && text.chars().all(symbol_char))
+    (first.is_ascii_alphabetic()
+        && text.chars().all(symbol_char)
+        && text.chars().count() <= MAX_LEN)
         .then(|| Wish::Symbol(text.to_ascii_uppercase()))
+}
+
+/// `#756733/SPY`: eine Formel, die mit einem Kontrakt über seine Nummer
+/// beginnt, nicht die Gruppe `756733/SPY`. Gruppennamen aus Ziffern und
+/// Rechenzeichen gibt es so nicht mehr; `#756733-1` ist eine Formel.
+fn starts_with_contract_term(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0
+        && rest[digits..]
+            .trim_start()
+            .starts_with(['+', '-', '*', '/'])
 }
 
 /// Laufende Eingabe.
@@ -291,12 +320,19 @@ impl Entry {
         for c in typed.chars() {
             let group = self.text.starts_with('#');
             let indicator = self.text.starts_with(INDICATOR_MARK);
-            let limit = if group {
-                1 + crate::watchlist::MAX_GROUP_NAME
-            } else if indicator {
+            // Bis zur Länge einer Formel: Was vor dem ersten Rechenzeichen
+            // steht, kann ihr erster Ticker oder eine Zahl sein und geht
+            // nicht verloren (`1000000000000*SPY`, `GOOGL@NASDAQ/QQQ`). Die
+            // Grenze eines Symbols gilt beim Lesen ([`parse`]; Codex Formeln
+            // R1, R2). Eine Gruppe ohne Rechenzeichen hat ihre eigene.
+            let operators = ['+', '-', '*', '/', '(', ')'];
+            let formula = self.text.contains(operators) || operators.contains(&c);
+            let limit = if indicator {
                 MAX_INDICATOR_LEN
+            } else if group && !formula {
+                1 + crate::watchlist::MAX_GROUP_NAME
             } else {
-                MAX_LEN
+                MAX_FORMULA_LEN
             };
             let space_ok = (group || indicator) && c == ' ' && !self.text.ends_with(' ');
             if c.is_control()
@@ -386,6 +422,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formulas_are_read_before_raster_bar_size_and_symbol() {
+        let formula = |t: &str| Some(Wish::Formula(t.to_owned()));
+        assert_eq!(parse("spy/qqq"), formula("SPY/QQQ"));
+        assert_eq!(parse("A-B"), formula("A-B"));
+        assert_eq!(parse("(AAPL+MSFT)/2"), formula("(AAPL+MSFT)/2"));
+        assert_eq!(parse("2*SPY"), formula("2*SPY"));
+        assert_eq!(parse("1/VIX"), formula("1/VIX"));
+        assert_eq!(parse("GLD*1,5+5"), formula("GLD*1.5+5"));
+        assert_eq!(parse("spy@arca/qqq"), formula("SPY@ARCA/QQQ"));
+        assert_eq!(parse("#756733/SPY"), formula("#756733/SPY"));
+        // Gruppen mit `-` bleiben Gruppen, Indikatoren Indikatoren.
+        assert_eq!(parse("#Tech-Werte"), Some(Wish::Group("Tech-Werte".into())));
+        assert!(matches!(parse("/sma 50"), Some(Wish::Indicator(_))));
+        // Kaputte Formeln sind ungültig, nicht ein Symbol.
+        for text in ["SPY/", "(SPY", "SPY//QQQ", "1+2", "A+B+C+D+E+F+G"] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_formula_may_be_longer_than_a_symbol() {
+        let mut entry = Entry::default();
+        entry.type_text("(AAPL+MSFT+GOOGL)/3");
+        assert_eq!(entry.text, "(AAPL+MSFT+GOOGL)/3");
+        assert_eq!(
+            entry.submit(),
+            Some(Wish::Formula("(AAPL+MSFT+GOOGL)/3".into()))
+        );
+        // Leerzeichen fallen weg wie bei Symbolen; keine Tickersuche.
+        entry.type_text("spy / qqq");
+        assert_eq!(entry.text, "SPY/QQQ");
+        assert_eq!(entry.query(), None);
+        // Ohne Rechenzeichen gilt die Grenze eines Symbols beim Absenden;
+        // getippt geht nichts verloren, was noch eine Formel werden kann
+        // (Codex Formeln R2).
+        let mut entry = Entry::default();
+        entry.type_text(&"A".repeat(MAX_LEN + 5));
+        assert_eq!(entry.text.chars().count(), MAX_LEN + 5);
+        assert_eq!(entry.query(), None, "keine Tickersuche über der Grenze");
+        assert_eq!(entry.submit(), None);
+        let mut entry = Entry::default();
+        entry.type_text("1000000000000*spy");
+        assert_eq!(
+            entry.submit(),
+            Some(Wish::Formula("1000000000000*SPY".into()))
+        );
+        let mut entry = Entry::default();
+        entry.type_text(&format!("A+{}", "B".repeat(MAX_FORMULA_LEN)));
+        assert_eq!(entry.text.chars().count(), MAX_FORMULA_LEN);
+        // Ein erster Ticker so lang wie ein Symbol: Das Rechenzeichen danach
+        // macht eine Formel daraus (Codex Formeln R1).
+        let mut entry = Entry::default();
+        entry.type_text("googl@nasdaq/qqq");
+        assert_eq!(entry.text, "GOOGL@NASDAQ/QQQ");
+        assert_eq!(
+            entry.submit(),
+            Some(Wish::Formula("GOOGL@NASDAQ/QQQ".into()))
+        );
+        // Ein Symbol über der Grenze gilt beim Lesen nicht.
+        assert_eq!(parse(&"A".repeat(MAX_LEN + 1)), None);
+    }
+
+    #[test]
     fn digits_are_bar_sizes_and_letters_symbols() {
         for (text, bar_size) in [
             ("1", BarSize::M1),
@@ -411,7 +510,7 @@ mod tests {
             );
         }
         for text in [
-            "", "2", "45", "2d", "1mo", "5x", ".A", "A-B", "#", "#Depot", "#a/b",
+            "", "2", "45", "2d", "1mo", "5x", ".A", "#", "#Depot", "#a/b",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
@@ -624,11 +723,12 @@ mod tests {
 
     #[test]
     fn the_entry_has_a_limit() {
+        // Die Länge einer Formel (ein Symbol prüft `parse` beim Absenden).
         let mut e = Entry::default();
-        e.type_text(&"A".repeat(40));
+        e.type_text(&"A".repeat(MAX_FORMULA_LEN + 10));
         assert_eq!(
             e.overlay_text().unwrap(),
-            format!("Eingabe: {}", "A".repeat(MAX_LEN))
+            format!("Eingabe: {}", "A".repeat(MAX_FORMULA_LEN))
         );
     }
 

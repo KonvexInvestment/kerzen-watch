@@ -21,6 +21,7 @@ pub mod decimal;
 pub mod drawings;
 mod exact;
 pub mod fixture;
+pub mod formula;
 pub mod geometry;
 pub mod holdings;
 pub mod hours;
@@ -75,6 +76,10 @@ pub use drawings::{
     drawing_bar_scene,
 };
 pub use fixture::{Fixture, FixtureError, SCHEMA_VERSION};
+pub use formula::{
+    Formula, FormulaError, FormulaSymbol, MAX_FORMULA_SYMBOLS, PartBars, change_between, combine,
+    formula_tick, value_tick,
+};
 pub use geometry::{
     Column, Direction, DrawingColor, Face, Fill, Hint, Ink, Label, Overlay, Part, Rect, Scene,
     Stroke, Target, TargetTag, TextStyle,
