@@ -54,7 +54,7 @@ pub const MAX_ITEMS: usize = 50;
 /// Kopf der Leiste.
 pub const TITLE: &str = "Watchlist";
 /// Hinweis unten in der Leiste.
-pub const HINT: &str = "+ aufnehmen  - entfernen";
+pub const HINT: &str = "Tasten    + Aufnehmen      − Entfernen";
 
 const HEADER: &str = "# kerzen-watch Watchlist: ein Symbol je Zeile, etwa VX oder SPY@ARCA.\n\
                       # [Name] beginnt eine Gruppe; dahinter zu (eingeklappt) und aktiv.\n\

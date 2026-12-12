@@ -15,7 +15,7 @@ use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::crosshair::price_format_exact;
 use crate::decimal::Tick;
 use crate::drawings::{Drawing, DrawingShape, time_to_index};
-use crate::geometry::{Ink, Label, Overlay, Scene, TextStyle};
+use crate::geometry::{Ink, Label, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_lines::{LineKind, PriceLine};
 use crate::text::TextMetrics;
@@ -447,7 +447,6 @@ impl AlertToastLayout {
 pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
-    let sep = l.scale.round().max(1.0) as i64;
     let accent_w = (3.0 * l.scale).round().max(2.0) as i64;
     let box_h = i64::from(l.metrics.box_height(l.scale));
     let clip = PlotRect {
@@ -456,35 +455,14 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
         width: u32::try_from(l.width.max(0)).unwrap_or(0),
         height: u32::try_from(l.height.max(0)).unwrap_or(0),
     };
-    let push_ov = |scene: &mut Scene, x: i64, y: i64, w: i64, h: i64, ink: Ink| {
-        if w > 0
-            && h > 0
-            && let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
-                i32::try_from(x),
-                i32::try_from(y),
-                u32::try_from(w),
-                u32::try_from(h),
-            )
-        {
-            scene.overlays.push(Overlay { x, y, w, h, ink });
-        }
-    };
-    push_ov(scene, l.x0, l.y0, l.width, l.height, Ink::PanelBack);
-    push_ov(
+    crate::ui::outlined(
         scene,
-        l.x0,
-        l.y0,
-        accent_w,
-        l.height,
+        (l.x0, l.y0, l.width, l.height),
+        l.scale,
+        9.0,
+        Ink::PanelBack,
         Ink::Line(LineKind::Alert),
     );
-    for (x, y, w, h) in [
-        (l.x0, l.y0, l.width, sep),
-        (l.x0, l.y0 + l.height - sep, l.width, sep),
-        (l.x0 + l.width - sep, l.y0, sep, l.height),
-    ] {
-        push_ov(scene, x, y, w, h, Ink::Line(LineKind::Alert));
-    }
     let text_clip = PlotRect {
         x0: i32::try_from(l.x0 + accent_w).unwrap_or(0),
         y0: clip.y0,
@@ -497,6 +475,7 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
         i32::try_from(l.y0 + 2 * l.pad_y + box_h),
     ) {
         scene.labels.push(Label {
+            face: Default::default(),
             text: l.text.clone(),
             left,
             top: top1,
@@ -504,6 +483,7 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
             clip: text_clip,
         });
         scene.labels.push(Label {
+            face: crate::Face::Caption,
             text: l.sub.clone(),
             left,
             top: top2,
@@ -516,6 +496,7 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
         i32::try_from(l.y0 + l.pad_y),
     ) {
         scene.labels.push(Label {
+            face: Default::default(),
             text: "×".into(),
             left,
             top,

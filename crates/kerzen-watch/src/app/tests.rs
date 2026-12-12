@@ -762,7 +762,7 @@ fn overlay_occlusion_clears_countdown_visibility_after_window_menus() {
     // Einstellungsmenü mitten über die Preisachse von Zelle 0 (x ≈ 350..400) legen:
     // `settings_scene` legt eine deckende Ebene über das Countdown-Label.
     let menu = SettingsLayout::new(800, 400, 1.0, METRICS, &Settings::default()).unwrap();
-    settings_scene(&menu, &mut scene);
+    kw_core::settings_scene(&menu, &mut scene);
     w.countdown_drawn = redraw::refresh_countdown_visibility(
         &mut w.panes,
         &scene,
@@ -790,6 +790,7 @@ fn overlay_occlusion_clears_countdown_visibility_after_window_menus() {
             .clone();
         if let Some((dx, dy, cw, ch)) = cover {
             scene.layer().overlays.push(kw_core::Overlay {
+                radius: 0,
                 x: cd.left + dx,
                 y: cd.top + dy,
                 w: cw,

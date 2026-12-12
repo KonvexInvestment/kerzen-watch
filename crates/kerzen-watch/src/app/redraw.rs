@@ -355,7 +355,7 @@ impl ChartWindow {
             }
             // Das Menü der Einstellungen liegt über allem.
             if let Some(m) = menu.as_ref() {
-                settings_scene(m, &mut scene);
+                kw_core::settings::settings_scene_hover(m, self.hover_settings, &mut scene);
             }
             // In-App-Alarm-Toast oben rechts im Chart-Bereich.
             if let Some(t) = toast_box.as_ref() {

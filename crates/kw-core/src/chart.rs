@@ -955,6 +955,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -965,6 +966,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
 
 fn label(text: String, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
     Some(Label {
+        face: Default::default(),
         text,
         left: i32::try_from(left).ok()?,
         top: i32::try_from(top).ok()?,
@@ -1803,13 +1805,13 @@ pub fn chart_scene_styled(
         legend_right = legend_w.min(pw);
         legend_bottom = decor.top + legend_h.min(ph - decor.top);
         cross_boxes.push((0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)));
-        scene.overlays.extend(overlay(
-            0,
-            decor.top,
-            legend_w.min(pw),
-            legend_h.min(ph - decor.top),
-            Ink::LabelBack,
-        ));
+        crate::ui::surface(
+            &mut scene,
+            (0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)),
+            scale,
+            5.0,
+            Ink::PanelBack,
+        );
         for (k, text) in lines.into_iter().enumerate() {
             let top = decor.top + pad_y + k as i64 * box_h;
             scene
@@ -1853,9 +1855,13 @@ pub fn chart_scene_styled(
             legend_right = box_w;
             legend_bottom = decor.top + name_h;
             cross_boxes.push((0, decor.top, box_w, name_h));
-            scene
-                .overlays
-                .extend(overlay(0, decor.top, box_w, name_h, Ink::LabelBack));
+            crate::ui::surface(
+                &mut scene,
+                (0, decor.top, box_w, name_h),
+                scale,
+                5.0,
+                Ink::PanelBack,
+            );
             scene.labels.extend(label(
                 n.to_owned(),
                 pad_x,
@@ -1984,9 +1990,13 @@ pub fn chart_scene_styled(
         if let Some((top, (texts, box_w))) = chosen {
             let left = pw - box_w;
             let height = texts.len() as i64 * box_h + 2 * pad_y;
-            scene
-                .overlays
-                .extend(overlay(left, top, box_w, height, Ink::LabelBack));
+            crate::ui::surface(
+                &mut scene,
+                (left, top, box_w, height),
+                scale,
+                5.0,
+                Ink::LabelBack,
+            );
             cross_boxes.push((left, top, box_w, height));
             for (k, row) in texts.into_iter().enumerate() {
                 let style = if k == 0 || row.starts_with('>') {
@@ -2030,7 +2040,10 @@ pub fn chart_scene_styled(
     }
     let mut last_price_labels: Vec<Label> = Vec::new();
     if let Some((lp_top, lp_h, ink, p_lab, cd_lab)) = last_price_tag {
-        axis_backs.extend(overlay(pw + 1, lp_top, w - pw - 1, lp_h, ink));
+        if let Some(mut tag) = overlay(pw + 1, lp_top, w - pw - 1, lp_h, ink) {
+            tag.radius = (4.0 * scale).round() as u16;
+            axis_backs.push(tag);
+        }
         last_price_labels.push(p_lab);
         last_price_labels.extend(cd_lab);
     }
@@ -2912,7 +2925,7 @@ mod tests {
         let back = scene
             .overlays
             .iter()
-            .find(|o| o.ink == Ink::LabelBack && o.x == 0 && o.y == 40)
+            .find(|o| o.ink == Ink::PanelBack && o.x == 0 && o.y == 40)
             .unwrap();
         assert_eq!(back.h, layout.box_h + 2 * layout.pad_y);
         let s = scene.labels.iter().find(|l| l.text == "lädt").unwrap();
@@ -2935,7 +2948,7 @@ mod tests {
         let name_box = empty
             .overlays
             .iter()
-            .find(|o| o.ink == Ink::LabelBack && o.y == 40)
+            .find(|o| o.ink == Ink::PanelBack && o.y == 40)
             .unwrap();
         let hint = &empty.hints[0];
         assert!(

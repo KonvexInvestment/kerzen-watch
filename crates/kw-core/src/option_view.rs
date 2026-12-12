@@ -900,6 +900,7 @@ fn draw_payoff(scene: &mut Scene, view: &Viewport, layout: &ChartLayout, legs: &
         height: p.height,
     };
     scene.underlays.push(Overlay {
+        radius: 0,
         x: i32::try_from(center.floor() as i64).unwrap_or(i32::MAX),
         y: p.y0,
         w: 1,
@@ -1044,6 +1045,7 @@ fn draw_expiries(
         out.push((
             rect,
             Label {
+                face: Default::default(),
                 text: text.clone(),
                 left: p.x0.saturating_add(l),
                 top: p.y0.saturating_add(t),

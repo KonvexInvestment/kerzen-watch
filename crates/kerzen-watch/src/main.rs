@@ -120,7 +120,7 @@ struct Cli {
         conflicts_with_all = ["lizenzen", "bench"]
     )]
     auto_pan: Option<u64>,
-    /// Lizenz der mitgelieferten Schrift (Fira Mono, SIL OFL 1.1) ausgeben
+    /// Lizenzen der Schriften (Fira Mono und Inter, SIL OFL 1.1) ausgeben
     #[arg(long)]
     lizenzen: bool,
     /// Bench (Beweis 7): 100 000 künstliche Kerzen offscreen, nur im Release-Build
@@ -316,8 +316,9 @@ fn main() -> ExitCode {
     };
     if cli.lizenzen {
         println!(
-            "kerzen-watch: MIT oder Apache-2.0.\n\nMitgelieferte Schrift Fira Mono:\n\n{}",
-            kw_render::text::FONT_LICENSE
+            "kerzen-watch: MIT oder Apache-2.0.\n\nMitgelieferte Schrift Fira Mono:\n\n{}\nInter:\n\n{}",
+            kw_render::text::FONT_LICENSE,
+            kw_render::text::INTER_LICENSE
         );
         return ExitCode::SUCCESS;
     }

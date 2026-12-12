@@ -32,6 +32,7 @@ use crate::geometry::{DrawingColor, Ink, Label, Overlay, Scene, Stroke, TextStyl
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
 use crate::view::PlotRect;
+use crate::{Face, ui};
 
 /// Breite der Werkzeugleiste links in logischen Pixeln.
 pub const RAIL_WIDTH_LOGICAL: f64 = 38.0;
@@ -77,6 +78,7 @@ pub struct ToolRailLayout {
     pub width: i64,
     pub height: i64,
     pub scale: f64,
+    captions: bool,
     /// Tatsächlicher Start-Index (0 = ganz oben), für Blättern in niedrigen Fenstern.
     pub first: usize,
     /// Höchster sinnvoller Start-Index (0, wenn alle Werkzeuge ohne Blättern passen).
@@ -112,17 +114,52 @@ impl ToolRailLayout {
         scale: f64,
         scroll: usize,
     ) -> Option<ToolRailLayout> {
+        Self::fitting(
+            win_width,
+            win_height,
+            top_y,
+            scale,
+            scroll,
+            i64::from(win_width),
+        )
+    }
+
+    /// Die Werkzeugnamen weichen, wenn ein Raster oder eine sichtbare
+    /// Watchlist den Platz brauchen. max_width ist in physischen Pixeln.
+    pub fn fitting(
+        win_width: u32,
+        win_height: u32,
+        top_y: i64,
+        scale: f64,
+        scroll: usize,
+        max_width: i64,
+    ) -> Option<Self> {
         let scale = normalize_scale(scale);
-        let w = (RAIL_WIDTH_LOGICAL * scale).round().max(1.0) as i64;
         let h = i64::from(win_height) - top_y;
-        if w >= i64::from(win_width) || h <= 0 {
+        const LABELED_WIDTH: f64 = 74.0;
+        let captions = max_width >= (LABELED_WIDTH * scale).round() as i64
+            && f64::from(win_width) >= 1040.0 * scale
+            && h as f64 >= 622.0 * scale;
+        let w = ((if captions {
+            LABELED_WIDTH
+        } else {
+            RAIL_WIDTH_LOGICAL
+        }) * scale)
+            .round()
+            .max(1.0) as i64;
+        if w > max_width || w >= i64::from(win_width) || h <= 0 {
             return None;
         }
         let btn = (BUTTON_LOGICAL * scale).round().max(16.0) as i64;
         let gap = (GAP_LOGICAL * scale).round().max(1.0) as i64;
         let div = (DIVIDER_LOGICAL * scale).round().max(5.0) as i64;
-        let bx = (w - 1 - btn).max(0) / 2;
-        let margin_top = (6.0 * scale).round().max(2.0) as i64;
+        let margin_top = (8.0 * scale).round().max(2.0) as i64;
+        let button_width = if captions {
+            w - (8.0 * scale).round() as i64
+        } else {
+            btn
+        };
+        let bx = (w - 1 - button_width).max(0) / 2;
 
         #[derive(Clone, Copy)]
         enum Entry {
@@ -149,6 +186,14 @@ impl ToolRailLayout {
         ];
 
         let total_buttons = plan.iter().filter(|e| matches!(e, Entry::Hit(_))).count();
+        // In der breiten Leiste bleiben alle Namen ohne Blättern sichtbar.
+        let count = total_buttons as i64;
+        let available = h - 2 * margin_top - 3 * div - (count - 1) * gap;
+        let btn = if captions {
+            (available / count).min((51.0 * scale).round() as i64)
+        } else {
+            btn
+        };
         let layout_from =
             |start_btn: usize, y_start: i64, y_end: i64| -> (Vec<RailButton>, Vec<i64>, usize) {
                 let mut buttons = Vec::with_capacity(total_buttons);
@@ -165,7 +210,7 @@ impl ToolRailLayout {
                             if y + btn > y_end {
                                 break;
                             }
-                            buttons.push((bx, y, btn, btn, hit));
+                            buttons.push((bx, y, button_width, btn, hit));
                             y += btn + gap;
                             seen += 1;
                         }
@@ -195,6 +240,7 @@ impl ToolRailLayout {
                 width: w,
                 height: h,
                 scale,
+                captions,
                 first: 0,
                 max_first: 0,
                 buttons: all_btns,
@@ -246,6 +292,7 @@ impl ToolRailLayout {
             width: w,
             height: h,
             scale,
+            captions,
             first,
             max_first,
             buttons,
@@ -316,6 +363,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -364,7 +412,6 @@ pub fn toolrail_scene(
         ));
     }
 
-    let accent_bar_w = (2.0 * l.scale).round().max(1.0) as i64;
     for &(bx, by, bw, bh, hit) in &l.buttons {
         let active = match hit {
             RailHit::Tool(t) => state.active == t,
@@ -374,21 +421,18 @@ pub fn toolrail_scene(
             RailHit::Delete | RailHit::ScrollUp | RailHit::ScrollDown => false,
         };
         let is_hover = hover == Some(hit);
-        if active {
-            scene
-                .overlays
-                .extend(overlay(bx, by, bw, bh, Ink::ActiveCell));
-            scene.overlays.extend(overlay(
-                l.x0,
-                by + (4.0 * l.scale).round() as i64,
-                accent_bar_w,
-                (bh - (8.0 * l.scale).round() as i64).max(2),
-                Ink::Accent,
-            ));
-        } else if is_hover {
-            scene
-                .overlays
-                .extend(overlay(bx, by, bw, bh, Ink::HoverBack));
+        if active || is_hover {
+            ui::surface(
+                scene,
+                (bx, by, bw, bh),
+                l.scale,
+                9.0,
+                if active {
+                    Ink::ActiveCell
+                } else {
+                    Ink::HoverBack
+                },
+            );
         }
         let ink = match hit {
             RailHit::Delete if is_hover && (state.has_selection || state.has_drawings) => {
@@ -397,9 +441,68 @@ pub fn toolrail_scene(
             RailHit::Delete if !state.has_selection && !state.has_drawings => Ink::Axis,
             _ if active => Ink::Accent,
             _ if is_hover => Ink::Drawing(DrawingColor::Gray),
-            _ => Ink::Crosshair,
+            _ => Ink::Icon,
         };
-        draw_rail_icon(scene, (bx, by, bw, bh), hit, state, ink, l.scale, clip);
+        let offset = if l.captions {
+            (15.0 * l.scale).round() as i64
+        } else {
+            0
+        };
+        draw_rail_icon(
+            scene,
+            (bx, by, bw, bh - offset),
+            hit,
+            state,
+            ink,
+            l.scale,
+            clip,
+        );
+        if l.captions {
+            let name = match hit {
+                RailHit::Tool(t) => match t {
+                    DrawTool::Crosshair => "Auswahl",
+                    DrawTool::Trendline => "Trendlinie",
+                    DrawTool::Ray => "Strahl",
+                    DrawTool::HorizontalLine => "Horizontal",
+                    DrawTool::VerticalLine => "Vertikal",
+                    DrawTool::Rectangle => "Rechteck",
+                    DrawTool::Channel => "Kanal",
+                    DrawTool::FibRetracement => "Fibonacci",
+                    DrawTool::Measure => "Messen",
+                },
+                RailHit::ToggleMagnet => "Magnet",
+                RailHit::ToggleStay => "Fixieren",
+                RailHit::ToggleHidden => {
+                    if state.hidden {
+                        "Einblenden"
+                    } else {
+                        "Ausblenden"
+                    }
+                }
+                RailHit::Delete => "Löschen",
+                RailHit::ScrollUp | RailHit::ScrollDown => continue,
+            };
+            let style = match ink {
+                Ink::Accent => TextStyle::Accent,
+                Ink::Drawing(DrawingColor::Red) => TextStyle::Down,
+                Ink::Drawing(_) => TextStyle::Strong,
+                _ => TextStyle::Normal,
+            };
+            let line = (16.0 * l.scale).round() as i64;
+            ui::text(
+                scene,
+                (
+                    bx,
+                    by + bh - line - (3.0 * l.scale).round() as i64,
+                    bw,
+                    line,
+                ),
+                line,
+                name,
+                Face::Tool,
+                style,
+            );
+        }
     }
 }
 
@@ -469,7 +572,7 @@ fn draw_rail_icon(
         strokes: &mut scene.ui_strokes,
         cx: bx as f64 + bw as f64 * 0.5,
         cy: by as f64 + bh as f64 * 0.5,
-        u: bw as f64 / 30.0,
+        u: scale,
         scale,
         ink,
         clip,
@@ -535,15 +638,27 @@ fn draw_rail_icon(
             pen.line(2.5, -5.5, 4.5, -3.5, thin, false);
         }
         RailHit::ToggleMagnet => {
-            // Hufeisen-Magnet (U-Form, Öffnung nach unten).
-            pen.line(-5.5, 6.5, -5.5, -2.0, sw, false);
-            pen.line(5.5, 6.5, 5.5, -2.0, sw, false);
-            pen.line(-5.5, -2.0, -3.5, -6.0, sw, false);
-            pen.line(-3.5, -6.0, 3.5, -6.0, sw, false);
-            pen.line(3.5, -6.0, 5.5, -2.0, sw, false);
-            // Pole unten.
-            pen.line(-7.0, 4.0, -4.0, 4.0, sw, false);
-            pen.line(4.0, 4.0, 7.0, 4.0, sw, false);
+            // Hufeisen mit zwei farblich getrennten Polenden.
+            for dir in [-1.0, 1.0] {
+                for r in [3.0, 7.0] {
+                    pen.line(dir * r, -1.0, dir * r, 6.0, sw, false);
+                    for i in 0..8 {
+                        let angle = |k: i32| std::f64::consts::FRAC_PI_2 * f64::from(k) / 8.0;
+                        let (a, b) = (angle(i), angle(i + 1));
+                        pen.line(
+                            dir * r * a.cos(),
+                            -1.0 - r * a.sin(),
+                            dir * r * b.cos(),
+                            -1.0 - r * b.sin(),
+                            sw,
+                            false,
+                        );
+                    }
+                }
+                for dy in [2.0, 6.0] {
+                    pen.line(dir * 3.0, dy, dir * 7.0, dy, sw, false);
+                }
+            }
         }
         RailHit::ToggleStay => {
             // Schloss / Zeichenmodus-Fixierung.
@@ -559,13 +674,13 @@ fn draw_rail_icon(
             pen.dot(0.0, 3.0);
         }
         RailHit::ToggleHidden => {
-            // Auge (geschlossen durchgestrichen, wenn ausgeblendet).
-            pen.line(-8.0, 0.0, -4.0, -4.5, sw, false);
-            pen.line(-4.0, -4.5, 4.0, -4.5, sw, false);
-            pen.line(4.0, -4.5, 8.0, 0.0, sw, false);
-            pen.line(-8.0, 0.0, -4.0, 4.5, sw, false);
-            pen.line(-4.0, 4.5, 4.0, 4.5, sw, false);
-            pen.line(4.0, 4.5, 8.0, 0.0, sw, false);
+            for sign in [-1.0, 1.0] {
+                let arc = |x: f64| sign * 5.5 * (1.0 - (x / 8.0).powi(2));
+                for k in -8..8 {
+                    let x = f64::from(k);
+                    pen.line(x, arc(x), x + 1.0, arc(x + 1.0), sw, false);
+                }
+            }
             pen.dot(0.0, 0.0);
             if state.hidden {
                 pen.line(-7.0, 6.5, 7.0, -6.5, sw, false);
@@ -646,18 +761,17 @@ pub fn tooltip_scene(
 
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
-    let b = scale.round().max(1.0) as i64;
-    scene.overlays.extend(overlay(x0, y0, w, h, Ink::LabelBack));
-    for (rx, ry, rw, rh) in [
-        (x0, y0, w, b),
-        (x0, y0 + h - b, w, b),
-        (x0, y0, b, h),
-        (x0 + w - b, y0, b, h),
-    ] {
-        scene.overlays.extend(overlay(rx, ry, rw, rh, Ink::Axis));
-    }
+    ui::outlined(
+        scene,
+        (x0, y0, w, h),
+        scale,
+        7.0,
+        Ink::HoverBack,
+        Ink::LabelBack,
+    );
     if let (Ok(left), Ok(top)) = (i32::try_from(x0 + pad_x), i32::try_from(y0 + pad_y)) {
         scene.labels.push(Label {
+            face: Face::Button,
             text: text.to_owned(),
             left,
             top,
@@ -679,7 +793,7 @@ mod tests {
     #[test]
     fn rail_lays_out_all_tools_and_controls() {
         let l = ToolRailLayout::new(1200, 700, 32, 1.0).unwrap();
-        assert_eq!(l.width, 38);
+        assert_eq!(l.width, 74);
         assert_eq!(l.y0, 32);
         assert_eq!(l.buttons.len(), 13);
         let first = l.buttons[0];
@@ -687,7 +801,7 @@ mod tests {
             l.hit(first.0 as f64 + 5.0, first.1 as f64 + 5.0),
             Some(RailHit::Tool(DrawTool::Crosshair))
         );
-        assert_eq!(l.hit(40.0, first.1 as f64 + 5.0), None);
+        assert_eq!(l.hit(74.0, first.1 as f64 + 5.0), None);
         assert!(
             l.tooltip_at(
                 first.0 as f64 + 5.0,
@@ -709,7 +823,38 @@ mod tests {
             &mut scene,
         );
         assert!(!scene.ui_strokes.is_empty());
-        assert!(scene.overlays.iter().any(|o| o.ink == Ink::Accent));
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == Ink::ActiveCell && o.radius > 0)
+        );
+        assert_eq!(scene.labels.len(), 13);
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|l| l.text == "Trendlinie" && l.style == TextStyle::Accent)
+        );
+    }
+
+    #[test]
+    fn labels_yield_to_charts_and_the_watchlist() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let (w, h, top) = ((1300.0 * s) as u32, (700.0 * s) as u32, (53.0 * s) as i64);
+            let rail = ToolRailLayout::fitting(w, h, top, s, 0, (40.0 * s) as i64).unwrap();
+            assert!(!rail.captions);
+            assert_eq!(rail.buttons.len(), 13);
+            let full = ToolRailLayout::new(w, h, top, s).unwrap();
+            assert!(full.captions);
+            assert_eq!(full.buttons.len(), 13);
+            for (x, y, w, h, tool) in &full.buttons {
+                assert_eq!(
+                    full.hit((x + w / 2) as f64, (y + h / 2) as f64),
+                    Some(*tool)
+                );
+            }
+        }
     }
 
     #[test]
@@ -748,6 +893,7 @@ mod tests {
     fn tooltip_stays_inside_window_and_occludes_labels_below() {
         let mut scene = Scene::default();
         scene.labels.push(Label {
+            face: Default::default(),
             text: "Alte Zeile".into(),
             left: 50,
             top: 50,

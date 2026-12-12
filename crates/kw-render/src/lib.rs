@@ -92,6 +92,7 @@ impl Renderer {
     ) -> Result<(), TextError> {
         let palette = &self.palette;
         let ink = |o: &kw_core::Overlay| ColoredRect {
+            radius: o.radius,
             x: o.x,
             y: o.y,
             w: o.w,
@@ -110,6 +111,7 @@ impl Renderer {
             rects.extend(p.underlays.iter().map(ink));
             let candles = span(&mut r, p.rects.len());
             rects.extend(p.rects.iter().map(|c| ColoredRect {
+                radius: 0,
                 x: c.x,
                 y: c.y,
                 w: c.w,

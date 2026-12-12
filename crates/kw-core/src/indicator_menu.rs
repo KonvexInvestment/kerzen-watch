@@ -25,7 +25,8 @@ use crate::geometry::{Ink, Scene, TextStyle};
 use crate::indicators::Indicator;
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::topbar::{UiBox, area, label, overlay, push_frame, push_ui_line};
+use crate::topbar::{UiBox, area, label, overlay, push_ui_line};
+use crate::{Face, ui};
 
 /// Beschriftung des Felds in der Kopfleiste.
 pub const INDICATORS_LABEL: &str = "Indikatoren";
@@ -156,6 +157,7 @@ impl IndicatorMenuLayout {
             header_h + sep + rows_n * (box_h + 2 * pad) + hint_h + pad_y
         };
         let (with_hint, row_pad) = [
+            (with_desc, (9.0 * scale).round() as i64),
             (with_desc, pad_y),
             (false, pad_y),
             (false, pad_y / 2),
@@ -231,29 +233,23 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
     let header_h = box_h + 2 * pad_y;
     let clip = area(l.x0, l.y0, l.width, l.height);
 
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0, l.width, l.height, Ink::PanelBack));
-    push_frame(scene, l.x0, l.y0, l.width, l.height, sep, Ink::Axis);
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     scene
         .overlays
         .extend(overlay(l.x0, l.y0 + header_h, l.width, sep, Ink::Axis));
-    scene.labels.extend(label(
+    ui::text(
+        scene,
+        (l.x0 + pad, l.y0, l.width - 2 * pad, header_h),
+        box_h,
         INDICATORS_LABEL,
-        l.x0 + pad,
-        l.y0 + pad_y,
+        Face::Title,
         TextStyle::Strong,
-        clip,
-    ));
+    );
 
     let stroke = (1.6 * l.scale).max(1.0) as f32;
     for r in &l.rows {
         let (rx, ry, rw, rh) = r.rect;
-        if hover == Some(r.entry) {
-            scene
-                .overlays
-                .extend(overlay(rx, ry, rw, rh, Ink::HoverBack));
-        }
+        ui::menu_row(scene, r.rect, l.scale, r.chosen, hover == Some(r.entry));
         let text_top = ry + l.row_pad;
         if r.chosen {
             // Haken links in der Zeile.
@@ -291,13 +287,14 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
             .labels
             .extend(label(&r.name, l.x0 + l.name_x, text_top, style, row_clip));
         if l.with_desc {
-            scene.labels.extend(label(
+            ui::text(
+                scene,
+                (l.x0 + l.desc_x, ry, l.width - l.desc_x - pad / 2, rh),
+                box_h,
                 description(r.entry),
-                l.x0 + l.desc_x,
-                text_top,
+                Face::Body,
                 TextStyle::Normal,
-                row_clip,
-            ));
+            );
         }
     }
     if !l.with_hint {
@@ -308,13 +305,14 @@ pub fn indicator_menu_scene(l: &IndicatorMenuLayout, hover: Option<Indicator>, s
         .last()
         .map_or(l.y0 + header_h, |r| r.rect.1 + r.rect.3)
         + pad_y;
-    scene.labels.extend(label(
+    ui::text(
+        scene,
+        (l.x0 + pad, hint_top, l.width - 2 * pad, box_h),
+        box_h,
         MENU_HINT,
-        l.x0 + pad,
-        hint_top,
+        Face::Caption,
         TextStyle::Normal,
-        clip,
-    ));
+    );
 }
 
 #[cfg(test)]

@@ -1,33 +1,17 @@
-//! Einstellungen (Paket „Einstellungen“): was sie sind, wie sie in
-//! `einstellungen.txt` stehen und das kleine Menü mitten im Fenster.
-//!
-//! ```text
-//! ┌──────────────────────────┐
-//! │ Einstellungen          × │ ← Titel, rechts schließen
-//! ├──────────────────────────┤
-//! │ Farben                   │
-//! │   ● Standard             │ ← gewählt: hell
-//! │   ○ Schwarz (OLED)       │
-//! │ Esc schließt             │ ← gedimmt
-//! └──────────────────────────┘
-//! ```
-//!
-//! Geöffnet wird es mit Befehl + Komma bzw. Strg + Komma oder über
-//! [`MENU_MARK`] rechts im Kopf der Watchlist. Die Wahl gilt sofort für
-//! alle Fenster.
-
+//! Die Einstellungen aus der Benutzerdatei und das Menü in der Fenstermitte.
+//! Die Auswahl gilt sofort für alle Fenster.
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
-use crate::geometry::{Ink, Label, Overlay, Scene, TextStyle};
+use crate::geometry::{Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::view::PlotRect;
+use crate::topbar::overlay;
+use crate::{Face, ui};
+#[cfg(test)]
+use crate::{Label, topbar::area};
 
 /// Zeichen für das Menü rechts im Kopf der Watchlist. Fira Mono hat kein
 /// Zahnrad (`⚙`), wohl aber `≡` (in ihrer Zeichentabelle geprüft).
 pub const MENU_MARK: &str = "≡";
-/// Gewählte und nicht gewählte Möglichkeit.
-const CHOSEN: &str = "●";
-const OTHER: &str = "○";
 const TITLE: &str = "Einstellungen";
 const CLOSE: &str = "×";
 const THEME_TITLE: &str = "Farben";
@@ -248,13 +232,13 @@ pub enum SettingsHit {
     Close,
 }
 
-/// Eine Zeile des Menüs: Lage, Einzug, Trefferbreite, Text, Stil und Treffer.
+/// Eine Zeile des Menüs: Lage, Platz für Schalter, Trefferbreite, Text, Stil und Treffer.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     top: i64,
     col_x: i64,
     col_w: i64,
-    indent: i64,
+    reserve: i64,
     text: String,
     style: TextStyle,
     hit: Option<SettingsHit>,
@@ -295,7 +279,7 @@ impl SettingsLayout {
         let tight_pad_y = (1.0 * scale).round().max(1.0) as i64;
         let box_h = i64::from(metrics.box_height(scale));
         let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
-        let indent = text_w("  ");
+        let reserve = (40.0 * scale).round() as i64;
         let (width, height) = (i64::from(width), i64::from(height));
 
         let options = [
@@ -336,6 +320,8 @@ impl SettingsLayout {
         //    Abschnittsüberschriften/Fußzeile); dazwischen 2-spaltige Variante
         //    (Farben links, Optionen rechts) für breite, aber niedrige Raster.
         let attempts = [
+            ((10.0 * scale).round() as i64, false, true, true),
+            ((7.0 * scale).round() as i64, false, true, true),
             (normal_pad_y, false, true, true),
             (compact_pad_y, false, true, true),
             (compact_pad_y, true, true, true),
@@ -348,7 +334,7 @@ impl SettingsLayout {
                 top: 0,
                 col_x: 0,
                 col_w: 0,
-                indent: 0,
+                reserve: 0,
                 text: TITLE.to_owned(),
                 style: TextStyle::Strong,
                 hit: None,
@@ -363,7 +349,7 @@ impl SettingsLayout {
                         top: top_l,
                         col_x: 0,
                         col_w: 0,
-                        indent: 0,
+                        reserve: 0,
                         text: THEME_TITLE.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -376,8 +362,8 @@ impl SettingsLayout {
                         top: top_l,
                         col_x: 0,
                         col_w: 0,
-                        indent,
-                        text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, theme.label()),
+                        reserve,
+                        text: theme.label().to_owned(),
                         style: if chosen {
                             TextStyle::Crosshair
                         } else {
@@ -393,7 +379,7 @@ impl SettingsLayout {
                         top: top_r,
                         col_x: 0,
                         col_w: 0,
-                        indent: 0,
+                        reserve: 0,
                         text: OPTIONS_TITLE.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -405,8 +391,8 @@ impl SettingsLayout {
                         top: top_r,
                         col_x: 0,
                         col_w: 0,
-                        indent,
-                        text: format!("{} {}", if on { CHOSEN } else { OTHER }, label),
+                        reserve,
+                        text: label.to_owned(),
                         style: if on {
                             TextStyle::Crosshair
                         } else {
@@ -418,12 +404,12 @@ impl SettingsLayout {
                 }
                 let left_w = left_rows
                     .iter()
-                    .map(|r| r.indent + text_w(&r.text))
+                    .map(|r| r.reserve + text_w(&r.text))
                     .max()
                     .unwrap_or(0);
                 let right_w = right_rows
                     .iter()
-                    .map(|r| r.indent + text_w(&r.text))
+                    .map(|r| r.reserve + text_w(&r.text))
                     .max()
                     .unwrap_or(0);
                 let inner = (left_w + col_gap + right_w)
@@ -448,7 +434,7 @@ impl SettingsLayout {
                         top: bottom,
                         col_x: 0,
                         col_w: w,
-                        indent: 0,
+                        reserve: 0,
                         text: FOOTER.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -464,7 +450,7 @@ impl SettingsLayout {
                         top,
                         col_x: 0,
                         col_w: 0,
-                        indent: 0,
+                        reserve: 0,
                         text: THEME_TITLE.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -477,8 +463,8 @@ impl SettingsLayout {
                         top,
                         col_x: 0,
                         col_w: 0,
-                        indent,
-                        text: format!("{} {}", if chosen { CHOSEN } else { OTHER }, theme.label()),
+                        reserve,
+                        text: theme.label().to_owned(),
                         style: if chosen {
                             TextStyle::Crosshair
                         } else {
@@ -494,7 +480,7 @@ impl SettingsLayout {
                         top,
                         col_x: 0,
                         col_w: 0,
-                        indent: 0,
+                        reserve: 0,
                         text: OPTIONS_TITLE.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -506,8 +492,8 @@ impl SettingsLayout {
                         top,
                         col_x: 0,
                         col_w: 0,
-                        indent,
-                        text: format!("{} {}", if on { CHOSEN } else { OTHER }, label),
+                        reserve,
+                        text: label.to_owned(),
                         style: if on {
                             TextStyle::Crosshair
                         } else {
@@ -523,7 +509,7 @@ impl SettingsLayout {
                         top,
                         col_x: 0,
                         col_w: 0,
-                        indent: 0,
+                        reserve: 0,
                         text: FOOTER.to_owned(),
                         style: TextStyle::Normal,
                         hit: None,
@@ -532,7 +518,7 @@ impl SettingsLayout {
                 }
                 let inner = rows
                     .iter()
-                    .map(|r| r.indent + text_w(&r.text))
+                    .map(|r| r.reserve + text_w(&r.text))
                     .max()
                     .unwrap_or(0)
                     .max(text_w(TITLE) + 2 * pad_x + text_w(CLOSE));
@@ -592,76 +578,84 @@ impl SettingsLayout {
     }
 }
 
-/// Hängt das Menü an `scene` an, über allem, was dort schon steht. Texte
-/// zeichnet die Grafik nach allen Flächen; was davon unter dem Menü läge,
-/// fällt deshalb weg, sonst schiene es durch (Bildprüfung Einstellungen).
+/// Ohne Mauszeiger, etwa für die Bildprüfungen.
 pub fn settings_scene(l: &SettingsLayout, scene: &mut Scene) {
-    let (x0, y0) = (l.x0, l.y0);
-    // Eigene Ebene über allem davor, auch über Text.
+    settings_scene_hover(l, None, scene);
+}
+
+pub fn settings_scene_hover(l: &SettingsLayout, hover: Option<SettingsHit>, scene: &mut Scene) {
     let scene = scene.layer();
-    let clip = area(x0, y0, l.width, l.height);
-    scene
-        .overlays
-        .extend(overlay(x0, y0, l.width, l.height, Ink::LabelBack));
-    // Rahmen 1 px in der Farbe der Trennlinien.
-    for (x, y, w, h) in [
-        (x0, y0, l.width, 1),
-        (x0, y0 + l.height - 1, l.width, 1),
-        (x0, y0, 1, l.height),
-        (x0 + l.width - 1, y0, 1, l.height),
-        (x0, y0 + l.row_h + l.pad_y / 2, l.width, 1),
-    ] {
-        scene.overlays.extend(overlay(x, y, w, h, Ink::Axis));
-    }
-    let left = x0 + 2 * l.pad_x;
-    for r in &l.rows {
-        scene.labels.extend(label(
-            &r.text,
-            left + r.col_x + r.indent,
-            y0 + r.top + l.pad_y,
-            r.style,
-            clip,
-        ));
-    }
-    scene.labels.extend(label(
-        CLOSE,
-        x0 + l.close.0 + l.pad_x,
-        y0 + l.pad_y,
-        TextStyle::Strong,
-        clip,
+    let (x, y, w, h) = (l.x0, l.y0, l.width, l.height);
+    let s = l.scale;
+    let sep = s.round().max(1.0) as i64;
+    let line = i64::from(l.metrics.box_height(s));
+    ui::popup(scene, (x, y, w, h), s);
+    scene.overlays.extend(overlay(
+        x + l.pad_x,
+        y + l.row_h + l.pad_y / 2,
+        w - 2 * l.pad_x,
+        sep,
+        Ink::Axis,
     ));
-}
-
-fn area(x0: i64, y0: i64, width: i64, height: i64) -> PlotRect {
-    PlotRect {
-        x0: i32::try_from(x0).unwrap_or(i32::MAX),
-        y0: i32::try_from(y0).unwrap_or(i32::MAX),
-        width: u32::try_from(width.max(0)).unwrap_or(0),
-        height: u32::try_from(height.max(0)).unwrap_or(0),
+    for r in &l.rows {
+        let start = if r.col_x == 0 { x } else { x + w - r.col_w };
+        let rect = (start, y + r.top, r.col_w, l.row_h);
+        let inner = ui::inset(rect, 2 * l.pad_x, 0);
+        let theme = matches!(r.hit, Some(SettingsHit::Theme(_)));
+        let selected = r.style == TextStyle::Crosshair;
+        if r.hit.is_some() && (hover == r.hit || theme && selected) {
+            ui::surface(
+                scene,
+                ui::inset(rect, l.pad_x, sep),
+                s,
+                7.0,
+                if selected && theme {
+                    Ink::ActiveCell
+                } else {
+                    Ink::HoverBack
+                },
+            );
+        }
+        let face = if r.top == 0 {
+            Face::Title
+        } else if r.hit.is_some() {
+            Face::Body
+        } else {
+            Face::Caption
+        };
+        let (left, top, width, height) = inner;
+        ui::text(
+            scene,
+            (left, top, width - r.reserve, height),
+            line,
+            &r.text,
+            face,
+            r.style,
+        );
+        if theme {
+            let d = (14.0 * s).round() as i64;
+            let radio = (left + width - d, top + (height - d) / 2, d, d);
+            ui::outlined(
+                scene,
+                radio,
+                s,
+                7.0,
+                Ink::Background,
+                if selected { Ink::Accent } else { Ink::Icon },
+            );
+            if selected {
+                let pad = (3.0 * s).round() as i64;
+                ui::surface(scene, ui::inset(radio, pad, pad), s, 5.0, Ink::Accent);
+            }
+        } else if r.hit.is_some() {
+            ui::switch(scene, inner, s, selected);
+        }
     }
-}
-
-fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
-    if w <= 0 || h <= 0 {
-        return None;
+    let close = (x + l.close.0, y, l.close.1, l.row_h);
+    if hover == Some(SettingsHit::Close) {
+        ui::surface(scene, ui::inset(close, sep, sep), s, 8.0, Ink::HoverBack);
     }
-    Some(Overlay {
-        x: i32::try_from(x).ok()?,
-        y: i32::try_from(y).ok()?,
-        w: u32::try_from(w).ok()?,
-        h: u32::try_from(h).ok()?,
-        ink,
-    })
-}
-
-fn label(text: &str, left: i64, top: i64, style: TextStyle, clip: PlotRect) -> Option<Label> {
-    Some(Label {
-        text: text.to_owned(),
-        left: i32::try_from(left).ok()?,
-        top: i32::try_from(top).ok()?,
-        style,
-        clip,
-    })
+    ui::text(scene, close, line, CLOSE, Face::Button, TextStyle::Strong);
 }
 
 #[cfg(test)]
@@ -756,16 +750,16 @@ mod tests {
             [
                 ("Einstellungen", TextStyle::Strong),
                 ("Farben", TextStyle::Normal),
-                ("● Standard", TextStyle::Crosshair),
-                ("○ Schwarz (OLED)", TextStyle::Normal),
+                ("Standard", TextStyle::Crosshair),
+                ("Schwarz (OLED)", TextStyle::Normal),
                 ("Anzeige & Handel", TextStyle::Normal),
-                ("● Wochenendhandel (Hyperliquid)", TextStyle::Crosshair),
-                ("○ Vor-/Nachbörse Aktien (ETH)", TextStyle::Normal),
-                ("● Gitterlinien", TextStyle::Crosshair),
-                ("○ Sitzungsgrenzen", TextStyle::Normal),
-                ("○ Levels: Vortag, Vorbörse, Nacht", TextStyle::Normal),
-                ("● Positionen", TextStyle::Crosshair),
-                ("● Alarm-Ton & Mitteilung", TextStyle::Crosshair),
+                ("Wochenendhandel (Hyperliquid)", TextStyle::Crosshair),
+                ("Vor-/Nachbörse Aktien (ETH)", TextStyle::Normal),
+                ("Gitterlinien", TextStyle::Crosshair),
+                ("Sitzungsgrenzen", TextStyle::Normal),
+                ("Levels: Vortag, Vorbörse, Nacht", TextStyle::Normal),
+                ("Positionen", TextStyle::Crosshair),
+                ("Alarm-Ton & Mitteilung", TextStyle::Crosshair),
                 ("Esc schließt", TextStyle::Normal),
                 ("×", TextStyle::Strong),
             ]
@@ -829,28 +823,28 @@ mod tests {
         assert!(
             scene
                 .all_labels()
-                .any(|t| t.text == "● Schwarz (OLED)" && t.style == TextStyle::Crosshair)
-        );
-        assert!(
-            scene.all_labels().any(
-                |t| t.text == "○ Wochenendhandel (Hyperliquid)" && t.style == TextStyle::Normal
-            )
+                .any(|t| t.text == "Schwarz (OLED)" && t.style == TextStyle::Crosshair)
         );
         assert!(
             scene
                 .all_labels()
-                .any(|t| t.text == "● Vor-/Nachbörse Aktien (ETH)"
+                .any(|t| t.text == "Wochenendhandel (Hyperliquid)" && t.style == TextStyle::Normal)
+        );
+        assert!(
+            scene
+                .all_labels()
+                .any(|t| t.text == "Vor-/Nachbörse Aktien (ETH)"
                     && t.style == TextStyle::Crosshair)
         );
         assert!(
             scene
                 .all_labels()
-                .any(|t| t.text == "○ Gitterlinien" && t.style == TextStyle::Normal)
+                .any(|t| t.text == "Gitterlinien" && t.style == TextStyle::Normal)
         );
         // Positionen aus: Zeile leer, ein Klick schaltet sie wieder an.
         let off = scene
             .all_labels()
-            .find(|t| t.text == "○ Positionen")
+            .find(|t| t.text == "Positionen")
             .expect("Zeile Positionen");
         assert_eq!(off.style, TextStyle::Normal);
         assert_eq!(
@@ -863,6 +857,7 @@ mod tests {
     fn text_under_the_menu_is_covered_and_the_rest_stays() {
         let l = SettingsLayout::new(1200, 700, 1.0, METRICS, &Settings::default()).unwrap();
         let text = |left: i64, top: i64| Label {
+            face: Default::default(),
             text: "04:00".into(),
             left: left as i32,
             top: top as i32,

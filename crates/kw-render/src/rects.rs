@@ -10,11 +10,12 @@ use kw_core::Rect;
 
 use crate::color::{Palette, Srgb8};
 
-/// Bytes je Instanz: Rechteck `vec4<f32>` und Farbe `vec4<f32>`.
-pub const INSTANCE_SIZE: u64 = 32;
+/// Bytes je Instanz: Rechteck `vec4<f32>` und Farbe `vec4<f32>`, dazu Radius.
+pub const INSTANCE_SIZE: u64 = 36;
 const UNIFORM_SIZE: u64 = 16;
 
-const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 3] =
+    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
 
 /// Pipeline, Puffer und Zahl der vorbereiteten Instanzen.
 pub struct RectRenderer {
@@ -72,7 +73,11 @@ impl RectRenderer {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState::from(format))],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
             }),
             multiview_mask: None,
             cache: None,
@@ -116,6 +121,7 @@ impl RectRenderer {
         let items: Vec<ColoredRect> = rects
             .iter()
             .map(|r| ColoredRect {
+                radius: 0,
                 x: r.x,
                 y: r.y,
                 w: r.w,
@@ -187,6 +193,7 @@ fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
 /// Rechteck in physischen Pixeln mit Farbe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColoredRect {
+    pub radius: u16,
     pub x: i32,
     pub y: i32,
     pub w: u32,
@@ -208,6 +215,7 @@ pub fn encode(rects: &[ColoredRect]) -> Vec<u8> {
             c[1] as f32,
             c[2] as f32,
             c[3] as f32,
+            f32::from(r.radius),
         ];
         for v in values {
             out.extend_from_slice(&v.to_ne_bytes());
@@ -233,6 +241,7 @@ mod tests {
         };
         let p = Palette::default();
         let item = ColoredRect {
+            radius: 0,
             x: r.x,
             y: r.y,
             w: r.w,

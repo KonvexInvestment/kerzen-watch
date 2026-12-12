@@ -1,3 +1,5 @@
+<img align="right" width="96" src="crates/kerzen-watch/assets/kerzen-watch.png" alt="">
+
 # kerzen-watch
 
 Eine native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Die Daten kommen über die API von Interactive Brokers (TWS), und zwar nur lesend.
@@ -25,7 +27,8 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **macOS:** `scripts/mac-app.sh` baut das Programm und legt es nach „Programme“. Danach startet es per Doppelklick, aus Spotlight oder dem Dock.
 - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows-verknuepfung.ps1` legt Verknüpfungen im Startmenü und auf dem Desktop an. Liegt die TWS auf einem anderen Rechner, einmal mit `--host` starten (siehe unten); die Adresse bleibt gespeichert.
 - **Im Fenster:**
-  - Die Kopfleiste oben im Fenster vereint Symbolsuche, Kerzengrößen (`1m 5m 15m 30m 1h 4h 1D 1W`), den `ETH`-Schalter für Vor-/Nachbörse bei US-Aktien, Indikatoren, Layout-Wahl (`1×1` … `4×4`), Watchlist-Schalter und Einstellungen an einer festen Stelle.
+  - Die Kopfleiste oben im Fenster vereint Symbolsuche, Kerzengrößen (`1m 5m 15m 30m 1h 4h 1D 1W`), den Schalter „Vor-/Nachbörse“ (`ETH`) für US-Aktien, Indikatoren, Layout-Wahl (`1×1` … `4×4`), Watchlist-Schalter und Einstellungen an einer festen Stelle.
+  - Bei ausreichender Fenstergröße stehen die Namen direkt bei den Zeichenwerkzeugen. In schmalen oder niedrigen Fenstern bleiben die Symbole und ihre Hinweise beim Überfahren mit der Maus.
   - Ein Klick ins Symbolfeld links oben (oder einfach lostippen) öffnet die Suche: Symbol (`SPY`, `SPX`, `VX`, `ES`), Kerzengröße (`1`, `5`, `15`, `30`, `60`, `240`, `1d`, `1w`), Raster (`2x2`), Watchlist-Gruppe (`#Name`) oder Indikator (`/sma 50`) eingeben und Enter drücken.
     - Aktien und ETFs: jedes US-Symbol, standardmäßig in der regulären Handelszeit (`RTH`), mit `ETH` (Kopfleiste oder Einstellungen) auf Intraday-Zeiträumen (`1m`–`4h`) samt Vor- und Nachbörse (dezent hinterlegt, `· ETH` in der Legende).
     - Indizes: `SPX`, `XSP`, `NDX`, `RUT`, `VIX`, in der regulären Handelszeit.
@@ -45,7 +48,7 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
 - **Raster:** Ein Fenster zeigt bis zu 4 × 4 Charts nebeneinander.
   - Der Layout-Schalter in der Kopfleiste (z. B. `1×1`) öffnet ein grafisches Menü mit den Vorwahlen `1×1`, `2×1`, `1×2`, `2×2`, `3×2`, `3×3`, `4×3` und `4×4` (Spalten × Zeilen); ein Klick wählt eine. Getippt geht jede Größe bis 4 × 4, etwa `3x2` und Enter.
   - Jeder Chart hat eigene Achsen, Fadenkreuz, Zeichnungen, Positionen und seinen Zustand. Links oben steht sein Ticker samt Kerzengröße (z. B. `SPY · 5m`), mit Fadenkreuz vor dessen Werten.
-  - Im Layout-Menü lassen sich drei Raster-Synchronisationen getrennt schalten: **Zeitraum** (auch direkt über `alle` in der Kopfleiste; wechselt die Kerzengröße aller Zellen), **Symbol** (wechselt das Symbol aller Zellen und behält deren Kerzengrößen) und **Fadenkreuz** (standardmäßig an; zeigt in allen anderen Zellen die senkrechte Linie, Zeit und OHLC-/Indikatorwerte zur selben Zeit).
+  - Im Layout-Menü lassen sich **Zeitraum**, **Symbol** und **Fadenkreuz** einzeln koppeln. „Zeit koppeln“ (in schmalen Fenstern „alle“) in der Kopfleiste übernimmt die Kerzengröße für alle Charts. Bei gekoppeltem Symbol behalten die Charts ihre jeweilige Kerzengröße. Das Fadenkreuz zeigt standardmäßig in allen Charts die senkrechte Linie, die Uhrzeit und die OHLC- und Indikatorwerte zum selben Zeitpunkt.
   - Linien der Positionen stehen im Raster schlicht: nur Stückzahl, Art und Strike wie `-1 P 85`; Breakevens nur gestrichelt mit dem Preis an der Achse.
   - Ein Klick macht einen Chart aktiv; bei mehreren hat er einen hellen Rahmen. Watchlist, ↑/↓, `+`/`-`, Tippen und der Fenstertitel gelten dem aktiven Chart.
   - Neue Charts nehmen die nächsten Symbole der Watchlist, die im Fenster noch fehlen, in der Kerzengröße des aktiven (bei aktivem Symbol-Sync dasselbe Symbol). Ein kleineres Raster schließt die hinteren Charts.
@@ -65,9 +68,9 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Wochenenddaten berühren den IB-Cache und Mitschnitte (`--record`) nicht; sobald IB nach dem Wochenende wieder Daten liefert, verschwindet die Überlagerung automatisch. Unter der Woche bleibt die Hyperliquid-Verbindung komplett inaktiv.
 - **Watchlist:** Rechts in jedem Fenster steht die Watchlist mit letztem Kurs und Änderung zum Vortag, in Gruppen.
   - Ein Klick auf eine Zeile oder ↑/↓ wechselt den Chart des Fensters; die Kerzengröße bleibt. ↑/↓ überspringt Überschriften und eingeklappte Gruppen.
-  - Ein Klick auf eine Überschrift klappt die Gruppe ein (►) oder aus (▼).
+  - Der Pfeil vor der Überschrift zeigt, ob die Gruppe geöffnet ist. Ein Klick klappt sie ein oder aus. Bei langen Listen zeigt der Balken am rechten Rand die Scrollposition.
   - `#` und ein Name, dann Enter, wählt die Gruppe, in die `+` aufnimmt, etwa `#Ideen` oder `#Global Tech`; gibt es sie nicht, wird sie angelegt. Bei mehreren Gruppen markiert ein grauer Balken links die gewählte.
-  - `+` (oder der `+`-Knopf oben rechts in der Watchlist) nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
+  - `+` (oder „+ Aufnehmen“ oben rechts in der Watchlist) nimmt den Chart des Fensters in die gewählte Gruppe auf, `-` entfernt ihn dort (steht er dort nicht, aus der ersten Gruppe mit ihm). Ein Symbol darf in mehreren Gruppen stehen. Eine leere Gruppe verschwindet, solange es eine andere gibt.
   - **Depot:** Ganz oben steht von selbst die Gruppe „Depot“ mit den Basiswerten der offenen Positionen, mit Kurs und Tagesänderung wie jede Zeile. Ein Klick öffnet genau den Kontrakt der Position, bei Optionen auf Futures also den Monat, auf den sie laufen, auch bei Währungen oder Anleihen. Solche Zeilen tragen den Namen des Kontrakts mit Monat, etwa `ESZ6`. Positionen, deren Kontrakt die TWS nicht kennt, etwa nach einer Kapitalmaßnahme, fehlen im Depot. Damit der Start die TWS nicht auf einmal belastet, holt das Programm Kurse nur fürs Depot, Angaben der Optionen und vorgeladene Kerzen erst 30 Sekunden nach dem Verbinden und dann höchstens alle 2,5 Sekunden eine; die Gruppe füllt sich also in den ersten Minuten nach und nach.
   - Befehl + L (Windows: Strg + L) oder der Watchlist-Schalter in der Kopfleiste blendet die Leiste ein und aus.
   - Die Liste gilt für alle Fenster und steht in `watchlist.txt` neben den gespeicherten Fenstern, ein Symbol je Zeile. `[Name]` beginnt eine Gruppe, dahinter `zu` für eingeklappt und `aktiv` für die gewählte. Eine Datei ohne Gruppen bleibt gültig; ihre Symbole bilden die Gruppe „Watchlist“. Beim ersten Start enthält sie SPY, RTY und VX. Höchstens 50 verschiedene Symbole, denn jedes belegt bei IB eine Kurszeile.
@@ -82,14 +85,14 @@ Gebaut wird in fünf Scheiben, von klein nach groß:
   - Aktien, Indizes und Futures: eine Linie am Einstand, etwa `+100 @ 551.20`.
   - Optionen auf Futures stehen im Chart genau des Kontrakts, auf den sie laufen; zeigt der Chart einen anderen Monat, fehlen sie dort. Diesen Chart öffnet ein Klick auf die Zeile in der Gruppe „Depot“. VIX-Optionen stehen im VIX-Chart und im VX-Future mit demselben Verfall.
   - Liegt eine Linie außerhalb der Ansicht, steht ihr Text mit ▲ oder ▼ am oberen bzw. unteren Rand.
-  - Symbole mit Position haben in der Watchlist einen orangen Punkt.
+  - Symbole mit Position haben in der Watchlist einen orangen Punkt. Beim Überfahren der Zeile erklärt die Fußzeile die Markierung.
   - Die Positionen werden nur gelesen. Die Kontonummer wird nirgends gespeichert, angezeigt oder ins Log geschrieben.
   - Der Schalter **Positionen** (Einstellungen oder Rechtsklick im Chart, `positionen=an|aus` in `einstellungen.txt`, Vorgabe an) blendet in allen Charts Positionslinien, Kennzahlen, erwartete Bewegung, Verfallsmarken und Auszahlungsprofil aus und beendet die Kursabos der Kennzahlen; eigene Linien, Zeichnungen, Alarme, Levels und die Gruppe „Depot“ bleiben.
 - **Anleihe-Futures:** US-Anleihe-Futures (ZB, UB, ZN, TN, ZF, ZT) stehen wie an der Börse in Punkten und Zweiunddreißigsteln: `112'16.5` heißt 112 Punkte und 16,5/32.
   - Das gilt überall: Watchlist, Preisachse, Fadenkreuz, Werte der Kerze, Positionslinien mit Strike und eigene Linien.
   - Die Preisachse läuft in Schritten von Zweiunddreißigsteln, etwa 112'08, 112'16, 112'24.
   - Alle anderen Instrumente bleiben dezimal.
-- **Durchgehende Futures:** Bei einer Futures-Wurzel ohne Monat (`ES`, `NQ`, `RTY`, `VX` …) schaltet „fortl.“ in der Kopfleiste (an der Stelle von `ETH`) den Chart auf die fortlaufende Reihe über die Rolls. Der aktuelle Kontrakt steht mit echten Kursen ab seinem Roll; davor folgen die Vormonate, verschoben um die Preislücke am jeweiligen Roll (Schluss des neuen minus Schluss des alten Kontrakts in der letzten gemeinsamen Kerze davor). So springt die Reihe an den Verfällen nicht, und die Historie reicht zurück, soweit IB Kerzen abgelaufener Kontrakte liefert.
+- **Durchgehende Futures:** Bei einer Futures-Wurzel ohne Monat (`ES`, `NQ`, `RTY`, `VX` …) schaltet „Fortlaufend“ (bei wenig Platz „fortl.“) in der Kopfleiste den Chart auf die fortlaufende Reihe über die Rolls. Der aktuelle Kontrakt steht mit echten Kursen ab seinem Roll. Davor folgen die Vormonate, verschoben um die Preislücke am jeweiligen Roll (Schluss des neuen minus Schluss des alten Kontrakts in der letzten gemeinsamen Kerze davor). So springt die Reihe an den Verfällen nicht, und die Historie reicht zurück, soweit IB Kerzen abgelaufener Kontrakte liefert.
   - Jeder Roll ist eine dezente senkrechte gestrichelte Linie an der Grenze der Kerze, ab der der neue Kontrakt gilt, mit kurzer Beschriftung oben, etwa `Roll H7`. Fehlt vor einem Roll eine gemeinsame Kerze zum Vergleich, endet die Historie dort: Davor wird nichts angehängt, die Linie steht blasser am Anfang der Reihe, und die Beschriftung trägt ein Fragezeichen (`Roll H7 ?`).
   - Gerollt wird nach der Regel der Wurzel, Tage vor dem Verfall. Ab dem Roll zeigt der fortlaufende Chart schon den nächsten Kontrakt, auch wenn der alte noch handelt; läuft der Chart über den Roll, wechselt er von selbst.
   - Titel und Chart heißen dann `ES fortl.`; Preislinie, Live-Kerzen, Positionen und Alarme gelten dem aktuellen Kontrakt. Hat er noch keine Kerze (etwa kurz nach dem Roll), zeigt der Chart die Historie ohne Preislinie, und Alarme warten auf seine erste Kerze.
@@ -134,4 +137,4 @@ Das Projekt ist ein Werkzeug- und Lernprojekt und keine Anlageberatung.
 
 Wahlweise unter [MIT](LICENSE-MIT) oder [Apache-2.0](LICENSE-APACHE).
 
-Ausgenommen ist die mitgelieferte Schrift Fira Mono (`crates/kw-render/assets/FiraMono-Medium.ttf`, © Mozilla Foundation und Telefonica S.A.). Sie steht unter der [SIL Open Font License 1.1](crates/kw-render/assets/FiraMono-LICENSE). Das Programm enthält die Schrift; `kerzen-watch --lizenzen` gibt ihren Lizenztext aus.
+Die mitgelieferten Schriften [Fira Mono](crates/kw-render/assets/FiraMono-LICENSE) (© Mozilla Foundation und Telefonica S.A.) und [Inter](crates/kw-render/assets/Inter-LICENSE) (© The Inter Project Authors) stehen unter der SIL Open Font License 1.1. `kerzen-watch --lizenzen` gibt beide Lizenztexte aus.

@@ -1349,6 +1349,7 @@ fn make_label(
     clip: PlotRect,
 ) -> Option<Label> {
     Some(Label {
+        face: Default::default(),
         text,
         left: i32::try_from(left).ok()?,
         top: i32::try_from(top).ok()?,
@@ -1954,6 +1955,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -1972,19 +1974,7 @@ pub fn drawing_bar_scene(
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let clip = area(l.x0, l.y0, l.width, l.height);
-    let b = l.scale.round().max(1.0) as i64;
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0, l.width, l.height, Ink::PanelBack));
-    for (x, y, w, h) in [
-        (l.x0, l.y0, l.width, b),
-        (l.x0, l.y0 + l.height - b, l.width, b),
-        (l.x0, l.y0, b, l.height),
-        (l.x0 + l.width - b, l.y0, b, l.height),
-    ] {
-        scene.overlays.extend(overlay(x, y, w, h, Ink::Axis));
-    }
-
+    crate::ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     let push_ui = |scene: &mut Scene,
                    x0: f64,
                    y0: f64,
@@ -2013,27 +2003,25 @@ pub fn drawing_bar_scene(
         match hit {
             DrawingBarHit::Color(c) => {
                 let chosen = drawing.color == c;
+                let rect = (ix, iy, iw, ih);
                 if chosen || is_hover {
-                    scene.overlays.extend(overlay(
-                        ix,
-                        iy,
-                        iw,
-                        ih,
-                        if chosen {
-                            Ink::Crosshair
-                        } else {
-                            Ink::HoverBack
-                        },
-                    ));
+                    crate::ui::outlined(
+                        scene,
+                        rect,
+                        l.scale,
+                        10.0,
+                        Ink::PanelBack,
+                        if chosen { Ink::Icon } else { Ink::Accent },
+                    );
                 }
                 let inset = (3.0 * l.scale).round().max(2.0) as i64;
-                scene.overlays.extend(overlay(
-                    ix + inset,
-                    iy + inset,
-                    (iw - 2 * inset).max(2),
-                    (ih - 2 * inset).max(2),
+                crate::ui::surface(
+                    scene,
+                    crate::ui::inset(rect, inset, inset),
+                    l.scale,
+                    8.0,
                     Ink::Drawing(c),
-                ));
+                );
             }
             DrawingBarHit::ToggleStyle => {
                 if is_hover || drawing.style == LineStyle::Dashed {
@@ -2097,6 +2085,7 @@ pub fn drawing_bar_scene(
                     i32::try_from(iy + (ih - th) / 2),
                 ) {
                     scene.labels.push(Label {
+                        face: Default::default(),
                         text: text.to_owned(),
                         left,
                         top,

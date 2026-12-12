@@ -5,10 +5,9 @@
 //! kompakte Abstände um.
 
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
-use crate::geometry::{Ink, Label, Overlay, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::view::PlotRect;
+use crate::{Face, Ink, Scene, TextStyle, ui};
 
 /// Aktion eines Eintrags im Rechtsklick-Kontextmenü.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +76,7 @@ struct MenuRow {
     top: i64,
     height: i64,
     text: String,
-    style: TextStyle,
+    active: Option<bool>,
     entry_index: usize,
 }
 
@@ -117,17 +116,10 @@ impl ContextMenuLayout {
         let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
         let tight_pad_y = (1.0 * scale).round().max(1.0) as i64;
 
-        let formatted: Vec<Option<(String, TextStyle)>> = entries
+        let formatted: Vec<_> = entries
             .iter()
             .map(|e| match e {
-                ContextEntry::Item { label, active, .. } => {
-                    let (text, style) = match active {
-                        Some(true) => (format!("● {label}"), TextStyle::Crosshair),
-                        Some(false) => (format!("○ {label}"), TextStyle::Normal),
-                        None => (format!("  {label}"), TextStyle::Normal),
-                    };
-                    Some((text, style))
-                }
+                ContextEntry::Item { label, active, .. } => Some((label, *active)),
                 ContextEntry::Separator => None,
             })
             .collect();
@@ -135,7 +127,14 @@ impl ContextMenuLayout {
         let max_text_w = formatted
             .iter()
             .flatten()
-            .map(|(t, _)| text_w(t))
+            .map(|(t, on)| {
+                text_w(t)
+                    + if on.is_some() {
+                        (36.0 * scale).round() as i64
+                    } else {
+                        0
+                    }
+            })
             .max()
             .unwrap_or(0);
         let w = max_text_w + 4 * pad_x;
@@ -147,6 +146,7 @@ impl ContextMenuLayout {
         // nicht komplett, entfallen Trennlinien zuerst, danach nur so viele
         // Zeilen wie ins Fenster passen (mindestens die primären Aktionen oben).
         for (pad_y, keep_seps) in [
+            ((9.0 * scale).round() as i64, true),
             (normal_pad_y, true),
             (compact_pad_y, true),
             (tight_pad_y, true),
@@ -163,12 +163,12 @@ impl ContextMenuLayout {
             let mut top = pad_y;
             for (idx, item) in formatted.iter().enumerate() {
                 match item {
-                    Some((text, style)) => {
+                    Some((text, active)) => {
                         rows.push(MenuRow {
                             top,
                             height: row_h,
-                            text: text.clone(),
-                            style: *style,
+                            text: (*text).clone(),
+                            active: *active,
                             entry_index: idx,
                         });
                         top += row_h;
@@ -245,72 +245,44 @@ pub fn context_menu_scene(l: &ContextMenuLayout, hover: Option<usize>, scene: &m
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
-    let clip = PlotRect {
-        x0: i32::try_from(l.x0).unwrap_or(0),
-        y0: i32::try_from(l.y0).unwrap_or(0),
-        width: u32::try_from(l.width.max(0)).unwrap_or(0),
-        height: u32::try_from(l.height.max(0)).unwrap_or(0),
-    };
-    let push_ov = |scene: &mut Scene, x: i64, y: i64, w: i64, h: i64, ink: Ink| {
-        if w > 0
-            && h > 0
-            && let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
-                i32::try_from(x),
-                i32::try_from(y),
-                u32::try_from(w),
-                u32::try_from(h),
-            )
-        {
-            scene.overlays.push(Overlay { x, y, w, h, ink });
-        }
-    };
-    push_ov(scene, l.x0, l.y0, l.width, l.height, Ink::PanelBack);
-    for (x, y, w, h) in [
-        (l.x0, l.y0, l.width, sep),
-        (l.x0, l.y0 + l.height - sep, l.width, sep),
-        (l.x0, l.y0, sep, l.height),
-        (l.x0 + l.width - sep, l.y0, sep, l.height),
-    ] {
-        push_ov(scene, x, y, w, h, Ink::Axis);
-    }
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     for &sy in &l.separators {
-        push_ov(
-            scene,
+        scene.overlays.extend(crate::topbar::overlay(
             l.x0 + l.pad_x,
             l.y0 + sy,
             l.width - 2 * l.pad_x,
             sep,
             Ink::Axis,
-        );
+        ));
     }
     for r in &l.rows {
         let is_hover = hover == Some(r.entry_index);
+        let rect = (l.x0, l.y0 + r.top, l.width, r.height);
         if is_hover {
-            push_ov(
+            ui::surface(
                 scene,
-                l.x0 + sep,
-                l.y0 + r.top,
-                l.width - 2 * sep,
-                r.height,
+                ui::inset(rect, l.pad_x, sep),
+                l.scale,
+                7.0,
                 Ink::HoverBack,
             );
         }
-        if let (Ok(left), Ok(top)) = (
-            i32::try_from(l.x0 + 2 * l.pad_x),
-            i32::try_from(l.y0 + r.top + l.pad_y),
-        ) {
-            scene.labels.push(Label {
-                text: r.text.clone(),
-                left,
-                top,
-                style: if is_hover {
-                    TextStyle::Crosshair
-                } else {
-                    r.style
-                },
-                clip,
-            });
+        let inner = ui::inset(rect, 2 * l.pad_x, 0);
+        if let Some(on) = r.active {
+            ui::switch(scene, inner, l.scale, on);
         }
+        ui::text(
+            scene,
+            inner,
+            i64::from(l.metrics.box_height(l.scale)),
+            &r.text,
+            Face::Body,
+            if is_hover || r.active == Some(true) {
+                TextStyle::Crosshair
+            } else {
+                TextStyle::Normal
+            },
+        );
     }
 }
 
@@ -369,7 +341,7 @@ mod tests {
         // trifft über seine Zeile.
         let label = scene
             .all_labels()
-            .find(|t| t.text == "○ Positionen")
+            .find(|t| t.text == "Positionen")
             .expect("Eintrag Positionen");
         assert_eq!(label.style, TextStyle::Normal);
         assert_eq!(
@@ -388,6 +360,6 @@ mod tests {
             .all_labels()
             .map(|t| (t.text.as_str(), t.style))
             .collect();
-        assert_eq!(texts, [("● Positionen", TextStyle::Crosshair)]);
+        assert_eq!(texts, [("Positionen", TextStyle::Crosshair)]);
     }
 }

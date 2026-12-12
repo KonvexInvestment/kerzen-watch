@@ -20,7 +20,8 @@ use crate::chart_style::ChartStyle;
 use crate::geometry::{Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::topbar::{UiBox, area, label, overlay, push_frame, push_ui_line};
+use crate::topbar::{UiBox, area, overlay, push_ui_line};
+use crate::{Face, ui};
 
 /// Überschrift des Menüs.
 pub const CHART_STYLE_TITLE: &str = "Darstellung";
@@ -57,6 +58,7 @@ pub struct ChartStyleMenuLayout {
     desc_x: i64,
     /// Mit Beschreibungen (sonst zu schmal).
     with_desc: bool,
+    row_pad: i64,
 }
 
 impl ChartStyleMenuLayout {
@@ -73,7 +75,12 @@ impl ChartStyleMenuLayout {
         let scale = normalize_scale(scale);
         let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
         let pad = (10.0 * scale).round() as i64;
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let pad_y = (if f64::from(win_h) >= 260.0 * scale {
+            9.0
+        } else {
+            PAD_Y_LOGICAL
+        } * scale)
+            .round() as i64;
         let box_h = i64::from(metrics.box_height(scale));
         let row_h = box_h + 2 * pad_y;
         let check_w = (18.0 * scale).round() as i64;
@@ -125,6 +132,7 @@ impl ChartStyleMenuLayout {
             name_x: pad + check_w,
             desc_x: pad + check_w + name_w + col_gap,
             with_desc,
+            row_pad: pad_y,
         })
     }
 
@@ -155,34 +163,34 @@ pub fn chart_style_menu_scene(
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let pad = (10.0 * l.scale).round() as i64;
-    let pad_y = (PAD_Y_LOGICAL * l.scale).round() as i64;
+    let pad_y = l.row_pad;
     let box_h = i64::from(l.metrics.box_height(l.scale));
     let header_h = box_h + 2 * pad_y;
     let clip = area(l.x0, l.y0, l.width, l.height);
 
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0, l.width, l.height, Ink::PanelBack));
-    push_frame(scene, l.x0, l.y0, l.width, l.height, sep, Ink::Axis);
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     scene
         .overlays
         .extend(overlay(l.x0, l.y0 + header_h, l.width, sep, Ink::Axis));
-    scene.labels.extend(label(
+    ui::text(
+        scene,
+        (l.x0 + pad, l.y0, l.width - 2 * pad, header_h),
+        box_h,
         CHART_STYLE_TITLE,
-        l.x0 + pad,
-        l.y0 + pad_y,
+        Face::Title,
         TextStyle::Strong,
-        clip,
-    ));
+    );
 
     let stroke = (1.6 * l.scale).max(1.0) as f32;
     for &((rx, ry, rw, rh), style) in &l.rows {
-        if hover == Some(style) {
-            scene
-                .overlays
-                .extend(overlay(rx, ry, rw, rh, Ink::HoverBack));
-        }
         let chosen = style == l.current;
+        ui::menu_row(
+            scene,
+            (rx, ry, rw, rh),
+            l.scale,
+            chosen,
+            hover == Some(style),
+        );
         if chosen {
             // Haken links in der Zeile.
             let cx = (l.x0 + pad) as f64;
@@ -209,28 +217,28 @@ pub fn chart_style_menu_scene(
                 clip,
             );
         }
-        let text_top = ry + pad_y;
-        let row_clip = area(rx, ry, rw, rh);
         let name_style = if chosen {
             TextStyle::Crosshair
         } else {
             TextStyle::Strong
         };
-        scene.labels.extend(label(
+        ui::text(
+            scene,
+            (l.x0 + l.name_x, ry, l.desc_x - l.name_x, rh),
+            box_h,
             style.label(),
-            l.x0 + l.name_x,
-            text_top,
+            Face::Body,
             name_style,
-            row_clip,
-        ));
+        );
         if l.with_desc {
-            scene.labels.extend(label(
+            ui::text(
+                scene,
+                (l.x0 + l.desc_x, ry, l.width - l.desc_x - pad / 2, rh),
+                box_h,
                 description(style),
-                l.x0 + l.desc_x,
-                text_top,
+                Face::Body,
                 TextStyle::Normal,
-                row_clip,
-            ));
+            );
         }
     }
 }
@@ -292,14 +300,24 @@ mod tests {
                 .iter()
                 .all(|k| (ry as f32..(ry + rh) as f32).contains(&k.y0))
         );
-        let ((hx, hy, ..), _) = l.rows[2];
-        assert!(
-            menu.overlays
-                .iter()
-                .any(|o| o.ink == Ink::HoverBack && (i64::from(o.x), i64::from(o.y)) == (hx, hy))
+        let ((hx, hy, hw, hh), _) = l.rows[2];
+        let hovered = menu
+            .overlays
+            .iter()
+            .find(|o| o.ink == Ink::HoverBack)
+            .unwrap();
+        assert_eq!(
+            (
+                i64::from(hovered.x),
+                i64::from(hovered.y),
+                i64::from(hovered.w),
+                i64::from(hovered.h)
+            ),
+            ui::inset((hx, hy, hw, hh), 8, 2)
         );
-        // Das Menü verdeckt den Text darunter.
-        assert!(scene.layer_covers(l.x0 as i32 + 4, l.y0 as i32 + 4, 20, 10));
+        // Die Rundung lässt die Ecke frei, der Innenbereich ist deckend.
+        assert!(!scene.layer_covers(l.x0 as i32, l.y0 as i32, 1, 1));
+        assert!(scene.layer_covers(l.x0 as i32 + 8, l.y0 as i32 + 8, 20, 10));
     }
 
     #[test]

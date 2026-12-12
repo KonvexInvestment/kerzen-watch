@@ -26,10 +26,11 @@ use crate::raster::Grid;
 use crate::text::TextMetrics;
 use crate::toolbar::SYNC_LABEL;
 use crate::view::PlotRect;
+use crate::{Face, ui};
 
-/// Vertikaler Innenabstand der Kopfleiste in logischen Pixeln (ergibt ca. 32 px
+/// Vertikaler Innenabstand der Kopfleiste in logischen Pixeln (ergibt ca. 52 px
 /// Gesamthöhe bei 16 px Zeilenhöhe).
-const BAR_PAD_Y_LOGICAL: f64 = 8.0;
+const BAR_PAD_Y_LOGICAL: f64 = 18.0;
 /// Mindestbreite des Symbolfelds in Zeichen (inkl. Suchsymbol).
 const SYMBOL_MIN_CHARS: usize = 10;
 /// Breite des Symbolfelds in Zeichen, bis zu der es zugunsten der aktiven
@@ -127,7 +128,8 @@ pub struct TopBarLayout {
     pub scale: f64,
     metrics: TextMetrics,
     pad_x: i64,
-    pad_y: i64,
+    roomy: bool,
+    wide: bool,
     /// Rechteck des Symbol-/Suchfelds `(x, y, w, h)` für die Verankerung der
     /// Suchliste darunter.
     pub symbol_box: (i64, i64, i64, i64),
@@ -174,12 +176,25 @@ impl TopBarLayout {
             return None;
         }
         let inner_h = bar_h - sep;
-        let btn_pad_y = (4.0 * scale).round().max(2.0) as i64;
+        let px = |n: f64| (n * scale).round() as i64;
+        // Im Raster braucht „Zeit koppeln“ zusätzlichen Platz. Die
+        // Beschriftungen weichen vor den acht Zeitintervallen.
+        let has_sync = state.can_switch && state.grid.count() > 1;
+        let roomy = ww >= px(if has_sync { 1040.0 } else { 990.0 });
+        let wide = ww >= px(if has_sync { 1310.0 } else { 1200.0 });
+        let start = if roomy { px(60.0) } else { pad_x };
+        let btn_pad_y = (9.0 * scale).round().max(2.0) as i64;
         let btn_y = btn_pad_y;
         let btn_h = (inner_h - 2 * btn_pad_y).max(1);
         let gap = (4.0 * scale).round().max(2.0) as i64;
-        let div_gap = (8.0 * scale).round().max(4.0) as i64;
-        let icon_btn_w = (30.0 * scale).round().max(20.0) as i64;
+        let div_gap = px(if roomy { 16.0 } else { 8.0 }).max(4);
+        let icon_btn_w = px(if roomy { 36.0 } else { 30.0 }).max(20);
+        let settings_w = if ww >= px(1440.0) {
+            px(140.0)
+        } else {
+            icon_btn_w
+        };
+        let list_w = if wide { px(104.0) } else { icon_btn_w };
         let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
 
         let mut fields = Vec::with_capacity(14);
@@ -188,22 +203,29 @@ impl TopBarLayout {
         // Platz der linken Gruppe: Symbolfeld und aktive Kerzengröße gehen
         // den verzichtbaren Feldern rechts vor. `need(sym)` ist das rechte
         // Ende der linken Gruppe bei einem Symbolfeld der Breite `sym`.
-        let size_w = |size: BarSize| text_w(size.label()) + (12.0 * scale).round() as i64;
-        let search_icon_w = (18.0 * scale).round() as i64;
+        let size_w = |size: BarSize| text_w(size.label()) + px(if wide { 18.0 } else { 12.0 });
+        let search_icon_w = px(if roomy { 24.0 } else { 18.0 });
         let chars_w = |n: usize| (n as f64 * metrics.advance * scale).ceil() as i64;
         let sym_base = pad_x + search_icon_w + chars_w(SYMBOL_MIN_CHARS) + pad_x;
         let sym_short = pad_x + search_icon_w + chars_w(SYMBOL_SHORT_CHARS) + pad_x;
         let tail = state.bar_size.map_or(0, |s| div_gap + size_w(s));
-        let need = |sym: i64| pad_x + sym + tail;
+        let need = |sym: i64| start + sym + tail;
 
         // Breiten der Felder rechts.
-        let icon_space = (18.0 * scale).round() as i64;
+        let icon_space = px(if roomy { 37.0 } else { 18.0 });
         let grid_label = state.grid.label();
         let layout_full = pad_x + icon_space + text_w(&grid_label) + pad_x;
         let layout_icon = pad_x + icon_space + pad_x;
-        let has_sync = state.can_switch && state.grid.count() > 1;
-        let sync_w = text_w(SYNC_LABEL) + 2 * pad_x;
-        let iw = text_w(INDICATORS_LABEL) + 2 * pad_x;
+        let sync_w = if wide {
+            px(98.0)
+        } else {
+            text_w(SYNC_LABEL) + 2 * pad_x
+        };
+        let iw = if roomy {
+            px(128.0)
+        } else {
+            text_w(INDICATORS_LABEL) + 2 * pad_x
+        };
         // Das Feld der Darstellung ist so breit wie der längste Name, damit
         // die Leiste beim Wechsel nicht springt, oder zeigt nur das Kürzel.
         let widest = |f: fn(ChartStyle) -> &'static str| {
@@ -214,13 +236,20 @@ impl TopBarLayout {
                 .unwrap_or(0)
                 + 2 * pad_x
         };
-        let (full_w, short_w) = (widest(ChartStyle::label), widest(ChartStyle::short_label));
+        let (full_w, short_w) = (
+            widest(ChartStyle::label) + if roomy { px(22.0) } else { 0 },
+            widest(ChartStyle::short_label),
+        );
         // ETH oder „fortl.“ an derselben Stelle; beide schließen sich aus.
         let (eth_hit, eth_text) = match state.continuous {
             Some(_) => (TopBarHit::Continuous, CONTINUOUS_LABEL),
             None => (TopBarHit::ExtendedHours, ETH_LABEL),
         };
-        let ew = text_w(eth_text) + (12.0 * scale).round() as i64;
+        let ew = if wide {
+            px(121.0)
+        } else {
+            text_w(eth_text) + px(12.0)
+        };
 
         // Stufen der rechten Gruppe von voll bis knapp: die Darstellung als
         // Kürzel, ohne ETH, ohne Darstellung, der Layout-Schalter ohne Text,
@@ -256,9 +285,9 @@ impl TopBarLayout {
         ];
         // Rechtes Ende der linken Gruppe bei einer Stufe, wie unten gelegt.
         let left_end = |p: &Plan| {
-            let mut x = ww - pad_x - icon_btn_w - gap;
+            let mut x = ww - pad_x - settings_w - gap;
             if state.can_switch {
-                x -= icon_btn_w + div_gap;
+                x -= list_w + div_gap;
                 if has_sync && p.sync {
                     x -= sync_w + gap;
                 }
@@ -288,17 +317,17 @@ impl TopBarLayout {
         // --- Rechte Gruppe (von rechts nach links verankert) ---
         let mut right_edge = ww - pad_x;
         // Einstellungen (immer da).
-        let settings_x = right_edge - icon_btn_w;
-        fields.push((settings_x, btn_y, icon_btn_w, btn_h, TopBarHit::Settings));
+        let settings_x = right_edge - settings_w;
+        fields.push((settings_x, btn_y, settings_w, btn_h, TopBarHit::Settings));
         right_edge = settings_x - gap;
 
         let mut layout_box = None;
         let mut layout_text = false;
         if state.can_switch {
             // Watchlist-Schalter.
-            let list_x = right_edge - icon_btn_w;
+            let list_x = right_edge - list_w;
             if list_x > pad_x {
-                fields.push((list_x, btn_y, icon_btn_w, btn_h, TopBarHit::ToggleList));
+                fields.push((list_x, btn_y, list_w, btn_h, TopBarHit::ToggleList));
                 right_edge = list_x - div_gap;
                 dividers.push(right_edge + div_gap / 2);
             }
@@ -361,13 +390,13 @@ impl TopBarLayout {
         }
 
         // --- Linke Gruppe (Symbolfeld, dann Kerzengrößen) ---
-        let mut left = pad_x;
+        let mut left = start;
         let sym_display = match state.search_text {
             Some("") => "Symbol...",
             Some(t) => t,
             None => state.symbol,
         };
-        let sym_text_w = text_w(sym_display).max(chars_w(SYMBOL_MIN_CHARS));
+        let sym_text_w = text_w(sym_display).max(chars_w(if wide { 13 } else { SYMBOL_MIN_CHARS }));
         // Das Feld schrumpft bis auf `sym_short`, damit die aktive
         // Kerzengröße daneben passt; längere Texte werden abgeschnitten.
         let sym_room = (right_edge - left).max(0);
@@ -425,7 +454,8 @@ impl TopBarLayout {
             scale,
             metrics,
             pad_x,
-            pad_y,
+            roomy,
+            wide,
             symbol_box,
             layout_box,
             layout_text,
@@ -463,6 +493,16 @@ impl TopBarLayout {
         })?;
         let text = match hit {
             TopBarHit::SymbolSearch => "Symbol suchen oder einfach tippen",
+            TopBarHit::BarSize(size) if state.can_switch => match size {
+                BarSize::M1 => "1 Minute pro Kerze",
+                BarSize::M5 => "5 Minuten pro Kerze",
+                BarSize::M15 => "15 Minuten pro Kerze",
+                BarSize::M30 => "30 Minuten pro Kerze",
+                BarSize::H1 => "1 Stunde pro Kerze",
+                BarSize::H4 => "4 Stunden pro Kerze",
+                BarSize::D1 => "1 Tag pro Kerze",
+                BarSize::W1 => "1 Woche pro Kerze",
+            },
             TopBarHit::BarSize(_) => return None,
             TopBarHit::ExtendedHours => {
                 if state.extended_hours {
@@ -525,6 +565,7 @@ pub(crate) fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overla
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -551,6 +592,7 @@ pub(crate) fn label(
 ) -> Option<Label> {
     (!text.is_empty()).then_some(())?;
     Some(Label {
+        face: Default::default(),
         text: text.to_owned(),
         left: i32::try_from(left).ok()?,
         top: i32::try_from(top).ok()?,
@@ -584,472 +626,299 @@ pub(crate) fn push_ui_line(
     });
 }
 
-pub(crate) fn push_frame(scene: &mut Scene, x: i64, y: i64, w: i64, h: i64, b: i64, ink: Ink) {
-    for (rx, ry, rw, rh) in [
-        (x, y, w, b),
-        (x, y + h - b, w, b),
-        (x, y, b, h),
-        (x + w - b, y, b, h),
-    ] {
-        scene.overlays.extend(overlay(rx, ry, rw, rh, ink));
-    }
-}
-
-/// Zeichnet die Kopfleiste in `scene`.
+/// Zeichnet die Kopfleiste in dieselben Felder, gegen die auch die Maus prüft.
 pub fn topbar_scene(
     l: &TopBarLayout,
     state: &TopBarState<'_>,
     hover: Option<TopBarHit>,
     scene: &mut Scene,
 ) {
-    let sep = l.scale.round().max(1.0) as i64;
-    let bar_clip = area(0, 0, l.width, l.height);
+    let s = l.scale;
+    let px = |n: f64| (n * s).round() as i64;
+    let sep = px(1.0).max(1);
+    let line = i64::from(l.metrics.box_height(s));
     scene
         .overlays
         .extend(overlay(0, 0, l.width, l.height, Ink::PanelBack));
     scene
         .overlays
         .extend(overlay(0, l.height - sep, l.width, sep, Ink::Axis));
-
-    // Senkrechte Trennlinien.
-    let div_margin = (7.0 * l.scale).round() as i64;
     for &dx in &l.dividers {
         scene.overlays.extend(overlay(
             dx,
-            div_margin,
+            px(15.0),
             sep,
-            (l.height - sep - 2 * div_margin).max(1),
+            l.height - sep - 2 * px(15.0),
             Ink::Axis,
         ));
     }
 
-    let box_h = i64::from(l.metrics.box_height(l.scale));
-    let text_top = ((l.height - sep - box_h) / 2).max(0);
-    let accent_h = (2.0 * l.scale).round().max(1.0) as i64;
-    let sw = (1.5 * l.scale).max(1.0) as f32;
-
-    // Symbolfeld immer zeichnen (auch im Offline-Modus als klare Anzeige).
-    {
-        let (sx, sy, sw_px, sh) = l.symbol_box;
-        if sw_px > 0 {
-            let searching = state.search_text.is_some();
-            let is_hover = state.can_switch && hover == Some(TopBarHit::SymbolSearch);
-            let bg = if searching {
-                Ink::ActiveCell
-            } else if is_hover {
-                Ink::HoverBack
+    let (x, y, w, h) = l.symbol_box;
+    if l.roomy {
+        // Drei aufsteigende Kerzen markieren den Anfang der Leiste.
+        let cx = x / 2;
+        let cy = y + h / 2;
+        for (i, offset) in [4.0, -3.0, 0.0].into_iter().enumerate() {
+            let xx = cx + px((i as f64 - 1.0) * 7.0);
+            let yy = cy + px(offset);
+            let ink = if i == 1 {
+                Ink::Drawing(DrawingColor::Gray)
             } else {
-                Ink::Background
-            };
-            scene.overlays.extend(overlay(sx, sy, sw_px, sh, bg));
-            let border = if searching && state.search_invalid {
-                Ink::Drawing(DrawingColor::Red)
-            } else if searching {
                 Ink::Accent
-            } else {
-                Ink::Axis
             };
-            push_frame(scene, sx, sy, sw_px, sh, sep, border);
-
-            // Lupen-Symbol links im Symbolfeld.
-            let ix = sx as f64 + l.pad_x as f64 + 4.5 * l.scale;
-            let iy = sy as f64 + sh as f64 * 0.5 - 1.0 * l.scale;
-            let r = 3.6 * l.scale;
-            let icon_ink = if searching {
-                Ink::Accent
-            } else {
-                Ink::Crosshair
-            };
-            // Achteck-Kreis für die Lupe.
-            let pts = [
-                (0.0, -1.0),
-                (0.71, -0.71),
-                (1.0, 0.0),
-                (0.71, 0.71),
-                (0.0, 1.0),
-                (-0.71, 0.71),
-                (-1.0, 0.0),
-                (-0.71, -0.71),
-            ];
-            for k in 0..pts.len() {
-                let a = pts[k];
-                let b = pts[(k + 1) % pts.len()];
-                push_ui_line(
-                    scene,
-                    ix + a.0 * r,
-                    iy + a.1 * r,
-                    ix + b.0 * r,
-                    iy + b.1 * r,
-                    (1.25 * l.scale).max(1.0) as f32,
-                    icon_ink,
-                    bar_clip,
-                );
-            }
-            push_ui_line(
+            ui::surface(
                 scene,
-                ix + 0.7 * r,
-                iy + 0.7 * r,
-                ix + 1.85 * r,
-                iy + 1.85 * r,
-                sw,
-                icon_ink,
-                bar_clip,
+                (xx - sep, yy - px(10.0), 2 * sep, px(20.0)),
+                s,
+                1.0,
+                ink,
             );
-
-            let tx = sx + l.pad_x + (18.0 * l.scale).round() as i64;
-            let sym_clip = area(sx, sy, sw_px - l.pad_x / 2, sh);
-            // Beim Tippen zeigt das Feld das Ende mit dem Cursor; ist der
-            // Text zu lang, fällt der Anfang weg (`…`), damit sichtbar
-            // bleibt, was Enter übernimmt.
-            let room = sx + sw_px - l.pad_x / 2 - tx;
-            let (display, style) = match state.search_text {
-                Some("") => ("Symbol...".to_owned(), TextStyle::Normal),
-                Some(t) => (
-                    tail_fit(&format!("{t}_"), room, l.metrics, l.scale),
-                    if state.search_invalid {
-                        TextStyle::Down
-                    } else {
-                        TextStyle::Crosshair
-                    },
-                ),
-                None => (state.symbol.to_owned(), TextStyle::Strong),
-            };
-            scene
-                .labels
-                .extend(label(&display, tx, text_top, style, sym_clip));
+            ui::surface(
+                scene,
+                (xx - px(2.5), yy - px(5.5), px(5.0), px(11.0)),
+                s,
+                1.5,
+                ink,
+            );
         }
     }
+    if w > 0 {
+        let focused = state.search_text.is_some();
+        let hovering = state.can_switch && hover == Some(TopBarHit::SymbolSearch);
+        let edge = match (focused, state.search_invalid, hovering) {
+            (true, true, _) => Ink::Drawing(DrawingColor::Red),
+            (true, ..) => Ink::Accent,
+            (_, _, true) => Ink::Crosshair,
+            _ => Ink::Axis,
+        };
+        let mut tx = x + l.pad_x;
+        if state.can_switch {
+            ui::outlined(scene, l.symbol_box, s, 9.0, Ink::Background, edge);
+            let clip = area(x, y, w, h);
+            let cx = (tx + px(6.0)) as f64;
+            let cy = (y + h / 2) as f64 - 1.5 * s;
+            let ink = if focused { Ink::Accent } else { Ink::Icon };
+            ui::ring(scene, (cx, cy), 5.0 * s, 1.6 * s, ink, clip);
+            push_ui_line(
+                scene,
+                cx + 3.6 * s,
+                cy + 3.6 * s,
+                cx + 8.0 * s,
+                cy + 8.0 * s,
+                (1.7 * s) as f32,
+                ink,
+                clip,
+            );
+            tx += px(if l.roomy { 24.0 } else { 18.0 });
+        }
+        let room = x + w - l.pad_x / 2 - tx;
+        let (display, face, style) = match state.search_text {
+            Some("") => (
+                if room >= px(94.0) {
+                    "Symbol suchen"
+                } else {
+                    "Suche"
+                }
+                .to_owned(),
+                Face::Body,
+                TextStyle::Normal,
+            ),
+            Some(t) => (
+                tail_fit(&format!("{t}_"), room, l.metrics, s),
+                Face::Mono,
+                if state.search_invalid {
+                    TextStyle::Down
+                } else {
+                    TextStyle::Crosshair
+                },
+            ),
+            None => (
+                state.symbol.to_owned(),
+                if l.roomy && state.symbol.chars().count() <= 7 {
+                    Face::Title
+                } else {
+                    Face::Mono
+                },
+                TextStyle::Strong,
+            ),
+        };
+        ui::text(scene, (tx, y, room, h), line, &display, face, style);
+    }
 
-    for &(fx, fy, fw, fh, hit) in &l.fields {
-        let is_hover = hover == Some(hit);
-        match hit {
-            TopBarHit::SymbolSearch => {}
-            TopBarHit::BarSize(size) => {
-                let chosen = state.bar_size == Some(size);
-                if chosen {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    scene.overlays.extend(overlay(
-                        fx + (4.0 * l.scale).round() as i64,
-                        l.height - sep - accent_h,
-                        (fw - (8.0 * l.scale).round() as i64).max(2),
-                        accent_h,
-                        Ink::Accent,
-                    ));
-                } else if is_hover && state.can_switch {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let text = size.label();
-                let tw = i64::from(l.metrics.box_width(text, l.scale));
-                let style = if chosen {
-                    TextStyle::Crosshair
-                } else if is_hover {
-                    TextStyle::Strong
+    let grid = state.grid.label();
+    for &(x, y, w, h, hit) in &l.fields {
+        let rect = (x, y, w, h);
+        let hovered = hover == Some(hit);
+        let (name, selected) = match hit {
+            TopBarHit::SymbolSearch => continue,
+            TopBarHit::BarSize(size) => (size.label(), state.bar_size == Some(size)),
+            TopBarHit::Continuous => (
+                if l.wide {
+                    "Fortlaufend"
                 } else {
-                    TextStyle::Normal
-                };
-                scene.labels.extend(label(
-                    text,
-                    fx + (fw - tw) / 2,
-                    text_top,
-                    style,
-                    area(fx, fy, fw, fh),
-                ));
-            }
-            TopBarHit::ExtendedHours | TopBarHit::Continuous => {
-                let (active, text) = if hit == TopBarHit::Continuous {
-                    (state.continuous == Some(true), CONTINUOUS_LABEL)
-                } else {
-                    (state.extended_hours, ETH_LABEL)
-                };
-                if active {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    scene.overlays.extend(overlay(
-                        fx + (4.0 * l.scale).round() as i64,
-                        l.height - sep - accent_h,
-                        (fw - (8.0 * l.scale).round() as i64).max(2),
-                        accent_h,
-                        Ink::Accent,
-                    ));
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let tw = i64::from(l.metrics.box_width(text, l.scale));
-                let style = if active {
-                    TextStyle::Crosshair
-                } else if is_hover {
-                    TextStyle::Strong
-                } else {
-                    TextStyle::Normal
-                };
-                scene.labels.extend(label(
-                    text,
-                    fx + (fw - tw) / 2,
-                    text_top,
-                    style,
-                    area(fx, fy, fw, fh),
-                ));
-            }
-            TopBarHit::SyncToggle => {
-                let active = state.same_size;
-                if active {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    scene.overlays.extend(overlay(
-                        fx + (4.0 * l.scale).round() as i64,
-                        l.height - sep - accent_h,
-                        (fw - (8.0 * l.scale).round() as i64).max(2),
-                        accent_h,
-                        Ink::Accent,
-                    ));
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let tw = i64::from(l.metrics.box_width(SYNC_LABEL, l.scale));
-                let style = if active {
-                    TextStyle::Crosshair
-                } else if is_hover {
-                    TextStyle::Strong
-                } else {
-                    TextStyle::Normal
-                };
-                scene.labels.extend(label(
-                    SYNC_LABEL,
-                    fx + (fw - tw) / 2,
-                    text_top,
-                    style,
-                    area(fx, fy, fw, fh),
-                ));
-            }
-            TopBarHit::Indicators => {
-                if state.indicators_open {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    push_frame(scene, fx, fy, fw, fh, sep, Ink::Accent);
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let tw = i64::from(l.metrics.box_width(INDICATORS_LABEL, l.scale));
-                let style = if state.indicators_open || is_hover {
-                    TextStyle::Crosshair
-                } else {
-                    TextStyle::Strong
-                };
-                scene.labels.extend(label(
-                    INDICATORS_LABEL,
-                    fx + (fw - tw) / 2,
-                    text_top,
-                    style,
-                    area(fx, fy, fw, fh),
-                ));
-            }
-            TopBarHit::ChartStyle => {
-                if state.chart_style_open {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    push_frame(scene, fx, fy, fw, fh, sep, Ink::Accent);
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let text = if l.chart_style_short {
+                    CONTINUOUS_LABEL
+                },
+                state.continuous == Some(true),
+            ),
+            TopBarHit::ExtendedHours => (
+                if l.wide { "Vor-/Nachbörse" } else { ETH_LABEL },
+                state.extended_hours,
+            ),
+            TopBarHit::SyncToggle => (
+                if l.wide { "Zeit koppeln" } else { SYNC_LABEL },
+                state.same_size,
+            ),
+            TopBarHit::Indicators => (INDICATORS_LABEL, state.indicators_open),
+            TopBarHit::ChartStyle => (
+                if l.chart_style_short {
                     state.chart_style.short_label()
                 } else {
                     state.chart_style.label()
-                };
-                let tw = i64::from(l.metrics.box_width(text, l.scale));
-                let style = if state.chart_style_open || is_hover {
-                    TextStyle::Crosshair
+                },
+                state.chart_style_open,
+            ),
+            TopBarHit::LayoutToggle => (
+                if l.layout_text { grid.as_str() } else { "" },
+                state.layout_open,
+            ),
+            TopBarHit::ToggleList => (if l.wide { "Watchlist" } else { "" }, state.list_open),
+            TopBarHit::Settings => (
+                if w >= px(140.0) { "Einstellungen" } else { "" },
+                state.settings_open,
+            ),
+        };
+        let interval = matches!(hit, TopBarHit::BarSize(_));
+        let menu = matches!(
+            hit,
+            TopBarHit::ChartStyle | TopBarHit::Indicators | TopBarHit::LayoutToggle
+        );
+        if selected && interval {
+            ui::surface(scene, rect, s, 8.0, Ink::Accent);
+        } else if selected && menu {
+            ui::outlined(scene, rect, s, 8.0, Ink::ActiveCell, Ink::Accent);
+        } else if selected || hovered {
+            ui::surface(
+                scene,
+                rect,
+                s,
+                8.0,
+                if selected {
+                    Ink::ActiveCell
                 } else {
-                    TextStyle::Strong
-                };
-                scene.labels.extend(label(
-                    text,
-                    fx + (fw - tw) / 2,
-                    text_top,
-                    style,
-                    area(fx, fy, fw, fh),
-                ));
-            }
-            TopBarHit::LayoutToggle => {
-                if state.layout_open {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    push_frame(scene, fx, fy, fw, fh, sep, Ink::Accent);
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                // Mini-Raster-Icon (2×2 Kästchen).
-                let icon_ink = if state.layout_open {
-                    Ink::Accent
-                } else if is_hover {
-                    Ink::Drawing(DrawingColor::Gray)
-                } else {
-                    Ink::Crosshair
-                };
-                let gx = fx as f64 + l.pad_x as f64;
-                let gy = fy as f64 + (fh as f64 - 11.0 * l.scale) * 0.5;
-                let gsz = 11.0 * l.scale;
-                draw_mini_grid(
-                    scene, gx, gy, gsz, gsz, state.grid, icon_ink, l.scale, bar_clip,
-                );
-                // In knappen Leisten nur das Icon.
-                if l.layout_text {
-                    let style = if state.layout_open || is_hover {
-                        TextStyle::Crosshair
-                    } else {
-                        TextStyle::Strong
-                    };
-                    scene.labels.extend(label(
-                        &state.grid.label(),
-                        fx + l.pad_x + (18.0 * l.scale).round() as i64,
-                        text_top,
-                        style,
-                        area(fx, fy, fw, fh),
-                    ));
-                }
-            }
-            TopBarHit::ToggleList => {
-                if state.list_open {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let icon_ink = if state.list_open {
-                    Ink::Accent
-                } else if is_hover {
-                    Ink::Drawing(DrawingColor::Gray)
-                } else {
-                    Ink::Crosshair
-                };
-                // Seitenleisten-Symbol: Rechteck mit rechter Spalte.
-                let cx = fx as f64 + fw as f64 * 0.5;
-                let cy = fy as f64 + fh as f64 * 0.5;
-                let hw = 6.5 * l.scale;
-                let hh = 5.5 * l.scale;
-                let split = cx + 1.8 * l.scale;
-                push_ui_line(
-                    scene,
-                    cx - hw,
-                    cy - hh,
-                    cx + hw,
-                    cy - hh,
-                    sw,
-                    icon_ink,
-                    bar_clip,
-                );
-                push_ui_line(
-                    scene,
-                    cx + hw,
-                    cy - hh,
-                    cx + hw,
-                    cy + hh,
-                    sw,
-                    icon_ink,
-                    bar_clip,
-                );
-                push_ui_line(
-                    scene,
-                    cx + hw,
-                    cy + hh,
-                    cx - hw,
-                    cy + hh,
-                    sw,
-                    icon_ink,
-                    bar_clip,
-                );
-                push_ui_line(
-                    scene,
-                    cx - hw,
-                    cy + hh,
-                    cx - hw,
-                    cy - hh,
-                    sw,
-                    icon_ink,
-                    bar_clip,
-                );
-                push_ui_line(
-                    scene,
-                    split,
-                    cy - hh,
-                    split,
-                    cy + hh,
-                    sw,
-                    icon_ink,
-                    bar_clip,
-                );
-            }
-            TopBarHit::Settings => {
-                if state.settings_open {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::ActiveCell));
-                    push_frame(scene, fx, fy, fw, fh, sep, Ink::Accent);
-                } else if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(fx, fy, fw, fh, Ink::HoverBack));
-                }
-                let icon_ink = if state.settings_open {
-                    Ink::Accent
-                } else if is_hover {
-                    Ink::Drawing(DrawingColor::Gray)
-                } else {
-                    Ink::Crosshair
-                };
-                // Drei horizontale Schieberegler-Balken.
-                let cx = fx as f64 + fw as f64 * 0.5;
-                let cy = fy as f64 + fh as f64 * 0.5;
-                let hw = 6.0 * l.scale;
-                let dy = 4.2 * l.scale;
-                for (row_y, knob_x) in [(cy - dy, -2.0), (cy, 2.5), (cy + dy, -1.0)] {
-                    push_ui_line(
-                        scene,
-                        cx - hw,
-                        row_y,
-                        cx + hw,
-                        row_y,
-                        sw,
-                        icon_ink,
-                        bar_clip,
-                    );
-                    scene.ui_strokes.push(Stroke {
-                        x0: (cx + knob_x * l.scale) as f32,
-                        y0: row_y as f32,
-                        x1: (cx + knob_x * l.scale) as f32,
-                        y1: row_y as f32,
-                        width: (3.6 * l.scale).max(2.5) as f32,
-                        dash: 0.0,
-                        gap: 0.0,
-                        ink: icon_ink,
-                        alpha: 255,
-                        clip: bar_clip,
-                    });
-                }
-            }
+                    Ink::HoverBack
+                },
+            );
         }
+        let style = if selected && interval {
+            TextStyle::OnLine
+        } else if selected {
+            TextStyle::Crosshair
+        } else if hovered || menu {
+            TextStyle::Strong
+        } else {
+            TextStyle::Normal
+        };
+        let icon = if selected {
+            Ink::Accent
+        } else if hovered {
+            Ink::Drawing(DrawingColor::Gray)
+        } else {
+            Ink::Icon
+        };
+        let clip = area(x, y, w, h);
+        let mut label_box = rect;
+        let show_icon = matches!(
+            hit,
+            TopBarHit::LayoutToggle | TopBarHit::ToggleList | TopBarHit::Settings
+        ) || l.roomy
+            && matches!(hit, TopBarHit::ChartStyle | TopBarHit::Indicators);
+        if show_icon {
+            let cx = if name.is_empty() {
+                x + w / 2
+            } else {
+                x + px(16.0)
+            };
+            let cy = y + h / 2;
+            let mut stroke = |a: f64, b: f64, c: f64, d: f64, weight: f64| {
+                push_ui_line(
+                    scene,
+                    cx as f64 + a * s,
+                    cy as f64 + b * s,
+                    cx as f64 + c * s,
+                    cy as f64 + d * s,
+                    (weight * s).max(1.0) as f32,
+                    icon,
+                    clip,
+                )
+            };
+            match hit {
+                TopBarHit::Settings => {
+                    for (dy, knob) in [(-6.0, -3.0), (0.0, 3.0), (6.0, -2.0)] {
+                        stroke(-8.0, dy, 8.0, dy, 1.6);
+                        stroke(knob, dy, knob, dy, 5.0);
+                    }
+                }
+                TopBarHit::ToggleList => {
+                    for dy in [-5.5, 0.0, 5.5] {
+                        stroke(-7.0, dy, -7.0, dy, 2.7);
+                        stroke(-2.5, dy, 7.0, dy, 1.7);
+                    }
+                }
+                TopBarHit::LayoutToggle => draw_mini_grid(
+                    scene,
+                    cx as f64 - 7.5 * s,
+                    cy as f64 - 6.0 * s,
+                    15.0 * s,
+                    12.0 * s,
+                    state.grid,
+                    icon,
+                    s,
+                    clip,
+                ),
+                TopBarHit::ChartStyle => {
+                    if matches!(state.chart_style, ChartStyle::Line | ChartStyle::Area) {
+                        stroke(-8.0, 5.0, -3.0, -2.0, 1.6);
+                        stroke(-3.0, -2.0, 1.0, 1.0, 1.6);
+                        stroke(1.0, 1.0, 7.0, -6.0, 1.6);
+                    } else {
+                        for (dx, dy) in [(-5.5, 2.0), (0.0, -2.0), (5.5, 0.0)] {
+                            stroke(dx, dy - 6.5, dx, dy + 6.5, 1.3);
+                            stroke(dx, dy - 2.0, dx, dy + 2.0, 3.5);
+                        }
+                    }
+                }
+                TopBarHit::Indicators => {
+                    for (dx, dy) in [(-7.0, 3.0), (-2.5, -1.0), (2.0, 2.0), (6.5, -5.0)] {
+                        stroke(dx, dy, dx, 7.0, 1.8);
+                    }
+                    stroke(-8.5, -2.0, -3.0, -6.5, 1.5);
+                    stroke(-3.0, -6.5, 1.5, -4.0, 1.5);
+                    stroke(1.5, -4.0, 7.0, -9.0, 1.5);
+                }
+                _ => {}
+            }
+            label_box.0 += px(22.0);
+            label_box.2 -= px(22.0);
+        }
+        if l.roomy && menu {
+            let cx = (x + w - px(11.0)) as f64;
+            let cy = (y + h / 2) as f64;
+            let sign = if selected { -1.0 } else { 1.0 };
+            for dx in [-3.0, 3.0] {
+                push_ui_line(
+                    scene,
+                    cx + dx * s,
+                    cy - sign * s,
+                    cx,
+                    cy + sign * 2.0 * s,
+                    (1.5 * s) as f32,
+                    icon,
+                    clip,
+                );
+            }
+            label_box.2 -= px(17.0);
+        }
+        ui::text(scene, label_box, line, name, Face::Button, style);
     }
 }
 
@@ -1120,12 +989,12 @@ impl LayoutPopoverLayout {
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
         let normal_pad = (10.0 * scale).round() as i64;
         let normal_gap = (6.0 * scale).round() as i64;
-        let normal_pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let normal_pad_y = (9.0 * scale).round() as i64;
         let compact_pad = (6.0 * scale).round().max(1.0) as i64;
         let compact_gap = (4.0 * scale).round().max(1.0) as i64;
         let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
-        let card_w_norm = (54.0 * scale).round() as i64;
-        let card_h_norm = (44.0 * scale).round() as i64;
+        let card_w_norm = (60.0 * scale).round() as i64;
+        let card_h_norm = (56.0 * scale).round() as i64;
         let card_h_compact = box_h + (20.0 * scale).round() as i64;
         let card_w_flat = (48.0 * scale).round() as i64;
         let card_h_flat = box_h + (18.0 * scale).round() as i64;
@@ -1259,25 +1128,22 @@ pub fn layout_popover_scene(
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
     let pad = l.pad;
-    let pad_y = l.pad_y;
     let box_h = i64::from(l.metrics.box_height(l.scale));
     let header_h = l.header_h;
     let clip = area(l.x0, l.y0, l.width, l.height);
 
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0, l.width, l.height, Ink::PanelBack));
-    push_frame(scene, l.x0, l.y0, l.width, l.height, sep, Ink::Axis);
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     scene
         .overlays
         .extend(overlay(l.x0, l.y0 + header_h, l.width, sep, Ink::Axis));
-    scene.labels.extend(label(
-        "Layout wählen",
-        l.x0 + pad,
-        l.y0 + pad_y,
+    ui::text(
+        scene,
+        (l.x0 + pad, l.y0, l.width - 2 * pad, header_h),
+        box_h,
+        "Chart-Raster",
+        Face::Title,
         TextStyle::Strong,
-        clip,
-    ));
+    );
 
     for &(ix, iy, iw, ih, hit) in &l.items {
         let is_hover = hover == Some(hit);
@@ -1291,14 +1157,12 @@ pub fn layout_popover_scene(
                 } else {
                     Ink::Background
                 };
-                scene.overlays.extend(overlay(ix, iy, iw, ih, bg));
-                push_frame(
+                ui::outlined(
                     scene,
-                    ix,
-                    iy,
-                    iw,
-                    ih,
-                    sep,
+                    (ix, iy, iw, ih),
+                    l.scale,
+                    8.0,
+                    bg,
                     if chosen { Ink::Accent } else { Ink::Axis },
                 );
                 let pad_b = if ih >= (42.0 * l.scale).round() as i64 {
@@ -1337,30 +1201,28 @@ pub fn layout_popover_scene(
             LayoutPopoverHit::SyncToggle
             | LayoutPopoverHit::SyncSymbol
             | LayoutPopoverHit::SyncCrosshair => {
-                if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(ix, iy, iw, ih, Ink::HoverBack));
-                }
+                let rect = (ix, iy, iw, ih);
+                ui::menu_row(scene, rect, l.scale, false, is_hover);
                 let (on, caption) = match hit {
                     LayoutPopoverHit::SyncToggle => (sync.size, "Zeitraum synchron (alle)"),
                     LayoutPopoverHit::SyncSymbol => (sync.symbol, "Symbol synchron"),
                     LayoutPopoverHit::SyncCrosshair => (sync.crosshair, "Fadenkreuz synchron"),
                     LayoutPopoverHit::Grid(_) => unreachable!(),
                 };
-                let mark = if on { "●" } else { "○" };
-                let text = format!("{mark} {caption}");
-                scene.labels.extend(label(
-                    &text,
-                    ix + (6.0 * l.scale).round() as i64,
-                    iy + pad_y,
+                let inner = ui::inset(rect, (8.0 * l.scale).round() as i64, 0);
+                ui::switch(scene, inner, l.scale, on);
+                ui::text(
+                    scene,
+                    inner,
+                    box_h,
+                    caption,
+                    Face::Body,
                     if on {
                         TextStyle::Crosshair
                     } else {
                         TextStyle::Normal
                     },
-                    area(ix, iy, iw, ih),
-                ));
+                );
             }
         }
     }
@@ -1399,7 +1261,12 @@ impl SearchDropdownLayout {
     ) -> Option<SearchDropdownLayout> {
         let scale = normalize_scale(scale);
         let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
+        let pad_y = (if f64::from(win_h) >= 450.0 * scale {
+            9.0
+        } else {
+            PAD_Y_LOGICAL
+        } * scale)
+            .round() as i64;
         let box_h = i64::from(metrics.box_height(scale));
         let row_h = box_h + 2 * pad_y;
         let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
@@ -1479,11 +1346,7 @@ pub fn search_dropdown_scene(
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
-    let clip = area(l.x0, l.y0, l.width, l.height);
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0, l.width, l.height, Ink::PanelBack));
-    push_frame(scene, l.x0, l.y0, l.width, l.height, sep, Ink::Axis);
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
 
     if !header_text.is_empty() {
         let style = if header_error {
@@ -1512,26 +1375,13 @@ pub fn search_dropdown_scene(
         };
         let is_sel = selected == Some(idx);
         let is_hover = hover == Some(idx);
-        if is_sel {
-            scene.overlays.extend(overlay(
-                l.x0 + sep,
-                ry,
-                l.width - 2 * sep,
-                l.row_h,
-                Ink::ActiveCell,
-            ));
-            scene
-                .overlays
-                .extend(overlay(l.x0 + sep, ry, accent_w, l.row_h, Ink::Accent));
-        } else if is_hover {
-            scene.overlays.extend(overlay(
-                l.x0 + sep,
-                ry,
-                l.width - 2 * sep,
-                l.row_h,
-                Ink::HoverBack,
-            ));
-        }
+        ui::menu_row(
+            scene,
+            (l.x0, ry, l.width, l.row_h),
+            l.scale,
+            is_sel,
+            is_hover,
+        );
         let style = if is_sel || is_hover {
             TextStyle::Crosshair
         } else {
@@ -1545,7 +1395,6 @@ pub fn search_dropdown_scene(
             area(l.x0, ry, l.width - l.pad_x, l.row_h),
         ));
     }
-    let _ = clip;
 }
 
 #[cfg(test)]
@@ -1613,6 +1462,37 @@ mod tests {
         assert!(scene.labels.iter().any(|lab| lab.text == "SPY"));
         assert!(scene.labels.iter().any(|lab| lab.text == "2×2"));
         assert!(!scene.ui_strokes.is_empty());
+    }
+
+    #[test]
+    fn desktop_intervals_and_labels_fit_at_fractional_scales() {
+        for scale in [1.0, 1.15, 1.25, 1.5, 2.0] {
+            for width in [990, 1040, 1200, 1310, 1440, 1600] {
+                for grid in [Grid::ONE, Grid::new(2, 2).unwrap()] {
+                    let st = TopBarState {
+                        continuous: Some(false),
+                        ..state(grid)
+                    };
+                    let l = TopBarLayout::new(
+                        (f64::from(width) * scale).round() as u32,
+                        1200,
+                        scale,
+                        METRICS,
+                        &st,
+                    )
+                    .unwrap();
+                    let sizes = l
+                        .fields
+                        .iter()
+                        .filter(|f| matches!(f.4, TopBarHit::BarSize(_)))
+                        .count();
+                    assert_eq!(sizes, 8, "{width}, {scale}, {grid:?}");
+                    for &(x, y, w, h, hit) in &l.fields {
+                        assert_eq!(l.hit((x + w / 2) as f64, (y + h / 2) as f64), Some(hit));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1778,7 +1658,7 @@ mod tests {
             let text = scene
                 .labels
                 .iter()
-                .find(|t| t.text == CONTINUOUS_LABEL)
+                .find(|t| t.text == "Fortlaufend")
                 .unwrap();
             assert_eq!(
                 text.style,
@@ -1788,7 +1668,17 @@ mod tests {
                     TextStyle::Normal
                 }
             );
-            assert!(!scene.labels.iter().any(|t| t.text == ETH_LABEL));
+            assert!(
+                !scene
+                    .labels
+                    .iter()
+                    .any(|t| matches!(t.text.as_str(), ETH_LABEL | "Vor-/Nachbörse"))
+            );
+            let medium =
+                TopBarLayout::new((1000.0 * scale) as u32, 1400, scale, METRICS, &fut).unwrap();
+            let mut compact = Scene::default();
+            topbar_scene(&medium, &fut, None, &mut compact);
+            assert!(compact.labels.iter().any(|l| l.text == CONTINUOUS_LABEL));
             // Knapp: wie ETH weg, die aktive Kerzengröße bleibt.
             let narrow = (398.0 * scale) as u32;
             let l = TopBarLayout::new(narrow, 1400, scale, METRICS, &fut).unwrap();
@@ -1888,7 +1778,10 @@ mod tests {
             Some(TopBarHit::ChartStyle)
         );
         // So breit wie der längste Name: gleich für jede Darstellung.
-        assert_eq!(cw, i64::from(METRICS.box_width("Heikin-Ashi", 1.0)) + 16);
+        assert_eq!(
+            cw,
+            i64::from(METRICS.box_width("Heikin-Ashi", 1.0)) + 16 + 22
+        );
         for style in ChartStyle::ALL {
             st.chart_style = style;
             let other = TopBarLayout::new(1200, 700, 1.0, METRICS, &st).unwrap();

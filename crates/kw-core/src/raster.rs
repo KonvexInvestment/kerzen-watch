@@ -166,6 +166,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
         return None;
     }
     Some(Overlay {
+        radius: 0,
         x: i32::try_from(x).ok()?,
         y: i32::try_from(y).ok()?,
         w: u32::try_from(w).ok()?,
@@ -177,7 +178,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
 /// Hängt die Trennlinien zwischen den Zellen (`Ink::Axis`, Breite `sep`,
 /// über die ganze Fläche) an `scene` an und, bei mehr als einer Zelle,
 /// einen Rahmen der Dicke `sep` innen am Rand der Zelle `active`
-/// (`Ink::Crosshair`). `cells` kommt aus [`cells`] mit derselben Fläche
+/// (`Ink::Accent`). `cells` kommt aus [`cells`] mit derselben Fläche
 /// und demselben `sep`.
 ///
 /// Senkrechte Linien stehen rechts jeder Zelle, die nicht am rechten Rand
@@ -232,10 +233,10 @@ pub fn raster_scene(
     let right_start = (x1 - sep).max(left_end);
     let mid = bottom_start - top_end;
     for frame in [
-        overlay(x0, y0, x1 - x0, top_end - y0, Ink::Crosshair),
-        overlay(x0, bottom_start, x1 - x0, y1 - bottom_start, Ink::Crosshair),
-        overlay(x0, top_end, left_end - x0, mid, Ink::Crosshair),
-        overlay(right_start, top_end, x1 - right_start, mid, Ink::Crosshair),
+        overlay(x0, y0, x1 - x0, top_end - y0, Ink::Accent),
+        overlay(x0, bottom_start, x1 - x0, y1 - bottom_start, Ink::Accent),
+        overlay(x0, top_end, left_end - x0, mid, Ink::Accent),
+        overlay(right_start, top_end, x1 - right_start, mid, Ink::Accent),
     ] {
         scene.overlays.extend(frame);
     }
@@ -485,7 +486,7 @@ mod tests {
             let mut scene = Scene::default();
             raster_scene(a, &cs, active, 2, &mut scene);
             let c = cs[active];
-            let frame = of(&scene, Ink::Crosshair);
+            let frame = of(&scene, Ink::Accent);
             let (x, y, w, h) = (c.x0, c.y0, c.width, c.height);
             assert_eq!(
                 frame,
@@ -514,7 +515,7 @@ mod tests {
         let mut scene = Scene::default();
         raster_scene(a, &cs, cs.len(), 2, &mut scene);
         assert_eq!(of(&scene, Ink::Axis).len(), 3);
-        assert!(of(&scene, Ink::Crosshair).is_empty());
+        assert!(of(&scene, Ink::Accent).is_empty());
     }
 
     #[test]
@@ -526,7 +527,7 @@ mod tests {
         assert_eq!(cs, [area(0, 0, 3, 1), area(5, 0, 3, 1)]);
         let mut scene = Scene::default();
         raster_scene(a, &cs, 1, 2, &mut scene);
-        assert_eq!(of(&scene, Ink::Crosshair), [(5, 0, 3, 1)]);
+        assert_eq!(of(&scene, Ink::Accent), [(5, 0, 3, 1)]);
         assert_eq!(of(&scene, Ink::Axis), [(3, 0, 2, 1)]);
         // 5 × 5 mit Rahmen 2: Ring ohne das mittlere Pixel.
         let a = area(0, 0, 12, 5);
@@ -535,7 +536,7 @@ mod tests {
         let mut scene = Scene::default();
         raster_scene(a, &cs, 0, 2, &mut scene);
         assert_eq!(
-            of(&scene, Ink::Crosshair),
+            of(&scene, Ink::Accent),
             [(0, 0, 5, 2), (0, 3, 5, 2), (0, 2, 2, 1), (3, 2, 2, 1)]
         );
     }
