@@ -15,7 +15,8 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 release=${CARGO_TARGET_DIR:-target}/release
 app=$release/kerzen-watch.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp crates/kerzen-watch/assets/kerzen-watch.icns "$app/Contents/Resources/"
 cp "$release/kerzen-watch" "$app/Contents/MacOS/kerzen-watch"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -26,6 +27,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>kerzen-watch</string>
   <key>CFBundleIdentifier</key><string>local.kerzen-watch</string>
   <key>CFBundleExecutable</key><string>kerzen-watch</string>
+  <key>CFBundleIconFile</key><string>kerzen-watch.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>

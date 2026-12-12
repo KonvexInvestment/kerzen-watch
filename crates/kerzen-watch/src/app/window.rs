@@ -1926,6 +1926,17 @@ impl ChartWindow {
             .with_title(self.current().chart.title.clone())
             .with_inner_size(LogicalSize::new(width.max(min_w), height.max(min_h)))
             .with_min_inner_size(LogicalSize::new(min_w, min_h));
+        #[cfg(windows)]
+        {
+            use winit::dpi::PhysicalSize;
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            use winit::window::Icon;
+            // Die erste Ressource aus kerzen-watch.rc enthält alle Auflösungen.
+            let icon = |size| Icon::from_resource(1, Some(PhysicalSize::new(size, size))).ok();
+            attrs = attrs
+                .with_window_icon(icon(32))
+                .with_taskbar_icon(icon(256));
+        }
         if let Some(f) = self.place.filter(|f| on_screen(event_loop, f)) {
             attrs = if LOGICAL_POSITION {
                 attrs.with_position(LogicalPosition::new(f.x, f.y))

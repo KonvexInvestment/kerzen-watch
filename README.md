@@ -1,3 +1,5 @@
+<img align="right" width="96" src="crates/kerzen-watch/assets/kerzen-watch.png" alt="">
+
 # kerzen-watch
 
 Eine native Chart-App in Rust mit eigener Kerzen-Engine auf wgpu. Die Daten kommen über die API von Interactive Brokers (TWS), und zwar nur lesend.
