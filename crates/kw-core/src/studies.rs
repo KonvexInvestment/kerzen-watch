@@ -110,6 +110,14 @@ pub struct StudyLayer<'a> {
     pub outputs: &'a [Output],
 }
 
+impl StudyLayer<'_> {
+    pub(crate) fn shows_volume(&self) -> bool {
+        self.outputs
+            .iter()
+            .any(|o| o.indicator == Indicator::Volume)
+    }
+}
+
 /// Je eine Unterfläche für jede Art mit eigener Fläche (RSI, ATR), in der
 /// Reihenfolge, in der die Art zuerst in der Auswahl steht.
 pub fn pane_groups(list: &[Indicator]) -> Vec<Indicator> {
@@ -268,7 +276,7 @@ fn direction(bar: &Bar) -> Direction {
 }
 
 /// Volumenbalken unten in der Kerzenfläche (unter den Kerzen).
-fn draw_volume(scene: &mut Scene, bars: &[Bar], view: &Viewport) {
+pub(crate) fn draw_volume(scene: &mut Scene, bars: &[Bar], view: &Viewport) {
     let p = view.plot;
     let range = view.drawn_range(bars.len());
     if range.is_empty() {
@@ -344,26 +352,22 @@ fn draws_lines(outputs: &[Output]) -> bool {
 /// Kerzen, Linien darüber.
 #[cfg(test)]
 pub(crate) fn draw_plot(scene: &mut Scene, bars: &[Bar], view: &Viewport, layer: &StudyLayer<'_>) {
-    draw_plot_beside(scene, bars, view, layer, 0.0);
+    if layer.shows_volume() {
+        draw_volume(scene, bars, view);
+    }
+    draw_indicators_beside(scene, bars, view, layer, 0.0);
 }
 
-/// Wie [`draw_plot`], das Volumenprofil endet aber `right_inset` Pixel vor
-/// dem rechten Rand der Kerzenfläche, damit es neben dem Auszahlungsprofil
-/// der Optionen steht statt darunter.
-pub(crate) fn draw_plot_beside(
+/// Profil und Linien ohne die bereits mit den Kerzen gezeichneten Volumenbalken.
+/// Das Profil endet `right_inset` Pixel vor dem rechten Rand der Kerzenfläche,
+/// damit es neben dem Auszahlungsprofil der Optionen steht statt darunter.
+pub(crate) fn draw_indicators_beside(
     scene: &mut Scene,
     bars: &[Bar],
     view: &Viewport,
     layer: &StudyLayer<'_>,
     right_inset: f64,
 ) {
-    if layer
-        .outputs
-        .iter()
-        .any(|o| o.indicator == Indicator::Volume)
-    {
-        draw_volume(scene, bars, view);
-    }
     let colors = colors(layer.outputs);
     // Profile zuerst: Sie hängen am sichtbaren Bereich und am Speicher,
     // nicht an der Abtastung, die bei jeder Bewegung des Fadenkreuzes alle
@@ -1588,7 +1592,7 @@ mod tests {
         };
         let view = plot_view(&bars);
         let mut scene = Scene::default();
-        draw_plot_beside(&mut scene, &bars, &view, &layer, 72.0);
+        draw_indicators_beside(&mut scene, &bars, &view, &layer, 72.0);
         let right = 800.0_f32 - 72.0;
         assert!(!scene.fills.is_empty());
         for f in &scene.fills {
