@@ -965,6 +965,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Laufzeit pro Depotstand mit künstlichen Positionen im Release-Build"]
+    fn bench_depot_snapshot() {
+        use std::{hint::black_box, time::Instant};
+
+        fn median<T>(n: usize, mut f: impl FnMut() -> T) -> u128 {
+            let runs = (1_000 / n).max(1);
+            drop(black_box(f()));
+            let mut times = [0; 11];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    drop(black_box(f()));
+                }
+                *time = start.elapsed().as_nanos() / runs as u128;
+            }
+            times.sort_unstable();
+            times[5]
+        }
+
+        for n in [3, 50, 500, 2_000, 5_000, 10_000] {
+            let raw: Vec<_> = (1..=n)
+                .map(|i| plain(i, HoldingKind::Stock, &format!("T{i:05}"), 50.))
+                .collect();
+            let holdings = aggregate(raw.iter().cloned());
+            assert_eq!(depot_targets(&holdings).len(), raw.len());
+            let book = median(raw.len(), || aggregate(black_box(&raw).iter().cloned()));
+            let rows = median(raw.len(), || depot_targets(black_box(&holdings)));
+            println!("{n} Positionen, Median aggregate {book} ns, depot_targets {rows} ns");
+        }
+    }
+
+    #[test]
     fn depot_targets_open_the_symbol_or_the_exact_contract() {
         let e = date(2026, 12, 19);
         let holdings = [
