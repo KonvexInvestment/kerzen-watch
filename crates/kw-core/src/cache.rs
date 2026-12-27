@@ -759,6 +759,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Laufzeit und Kapazität der Cache-Kopie nach dem Nachladen, mit --release"]
+    fn bench_live_cache_copy() {
+        use std::{hint::black_box, time::Instant};
+
+        for n in [2_000, 20_000, 100_000, 500_000] {
+            let end = (n - 1) * M1;
+            let mut live = LiveSeries::seeded(BarSize::M1, vec![bar(end, 12.)]).unwrap();
+            let older = (0..n - 1).map(|i| bar(i * M1, 11.)).collect();
+            assert_eq!(live.prepend(older).unwrap(), n as usize - 1);
+            let mut times = Vec::new();
+            for i in 0..58 {
+                let start = Instant::now();
+                let cached = black_box(CachedSeries::of(black_box(&live), end));
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(cached.bars().len(), MAX_CACHED_BARS.min(n as usize));
+                if i >= 7 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_unstable();
+            let cached = CachedSeries::of(&live, end);
+            println!(
+                "{n} Kerzen, Median {} ns, p90 {} ns, Kapazität {} Bytes",
+                times[25],
+                times[45],
+                cached.bars.capacity() * size_of::<Bar>()
+            );
+        }
+    }
+
+    #[test]
     fn only_the_newest_bars_are_kept() {
         let bars: Vec<Bar> = (0..MAX_CACHED_BARS as i64 + 5)
             .map(|i| bar(i * M1, 10.0))
