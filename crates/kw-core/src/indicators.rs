@@ -822,13 +822,17 @@ struct Track {
 
 /// Ein Indikator voll über alle Kerzen.
 fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, Track) {
-    let mut lines = vec![vec![f64::NAN; bars.len()]; line_count(indicator)];
+    let count = line_count(indicator);
+    // Volumen, Volumenprofil und Jahreseröffnung haben weder Linien noch
+    // einen Folgezustand. Ein Durchlauf würde nur Carry::Nothing liefern.
+    let len = if count == 0 { 0 } else { bars.len() };
+    let mut lines = vec![vec![f64::NAN; len]; count];
     let start = Carry::start(indicator);
     let mut track = Track {
         before_last: start,
         last: start,
     };
-    for i in 0..bars.len() {
+    for i in 0..len {
         let next = step(indicator, rule, bars, i, track.last, &mut lines);
         track = Track {
             before_last: track.last,
@@ -1983,6 +1987,78 @@ mod tests {
             &lines_of(Indicator::Vwap, stock_rule(), &bars)[0],
             &[10.0, 12.0, 20.0, 22.0],
         );
+    }
+
+    #[test]
+    #[ignore = "Laufzeit pro vollständiger Indikatorberechnung im Release-Build"]
+    fn bench_full_indicators() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n, charts, indicator) in [
+            (1_500, 1, Indicator::Volume),
+            (20_000, 1, Indicator::Volume),
+            (100_000, 1, Indicator::Volume),
+            (100_000, 1, Indicator::VolumeProfile(24)),
+            (100_000, 1, Indicator::YearlyOpen),
+            (100_000, 1, Indicator::Sma(20)),
+            (100_000, 16, Indicator::Volume),
+        ] {
+            let bars = mixed_bars(n * charts);
+            let mut sets = vec![IndicatorSet::new(&[indicator], stock_rule()); charts];
+            let mut run = || {
+                for (set, series) in sets.iter_mut().zip(bars.chunks_exact(n)) {
+                    set.update(black_box(series), Change::Full);
+                    black_box(&*set);
+                }
+            };
+            run();
+            let start = Instant::now();
+            run();
+            let batch = (1_000_000 / start.elapsed().as_nanos().max(1)).clamp(1, 10_000);
+            let mut samples = [0; 11];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    run();
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            samples.sort_unstable();
+            println!(
+                "{indicator:?}, {charts} × {n} Kerzen, Median {} ns, p90 {} ns",
+                samples[5], samples[9]
+            );
+        }
+    }
+
+    #[test]
+    fn indicators_without_lines_keep_no_state_between_bars() {
+        let bars = mixed_bars(50);
+        let list = [
+            Indicator::Volume,
+            Indicator::VolumeProfile(24),
+            Indicator::YearlyOpen,
+            Indicator::Sma(3),
+        ];
+        let mut set = IndicatorSet::new(&list, stock_rule());
+        for (len, change) in [
+            (0, Change::Full),
+            (1, Change::Appended),
+            (49, Change::Full),
+            (49, Change::LastBar),
+            (50, Change::Appended),
+            (20, Change::LastBar),
+        ] {
+            set.update(&bars[..len], change);
+            assert_eq!(set.len, len);
+            assert_eq!(set.list(), list);
+            for (output, track) in set.outputs()[..3].iter().zip(&set.tracks) {
+                assert!(output.lines.is_empty());
+                assert!(matches!(track.before_last, Carry::Nothing));
+                assert!(matches!(track.last, Carry::Nothing));
+            }
+            assert_eq!(set.outputs()[3].lines[0].len(), len);
+        }
     }
 
     #[test]
