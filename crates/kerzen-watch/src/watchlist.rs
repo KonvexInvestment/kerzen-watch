@@ -259,6 +259,22 @@ impl Item {
         }
     }
 
+    /// Nimmt die Kurszeilen aller Ticker gemeinsam auf, sofern sie passen.
+    fn try_add_quote_keys(&self, keys: &mut Vec<String>) -> bool {
+        let previous = keys.len();
+        for part in self.quote_items() {
+            let key = part.key();
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                if keys.len() == MAX_ITEMS {
+                    keys.truncate(previous);
+                    return false;
+                }
+                keys.push(key);
+            }
+        }
+        true
+    }
+
     /// Wie in der Leiste und in der Datei; eine Formel ohne Kennzeichen
     /// (in der Datei mit, [`Item::word`]).
     pub fn key(&self) -> String {
@@ -295,6 +311,14 @@ impl Item {
             exchange: self.exchange.clone(),
         }
     }
+}
+
+/// Nur beim Lesen der Datei. Zeilen sind je Gruppe eindeutig, Kursabos
+/// zählen gruppenübergreifend und können sich in vielen Formeln wiederholen.
+#[derive(Default)]
+struct ParsedItems {
+    words: std::collections::HashSet<(usize, String)>,
+    quote_keys: Vec<String>,
 }
 
 /// Die Liste samt letztem Stand der Kurse.
@@ -343,6 +367,7 @@ impl Watchlist {
         // Symbole vor jeder Überschrift gehören zur Gruppe „Watchlist“, nach
         // `[Depot]` zu keiner (Codex Paket 2 R1).
         let mut seen_header = false;
+        let mut parsed = ParsedItems::default();
         let mut active: Option<usize> = None;
         for (n, line) in text.lines().enumerate() {
             let word = line.trim();
@@ -391,7 +416,7 @@ impl Watchlist {
             // Nur die Nummer ins Log: Die Zeile könnte eine Notiz sein.
             match Item::parse(word) {
                 Some(item) => {
-                    if !list.add_to(g, item) {
+                    if !list.add_to(g, item, Some(&mut parsed)) {
                         log::info!("Watchlist: Zeile {} doppelt oder zu viele", n + 1);
                     }
                 }
@@ -541,35 +566,38 @@ impl Watchlist {
             .position(|g| g.name.to_lowercase() == name.to_lowercase())
     }
 
-    /// Zahl der verschiedenen Kurszeilen der eigenen Gruppen, mit `extra`;
-    /// eine Formel belegt die ihrer Ticker ([`Item::quote_items`]).
-    fn distinct_with(&self, extra: Option<&Item>) -> usize {
-        let mut seen: Vec<String> = Vec::new();
-        for item in self.groups.iter().flat_map(|g| &g.items).chain(extra) {
-            for part in item.quote_items() {
-                let key = part.key();
-                if !seen.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-                    seen.push(key);
-                }
-            }
-        }
-        seen.len()
-    }
-
-    fn add_to(&mut self, g: usize, item: Item) -> bool {
+    fn add_to(&mut self, g: usize, item: Item, parsed: Option<&mut ParsedItems>) -> bool {
         // Ein Kontrakt über seine Nummer gehört nur ins Depot: In der Datei
         // stünde `#756733`, ohne lesbaren Namen, und ein Futures-Monat läuft
         // ab.
-        let readable = Item::parse(&item.word()).as_ref() == Some(&item) && !item.has_contract();
-        let new = !self.groups.iter().any(|x| x.items.contains(&item));
+        let word = item.word();
+        if Item::parse(&word).as_ref() != Some(&item) || item.has_contract() {
+            return false;
+        }
         let Some(group) = self.groups.get(g) else {
             return false;
         };
-        if !readable
-            || group.items.contains(&item)
-            || (new && self.distinct_with(Some(&item)) > MAX_ITEMS)
-        {
+        if let Some(seen) = parsed {
+            let row = (g, word);
+            if seen.words.contains(&row) || !item.try_add_quote_keys(&mut seen.quote_keys) {
+                return false;
+            }
+            seen.words.insert(row);
+        } else if group.items.contains(&item) {
             return false;
+        } else if !self.groups.iter().any(|other| other.items.contains(&item)) {
+            // Bei „+“ nur für eine neue Zeile die aktuellen Abos zählen.
+            let mut keys = Vec::new();
+            for row in self
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .chain([&item])
+            {
+                if !row.try_add_quote_keys(&mut keys) {
+                    return false;
+                }
+            }
         }
         self.groups[g].items.push(item);
         true
@@ -583,7 +611,7 @@ impl Watchlist {
             self.groups.push(Group::new(TITLE));
         }
         let g = self.active.min(self.groups.len() - 1);
-        self.add_to(g, item)
+        self.add_to(g, item, None)
     }
 
     /// Entfernt `item` aus der aktiven Gruppe, steht es dort nicht, aus der
