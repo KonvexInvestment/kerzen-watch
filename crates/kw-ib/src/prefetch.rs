@@ -50,7 +50,6 @@ use crate::hub::Hub;
 use crate::ib::{HistoryRequest, Session, default_duration};
 use crate::quotes::QUIET;
 use crate::select::InstrumentSpec;
-use crate::worker::use_rth_for;
 use crate::year_open;
 
 /// Takt des Threads ohne Befehle.
@@ -215,12 +214,7 @@ pub fn next_job_for(
             continue;
         };
         for &bar_size in sizes {
-            let key = SeriesKey {
-                con_id: instrument.con_id,
-                bar_size,
-                use_rth: use_rth_for(&instrument, bar_size, extended_hours),
-                continuous: false,
-            };
+            let key = Hub::series_key_for(&instrument, bar_size, extended_hours);
             if !skip(&key) {
                 return Some((instrument, key));
             }
@@ -309,7 +303,7 @@ fn fetch(hub: &Hub, session: &mut Session, instrument: Instrument, key: SeriesKe
     let request = HistoryRequest {
         instrument,
         bar_size: key.bar_size,
-        use_rth: key.use_rth,
+        use_rth: key.use_rth(),
         duration: default_duration(key.bar_size),
         end: None,
     };
@@ -402,7 +396,7 @@ fn refresh_history(
     let request = HistoryRequest {
         instrument: instrument.clone(),
         bar_size: key.bar_size,
-        use_rth: key.use_rth,
+        use_rth: key.use_rth(),
         duration: ib_duration(plan, key.bar_size),
         end: None,
     };
@@ -805,7 +799,7 @@ mod tests {
         let key = |con_id, bar_size| SeriesKey {
             con_id,
             bar_size,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let job = next_job(&specs, &sizes, known, |_| false).unwrap();
@@ -828,10 +822,13 @@ mod tests {
         let sizes = [BarSize::H1, BarSize::D1];
         let known = |_: &InstrumentSpec| Some(stock(1, "AAA"));
         let (_, intraday) = next_job_for(&specs, &sizes, true, known, |_| false).unwrap();
-        assert!(!intraday.use_rth, "Intraday-Aktie mit ETH nutzt volle Zeit");
+        assert!(
+            !intraday.use_rth(),
+            "Intraday-Aktie mit ETH nutzt volle Zeit"
+        );
         let (_, daily) = next_job_for(&specs, &sizes, true, known, |k| *k == intraday).unwrap();
         assert!(
-            daily.use_rth,
+            daily.use_rth(),
             "Tageskerzen bleiben bei regulärer Handelszeit"
         );
     }
@@ -882,7 +879,7 @@ mod tests {
         .unwrap();
         assert_eq!(inst.symbol, "SPY");
         assert_eq!(key.bar_size, BarSize::H1);
-        assert!(key.use_rth);
+        assert!(key.use_rth());
         // Hat SPY schon einen gültigen Anker, kommt IBIT dran (BTC-Proxy).
         let (inst, _, _) = next_weekend_job(
             &specs,
@@ -954,7 +951,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fut_key.bar_size, BarSize::M5);
-        assert!(!fut_key.use_rth);
+        assert!(!fut_key.use_rth());
     }
 
     #[test]

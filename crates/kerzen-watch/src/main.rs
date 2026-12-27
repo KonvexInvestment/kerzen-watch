@@ -292,6 +292,18 @@ fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
 /// Chart von der Kommandozeile: eine Formel wie `SPY/QQQ` (auch mit
 /// Kennzeichen `=`) in ihrer Normalform mit Kennzeichen, sonst das Symbol.
 fn cli_chart(symbol: &str, exchange: Option<&str>, bar_size: BarSize) -> ChartSpec {
+    if exchange.is_none()
+        && let Some(entry::Wish::Listed {
+            symbol,
+            exchange: Some(x),
+        }) = entry::parse(symbol)
+    {
+        return ChartSpec {
+            symbol,
+            exchange: Some(x),
+            bar_size,
+        };
+    }
     match cli_formula(symbol).and_then(Result::ok) {
         Some(f) if exchange.is_none() => ChartSpec {
             symbol: zuletzt::formula_mark(&f),

@@ -92,24 +92,18 @@ pub struct LiveRequest {
 }
 
 /// Nur reguläre Handelszeit bei Aktien und Indizes, volle Zeit bei
-/// Futures (wie `kw-probe fetch`). Die Dauer des Snapshots ist
+/// EARLY und Futures (wie `kw-probe fetch`). Die Dauer des Snapshots ist
 /// [`default_duration`](crate::ib::default_duration).
 pub fn use_rth(instrument: &Instrument) -> bool {
-    instrument.kind != InstrumentKind::Future
+    instrument.kind != InstrumentKind::Future && !instrument.is_early()
 }
 
-/// Handelszeit einer Reihe: Futures immer voll (`false`), Indizes immer
+/// Handelszeit einer Reihe: EARLY und Futures immer voll (`false`), Indizes immer
 /// regulär (`true`), US-Aktien/ETFs ([`Instrument::supports_us_eth`]) regulär
 /// außer mit Vor-/Nachbörse (`extended_hours`) auf Intraday-Zeiträumen
 /// (`1m`–`4h`). Nicht-US-Aktien bleiben stets bei regulärer Handelszeit.
 pub fn use_rth_for(instrument: &Instrument, bar_size: BarSize, extended_hours: bool) -> bool {
-    match instrument.kind {
-        InstrumentKind::Future => false,
-        InstrumentKind::Index => true,
-        InstrumentKind::Stock => {
-            !(extended_hours && !bar_size.is_dated() && instrument.supports_us_eth())
-        }
-    }
+    use_rth(instrument) && !(extended_hours && !bar_size.is_dated() && instrument.supports_us_eth())
 }
 
 /// Ereignis für das Fenster.
@@ -587,7 +581,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             .filter(|i| i.con_id == front.con_id)
         {
             front = shown.clone();
-        } else if let Some((liquid, trading)) = self.hub.cached_hours(front.con_id) {
+        } else if let Some((liquid, trading)) = self.hub.cached_hours(&front) {
             front.liquid_hours = liquid;
             front.trading_hours = trading;
         }
@@ -1060,7 +1054,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         let Some(mut instrument) = self.instrument.clone() else {
             return true;
         };
-        if let Some((lh, th)) = self.hub.cached_hours(instrument.con_id)
+        if let Some((lh, th)) = self.hub.cached_hours(&instrument)
             && (instrument.liquid_hours != lh || instrument.trading_hours != th)
         {
             instrument.liquid_hours = lh;
@@ -1076,31 +1070,33 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         {
             return true;
         }
-        if !self.hub.claim_hours_refresh(instrument.con_id) {
+        if !self.hub.claim_hours_refresh(&instrument) {
             return true;
         }
         let Some(c) = self.conn.as_mut() else {
-            self.hub.release_hours_refresh(instrument.con_id);
+            self.hub.release_hours_refresh(&instrument);
             return true;
         };
-        let by_id = InstrumentSpec::Contract(instrument.con_id);
-        match inbox.pause(c.session.wait_before_resolve(&by_id)) {
-            Woke::Timeout => match c.session.resolve(&by_id, None, None) {
+        // Eine Abfrage nur nach conId würde den SMART-Kalender liefern.
+        let calendar = if instrument.is_early() {
+            self.request.spec.clone()
+        } else {
+            InstrumentSpec::Contract(instrument.con_id)
+        };
+        match inbox.pause(c.session.wait_before_resolve(&calendar)) {
+            Woke::Timeout => match c.session.resolve(&calendar, None, None) {
                 Ok(fresh) if fresh.con_id == instrument.con_id => {
                     // Den aktuellen Kontrakt der fortlaufenden Reihe nennt
                     // die Kette, nicht der Kontrakt-Cache: gemerkt, damit
                     // seine Zeiten beim nächsten Start da sind
                     // ([`Self::front_of`]).
-                    if self.hub.cached_hours(fresh.con_id).is_none() {
-                        self.hub.remember(&by_id, None, &fresh);
+                    if self.hub.cached_hours(&fresh).is_none() {
+                        self.hub.remember(&calendar, None, &fresh);
                     }
                     instrument.liquid_hours = fresh.liquid_hours.clone();
                     instrument.trading_hours = fresh.trading_hours.clone();
-                    self.hub.update_hours(
-                        instrument.con_id,
-                        fresh.liquid_hours,
-                        fresh.trading_hours,
-                    );
+                    self.hub
+                        .update_hours(&instrument, fresh.liquid_hours, fresh.trading_hours);
                     self.show_instrument(instrument);
                 }
                 Ok(_) => {}
@@ -1112,7 +1108,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
                 }
             },
             Woke::Switch | Woke::Close => {
-                self.hub.release_hours_refresh(instrument.con_id);
+                self.hub.release_hours_refresh(&instrument);
                 return false;
             }
         }
@@ -1611,7 +1607,7 @@ mod tests {
             crate::cache::SeriesKey {
                 con_id: 1,
                 bar_size: BarSize::M1,
-                use_rth: false,
+                hours: crate::cache::SeriesHours::Full,
                 continuous: false,
             },
             1,
@@ -1851,7 +1847,7 @@ mod tests {
             volume: 0.0,
         }];
         let key = Hub::series_key(&instrument, BarSize::M5);
-        assert!(key.use_rth, "Aktie: reguläre Handelszeit");
+        assert!(key.use_rth(), "Aktie: reguläre Handelszeit");
         hub.store_series(
             &key,
             kw_core::CachedSeries::new(BarSize::M5, bars.clone(), 1_800_000_000).unwrap(),

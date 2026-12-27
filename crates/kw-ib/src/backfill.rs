@@ -1,12 +1,11 @@
-//! Ältere Kerzen (Funktion „Schneller“): Nähert sich die Ansicht eines
-//! Fensters dem Anfang seiner Reihe ([`kw_core::Navigator::near_start`]),
-//! lädt dieser Thread die Kerzen davor nach.
+//! Ältere Kerzen beim Scrollen und für die automatische Historie der
+//! Tages- und Wochencharts. Der Chart fordert immer nur den nächsten Block an.
 //!
 //! - Ein Thread für alle Fenster ([`Backfill`]), mit eigener Sitzung an der
 //!   gemeinsamen Verbindung. Er beginnt nie selbst einen Versuch
 //!   ([`Hub::current`]); ohne Verbindung scheitert die Anfrage, und das
 //!   Fenster fragt später wieder.
-//! - Je Anfrage eine Abfrage der Historie, die am bisherigen Anfang endet,
+//! - Je Anfrage höchstens eine Abfrage der Historie, die am bisherigen Anfang endet,
 //!   über dieselbe Länge wie die volle eines Charts ([`default_duration`]),
 //!   nach einem Zeitablauf kürzer ([`Session::history_or_shorter`]); IB
 //!   nur lesend. Je Fenster gilt nur die letzte Anfrage.
@@ -44,7 +43,7 @@ use crate::cache::SeriesKey;
 use crate::classify::ErrorClass;
 use crate::continuous::{self, HubOffsets, Older};
 use crate::hub::Hub;
-use crate::ib::{HistoryRequest, Session, default_duration};
+use crate::ib::{History, HistoryRequest, IbError, Session, default_duration};
 
 /// Höchstens so lange auf die Sitzung an der laufenden Verbindung warten.
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -193,13 +192,16 @@ enum Route {
 /// passt; ohne Meldung die rohe.
 fn route(r: &OlderRequest) -> Result<Route, String> {
     match r.series {
-        None => Ok(Route::Plain(SeriesKey {
-            con_id: r.instrument.con_id,
-            bar_size: r.bar_size,
-            use_rth: r.use_rth,
-            continuous: false,
-        })),
-        Some(key) if key.con_id != r.instrument.con_id || key.bar_size != r.bar_size => {
+        None => Ok(Route::Plain(SeriesKey::new(
+            &r.instrument,
+            r.bar_size,
+            r.use_rth,
+        ))),
+        Some(key)
+            if key.con_id != r.instrument.con_id
+                || key.bar_size != r.bar_size
+                || (key.hours == crate::cache::SeriesHours::Early) != r.instrument.is_early() =>
+        {
             Err(format!("Reihe {key} passt nicht zur Anfrage"))
         }
         Some(key) if key.continuous => Ok(Route::Continuous(key)),
@@ -272,18 +274,79 @@ fn deliver(
     }
 }
 
-fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest, key: SeriesKey) -> OlderOutcome {
+/// Bereits erreichte Anfänge der Tages- und Wochenreihen. Beim erneuten
+/// Öffnen oder in einer zweiten Zelle braucht die TWS dieselbe leere
+/// Anfrage nicht sofort noch einmal zu beantworten.
+#[derive(Default)]
+struct HistoryStarts(VecDeque<(SeriesKey, u64, i64, Instant)>);
+
+impl HistoryStarts {
+    fn page(
+        &mut self,
+        hub: &Hub,
+        r: &OlderRequest,
+        key: SeriesKey,
+        query: impl FnOnce(&HistoryRequest) -> Result<History, IbError>,
+    ) -> OlderOutcome {
+        let stale = || OlderOutcome::Failed(format!("Reihe {key} inzwischen verworfen"));
+        if hub.epoch(&key) != r.epoch {
+            return stale();
+        }
+        if key.bar_size.is_dated() {
+            // Ein anderer Chart kann inzwischen bereits nachgeladen haben.
+            // Nur zusammenhängend bis zur exakten Anschlusskerze übernehmen.
+            if let Some((cached, epoch)) = hub.cached_series(&key)
+                && epoch == r.epoch
+                && let Ok(i) = cached.bars().binary_search_by_key(&r.before, |b| b.time)
+                && i > 0
+            {
+                return OlderOutcome::Bars(cached.bars()[..i].to_vec());
+            }
+            if self.0.iter().any(|&(k, epoch, first, at)| {
+                k == key
+                    && epoch == r.epoch
+                    && first == r.before
+                    && at.elapsed() < Duration::from_secs(3600)
+            }) {
+                return OlderOutcome::End;
+            }
+        }
+        let outcome = fetch(r, key, query);
+        if hub.epoch(&key) != r.epoch {
+            return stale();
+        }
+        match &outcome {
+            OlderOutcome::Bars(bars) => {
+                hub.extend_older(&key, r.epoch, r.before, bars);
+            }
+            OlderOutcome::End if key.bar_size.is_dated() => {
+                self.0.push_back((key, r.epoch, r.before, Instant::now()));
+                if self.0.len() > 128 {
+                    self.0.pop_front();
+                }
+            }
+            _ => {}
+        }
+        outcome
+    }
+}
+
+fn fetch(
+    r: &OlderRequest,
+    key: SeriesKey,
+    query: impl FnOnce(&HistoryRequest) -> Result<History, IbError>,
+) -> OlderOutcome {
     let Ok(end) = time::OffsetDateTime::from_unix_timestamp(r.before) else {
         return OlderOutcome::Failed(format!("Zeit {} außerhalb des Bereichs", r.before));
     };
     let request = HistoryRequest {
         instrument: r.instrument.clone(),
         bar_size: r.bar_size,
-        use_rth: key.use_rth,
+        use_rth: key.use_rth(),
         duration: default_duration(r.bar_size),
         end: Some(end),
     };
-    match session.history_or_shorter(&request) {
+    match query(&request) {
         Ok(h) => {
             let bars: Vec<Bar> = h
                 .series
@@ -293,9 +356,11 @@ fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest, key: SeriesKey) -> 
                 .filter(|b| b.time < r.before)
                 .collect();
             if bars.is_empty() {
+                if h.rejected > 0 {
+                    return OlderOutcome::Failed(format!("{} ungültige Kerzen", h.rejected));
+                }
                 return OlderOutcome::End;
             }
-            hub.extend_older(&key, r.epoch, r.before, &bars);
             OlderOutcome::Bars(bars)
         }
         Err(e) if e.class() == Some(ErrorClass::NoData) => OlderOutcome::End,
@@ -306,6 +371,7 @@ fn fetch(hub: &Hub, session: &mut Session, r: &OlderRequest, key: SeriesKey) -> 
 fn run(hub: Arc<Hub>, rx: Receiver<Command>, mut emit: impl FnMut(OlderBars) -> bool) {
     let mut queue: VecDeque<OlderRequest> = VecDeque::new();
     let mut conn: Option<Session> = None;
+    let mut starts = HistoryStarts::default();
     'run: loop {
         // Ohne Anfrage blockierend warten, sonst nur abholen.
         if queue.is_empty() {
@@ -327,7 +393,10 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, mut emit: impl FnMut(OlderBars) -> 
         let (outcome, rolls) = match (route(&r), session(&hub, &mut conn)) {
             (Err(e), _) | (_, Err(e)) => (OlderOutcome::Failed(e), Vec::new()),
             (Ok(Route::Continuous(key)), Ok(s)) => fetch_continuous(&hub, s, &r, &key),
-            (Ok(Route::Plain(key)), Ok(s)) => (fetch(&hub, s, &r, key), Vec::new()),
+            (Ok(Route::Plain(key)), Ok(s)) => (
+                starts.page(&hub, &r, key, |request| s.history_or_shorter(request)),
+                Vec::new(),
+            ),
         };
         match &outcome {
             OlderOutcome::Bars(b) => log::info!(
@@ -395,17 +464,12 @@ mod tests {
 
     #[test]
     fn requests_load_into_the_series_the_worker_reported() {
-        let plain = |r: &OlderRequest| SeriesKey {
-            con_id: r.instrument.con_id,
-            bar_size: r.bar_size,
-            use_rth: r.use_rth,
-            continuous: false,
-        };
+        let plain = |r: &OlderRequest| SeriesKey::new(&r.instrument, r.bar_size, r.use_rth);
         let r = request(1, 100);
         assert_eq!(route(&r), Ok(Route::Plain(plain(&r))));
         let fort = SeriesKey {
             continuous: true,
-            use_rth: false,
+            hours: crate::cache::SeriesHours::Full,
             ..plain(&r)
         };
         let with = |series| OlderRequest {
@@ -416,7 +480,7 @@ mod tests {
         // Der Worker zeigt den rohen Kontrakt: roh, auch wenn die Kette
         // inzwischen da wäre.
         let raw = SeriesKey {
-            use_rth: false,
+            hours: crate::cache::SeriesHours::Full,
             ..plain(&r)
         };
         assert_eq!(route(&with(raw)), Ok(Route::Plain(raw)));
@@ -429,6 +493,70 @@ mod tests {
                 ..fort
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn dated_charts_share_pages_and_only_remember_real_history_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(Endpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+            client_id: 81,
+        })
+        .with_cache(dir.path().into());
+        let mut starts = HistoryStarts::default();
+        let mut r = OlderRequest {
+            bar_size: BarSize::D1,
+            ..request(1, 300)
+        };
+        let key = Hub::series_key(&r.instrument, r.bar_size);
+        let bar = |time| Bar {
+            time,
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 0.0,
+        };
+        let history = |bars, rejected| {
+            Ok(History {
+                series: kw_core::Series::new(key.bar_size, bars).unwrap(),
+                span: kw_core::Span { from: 0, to: 300 },
+                rejected,
+            })
+        };
+        hub.store_series(
+            &key,
+            kw_core::CachedSeries::new(key.bar_size, vec![bar(300)], 0).unwrap(),
+        );
+        let page = starts.page(&hub, &r, key, |q| {
+            assert_eq!(q.end.unwrap().unix_timestamp(), 300);
+            assert_eq!(q.duration.to_string(), "5 Y");
+            history(vec![bar(100), bar(200), bar(300)], 0)
+        });
+        assert_eq!(page, OlderOutcome::Bars(vec![bar(100), bar(200)]));
+        r.chart = 2;
+        assert_eq!(starts.page(&hub, &r, key, |_| panic!("doppelt")), page);
+        r.before = 100;
+        let invalid = starts.page(&hub, &r, key, |_| history(vec![], 3));
+        assert!(matches!(invalid, OlderOutcome::Failed(_)));
+        let timeout = starts.page(&hub, &r, key, |_| Err(IbError::Timeout("Historie")));
+        assert!(matches!(timeout, OlderOutcome::Failed(_)));
+        let end = starts.page(&hub, &r, key, |_| {
+            Err(IbError::Tws {
+                code: 162,
+                class: ErrorClass::NoData,
+                message: "no data".into(),
+            })
+        });
+        assert_eq!(end, OlderOutcome::End);
+        assert_eq!(starts.page(&hub, &r, key, |_| panic!("doppelt")), end);
+        r.epoch = hub.invalidate(0, &key, r.epoch);
+        assert_eq!(
+            starts.page(&hub, &r, key, |_| history(vec![bar(50)], 0)),
+            OlderOutcome::Bars(vec![bar(50)]),
+            "neue Epoche prüft den Anfang neu"
         );
     }
 

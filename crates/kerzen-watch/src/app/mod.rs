@@ -141,7 +141,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::alerts_store::{AlertStore, PriceSource};
 use crate::chart::Chart;
 use crate::drawings_store::DrawingStore;
-use crate::entry::{Entry, INDICATOR_MARK, Wish, choice_of};
+use crate::entry::{Entry, INDICATOR_MARK, Wish, search_choices};
 use crate::formula_chart::{FormulaChart, Starter};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
@@ -330,6 +330,31 @@ pub struct LiveSetup {
     pub port: u16,
 }
 
+/// Lädt pro Takt höchstens einen Block für den am längsten wartenden
+/// Einzelchart. Erst beim Senden auswählen, damit gewechselte und geschlossene
+/// Charts nicht weiterladen. Für Formeln gilt weiter die Auswahl der Teile
+/// mit dem spätesten Beginn beim Scrollen.
+fn schedule_history<'a>(
+    panes: impl Iterator<Item = &'a mut Pane>,
+    after: &mut Option<Instant>,
+    now: Instant,
+    send: impl FnOnce(kw_ib::backfill::OlderRequest),
+) -> Option<Instant> {
+    let (at, id, live) = panes
+        .filter_map(|p| {
+            let live = p.live.as_mut()?;
+            Some((live.auto_older_at()?, p.id, live))
+        })
+        .min_by_key(|&(at, _, _)| at)?;
+    let due = at.max(after.unwrap_or(at));
+    if now < due {
+        return Some(due);
+    }
+    send(live.older_request(id, true)?);
+    *after = Some(now + kw_ib::throttle::BACKGROUND_GAP);
+    *after
+}
+
 /// Alle Fenster des Programms.
 pub struct App {
     windows: Vec<ChartWindow>,
@@ -347,8 +372,10 @@ pub struct App {
     quotes: Option<QuoteWorker>,
     /// Vorladen der Watchlist (Funktion „Schneller“), mit den Kursen.
     prefetch: Option<Prefetcher>,
-    /// Ältere Kerzen beim Verschieben nach links (Funktion „Schneller“).
+    /// Ältere Kerzen beim Verschieben nach links und im Hintergrund.
     backfill: Option<Backfill>,
+    /// Gemeinsamer Mindestabstand der automatischen Abfragen aller Fenster.
+    history_after: Option<Instant>,
     /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
     prefetch_sizes: Vec<BarSize>,
     /// Kontrakte der Zellen mit Jahreseröffnung und ältestes Jahr ihrer
@@ -427,6 +454,7 @@ impl App {
             prefetch_sizes: Vec::new(),
             year_open_targets: Vec::new(),
             backfill: None,
+            history_after: None,
             gpu: None,
             metrics: kw_render::metrics(),
             drawings: DrawingStore::default(),
@@ -1130,6 +1158,9 @@ impl App {
         let listed = self.quote_list();
         let mut watches = Vec::with_capacity(listed.len());
         for l in listed {
+            if l.spec.is_early() {
+                continue;
+            }
             // Offener Chart mit genau dieser Anfrage (vorderer Kontrakt, != 1W);
             // kleinste Kerzengröße gewinnt für den genauesten Freitagsanker.
             let open_pane = self

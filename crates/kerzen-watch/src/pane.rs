@@ -615,6 +615,10 @@ impl Pane {
             return None;
         }
         let instrument = self.live.as_ref().and_then(Live::instrument)?;
+        // Der Jahresstart-Cache je conId enthält die reguläre Eröffnung.
+        if instrument.is_early() {
+            return None;
+        }
         let from = self
             .chart
             .bars
@@ -640,7 +644,13 @@ impl Pane {
         };
         match &self.live {
             None => &y.opens,
-            Some(live) if live.instrument().is_some_and(|i| i.con_id == y.con_id) => &y.opens,
+            Some(live)
+                if live
+                    .instrument()
+                    .is_some_and(|i| !i.is_early() && i.con_id == y.con_id) =>
+            {
+                &y.opens
+            }
             Some(_) => &[],
         }
     }
@@ -2241,7 +2251,7 @@ mod tests {
             key: kw_ib::cache::SeriesKey {
                 con_id: 7,
                 bar_size: kw_core::BarSize::M5,
-                use_rth: false,
+                hours: kw_ib::cache::SeriesHours::Full,
                 continuous: true,
             },
             own_from: Some(own_from),

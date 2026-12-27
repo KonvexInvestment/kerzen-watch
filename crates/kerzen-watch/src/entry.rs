@@ -92,6 +92,43 @@ pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
     })
 }
 
+/// Bei exaktem US-Aktientreffer eine zweite Zeile für den IB-Wochenendmarkt.
+/// Ob IB dieses Papier dort führt, entscheidet erst die Kontraktabfrage.
+pub fn search_choices(query: &str, matches: &[SymbolMatch]) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    let mut offered = false;
+    for m in matches {
+        let Some(choice) = choice_of(m) else { continue };
+        choices.push(choice);
+        if !offered
+            && m.sec_type == "STK"
+            && m.currency == "USD"
+            && m.symbol.eq_ignore_ascii_case(query)
+            && let Some(wish) = early_stock(query)
+        {
+            choices.push(Choice {
+                text: format!("{}@EARLY  IBKR Wochenende", query.to_ascii_uppercase()),
+                wish,
+            });
+            offered = true;
+        }
+    }
+    choices
+}
+
+fn early_stock(symbol: &str) -> Option<Wish> {
+    if !matches!(
+        InstrumentSpec::parse(symbol, None),
+        InstrumentSpec::Stock { .. }
+    ) {
+        return None;
+    }
+    Some(Wish::Listed {
+        symbol: symbol.to_ascii_uppercase(),
+        exchange: Some("EARLY".into()),
+    })
+}
+
 /// Höchstens `max` Zeichen, gekürzt an einer Wortgrenze.
 fn cut_at_word(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -181,10 +218,15 @@ pub fn parse(text: &str) -> Option<Wish> {
         return Some(Wish::BarSize(bar_size));
     }
     let symbol_char = |c: char| c.is_ascii_alphanumeric() || c == '.';
-    (first.is_ascii_alphabetic()
-        && text.chars().all(symbol_char)
-        && text.chars().count() <= MAX_LEN)
-        .then(|| Wish::Symbol(text.to_ascii_uppercase()))
+    let early = text.strip_suffix("@early");
+    let symbol = early.unwrap_or(&text);
+    if !first.is_ascii_alphabetic() || !symbol.chars().all(symbol_char) || symbol.len() > MAX_LEN {
+        return None;
+    }
+    if early.is_some() {
+        return early_stock(symbol);
+    }
+    Some(Wish::Symbol(symbol.to_ascii_uppercase()))
 }
 
 /// `#756733/SPY`: eine Formel, die mit einem Kontrakt über seine Nummer
@@ -582,6 +624,35 @@ mod tests {
             currency: "USD".into(),
             description: "EIN LANGER NAME FÜR EIN ERFUNDENES UNTERNEHMEN".into(),
             derivative_sec_types: vec!["OPT".into()],
+        }
+    }
+
+    #[test]
+    fn early_is_an_explicit_second_choice_for_exact_us_stock_hits() {
+        let stock = found("GOOGL", "STK", "NASDAQ");
+        let choices = search_choices("googl", std::slice::from_ref(&stock));
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0], choice_of(&stock).unwrap());
+        let target = Wish::Listed {
+            symbol: "GOOGL".into(),
+            exchange: Some("EARLY".into()),
+        };
+        assert_eq!(choices[1].wish, target);
+        assert!(choices[1].text.contains("GOOGL@EARLY"));
+        let mut entry = Entry::default();
+        entry.type_text("googl@early");
+        assert_eq!(entry.query(), None);
+        assert_eq!(entry.submit(), Some(target));
+        assert_eq!(search_choices("GOO", &[stock]).len(), 1);
+        assert_eq!(
+            search_choices("SPX", &[found("SPX", "IND", "CBOE")]).len(),
+            1
+        );
+        let mut foreign = found("ABC", "STK", "IBIS");
+        foreign.currency = "EUR".into();
+        assert_eq!(search_choices("ABC", &[foreign]).len(), 1);
+        for invalid in ["@EARLY", "SPX@EARLY", "ES@EARLY", "A@B@EARLY", "1m@EARLY"] {
+            assert_eq!(parse(invalid), None);
         }
     }
 
