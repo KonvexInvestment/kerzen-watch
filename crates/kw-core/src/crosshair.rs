@@ -291,7 +291,26 @@ impl PriceStats {
     };
 
     pub fn of(bars: &[Bar], tick: Option<Tick>) -> PriceStats {
-        bars.iter().fold(PriceStats::EMPTY, |s, b| s.with(b, tick))
+        let parts = tick.and_then(thirty_second_parts);
+        let mut d = tick.map_or(MAX_DECIMALS, |t| t.decimals().min(MAX_DECIMALS));
+        let mut scale = f64::from(10u32.pow(d));
+        let mut stats = Self::EMPTY;
+        for bar in bars {
+            if d < MAX_DECIMALS {
+                for price in [bar.open, bar.high, bar.low, bar.close] {
+                    // Ergibt ein ganzzahliges Vielfaches von 10⁻ᵈ wieder
+                    // exakt denselben f64, reichen d Stellen aus. Nur im
+                    // Zweifelsfall die kürzeste Darstellung ermitteln.
+                    let units = (price * scale).round();
+                    if units.abs() > (1u64 << 52) as f64 || units / scale != price {
+                        d = d.max(shortest_decimals(price)).min(MAX_DECIMALS);
+                        scale = f64::from(10u32.pow(d));
+                    }
+                }
+            }
+            stats = stats.with_decimals(bar, parts, d);
+        }
+        stats
     }
 
     /// Mit einer weiteren Kerze.
@@ -305,9 +324,16 @@ impl PriceStats {
             low: b.low,
             close: b.close,
         };
+        self.with_decimals(
+            b,
+            tick.and_then(thirty_second_parts),
+            ohlc_decimals(&one, tick),
+        )
+    }
+
+    fn with_decimals(self, b: &Bar, parts: Option<u32>, decimals: u32) -> Self {
         // Raster der Teile direkt geprüft, ohne die Stellen ein zweites
         // Mal zu zählen (Codex ZN R1).
-        let parts = tick.and_then(thirty_second_parts);
         let off_grid = parts.is_some_and(|parts| {
             let f = PriceFormat::ThirtySeconds { parts };
             ![b.open, b.high, b.low, b.close]
@@ -317,7 +343,7 @@ impl PriceStats {
         self.join(PriceStats {
             lo: b.low,
             hi: b.high,
-            decimals: Some(ohlc_decimals(&one, tick)),
+            decimals: Some(decimals),
             parts,
             off_grid,
             top: b.high.abs().max(b.low.abs()),
