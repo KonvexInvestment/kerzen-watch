@@ -27,6 +27,7 @@
 //! - Kurse kommen vom Thread [`kw_ib::quotes::QuoteWorker`] und gehen über
 //!   [`Watchlist::set_quotes`] in die Zeilen ([`Watchlist::rows`]).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use kw_core::holdings::{DepotKey, DepotTarget};
@@ -143,7 +144,7 @@ fn header_line(line: &str) -> Option<(&str, bool, bool)> {
 }
 
 /// Ein Symbol der Watchlist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Item {
     pub symbol: String,
     pub exchange: Option<String>,
@@ -521,14 +522,18 @@ impl Watchlist {
     /// Alle Symbole ohne Doppelte, in der Reihenfolge der Leiste: Depot,
     /// dann die eigenen Gruppen.
     pub fn items(&self) -> Vec<&Item> {
-        let mut out: Vec<&Item> = Vec::new();
+        // Das Depot kann weit mehr Positionen als Kursabos enthalten.
+        // Die Menge prüft nur auf Duplikate, die erste Fundstelle zählt.
+        let len = self.depot.len() + self.groups.iter().map(|g| g.items.len()).sum::<usize>();
+        let mut seen = HashSet::with_capacity(len);
+        let mut out = Vec::with_capacity(len);
         for item in self
             .depot
             .iter()
             .map(|d| &d.item)
             .chain(self.groups.iter().flat_map(|g| &g.items))
         {
-            if !out.contains(&item) {
+            if seen.insert(item) {
                 out.push(item);
             }
         }
@@ -1562,6 +1567,75 @@ mod tests {
             key: DepotKey::Symbol(symbol.into()),
             label: symbol.into(),
             con_id: Some(4242),
+        }
+    }
+
+    #[test]
+    fn large_depot_keeps_first_match_and_all_quote_dependencies() {
+        let mut list = Watchlist::parse(
+            "[Depot] zu\n[Eigene] zu\nT1\nT1@ARCA\n=T2/XYZ\n[Mehr]\nT1\n=T2/XYZ\n",
+        );
+        let mut targets: Vec<_> = (0..100).map(|k| target(&format!("T{k}"))).collect();
+        targets.insert(2, target("T0"));
+        list.set_depot(&targets);
+        let items = list.items();
+        assert_eq!(items.len(), 102);
+        assert!(std::ptr::eq(items[0], &list.depot()[0].item));
+        for (k, item) in items[..100].iter().enumerate() {
+            assert_eq!(item.key(), format!("T{k}"));
+        }
+        assert_eq!(items[100].key(), "T1@ARCA");
+        assert_eq!(items[101].key(), "T2/XYZ");
+        let subscriptions = list.listed();
+        assert_eq!(subscriptions.len(), MAX_ITEMS);
+        for (k, sub) in subscriptions.iter().enumerate() {
+            assert_eq!(sub.key, format!("T{k}"));
+            assert_eq!(sub.background, k != 1 && k != 2);
+        }
+        // Auch jenseits der Abogrenze und in zugeklappten Gruppen zählen
+        // Kurse für die Leiste. Ein reines Alarmsymbol zählt nicht.
+        for key in ["t99", "T1@ARCA", "xyz", "NURALARM"] {
+            let row = quote(key, Some(99.), Some(100.), 0.01);
+            assert_eq!(list.quotes_change_rows(&[row]), key != "NURALARM");
+        }
+    }
+
+    #[test]
+    #[ignore = "Laufzeitmessung mit künstlichen Depotdaten im Release-Build"]
+    fn bench_depot_quote_updates() {
+        use std::{hint::black_box, time::Instant};
+
+        for n in [3, 50, 500, 2_000, 5_000, 10_000] {
+            let targets: Vec<_> = (0..n).map(|k| target(&format!("T{k:05}"))).collect();
+            let mut list = Watchlist::standard();
+            list.set_depot(&targets);
+            let mut rows: Vec<_> = list
+                .listed()
+                .iter()
+                .map(|l| quote(&l.key, Some(99.), Some(100.), 0.01))
+                .collect();
+            assert_eq!(rows.len(), MAX_ITEMS.min(n + DEFAULT.len()));
+            list.set_quotes(rows.clone());
+            assert!(!list.quotes_change_rows(&rows));
+            rows[0].quote.last = Some(101.);
+            assert!(list.quotes_change_rows(&rows));
+
+            let mut samples = [0; 11];
+            let runs = if n <= MAX_ITEMS { 100 } else { 1 };
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    black_box(list.quotes_change_rows(black_box(&rows)));
+                }
+                *sample = start.elapsed().as_nanos() / runs;
+            }
+            samples.sort_unstable();
+            println!(
+                "{n} Positionen, {} Kurse, Median {} ns, p90 {} ns",
+                rows.len(),
+                samples[5],
+                samples[9]
+            );
         }
     }
 
