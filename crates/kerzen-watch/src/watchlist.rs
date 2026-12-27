@@ -1566,6 +1566,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Laufzeitmessung mit künstlichen Depotdaten im Release-Build"]
+    fn bench_depot_quote_updates() {
+        use std::{hint::black_box, time::Instant};
+
+        for n in [3, 50, 500, 2_000, 5_000, 10_000] {
+            let targets: Vec<_> = (0..n).map(|k| target(&format!("T{k:05}"))).collect();
+            let mut list = Watchlist::standard();
+            list.set_depot(&targets);
+            let mut rows: Vec<_> = list
+                .listed()
+                .iter()
+                .map(|l| quote(&l.key, Some(99.), Some(100.), 0.01))
+                .collect();
+            assert_eq!(rows.len(), MAX_ITEMS.min(n + DEFAULT.len()));
+            list.set_quotes(rows.clone());
+            assert!(!list.quotes_change_rows(&rows));
+            rows[0].quote.last = Some(101.);
+            assert!(list.quotes_change_rows(&rows));
+
+            let mut samples = [0; 11];
+            let runs = if n <= MAX_ITEMS { 100 } else { 1 };
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    black_box(list.quotes_change_rows(black_box(&rows)));
+                }
+                *sample = start.elapsed().as_nanos() / runs;
+            }
+            samples.sort_unstable();
+            println!(
+                "{n} Positionen, {} Kurse, Median {} ns, p90 {} ns",
+                rows.len(),
+                samples[5],
+                samples[9]
+            );
+        }
+    }
+
+    #[test]
     fn a_depot_symbol_with_a_dash_opens_by_number_not_as_a_formula() {
         // `ABC-A` (Aktienklasse) ist bei IB ein Symbol; als Formel wäre es
         // `ABC` minus `A` (Codex Formeln R1).
