@@ -822,13 +822,17 @@ struct Track {
 
 /// Ein Indikator voll über alle Kerzen.
 fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, Track) {
-    let mut lines = vec![vec![f64::NAN; bars.len()]; line_count(indicator)];
+    let count = line_count(indicator);
+    // Volumen, Volumenprofil und Jahreseröffnung haben weder Linien noch
+    // einen Folgezustand. Ein Durchlauf würde nur Carry::Nothing liefern.
+    let len = if count == 0 { 0 } else { bars.len() };
+    let mut lines = vec![vec![f64::NAN; len]; count];
     let start = Carry::start(indicator);
     let mut track = Track {
         before_last: start,
         last: start,
     };
-    for i in 0..bars.len() {
+    for i in 0..len {
         let next = step(indicator, rule, bars, i, track.last, &mut lines);
         track = Track {
             before_last: track.last,
@@ -2024,6 +2028,36 @@ mod tests {
                 "{indicator:?}, {charts} × {n} Kerzen, Median {} ns, p90 {} ns",
                 samples[5], samples[9]
             );
+        }
+    }
+
+    #[test]
+    fn indicators_without_lines_keep_no_state_between_bars() {
+        let bars = mixed_bars(50);
+        let list = [
+            Indicator::Volume,
+            Indicator::VolumeProfile(24),
+            Indicator::YearlyOpen,
+            Indicator::Sma(3),
+        ];
+        let mut set = IndicatorSet::new(&list, stock_rule());
+        for (len, change) in [
+            (0, Change::Full),
+            (1, Change::Appended),
+            (49, Change::Full),
+            (49, Change::LastBar),
+            (50, Change::Appended),
+            (20, Change::LastBar),
+        ] {
+            set.update(&bars[..len], change);
+            assert_eq!(set.len, len);
+            assert_eq!(set.list(), list);
+            for (output, track) in set.outputs()[..3].iter().zip(&set.tracks) {
+                assert!(output.lines.is_empty());
+                assert!(matches!(track.before_last, Carry::Nothing));
+                assert!(matches!(track.last, Carry::Nothing));
+            }
+            assert_eq!(set.outputs()[3].lines[0].len(), len);
         }
     }
 
