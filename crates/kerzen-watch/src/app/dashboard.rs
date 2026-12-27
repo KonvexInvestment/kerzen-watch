@@ -624,7 +624,7 @@ mod tests {
             let series = SeriesKey {
                 con_id: i as i64 + 1,
                 bar_size: BarSize::D1,
-                use_rth: true,
+                hours: kw_ib::cache::SeriesHours::Regular,
                 continuous: false,
             };
             let values = [0.99, 1.04, 0.88, 1.22].map(|f| Some(price * f + i as f64));

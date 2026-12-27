@@ -22,7 +22,7 @@ use kw_core::{Instrument, InstrumentKind, MarketHours, RollRule};
 /// Was auf der Kommandozeile steht.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstrumentSpec {
-    /// US-Aktie oder ETF; `exchange` wählt bei mehreren Treffern die Primärbörse.
+    /// US-Aktie oder ETF. `exchange` wählt die Primärbörse oder die IB-Sitzung EARLY.
     Stock {
         symbol: String,
         exchange: Option<String>,
@@ -335,6 +335,11 @@ impl InstrumentSpec {
         }
     }
 
+    /// EARLY ist eine eigene Datenquelle und kein Filter auf die Primärbörse.
+    pub fn is_early(&self) -> bool {
+        matches!(self, Self::Stock { exchange: Some(x), .. } if x.eq_ignore_ascii_case("EARLY"))
+    }
+
     /// Abfrage an `contract_details`. Für Aktien liefert der Aufrufer das
     /// Symbol, deshalb gibt es hier nur die festen Teile.
     pub fn query(&self) -> (String, ContractQuery) {
@@ -344,7 +349,7 @@ impl InstrumentSpec {
                 ContractQuery {
                     symbol: "",
                     sec_type: "STK",
-                    exchange: "SMART",
+                    exchange: if self.is_early() { "EARLY" } else { "SMART" },
                     currency: "USD",
                     con_id: None,
                 },
@@ -797,7 +802,8 @@ pub fn select_index(root: IndexRoot, candidates: &[Candidate]) -> Result<Candida
 }
 
 /// Wählt eine Aktie. Mehrere Treffer werden mit Liste abgewiesen, außer
-/// `exchange` wählt genau einen über die Primärbörse.
+/// `exchange` wählt genau einen über die Primärbörse. TWS meldet bei der
+/// EARLY-Abfrage teils OVERNIGHT zurück. SMART wäre hier ein anderer Markt.
 pub fn select_stock(
     candidates: &[Candidate],
     exchange: Option<&str>,
@@ -805,7 +811,14 @@ pub fn select_stock(
     let filtered: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| c.sec_type == "STK" && c.currency == "USD")
-        .filter(|c| exchange.is_none_or(|e| c.primary_exchange.eq_ignore_ascii_case(e)))
+        .filter(|c| match exchange {
+            Some(x) if x.eq_ignore_ascii_case("EARLY") => {
+                c.exchange.eq_ignore_ascii_case("EARLY")
+                    || c.exchange.eq_ignore_ascii_case("OVERNIGHT")
+            }
+            Some(x) => c.primary_exchange.eq_ignore_ascii_case(x),
+            None => true,
+        })
         .collect();
     match filtered.as_slice() {
         [] => Err(SelectError::NoMatch {

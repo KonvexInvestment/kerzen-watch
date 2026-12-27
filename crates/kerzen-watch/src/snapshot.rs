@@ -3555,7 +3555,7 @@ fn snapshot_futures() {
         let key = SeriesKey {
             con_id: front.con_id,
             bar_size: BarSize::H1,
-            use_rth: false,
+            hours: kw_ib::cache::SeriesHours::Full,
             continuous,
         };
         // Roh nur der aktuelle Kontrakt ab seinem Roll, ohne Verschiebung.

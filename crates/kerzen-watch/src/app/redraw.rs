@@ -70,11 +70,20 @@ impl ChartWindow {
                 let eth_active = p.is_stock_eth_active();
                 let name = if has_chrome {
                     let suffix = if eth_active { " · ETH" } else { "" };
-                    Some(format!(
+                    let mut name = format!(
                         "{} · {}{suffix}",
                         p.display_name(),
                         p.bar_size_effective().label()
-                    ))
+                    );
+                    if let Some(hint) = p
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.history_hint(&p.chart, &p.nav))
+                    {
+                        name.push_str(" · ");
+                        name.push_str(&hint);
+                    }
+                    Some(name)
                 } else {
                     (several && (p.live.is_some() || p.formula.is_some())).then(|| {
                         if eth_active {

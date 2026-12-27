@@ -582,7 +582,7 @@ fn run(mut s: Start) {
             let duration = ib_duration(fetch, key.bar_size);
             match s
                 .session
-                .reserve_stream(&s.instrument, key.bar_size, key.use_rth, duration)
+                .reserve_stream(&s.instrument, key.bar_size, key.use_rth(), duration)
             {
                 Ok(()) => break Some((fetch, duration)),
                 Err(wait) => thread::sleep(wait.min(SLICE)),
@@ -594,7 +594,7 @@ fn run(mut s: Start) {
         let sub =
             match s
                 .session
-                .stream_reserved(&s.instrument, key.bar_size, key.use_rth, duration)
+                .stream_reserved(&s.instrument, key.bar_size, key.use_rth(), duration)
             {
                 Ok(sub) => sub,
                 Err(e) => {
@@ -839,7 +839,7 @@ mod tests {
         SeriesKey {
             con_id: 1,
             bar_size: BarSize::M1,
-            use_rth: false,
+            hours: crate::cache::SeriesHours::Full,
             continuous: false,
         }
     }

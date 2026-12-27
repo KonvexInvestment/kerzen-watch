@@ -1813,7 +1813,7 @@ fn alerts_take_a_base_only_from_a_bar_of_the_current_contract() {
                 key: SeriesKey {
                     con_id: 7,
                     bar_size: BarSize::M5,
-                    use_rth: false,
+                    hours: kw_ib::cache::SeriesHours::Full,
                     continuous,
                 },
                 own_from: continuous.then_some(own_from),
@@ -1846,4 +1846,124 @@ fn alerts_take_a_base_only_from_a_bar_of_the_current_contract() {
     use ChartAlert::*;
     assert_eq!(run(false), [Reset, Seed, Evaluate, Keep, Clear]);
     assert_eq!(run(true), [Clear, Keep, Evaluate, Keep, Clear]);
+}
+
+#[test]
+fn history_loads_in_turn_without_panning_and_stops_at_the_first_available_bar() {
+    use kw_core::{Bar, Instrument, InstrumentKind, Span};
+    use kw_ib::backfill::{OlderOutcome, OlderRequest};
+    let bar = |time| Bar {
+        time,
+        open: 10.0,
+        high: 12.0,
+        low: 10.0,
+        close: 11.0,
+        volume: 5.0,
+    };
+    let start = 1_451_883_600; // 04.01.2016, Mitternacht in New York
+    let pane = |id, size: BarSize, kind| {
+        let live = Live::new("TEST", size, None);
+        let mut p = Pane::new(id, live.empty_chart(), Some(live), METRICS);
+        p.live_event(LiveEvent::Instrument(Box::new(Instrument {
+            con_id: 1,
+            kind,
+            symbol: "TEST".into(),
+            local_symbol: "TEST".into(),
+            exchange: "SMART".into(),
+            primary_exchange: None,
+            trading_class: "TEST".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        })));
+        let step = size.seconds();
+        let bars = (1..=500).map(|i| bar(start + i * step)).collect();
+        p.live_event(LiveEvent::Snapshot {
+            session: 1,
+            span: Span {
+                from: start + step,
+                to: start + 500 * step,
+            },
+            bars,
+            rejected: 0,
+            epoch: 0,
+        });
+        p.live_event(LiveEvent::Status(LiveStatus::Live));
+        p.nav.layout(
+            &p.chart.bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 800,
+                height: 400,
+            },
+            1.0,
+        );
+        assert!(!p.nav.near_start(&p.chart.bars));
+        p
+    };
+    let now = Instant::now();
+    let mut panes = [
+        pane(1, BarSize::D1, InstrumentKind::Stock),
+        pane(2, BarSize::W1, InstrumentKind::Index),
+        pane(3, BarSize::M1, InstrumentKind::Stock),
+        pane(4, BarSize::D1, InstrumentKind::Future),
+    ];
+    let answer = |r: OlderRequest, outcome| OlderBars {
+        chart: r.chart,
+        generation: r.generation,
+        before: r.before,
+        outcome,
+        rolls: Vec::new(),
+        epoch: r.epoch,
+        took: Duration::ZERO,
+    };
+    let mut after = None;
+    let mut step = |panes: &mut [Pane], now| {
+        let mut sent = None;
+        let wake = schedule_history(panes.iter_mut(), &mut after, now, |r| sent = Some(r));
+        (wake, sent)
+    };
+    let (wake, first) = step(&mut panes, now);
+    assert!(first.is_none(), "Durchklicken abwarten");
+    let due = wake.unwrap();
+    let (next, first) = step(&mut panes, due);
+    let first = first.unwrap();
+    assert_eq!((first.chart, first.before), (1, start + 86400));
+    assert!(step(&mut panes, due).1.is_none(), "gemeinsamer Takt");
+    let (next, second) = step(&mut panes, next.unwrap());
+    let second = second.unwrap();
+    assert_eq!(second.chart, 2);
+    assert_eq!(
+        step(&mut panes, next.unwrap()),
+        (None, None),
+        "beide laufen"
+    );
+    let shown =
+        |p: &Pane| p.chart.bars[p.nav.view().unwrap().drawn_range(p.chart.bars.len())].to_vec();
+    let before = shown(&panes[0]);
+    panes[0].older(answer(first, OlderOutcome::Bars(vec![bar(start)])));
+    assert_eq!(shown(&panes[0]), before);
+    panes[1].older(answer(second, OlderOutcome::End));
+    let (_, last) = step(&mut panes, next.unwrap() + Duration::from_secs(2));
+    let last = last.unwrap();
+    assert_eq!((last.chart, last.before), (1, start));
+    assert!(panes[0].older(answer(last, OlderOutcome::End)).frame);
+    assert_eq!(
+        step(&mut panes, next.unwrap() + Duration::from_secs(60)),
+        (None, None)
+    );
+    let p = &mut panes[0];
+    let l = p.live.as_ref().unwrap();
+    assert!(l.history_hint(&p.chart, &p.nav).is_none());
+    p.nav.pan_px(&p.chart.bars, 100000.0);
+    assert_eq!(
+        l.history_hint(&p.chart, &p.nav).as_deref(),
+        Some("TWS ab 04.01.2016")
+    );
 }

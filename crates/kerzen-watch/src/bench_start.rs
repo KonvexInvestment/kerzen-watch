@@ -25,11 +25,11 @@ use std::time::{Duration, Instant};
 
 use kw_core::cache::CachedSeries;
 use kw_core::{Bar, BarSize, ChartLayout, Instrument, InstrumentKind, Navigator, chart_scene};
-use kw_ib::cache::{DiskCache, SeriesKey, StoredInstrument, spec_key};
+use kw_ib::cache::{DiskCache, StoredInstrument, spec_key};
 use kw_ib::hub::Hub;
 use kw_ib::ib::Endpoint;
 use kw_ib::select::InstrumentSpec;
-use kw_ib::worker::{LiveEvent, LiveRequest, Worker, use_rth};
+use kw_ib::worker::{LiveEvent, LiveRequest, Worker};
 use kw_render::{Headless, Offscreen, Palette, Renderer, TARGET_FORMAT};
 
 use crate::bench::{BenchConfig, layout_for};
@@ -117,12 +117,7 @@ fn seed(dir: &std::path::Path, windows: usize, count: usize) -> Result<Vec<Strin
     for w in 0..windows {
         let symbol = format!("BENCH{w}");
         let i = instrument(1 + w as i64, &symbol);
-        let key = SeriesKey {
-            con_id: i.con_id,
-            bar_size: BarSize::H1,
-            use_rth: use_rth(&i),
-            continuous: false,
-        };
+        let key = Hub::series_key(&i, BarSize::H1);
         let series = CachedSeries::new(BarSize::H1, bars(count), i64::MAX)
             .map_err(|e| format!("Reihe: {e}"))?;
         if !disk.save_series(&key, &series) {

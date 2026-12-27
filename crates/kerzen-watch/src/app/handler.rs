@@ -360,7 +360,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Search(result) => {
                 let (choices, note) = match &result.matches {
                     Ok(m) if m.is_empty() => (Vec::new(), Some("keine Treffer".to_owned())),
-                    Ok(m) => (m.iter().filter_map(choice_of).collect(), None),
+                    Ok(m) => (search_choices(&result.query, m), None),
                     Err(e) => (Vec::new(), Some(e.to_string())),
                 };
                 log::debug!("Suche: {} Treffer", choices.len());
@@ -583,10 +583,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.ask_older(i);
     }
 
-    /// Sekundentakt für den Kerzen-Countdown: weckt die Schleife nur dann
-    /// genau zur nächsten vollen Sekunde, wenn mindestens ein sichtbares
-    /// Fenster eine laufende Intraday-Kerze zeigt; sonst `ControlFlow::Wait`
-    /// ohne jede CPU-Last im Leerlauf.
+    /// Nur für laufende Countdowns, Meldungen und fällige Historienabfragen
+    /// aufwachen. Ohne diese ruht die Schleife mit `ControlFlow::Wait`.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.failure.is_some() {
             return;
@@ -629,11 +627,18 @@ impl ApplicationHandler<UserEvent> for App {
             None
         };
         let toast_deadline = self.toast.as_ref().map(|t| t.shown_at + TOAST_TTL);
-        let next_wake = match (countdown_deadline, toast_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let history_deadline = self.backfill.as_ref().and_then(|b| {
+            schedule_history(
+                self.windows.iter_mut().flat_map(|w| &mut w.panes),
+                &mut self.history_after,
+                now_instant,
+                |r| b.request(r),
+            )
+        });
+        let next_wake = [countdown_deadline, toast_deadline, history_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         match next_wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

@@ -180,7 +180,7 @@ fn first_active<'a>(candidates: &[&'a str], active_coins: &[String]) -> Option<&
 /// ohne `isDelisted`). `None`, wenn Hyperliquid kein passendes aktives Papier
 /// führt oder das Instrument nicht in USD notiert.
 pub fn match_instrument(instrument: &Instrument, active_coins: &[String]) -> Option<MarketMatch> {
-    if !instrument.currency.eq_ignore_ascii_case("USD") {
+    if instrument.is_early() || !instrument.currency.eq_ignore_ascii_case("USD") {
         return None;
     }
     let sym = instrument.symbol.trim().to_ascii_uppercase();
@@ -1030,6 +1030,15 @@ mod tests {
         for w in NON_STOCK_TICKERS.windows(2) {
             assert!(w[0] < w[1], "unsortiert: {} >= {}", w[0], w[1]);
         }
+    }
+
+    #[test]
+    fn explicit_early_stock_never_becomes_an_implied_perp_price() {
+        let mut stock = inst(InstrumentKind::Stock, "GOOGL", "GOOGL", "USD");
+        let coins = ["xyz:GOOGL".to_owned()];
+        assert!(match_instrument(&stock, &coins).is_some());
+        stock.exchange = "EARLY".into();
+        assert_eq!(match_instrument(&stock, &coins), None);
     }
 
     #[test]

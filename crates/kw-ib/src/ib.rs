@@ -669,8 +669,8 @@ impl Session {
         duration: IbDuration,
     ) -> String {
         format!(
-            "stream:{}:{bar_size}:{use_rth}:{duration}",
-            instrument.con_id
+            "stream:{}:{}:{bar_size}:{use_rth}:{duration}",
+            instrument.con_id, instrument.exchange
         )
     }
 
@@ -940,6 +940,11 @@ pub fn resolve_candidates(
     }
     .map_err(ResolveError::Select)?;
     let mut instrument = chosen.to_instrument(kind);
+    // Die explizit gewählte Route auch nach einer OVERNIGHT-Antwort für
+    // Kursabo, Kerzen und Kalender beibehalten.
+    if spec.is_early() {
+        instrument.exchange = "EARLY".into();
+    }
     instrument.time_zone = normalize_time_zone(&instrument.time_zone)
         .ok_or_else(|| ResolveError::TimeZone(instrument.time_zone.clone()))?
         .to_owned();
@@ -961,8 +966,9 @@ impl HistoryRequest {
     /// Schlüssel für die Bremse: identisch heißt gleiche Angaben.
     pub fn key(&self) -> String {
         format!(
-            "history:{}:{}:{}:{}:{:?}",
+            "history:{}:{}:{}:{}:{}:{:?}",
             self.instrument.con_id,
+            self.instrument.exchange,
             self.bar_size,
             self.use_rth,
             self.duration,
@@ -2021,6 +2027,44 @@ mod tests {
             message: "Text mit Konto".into(),
         };
         assert!(!without_text(e).to_string().contains("Konto"));
+    }
+
+    #[test]
+    fn early_accepts_the_overnight_alias_and_keeps_the_requested_route() {
+        let spec = InstrumentSpec::parse("TEST", Some("early"));
+        let (symbol, q) = spec.query();
+        let mut d = ContractDetails {
+            contract: query_contract(&symbol, &q).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(d.contract.exchange.0, "EARLY");
+        d.contract.contract_id = 42;
+        d.contract.primary_exchange = Exchange::from("NASDAQ");
+        d.min_tick = 0.01;
+        d.time_zone_id = "US/Eastern".into();
+        d.trading_hours = vec!["".into(), "20261218:2000-20261220:2100".into()];
+        let now = "2026-12-20T08:00:00Z".parse().unwrap();
+        for exchange in ["EARLY", "OVERNIGHT"] {
+            d.contract.exchange = Exchange::from(exchange);
+            let stock =
+                resolve_candidates(&spec, &[candidate_from_details(&d)], None, now).unwrap();
+            assert!(stock.is_early());
+            assert!(!stock.supports_us_eth());
+            assert_eq!(stock.primary_exchange.as_deref(), Some("NASDAQ"));
+            assert!(stock.hours_for(false).unwrap().is_covered(now.as_second()));
+            assert_eq!(con_id_contract(&stock, false).unwrap().exchange.0, "EARLY");
+            assert_eq!(con_id_contract(&stock, true).unwrap().exchange.0, "EARLY");
+        }
+        d.contract.exchange = Exchange::from("SMART");
+        let list = [candidate_from_details(&d)];
+        assert!(resolve_candidates(&spec, &list, None, now).is_err());
+        let normal = InstrumentSpec::parse("TEST", Some("NASDAQ"));
+        assert_eq!(normal.query().1.exchange, "SMART");
+        assert!(
+            !resolve_candidates(&normal, &list, None, now)
+                .unwrap()
+                .is_early()
+        );
     }
 
     #[test]
