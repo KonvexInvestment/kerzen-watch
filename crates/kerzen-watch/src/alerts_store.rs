@@ -28,7 +28,15 @@ use crate::zuletzt::dir;
 pub const FILE: &str = "alarme.json";
 /// Höchstens so viele aktive Alarme insgesamt.
 pub const MAX_ALERTS: usize = 200;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const HISTORY_LIMIT: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub event: TriggeredAlert,
+    pub weekend: bool,
+    pub min_tick: Option<f64>,
+}
 
 /// Herkunft einer Kursbeobachtung: aufeinanderfolgende Preise werden nur
 /// innerhalb exakt desselben Datenstroms verglichen.
@@ -37,16 +45,25 @@ pub enum PriceSource {
     /// Konkreter Chart-Stream (identifiziert über `Pane::id`, inkl. eigenem
     /// Zeitrahmen, RTH/ETH und ggf. eigenem Wochenend-Anker).
     Chart(u64),
+    WeekendChart(u64),
     /// Echtzeit-Watchlist-Kursabo (`reqMktData`, nur `TickType::Last`, nie verzögert).
     IbQuote,
     /// Hyperliquid-Wochenendkurs in der Watchlist.
     WeekendQuote,
 }
 
+impl PriceSource {
+    pub fn weekend(self) -> bool {
+        matches!(self, Self::WeekendChart(_) | Self::WeekendQuote)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileSchema {
     version: u32,
     alerts: Vec<Alert>,
+    #[serde(default)]
+    history: Vec<HistoryEntry>,
 }
 
 /// Schlüssel wie in `drawings_store`: `SPY`, `SPY@ARCA`, `#756733` oder `_OFFLINE`.
@@ -72,6 +89,7 @@ fn normalize_key(key: &str) -> String {
 /// `(Quelle, Symbol)`.
 #[derive(Debug, Clone, Default)]
 pub struct AlertStore {
+    history: Vec<HistoryEntry>,
     alerts: Vec<Alert>,
     /// Im Speicher geparkte Zeichnungs-Alarme, deren Zeichnung in derselben
     /// Sitzung gelöscht wurde — kommen bei `Undo` automatisch wieder mit.
@@ -87,7 +105,7 @@ impl AlertStore {
     pub fn parse_json(text: &str) -> Result<AlertStore, String> {
         let parsed: FileSchema =
             serde_json::from_str(text).map_err(|e| format!("alarme.json ungültig: {e}"))?;
-        if parsed.version != VERSION {
+        if !matches!(parsed.version, 1 | VERSION) {
             return Err(format!(
                 "alarme.json hat nicht unterstützte Version {} (erwartet {VERSION})",
                 parsed.version
@@ -97,9 +115,15 @@ impl AlertStore {
             next_id: 1,
             ..AlertStore::default()
         };
+        store.history = parsed
+            .history
+            .into_iter()
+            .filter(|h| valid_key(&h.event.symbol) && h.event.symbol != "_OFFLINE")
+            .take(HISTORY_LIMIT)
+            .collect();
         let mut max_id = 0u64;
         for mut a in parsed.alerts {
-            if a.symbol == "_OFFLINE" || (!a.enabled && !a.repeat) {
+            if a.symbol == "_OFFLINE" || (parsed.version == 1 && !a.enabled && !a.repeat) {
                 continue;
             }
             a.symbol = normalize_key(&a.symbol);
@@ -126,12 +150,13 @@ impl AlertStore {
         let persistent: Vec<Alert> = self
             .alerts
             .iter()
-            .filter(|a| a.symbol != "_OFFLINE" && (a.enabled || a.repeat))
+            .filter(|a| a.symbol != "_OFFLINE")
             .cloned()
             .collect();
         let schema = FileSchema {
             version: VERSION,
             alerts: persistent,
+            history: self.history.clone(),
         };
         serde_json::to_string_pretty(&schema).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -203,22 +228,32 @@ impl AlertStore {
         repeat: bool,
         note: String,
     ) -> Option<u64> {
-        let key = normalize_key(symbol);
-        if !valid_key(&key) || !price.is_finite() || self.alerts.len() >= MAX_ALERTS {
-            return None;
-        }
-        let id = self.next_id.max(1);
-        self.next_id = id.saturating_add(1);
-        self.alerts.push(Alert {
-            id,
-            symbol: key,
+        self.add_price_draft(Alert {
+            id: 0,
+            symbol: symbol.to_owned(),
             target: AlertTarget::Price(price),
             condition,
             repeat,
+            weekend: true,
             enabled: true,
             note,
             last_triggered: None,
-        });
+        })
+    }
+
+    pub fn add_price_draft(&mut self, mut draft: Alert) -> Option<u64> {
+        draft.id = self.next_id.max(1);
+        draft.symbol = normalize_key(&draft.symbol);
+        if !matches!(draft.target, AlertTarget::Price(_))
+            || !draft.is_valid()
+            || !valid_key(&draft.symbol)
+            || self.alerts.len() >= MAX_ALERTS
+        {
+            return None;
+        }
+        let id = draft.id;
+        self.next_id = id.saturating_add(1);
+        self.alerts.push(draft);
         Some(id)
     }
 
@@ -262,11 +297,56 @@ impl AlertStore {
             },
             condition,
             repeat,
+            weekend: true,
             enabled: true,
             note,
             last_triggered: None,
         });
         Some(id)
+    }
+
+    pub fn all(&self) -> &[Alert] {
+        &self.alerts
+    }
+
+    pub fn history(&self) -> &[HistoryEntry] {
+        &self.history
+    }
+
+    pub fn record(
+        &mut self,
+        fired: &[TriggeredAlert],
+        source: PriceSource,
+        tick: Option<kw_core::Tick>,
+    ) {
+        for event in fired.iter().rev().filter(|e| e.symbol != "_OFFLINE") {
+            self.history.insert(
+                0,
+                HistoryEntry {
+                    event: event.clone(),
+                    weekend: source.weekend(),
+                    min_tick: tick.map(|t| t.value()),
+                },
+            );
+        }
+        self.history.truncate(HISTORY_LIMIT);
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.keep_file
+    }
+
+    /// Die beim Öffnen des Editors gelesene Version darf nicht inzwischen
+    /// ausgelöst, entfernt oder in einem anderen Fenster verändert worden sein.
+    pub fn replace(&mut self, original: &Alert, updated: Alert) -> bool {
+        let Some(slot) = self.alerts.iter_mut().find(|a| *a == original) else {
+            return false;
+        };
+        if !updated.is_valid() || updated.id != original.id || updated.symbol != original.symbol {
+            return false;
+        }
+        *slot = updated;
+        true
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -363,14 +443,13 @@ impl AlertStore {
             .map(|(_, id)| id)
     }
 
-    /// Aktiver Alarm auf der Zeichnung `drawing_id` von `symbol`.
+    /// Auch ein pausierter Alarm belegt seine Zeichnung. Alarm auf der Zeichnung `drawing_id` von `symbol`.
     pub fn find_drawing_alert(&self, symbol: &str, drawing_id: u64) -> Option<u64> {
         let key = normalize_key(symbol);
         self.alerts
             .iter()
             .find(|a| {
-                a.enabled
-                    && a.symbol == key
+                a.symbol == key
                     && matches!(a.target, AlertTarget::Drawing { drawing_id: did, .. } if did == drawing_id)
             })
             .map(|a| a.id)
@@ -454,7 +533,8 @@ impl AlertStore {
     /// Löscht alle gemerkten Beobachtungen einer Quelle (z. B. geschlossene
     /// Zelle, gewechselter Chart oder Ende des Wochenendfensters).
     pub fn clear_source(&mut self, source: PriceSource) {
-        self.last_obs.retain(|(src, _), _| *src != source);
+        self.last_obs.retain(|(src, _), _| *src != source &&
+            !matches!((source, *src), (PriceSource::Chart(a), PriceSource::WeekendChart(b)) if a == b));
     }
 
     /// Wertet eine neue Live-Beobachtung für `(source, symbol)` aus.
@@ -496,19 +576,25 @@ impl AlertStore {
         }
         let next_time = at_secs.max(prev_time);
         self.last_obs.insert(obs_key, (next_time, cur_price));
-        let fired = evaluate_alerts(
-            &mut self.alerts,
-            &key,
-            prev_time,
-            prev_price,
-            next_time,
-            cur_price,
-            drawings.get(&key),
-            geoms,
-        );
-        if !fired.is_empty() {
-            self.alerts.retain(|a| a.enabled || a.repeat);
-        }
+        let mut fired = Vec::new();
+        // Ist ein Einmalalarm ausgelöst, fällt genau dieser Eintrag weg.
+        // Pausierte Einmalalarme anderer Symbole bleiben erhalten.
+        self.alerts.retain_mut(|a| {
+            if !a.enabled || a.symbol != key || (source.weekend() && !a.weekend) {
+                return true;
+            }
+            fired.extend(evaluate_alerts(
+                std::slice::from_mut(a),
+                &key,
+                prev_time,
+                prev_price,
+                next_time,
+                cur_price,
+                drawings.get(&key),
+                geoms,
+            ));
+            a.enabled
+        });
         fired
     }
 
@@ -691,5 +777,66 @@ mod tests {
         assert!(alerts.sync_drawings(&drawings));
         assert_eq!(alerts.find_drawing_alert("ES", did), Some(1));
         assert_eq!(alerts.active_count("ES"), 1);
+    }
+}
+
+#[cfg(test)]
+mod center_tests {
+    use super::*;
+    fn cross(store: &mut AlertStore, src: PriceSource) -> Vec<TriggeredAlert> {
+        store.reset_source(src, "ABC", 50, 90.);
+        store.on_observation(src, "ABC", 55, 110., false, &DrawingStore::default(), &[])
+    }
+    #[test]
+    fn legacy_weekend_defaults_and_paused_oneshots_survive_other_triggers() {
+        let mut s = AlertStore::parse_json(
+            r#"{"version":1,"alerts":[
+            {"id":1,"symbol":"ABC","target":{"Price":100.0}},
+            {"id":2,"symbol":"ABC","target":{"Price":101.0}},
+            {"id":3,"symbol":"ABC","target":{"Price":102.0}}]}"#,
+        )
+        .unwrap();
+        assert!(s.all().iter().all(|a| a.weekend));
+        s.alerts[0].enabled = false;
+        s.alerts[1].weekend = false;
+        let fired = cross(&mut s, PriceSource::WeekendChart(1));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].alert_id, 3);
+        s.record(&fired, PriceSource::WeekendChart(1), None);
+        assert!(cross(&mut s, PriceSource::WeekendQuote).is_empty());
+        let mut reloaded = AlertStore::parse_json(&s.to_json()).unwrap();
+        assert_eq!(reloaded.all(), s.all());
+        assert_eq!(reloaded.watched_symbols(), ["ABC"]);
+        assert!(reloaded.history()[0].weekend);
+        assert_eq!(reloaded.history()[0].event, fired[0]);
+        assert_eq!(cross(&mut reloaded, PriceSource::IbQuote)[0].alert_id, 2);
+        assert_eq!(reloaded.all().len(), 1);
+        assert!(reloaded.watched_symbols().is_empty());
+    }
+    #[test]
+    fn history_keeps_every_hit_and_bounds_its_size() {
+        let mut store = AlertStore::default();
+        for p in [99., 100., 101.] {
+            store
+                .add_price_alert("ABC", p, AlertCondition::Crossing, false, "Notiz".into())
+                .unwrap();
+        }
+        let src = PriceSource::IbQuote;
+        let events = cross(&mut store, src);
+        store.record(&events, src, None);
+        assert_eq!(
+            store
+                .history()
+                .iter()
+                .map(|h| h.event.alert_id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        for _ in 0..HISTORY_LIMIT {
+            store.record(&events, src, None);
+        }
+        assert_eq!(store.history().len(), HISTORY_LIMIT);
+        assert_eq!(store.history()[0].event.note, "Notiz");
+        assert!(!store.history()[0].weekend);
     }
 }

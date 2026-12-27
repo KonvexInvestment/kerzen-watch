@@ -66,6 +66,19 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        for w in &mut self.windows {
+            if w.dashboard.page.is_some()
+                && matches!(
+                    event,
+                    UserEvent::Quotes(_)
+                        | UserEvent::Live { .. }
+                        | UserEvent::Weekend(_)
+                        | UserEvent::Prefetched(_)
+                )
+            {
+                w.want_frame();
+            }
+        }
         match event {
             UserEvent::DeviceLost { chart, reason } => {
                 // Nur, wenn ein Fenster mit diesem Gerät noch zeichnet; ein
@@ -108,7 +121,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Instrument aufgelöst oder gewechselt: Kennzahlen nur für
                 // gezeigte Basiswerte. Nicht je Kurs-Update.
                 let refresh_options = !matches!(event, LiveEvent::Update { .. });
-                if self.windows[i].live_event(k, event) {
+                if self.windows[i].live_event(k, chart, event) {
                     self.save();
                 }
                 if self.persist_alerts {
@@ -247,8 +260,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     p.alert_key().map(|key| (key, snap_ok, upd_ok, last_close))
                                 };
                                 if let Some((key, snap_ok, upd_ok, Some(lc))) = info {
-                                    let source = PriceSource::Chart(chart);
+                                    let source = PriceSource::WeekendChart(chart);
                                     if snap_ok {
+                                        self.alerts.clear_source(PriceSource::Chart(chart));
                                         self.alerts.reset_source(
                                             source,
                                             &key,
@@ -266,6 +280,22 @@ impl ApplicationHandler<UserEvent> for App {
             },
             // Weckt nur die Schleife; abgeglichen wird in `about_to_wait`.
             UserEvent::YearOpen => {}
+            UserEvent::Market(update) => {
+                if self.setup.as_ref().is_some_and(|s| {
+                    s.hub.epoch(&update.series) == update.epoch
+                        && self.watchlist.listed().iter().any(|l| {
+                            l.key == update.key
+                                && s.hub
+                                    .instrument_in_memory(&l.spec, None)
+                                    .is_some_and(|inst| inst.con_id == update.series.con_id)
+                        })
+                }) {
+                    self.watchlist.update_stats(update);
+                    for w in &mut self.windows {
+                        w.want_frame();
+                    }
+                }
+            }
             UserEvent::Prefetched(con_id) => {
                 if self.settings.weekend
                     && let Some(worker) = self.weekend.as_ref()
@@ -388,6 +418,10 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(i) = self.windows.iter().position(|w| w.is_window(id)) else {
             return;
         };
+        self.windows[i].room = MAX_CHARTS.saturating_sub(self.charts());
+        if self.dashboard_event(i, &event) {
+            return;
+        }
         match &event {
             WindowEvent::CloseRequested => {
                 self.close_window(event_loop, i);
@@ -401,9 +435,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let w = &mut self.windows[i];
                 w.gfx = None;
                 for p in &mut w.panes {
-                    if let Some(live) = p.live.as_mut() {
-                        live.stop();
-                    }
+                    p.halt();
                 }
                 if self.windows.iter().all(|w| w.gfx.is_none()) {
                     event_loop.exit();

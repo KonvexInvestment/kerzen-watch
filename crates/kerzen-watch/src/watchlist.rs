@@ -29,15 +29,24 @@
 
 use std::path::Path;
 
-use kw_core::PriceFormat;
 use kw_core::holdings::{DepotKey, DepotTarget};
+use kw_core::{BarSize, Formula, PriceFormat};
 use kw_core::{Direction, SidebarEntry, SidebarHeader, SidebarRow, Tick};
 use kw_hl::worker::WeekendQuote;
-use kw_ib::quotes::{Listed, QuoteRow, QuoteStatus};
+use kw_ib::quotes::{Listed, Quote, QuoteRow, QuoteStatus};
 use kw_ib::select::InstrumentSpec;
 
 use crate::entry::{self, Wish};
-use crate::zuletzt::{ChartSpec, dir, plain};
+use crate::zuletzt::{ChartSpec, FORMULA_MARK, dir, formula_mark, marked_formula, plain};
+
+pub mod market;
+
+pub struct AlarmQuote {
+    pub price: Option<f64>,
+    pub weekend: bool,
+    pub tick: Option<f64>,
+    pub problem: &'static str,
+}
 
 pub const FILE: &str = "watchlist.txt";
 /// Name der automatischen Gruppe der Positionen.
@@ -142,8 +151,20 @@ pub struct Item {
 
 impl Item {
     /// `VX`, `spy@arca`; ein Symbol wie im Fenster getippt
-    /// ([`entry::parse`]), die Börse aus Buchstaben und Ziffern.
+    /// ([`entry::parse`]), die Börse aus Buchstaben und Ziffern; eine Formel
+    /// mit Kennzeichen wie `=SPY/QQQ` ([`Item::word`]).
     pub fn parse(word: &str) -> Option<Item> {
+        // Formel in ihrer Normalform; die Börsen stehen in ihr
+        // (`=SPY@ARCA/QQQ`).
+        if let Some(f) = marked_formula(word) {
+            return Some(Item::of_formula(&f));
+        }
+        Item::symbol(word)
+    }
+
+    /// Wie [`Item::parse`], aber nie eine Formel: Symbole der Positionen wie
+    /// `ABC-A` gehen über die Kontraktnummer (Codex Formeln R1).
+    pub fn symbol(word: &str) -> Option<Item> {
         // Kontrakt über seine Nummer (Gruppe „Depot“, Tickersuche).
         if let Some(con_id) = kw_ib::select::parse_con_id(word) {
             return Some(Item {
@@ -171,11 +192,33 @@ impl Item {
         Some(Item { symbol, exchange })
     }
 
-    /// Das Symbol eines Charts.
+    /// Das Symbol eines Charts; bei einer Formel sie.
     pub fn of(chart: &ChartSpec) -> Item {
+        if let Some(f) = marked_formula(&chart.symbol) {
+            return Item::of_formula(&f);
+        }
         Item {
             symbol: chart.symbol.clone(),
             exchange: chart.exchange.clone(),
+        }
+    }
+
+    /// Zeile einer Formel: `symbol` mit Kennzeichen wie in
+    /// [`ChartSpec::symbol`] (`=SPY/QQQ`), damit sie überall eine Formel
+    /// bleibt (Codex Formeln R2); in der Leiste ohne ([`Item::key`]).
+    pub fn of_formula(formula: &Formula) -> Item {
+        Item {
+            symbol: formula_mark(formula),
+            exchange: None,
+        }
+    }
+
+    /// Wort in `watchlist.txt`: eine Formel mit Kennzeichen, sonst wie
+    /// [`Item::key`].
+    pub fn word(&self) -> String {
+        match &self.exchange {
+            Some(x) => format!("{}@{x}", self.symbol),
+            None => self.symbol.clone(),
         }
     }
 
@@ -184,11 +227,57 @@ impl Item {
         self.symbol.starts_with('#')
     }
 
-    /// Wie in der Datei und in der Leiste.
+    /// Ein Kontrakt über seine Nummer, auch als Ticker einer Formel: Er
+    /// gehört nur ins Depot (ein Futures-Monat läuft ab).
+    pub fn has_contract(&self) -> bool {
+        self.is_contract()
+            || self
+                .formula()
+                .is_some_and(|f| f.symbols().iter().any(|s| s.symbol.starts_with('#')))
+    }
+
+    /// Die Formel, wenn die Zeile eine ist.
+    pub fn formula(&self) -> Option<Formula> {
+        match self.exchange {
+            Some(_) => None,
+            None => marked_formula(&self.symbol),
+        }
+    }
+
+    /// Kurszeilen bei IB: das Symbol selbst, bei einer Formel ihre Ticker.
+    pub fn quote_items(&self) -> Vec<Item> {
+        match self.formula() {
+            Some(f) => f
+                .symbols()
+                .iter()
+                .map(|s| Item {
+                    symbol: s.symbol.clone(),
+                    exchange: s.exchange.clone(),
+                })
+                .collect(),
+            None => vec![self.clone()],
+        }
+    }
+
+    /// Wie in der Leiste und in der Datei; eine Formel ohne Kennzeichen
+    /// (in der Datei mit, [`Item::word`]).
     pub fn key(&self) -> String {
         match &self.exchange {
             Some(x) => format!("{}@{x}", self.symbol),
-            None => self.symbol.clone(),
+            None => self
+                .symbol
+                .strip_prefix(FORMULA_MARK)
+                .unwrap_or(&self.symbol)
+                .to_owned(),
+        }
+    }
+
+    /// Chart dieser Zeile in `bar_size`; eine Formel mit Kennzeichen.
+    pub fn chart_spec(&self, bar_size: BarSize) -> ChartSpec {
+        ChartSpec {
+            symbol: self.symbol.clone(),
+            exchange: self.exchange.clone(),
+            bar_size,
         }
     }
 
@@ -198,6 +287,9 @@ impl Item {
 
     /// Wechsel des Fensters auf dieses Symbol.
     pub fn wish(&self) -> Wish {
+        if let Some(f) = self.formula() {
+            return Wish::Formula(f.text().to_owned());
+        }
         Wish::Listed {
             symbol: self.symbol.clone(),
             exchange: self.exchange.clone(),
@@ -208,6 +300,8 @@ impl Item {
 /// Die Liste samt letztem Stand der Kurse.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Watchlist {
+    pub view: market::View,
+    stats: std::collections::HashMap<String, market::Stats>,
     /// Eigene Gruppen; leer nur vor dem ersten Lesen.
     groups: Vec<Group>,
     /// Gruppe, in die `+` aufnimmt.
@@ -241,6 +335,9 @@ impl Watchlist {
     /// Gruppe gibt es eine leere Gruppe „Watchlist“.
     pub fn parse(text: &str) -> Watchlist {
         let mut list = Watchlist::default();
+        if let Some(view) = text.lines().find_map(|s| s.strip_prefix("# Ansicht ")) {
+            list.view = serde_json::from_str(view).unwrap_or_default();
+        }
         // Ziel der folgenden Symbole; `None` in `[Depot]`.
         let mut target: Option<usize> = None;
         // Symbole vor jeder Überschrift gehören zur Gruppe „Watchlist“, nach
@@ -310,6 +407,11 @@ impl Watchlist {
 
     pub fn to_text(&self) -> String {
         let mut text = HEADER.to_owned();
+        if self.view != market::View::default()
+            && let Ok(json) = serde_json::to_string(&self.view)
+        {
+            text.push_str(&format!("# Ansicht {json}\n"));
+        }
         for (g, group) in self.groups.iter().enumerate() {
             text.push('[');
             text.push_str(&group.name);
@@ -322,7 +424,7 @@ impl Watchlist {
             }
             text.push('\n');
             for item in &group.items {
-                text.push_str(&item.key());
+                text.push_str(&item.word());
                 text.push('\n');
             }
         }
@@ -377,7 +479,6 @@ impl Watchlist {
         }
     }
 
-    #[cfg(test)]
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }
@@ -388,7 +489,6 @@ impl Watchlist {
         self.active
     }
 
-    #[cfg(test)]
     pub fn depot_collapsed(&self) -> bool {
         self.depot_collapsed
     }
@@ -441,12 +541,16 @@ impl Watchlist {
             .position(|g| g.name.to_lowercase() == name.to_lowercase())
     }
 
-    /// Zahl der verschiedenen Symbole der eigenen Gruppen.
-    fn distinct(&self) -> usize {
-        let mut seen: Vec<&Item> = Vec::new();
-        for item in self.groups.iter().flat_map(|g| &g.items) {
-            if !seen.contains(&item) {
-                seen.push(item);
+    /// Zahl der verschiedenen Kurszeilen der eigenen Gruppen, mit `extra`;
+    /// eine Formel belegt die ihrer Ticker ([`Item::quote_items`]).
+    fn distinct_with(&self, extra: Option<&Item>) -> usize {
+        let mut seen: Vec<String> = Vec::new();
+        for item in self.groups.iter().flat_map(|g| &g.items).chain(extra) {
+            for part in item.quote_items() {
+                let key = part.key();
+                if !seen.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                    seen.push(key);
+                }
             }
         }
         seen.len()
@@ -456,12 +560,15 @@ impl Watchlist {
         // Ein Kontrakt über seine Nummer gehört nur ins Depot: In der Datei
         // stünde `#756733`, ohne lesbaren Namen, und ein Futures-Monat läuft
         // ab.
-        let readable = Item::parse(&item.key()).as_ref() == Some(&item) && !item.is_contract();
+        let readable = Item::parse(&item.word()).as_ref() == Some(&item) && !item.has_contract();
         let new = !self.groups.iter().any(|x| x.items.contains(&item));
         let Some(group) = self.groups.get(g) else {
             return false;
         };
-        if !readable || group.items.contains(&item) || (new && self.distinct() >= MAX_ITEMS) {
+        if !readable
+            || group.items.contains(&item)
+            || (new && self.distinct_with(Some(&item)) > MAX_ITEMS)
+        {
             return false;
         }
         self.groups[g].items.push(item);
@@ -552,7 +659,7 @@ impl Watchlist {
 
     /// Zeilen der Leiste: Überschrift je Gruppe, darunter ihre Symbole,
     /// solange sie nicht eingeklappt ist. „Depot“ nur mit Positionen.
-    pub fn slots(&self) -> Vec<Slot> {
+    fn unsorted_slots(&self) -> Vec<Slot> {
         let mut out = Vec::new();
         let shown = self.depot_shown();
         if !shown.is_empty() {
@@ -652,16 +759,25 @@ impl Watchlist {
     /// der Leiste ohne Kurs (Codex Paket 2 R1).
     /// Symbole für den Kurs-Thread; die nur im Depot stehen, laufen im
     /// Takt des Hintergrunds ([`Listed::background`]).
+    /// Formeln abonnieren ihre Ticker ([`Item::quote_items`]).
     pub fn listed(&self) -> Vec<Listed> {
-        self.items()
-            .into_iter()
-            .take(MAX_ITEMS)
-            .map(|i| Listed {
-                key: i.key(),
-                spec: i.spec(),
-                background: !self.groups.iter().any(|g| g.items.contains(i)),
-            })
-            .collect()
+        let mut out: Vec<Listed> = Vec::new();
+        for item in self.items() {
+            let own = self.groups.iter().any(|g| g.items.contains(item));
+            for part in item.quote_items() {
+                let key = part.key();
+                if let Some(l) = out.iter_mut().find(|l| l.key.eq_ignore_ascii_case(&key)) {
+                    l.background &= !own;
+                } else if out.len() < MAX_ITEMS {
+                    out.push(Listed {
+                        key,
+                        spec: part.spec(),
+                        background: !own,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn set_quotes(&mut self, rows: Vec<QuoteRow>) {
@@ -671,7 +787,11 @@ impl Watchlist {
     /// Schlüssel aller Zeilen, die die Leiste zeigen kann (auch hinter der
     /// Grenze der Abos, [`MAX_ITEMS`]).
     fn shown_keys(&self) -> Vec<String> {
-        self.items().into_iter().map(Item::key).collect()
+        self.items()
+            .into_iter()
+            .flat_map(Item::quote_items)
+            .map(|i| i.key())
+            .collect()
     }
 
     /// `true`, wenn `rows` gegen den gemerkten Stand eine Zeile der Leiste
@@ -718,6 +838,39 @@ impl Watchlist {
             .any(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
     }
 
+    pub fn alarm_quote(&self, key: &str, weekend: bool) -> AlarmQuote {
+        if weekend
+            && let Some(q) = self
+                .weekend_quotes
+                .iter()
+                .find(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
+        {
+            return AlarmQuote {
+                price: Some(q.price),
+                tick: Some(q.min_tick),
+                weekend: true,
+                problem: "",
+            };
+        }
+        let q = self.quotes.iter().find(|q| q.key.eq_ignore_ascii_case(key));
+        let problem = match q {
+            Some(q) if q.stale => "Kurs veraltet",
+            Some(q) if q.delayed => "Nur verzögert",
+            Some(q) if q.status == QuoteStatus::Live && q.quote.last.is_some() => "",
+            Some(QuoteRow {
+                status: QuoteStatus::Failed(reason),
+                ..
+            }) => reason,
+            _ => "Wartet auf Kurs",
+        };
+        AlarmQuote {
+            price: q.filter(|_| problem.is_empty()).and_then(|q| q.quote.last),
+            tick: q.and_then(|q| q.min_tick),
+            weekend: false,
+            problem,
+        }
+    }
+
     /// Symbole mit offener Position, bei Optionen das des Basiswerts.
     pub fn set_held(&mut self, symbols: Vec<String>) {
         self.held = symbols;
@@ -727,12 +880,25 @@ impl Watchlist {
     /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen wie alle
     /// die Tagesänderung, nur ohne Punkt für die Position.
     pub fn entries(&self, current: Option<&Item>) -> Vec<SidebarEntry> {
-        self.slots()
-            .into_iter()
-            .filter_map(|slot| match slot {
+        let slots = self.slots();
+        let count = |index: usize, total, collapsed| {
+            if collapsed || self.view.filter == market::Filter::All {
+                total
+            } else {
+                slots[index + 1..]
+                    .iter()
+                    .take_while(|s| matches!(s, Slot::Item(..)))
+                    .count()
+            }
+        };
+        slots
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, slot)| match slot {
                 Slot::Header(GroupId::Depot) => Some(SidebarEntry::Header(SidebarHeader {
                     title: DEPOT.to_owned(),
-                    count: self.depot_shown().len(),
+                    count: count(i, self.depot_shown().len(), self.depot_collapsed),
                     collapsed: self.depot_collapsed,
                     active: false,
                 })),
@@ -740,7 +906,7 @@ impl Watchlist {
                     let group = self.groups.get(g)?;
                     Some(SidebarEntry::Header(SidebarHeader {
                         title: group.name.clone(),
-                        count: group.items.len(),
+                        count: count(i, group.items.len(), group.collapsed),
                         collapsed: group.collapsed,
                         // Nur bei mehreren eigenen Gruppen gibt es etwas zu
                         // unterscheiden.
@@ -777,6 +943,19 @@ impl Watchlist {
 
     fn row(&self, item: &Item, current: Option<&Item>, depot: bool) -> SidebarRow {
         let key = item.key();
+        if let Some(formula) = item.formula() {
+            let quote = formula_quote(&formula, &self.quotes);
+            let (price, change, direction) = formula_quote_texts(&formula, quote.as_ref());
+            return SidebarRow {
+                symbol: key,
+                price,
+                change,
+                direction,
+                current: current == Some(item),
+                stale: quote.is_none_or(|q| q.stale),
+                held: false,
+            };
+        }
         if let Some(wq) = self.weekend_quotes.iter().find(|q| q.key == key) {
             let (price, change, direction) = weekend_quote_texts(wq);
             return SidebarRow {
@@ -817,7 +996,7 @@ fn depot_item(target: &DepotTarget) -> Option<Item> {
         })
     };
     match &target.key {
-        DepotKey::Symbol(symbol) => match Item::parse(symbol) {
+        DepotKey::Symbol(symbol) => match Item::symbol(symbol) {
             Some(item) if !matches!(item.spec(), InstrumentSpec::Future(_)) => Some(item),
             _ => by_number(),
         },
@@ -826,6 +1005,102 @@ fn depot_item(target: &DepotTarget) -> Option<Item> {
             exchange: None,
         }),
     }
+}
+
+/// Kurs einer Formelzeile aus den Kursen ihrer Ticker: letzter Kurs aus
+/// den letzten (ohne einen den Schluss des Vortags), Vergleich aus den
+/// Schlüssen des Vortags, beides über [`Formula::eval`]. Stellen nach
+/// [`kw_core::value_tick`]. Fehlt ein Ticker, `None` („...“); ist einer
+/// gescheitert, dessen Grund. Veraltet oder verzögert, wenn es ein Ticker
+/// ist. Ist der Vergleich nicht positiv (etwa bei `ES-NQ`), gibt es keine
+/// Änderung in Prozent ([`kw_ib::quotes::Quote::change_percent`]).
+/// Kurs und Änderung einer Formelzeile: die Änderung in Prozent nur, wenn
+/// Kurs und Vergleich über null liegen und die Formel nichts abzieht; sonst
+/// als Differenz im Preisformat der Zeile (ein Spread um null hätte
+/// beliebig große Prozente).
+fn formula_quote_texts(formula: &Formula, quote: Option<&QuoteRow>) -> (String, String, Direction) {
+    let texts = quote_texts(quote);
+    let Some(q) = quote else {
+        return texts;
+    };
+    let (Some(last), Some(close)) = (q.quote.last, q.quote.close) else {
+        return texts;
+    };
+    let percent = last > 0.0 && close > 0.0 && !formula.text().contains('-');
+    if percent || q.delayed || matches!(q.status, QuoteStatus::Failed(_)) {
+        return texts;
+    }
+    let format = q
+        .min_tick
+        .and_then(Tick::of)
+        .map_or(PriceFormat::Decimal(2), PriceFormat::of);
+    let size = format.exact_text((last - close).abs());
+    let direction = match () {
+        _ if size == format.exact_text(0.0) => Direction::Flat,
+        _ if last < close => Direction::Down,
+        _ => Direction::Up,
+    };
+    let change = match direction {
+        Direction::Flat => size,
+        Direction::Down => format!("-{size}"),
+        Direction::Up => format!("+{size}"),
+    };
+    (texts.0, change, direction)
+}
+
+/// Text einer Formelzeile ohne Wert (Division durch null).
+const UNDEFINED: &str = "n. def.";
+
+fn formula_quote(formula: &Formula, rows: &[QuoteRow]) -> Option<QuoteRow> {
+    let mut parts = Vec::new();
+    for s in formula.symbols() {
+        let key = Item {
+            symbol: s.symbol.clone(),
+            exchange: s.exchange.clone(),
+        }
+        .key();
+        parts.push(rows.iter().find(|q| q.key.eq_ignore_ascii_case(&key))?);
+    }
+    let failed = parts.iter().find_map(|q| match q.status {
+        QuoteStatus::Failed(why) => Some(why),
+        _ => None,
+    });
+    let lasts: Option<Vec<f64>> = parts
+        .iter()
+        .map(|q| q.quote.last.or(q.quote.close))
+        .collect();
+    let closes: Option<Vec<f64>> = parts.iter().map(|q| q.quote.close).collect();
+    let priced = lasts.is_some();
+    let last = lasts.and_then(|v| formula.eval(&v));
+    let close = closes.and_then(|v| formula.eval(&v));
+    let ticks: Vec<f64> = parts.iter().filter_map(|q| q.min_tick).collect();
+    let status = match failed {
+        Some(why) => QuoteStatus::Failed(why),
+        None if last.is_some() => QuoteStatus::Live,
+        // Alle Ticker haben einen Kurs, die Formel aber keinen Wert (etwa
+        // `1/(A-B)` bei `A = B`): ein Hinweis statt des Schlusses vom
+        // Vortag (Codex Formeln R1).
+        None if priced => QuoteStatus::Failed(UNDEFINED),
+        None => QuoteStatus::Waiting,
+    };
+    Some(QuoteRow {
+        key: formula.text().to_owned(),
+        quote: Quote { last, close },
+        // Stellen nach dem größeren Betrag aus Kurs und Vergleich: Ein
+        // Spread um null springt sonst mit jedem Kurs.
+        min_tick: last.map(|v| {
+            let size = close.map_or(v.abs(), |c| v.abs().max(c.abs()));
+            kw_core::value_tick(&ticks, size)
+        }),
+        status,
+        stale: parts.iter().any(|q| q.stale),
+        delayed: parts.iter().any(|q| q.delayed),
+        name: None,
+        unknown: false,
+        last_ticks: Vec::new(),
+        con_id: None,
+        generation: 0,
+    })
 }
 
 /// Kurs, Änderung und Farbe einer Zeile. Ohne Kurs „...“; nach einem
@@ -901,7 +1176,6 @@ fn weekend_quote_texts(wq: &WeekendQuote) -> (String, String, Direction) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kw_core::BarSize;
     use kw_ib::quotes::Quote;
 
     fn item(w: &str) -> Item {
@@ -944,8 +1218,109 @@ mod tests {
             name: None,
             unknown: false,
             last_ticks: Vec::new(),
+            con_id: None,
             generation: 0,
         }
+    }
+
+    #[test]
+    fn formula_rows_round_trip_and_quote_their_tickers() {
+        let mut list = Watchlist::parse("SPY\n=spy@arca/qqq\n=(aapl+msft)/2\n");
+        let keys: Vec<String> = list.items().into_iter().map(Item::key).collect();
+        assert_eq!(keys, ["SPY", "SPY@ARCA/QQQ", "(AAPL+MSFT)/2"]);
+        // In der Datei mit Kennzeichen, in der Leiste ohne.
+        assert!(list.to_text().contains("\n=SPY@ARCA/QQQ\n=(AAPL+MSFT)/2\n"));
+        assert_eq!(Watchlist::parse(&list.to_text()), list);
+        let formula = Item::parse("=SPY@ARCA/QQQ").unwrap();
+        assert_eq!(formula.wish(), Wish::Formula("SPY@ARCA/QQQ".into()));
+        // Als Chart (Raster aus der Watchlist) bleibt sie eine Formel
+        // (Codex Formeln R2).
+        assert_eq!(formula.chart_spec(BarSize::M5).symbol, "=SPY@ARCA/QQQ");
+        assert_eq!(Item::of(&formula.chart_spec(BarSize::M5)), formula);
+        assert!(Item::parse("SPY").unwrap().formula().is_none());
+        // Kurse je Ticker, jeder einmal; die Formel selbst ist keine Zeile bei IB.
+        let listed: Vec<String> = list.listed().into_iter().map(|l| l.key).collect();
+        assert_eq!(listed, ["SPY", "SPY@ARCA", "QQQ", "AAPL", "MSFT"]);
+        assert!(list.listed().iter().all(|l| !l.background));
+        // `+` nimmt eine Formel auf, eine mit Kontraktnummer vorn nicht
+        // (Kontraktnummern gehören nur ins Depot).
+        assert!(list.add(Item::parse("=ES-NQ").unwrap()));
+        assert!(!list.add(Item::parse("=#756733/SPY").unwrap()));
+        // Ohne Kennzeichen ist kein Wort eine Formel: Ein altes `ABC@X-Y`
+        // bleibt ein Symbol mit Börse, `ABC-A` keins (Codex Formeln R1).
+        assert_eq!(
+            Item::parse("ABC@X-Y"),
+            Some(Item {
+                symbol: "ABC".into(),
+                exchange: Some("X-Y".into())
+            })
+        );
+        assert_eq!(Item::parse("ABC-A"), None);
+        assert_eq!(Item::parse("SPY/QQQ"), None);
+        // Ein Kurs eines Tickers zeichnet die Zeile neu.
+        assert!(list.quotes_change_rows(&[quote("QQQ", Some(500.0), Some(490.0), 0.01)]));
+    }
+
+    #[test]
+    fn a_formula_row_computes_price_and_daily_change_from_its_tickers() {
+        let mut list = Watchlist::parse("=SPY/QQQ\n=ES-NQ\n=1/(SPY-QQQ)\n");
+        let rows = |list: &Watchlist| row_list(list, None);
+        // Ohne Kurs eines Tickers wartet die Zeile.
+        list.set_quotes(vec![quote("SPY", Some(600.0), Some(594.0), 0.01)]);
+        assert_eq!(rows(&list)[0].price, "...");
+        list.set_quotes(vec![
+            quote("SPY", Some(600.0), Some(594.0), 0.01),
+            quote("QQQ", Some(500.0), Some(500.0), 0.01),
+            quote("ES", Some(6000.0), Some(6010.0), 0.25),
+            quote("NQ", Some(21000.0), Some(21100.0), 0.25),
+        ]);
+        let r = rows(&list);
+        assert_eq!(r[0].symbol, "SPY/QQQ");
+        // 600/500 = 1.2, Vortag 594/500 = 1.188: +1.01 %.
+        assert_eq!(r[0].price, "1.2000");
+        assert_eq!(r[0].change, "+1.01%");
+        assert_eq!(r[0].direction, Direction::Up);
+        assert!(!r[0].stale && !r[0].held);
+        // Ein Spread hat keine Änderung in Prozent, sondern die Differenz:
+        // −15000 gegen −15090 am Vortag (Bildprüfung Formeln).
+        assert_eq!(r[1].price, "-15000.00");
+        assert_eq!(r[1].change, "+90.00");
+        assert_eq!(r[1].direction, Direction::Up);
+        // Ohne Wert (1/0) kein Schluss vom Vortag, sondern ein Hinweis
+        // (Codex Formeln R1).
+        list.set_quotes(vec![
+            quote("SPY", Some(500.0), Some(594.0), 0.01),
+            quote("QQQ", Some(500.0), Some(500.0), 0.01),
+        ]);
+        assert_eq!(rows(&list)[2].price, UNDEFINED);
+        // Veraltet, wenn ein Ticker es ist; gescheitert mit seinem Grund.
+        let mut stale = quote("QQQ", Some(500.0), Some(500.0), 0.01);
+        stale.stale = true;
+        let failed = QuoteRow {
+            status: QuoteStatus::Failed("kein Abo"),
+            ..quote("NQ", None, None, 0.25)
+        };
+        list.set_quotes(vec![
+            quote("SPY", Some(600.0), Some(594.0), 0.01),
+            stale,
+            quote("ES", Some(6000.0), Some(6010.0), 0.25),
+            failed,
+        ]);
+        let r = rows(&list);
+        assert!(r[0].stale);
+        assert_eq!(r[1].price, "kein Abo");
+    }
+
+    #[test]
+    fn a_formula_counts_its_tickers_towards_the_cap() {
+        let mut list = Watchlist::parse("");
+        for k in 0..MAX_ITEMS - 1 {
+            assert!(list.add(Item::parse(&format!("S{k}")).unwrap()));
+        }
+        // Zwei neue Kurszeilen passen nicht mehr, eine schon.
+        assert!(!list.add(Item::parse("=X/Y").unwrap()));
+        assert!(list.add(Item::parse("=S0/X").unwrap()));
+        assert_eq!(list.listed().len(), MAX_ITEMS);
     }
 
     #[test]
@@ -1101,6 +1476,7 @@ mod tests {
                 name: None,
                 unknown: false,
                 last_ticks: Vec::new(),
+                con_id: None,
                 generation: 0,
             },
         ]);
@@ -1187,6 +1563,16 @@ mod tests {
             label: symbol.into(),
             con_id: Some(4242),
         }
+    }
+
+    #[test]
+    fn a_depot_symbol_with_a_dash_opens_by_number_not_as_a_formula() {
+        // `ABC-A` (Aktienklasse) ist bei IB ein Symbol; als Formel wäre es
+        // `ABC` minus `A` (Codex Formeln R1).
+        let item = depot_item(&target("ABC-A")).unwrap();
+        assert_eq!(item.symbol, "#4242");
+        assert!(item.formula().is_none());
+        assert_eq!(depot_item(&target("SPY")).unwrap().symbol, "SPY");
     }
 
     #[test]

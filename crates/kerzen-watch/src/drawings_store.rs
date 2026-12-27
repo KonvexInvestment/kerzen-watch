@@ -17,7 +17,7 @@ use kw_core::{Drawing, DrawingColor, DrawingShape, LineStyle, StrokeWidth};
 use serde::{Deserialize, Serialize};
 
 use crate::lines::ManualLines;
-use crate::zuletzt::dir;
+use crate::zuletzt::{dir, formula_mark, marked_formula};
 
 pub const FILE: &str = "zeichnungen.json";
 /// Höchstens so viele Zeichnungen je Symbol.
@@ -37,6 +37,8 @@ struct FileSchema {
 fn valid_key(key: &str) -> bool {
     key == "_OFFLINE"
         || kw_ib::select::parse_con_id(key).is_some()
+        // Eine Formel mit Kennzeichen in ihrer Normalform (`=SPY/QQQ`).
+        || marked_formula(key).is_some_and(|f| formula_mark(&f) == key)
         || (!key.is_empty()
             && key.split('@').count() <= 2
             && key
@@ -472,6 +474,44 @@ mod tests {
         let loaded = DrawingStore::parse_json(&json).unwrap();
         assert_eq!(loaded.get("SPY"), s.get("SPY"));
         assert!(loaded.get("_OFFLINE").is_empty());
+    }
+
+    #[test]
+    fn drawings_on_a_formula_round_trip_under_its_marked_key() {
+        // Schlüssel wie `Pane::drawing_key`: die Formel mit Kennzeichen in
+        // ihrer Normalform (Codex Formeln R1).
+        let mut s = DrawingStore::default();
+        for key in ["=SPY/QQQ", "=(AAPL+MSFT)/2", "=SPY@ARCA/QQQ*10+5"] {
+            assert!(
+                s.add(
+                    key,
+                    DrawingShape::HorizontalLine { price: 1.25 },
+                    DrawingColor::Blue,
+                    LineStyle::Solid,
+                    StrokeWidth::Thin,
+                )
+                .is_some(),
+                "{key}"
+            );
+        }
+        let loaded = DrawingStore::parse_json(&s.to_json()).unwrap();
+        for key in ["=SPY/QQQ", "=(AAPL+MSFT)/2", "=SPY@ARCA/QQQ*10+5"] {
+            assert_eq!(loaded.get(key).len(), 1, "{key}");
+        }
+        // Ohne Kennzeichen oder nicht in Normalform nicht.
+        for key in ["SPY/QQQ", "=spy/qqq", "=SPY / QQQ", "=SPY/"] {
+            assert!(
+                s.add(
+                    key,
+                    DrawingShape::HorizontalLine { price: 1.0 },
+                    DrawingColor::Blue,
+                    LineStyle::Solid,
+                    StrokeWidth::Thin,
+                )
+                .is_none(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

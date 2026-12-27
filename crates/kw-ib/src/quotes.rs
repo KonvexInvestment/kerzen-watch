@@ -187,6 +187,8 @@ pub enum QuoteStatus {
 pub struct QuoteRow {
     /// Wie in der Watchlist, etwa `VX` oder `SPY@ARCA`.
     pub key: String,
+    /// Tatsächlich abonnierter Kontrakt, auch bei wechselnden Futures.
+    pub con_id: Option<i64>,
     pub quote: Quote,
     /// Tick des Kontrakts für die Stellen des Kurses.
     pub min_tick: Option<f64>,
@@ -550,6 +552,7 @@ impl Entry {
         };
         QuoteRow {
             key: self.key.clone(),
+            con_id: self.instrument.as_ref().map(|i| i.con_id),
             quote: self.quote,
             min_tick: self.instrument.as_ref().map(|i| i.min_tick),
             status: self.status.clone(),

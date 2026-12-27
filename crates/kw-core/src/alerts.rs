@@ -82,6 +82,10 @@ pub struct Alert {
     pub condition: AlertCondition,
     #[serde(default)]
     pub repeat: bool,
+    /// Wie vor der Alarmzentrale zählen implizite Kurse nur, wenn der
+    /// Wochenendhandel auch für die ganze App eingeschaltet ist.
+    #[serde(default = "default_enabled")]
+    pub weekend: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -107,7 +111,7 @@ impl Alert {
 }
 
 /// Ergebnis eines gerade ausgelösten Alarms.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriggeredAlert {
     pub alert_id: u64,
     pub symbol: String,
@@ -525,6 +529,7 @@ mod tests {
             target,
             condition,
             repeat,
+            weekend: true,
             enabled: true,
             note: String::new(),
             last_triggered: None,

@@ -96,10 +96,10 @@ impl ChartWindow {
         }
 
         let m = self.modifiers;
-        // `#` liegt auf manchen Tastaturen hinter Option bzw. AltGr (unter
-        // Windows Strg + Alt); als Zeichen gilt es trotzdem (Codex Paket 2
-        // R1).
-        let hash = event.text.as_deref() == Some("#");
+        // `#` und `@` liegen auf manchen Tastaturen hinter Option bzw. AltGr
+        // (unter Windows Strg + Alt); als Zeichen gelten sie trotzdem (Codex
+        // Paket 2 R1, Formeln R1).
+        let hash = modified_sign(event.text.as_deref());
 
         // Werkzeug-Kürzel: Alt + T/R/H/V/B/C/F/M sowie Alt + A (Preis-Alarm am
         // Mauszeiger), ohne Eingabe, offenes Menü und nicht `#`.
@@ -137,7 +137,7 @@ impl ChartWindow {
             }
         }
 
-        if m.super_key() || ((m.control_key() || m.alt_key()) && !hash) {
+        if swallowed(m, event.text.as_deref()) {
             return None;
         }
 
@@ -446,5 +446,39 @@ pub(super) fn shortcut_for(
         Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(Shortcut::Undo),
         Key::Character(k) if !mac && k.eq_ignore_ascii_case("y") => Some(Shortcut::Redo),
         _ => None,
+    }
+}
+
+/// Zeichen der Eingabe, die auf manchen Tastaturen hinter Option bzw. AltGr
+/// liegen (unter Windows Strg + Alt): `#` für Gruppen und Kontrakte, `@` für
+/// die Börse eines Tickers (`SPY@ARCA/QQQ`).
+fn modified_sign(text: Option<&str>) -> bool {
+    matches!(text, Some("#" | "@"))
+}
+
+/// Taste mit Umschalttasten, die nicht in die Eingabe geht: Befehl immer,
+/// Strg und Alt außer für [`modified_sign`].
+fn swallowed(m: ModifiersState, text: Option<&str>) -> bool {
+    m.super_key() || ((m.control_key() || m.alt_key()) && !modified_sign(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_and_at_behind_option_or_altgr_reach_the_entry() {
+        let alt = ModifiersState::ALT;
+        let altgr = ModifiersState::ALT | ModifiersState::CONTROL;
+        // Deutsche Mac-Tastatur: Option + L ist `@`, Option + 3 ist `#`
+        // (je nach Belegung); unter Windows AltGr + Q als Strg + Alt.
+        for m in [alt, altgr] {
+            assert!(!swallowed(m, Some("@")));
+            assert!(!swallowed(m, Some("#")));
+            assert!(swallowed(m, Some("l")));
+        }
+        assert!(swallowed(ModifiersState::SUPER, Some("@")));
+        assert!(!swallowed(ModifiersState::SHIFT, Some("A")));
+        assert!(!swallowed(ModifiersState::empty(), Some("/")));
     }
 }

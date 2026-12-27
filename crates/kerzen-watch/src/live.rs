@@ -362,6 +362,13 @@ impl Live {
         self
     }
 
+    /// Der gemerkte Chart ([`Self::with_kept`]) ist fortlaufend, etwa ein
+    /// Symbol vor einer Formel, die nicht geladen hat (Codex Formeln R2).
+    pub fn with_kept_continuous(mut self, on: bool) -> Live {
+        self.kept_continuous = on;
+        self
+    }
+
     /// Ob der Chart zum Speichern ([`Self::kept`]) fortlaufend ist: der
     /// Modus, mit dem er geladen hat, nicht der einer neueren Anfrage, die
     /// (noch) nicht lud (Codex R3).
@@ -485,8 +492,11 @@ impl Live {
                 None,
                 self.series.bar_size(),
             ),
-            // Betrifft die Watchlist, nicht den Chart.
-            Wish::Group(_) | Wish::Raster(_) | Wish::Indicator(_) => return None,
+            // Betrifft die Watchlist, nicht den Chart; eine Formel ersetzt
+            // den Live-Chart ([`crate::pane::Pane::switch`]).
+            Wish::Group(_) | Wish::Raster(_) | Wish::Indicator(_) | Wish::Formula(_) => {
+                return None;
+            }
         };
         self.reset_for_switch(spec, month, bar_size)
     }
@@ -1061,6 +1071,11 @@ impl Live {
         (self.status != Status::Live).then(|| self.status.text())
     }
 
+    /// Zustand der Verbindung des Charts.
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
     /// Das aufgelöste Instrument; `None` bis zur Auflösung.
     pub fn instrument(&self) -> Option<&kw_core::Instrument> {
         self.instrument.as_ref()
@@ -1459,7 +1474,7 @@ impl Live {
         })
     }
 
-    #[cfg(test)]
+    /// Die Kerzen der Reihe (ohne Wochenendüberlagerung).
     pub fn series(&self) -> &[kw_core::Bar] {
         self.series.bars()
     }
