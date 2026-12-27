@@ -155,13 +155,15 @@ impl CachedSeries {
 
     /// Stand einer Live-Reihe; ihre Kerzen sind schon geprüft.
     pub fn of(series: &LiveSeries, verified: i64) -> CachedSeries {
+        // Die Live-Reihe kann nach dem Nachladen viel länger als der Cache sein.
+        let bars = series.bars();
+        let start = bars.len().saturating_sub(MAX_CACHED_BARS);
         CachedSeries {
             bar_size: series.bar_size(),
-            bars: series.bars().to_vec(),
+            bars: bars[start..].to_vec(),
             verified,
             saved_at: None,
         }
-        .trimmed()
     }
 
     /// Zeitpunkt (Unix-Sekunden), bis zu dem IB-Daten diese Reihe abdecken.
@@ -786,6 +788,32 @@ mod tests {
                 times[45],
                 cached.bars.capacity() * size_of::<Bar>()
             );
+        }
+    }
+
+    #[test]
+    fn live_cache_copies_only_the_newest_bars() {
+        for n in [
+            0,
+            1,
+            MAX_CACHED_BARS - 1,
+            MAX_CACHED_BARS,
+            MAX_CACHED_BARS + 7,
+            2 * MAX_CACHED_BARS,
+        ] {
+            let bars = (0..n)
+                .map(|i| bar(i as i64 * M1, 10. + (i % 7) as f64))
+                .collect();
+            let live = LiveSeries::seeded(BarSize::M1, bars).unwrap();
+            let verified = (n as i64 - 2) * M1;
+            let expected = CachedSeries::new(BarSize::M1, live.bars().to_vec(), verified).unwrap();
+            assert_eq!(expected.bars().len(), n);
+            let cached = CachedSeries::of(&live, verified);
+            assert_eq!(cached, expected.trimmed());
+            assert_eq!(cached.bars.capacity(), n.min(MAX_CACHED_BARS));
+            assert_eq!(cached.verified_count(), cached.bars.len().saturating_sub(2));
+            assert_eq!(cached.saved_at(), None);
+            assert_eq!(cached.with_saved_at(Some(42)).saved_at(), Some(42));
         }
     }
 
