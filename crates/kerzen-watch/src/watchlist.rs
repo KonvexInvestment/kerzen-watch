@@ -1312,6 +1312,68 @@ mod tests {
     }
 
     #[test]
+    fn loading_reuses_only_accepted_quote_keys_across_groups() {
+        let mut text = (0..MAX_ITEMS - 1)
+            .map(|i| format!("S{i}\n"))
+            .collect::<String>();
+        // Noch eine Kurszeile frei. Die erste Formel braucht zwei,
+        // der Kontrakt ist unzulässig. Nur X@ARCA darf dazukommen.
+        text.push_str(
+            "[Ideen] zu\n=X/Y\n=#756733/S1\n=s0/x@arca\n=S0/X@ARCA\nX\n\
+             [Andere] aktiv\n=S0/X@ARCA\n[ideen]\n=S1/S0\n=S0/X@ARCA\n=Y/S0\n",
+        );
+        let list = Watchlist::parse(&text);
+        assert!(list.groups[1].collapsed);
+        assert_eq!(list.active, 2);
+        let ratio = item("=S0/X@ARCA");
+        assert_eq!(list.groups[1].items, [ratio.clone(), item("=S1/S0")]);
+        assert_eq!(list.groups[2].items, [ratio]);
+        let listed = list.listed();
+        assert_eq!(listed.len(), MAX_ITEMS);
+        assert_eq!(listed.last().unwrap().key, "X@ARCA");
+        assert_eq!(Watchlist::parse(&list.to_text()), list);
+    }
+
+    #[test]
+    #[ignore = "Laufzeitmessung mit künstlicher Watchlist im Release-Build"]
+    fn bench_watchlist_load() {
+        use std::{hint::black_box, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in [3, 50, 100, 250, 500, 1000] {
+            for formulas in [false, true] {
+                if !formulas && n > MAX_ITEMS {
+                    continue;
+                }
+                let text = (0..n)
+                    .map(|i| {
+                        if formulas {
+                            format!("=AAA{:02}/BBB{:02}\n", i % 25, i / 25)
+                        } else {
+                            format!("AAA{i:02}\n")
+                        }
+                    })
+                    .collect::<String>();
+                std::fs::write(dir.path().join(FILE), text).unwrap();
+                // 25 × 25 Verhältnisse belegen alle 50 Kurszeilen.
+                let list = Watchlist::load_from(dir.path());
+                assert_eq!(list.groups[0].items.len(), n.min(625));
+                let mut samples = [0; 11];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    black_box(Watchlist::load_from(dir.path()));
+                    *sample = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                println!(
+                    "{n} Zeilen, Formeln {formulas}, Median {} ns, p90 {} ns",
+                    samples[5], samples[9]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_formula_counts_its_tickers_towards_the_cap() {
         let mut list = Watchlist::parse("");
         for k in 0..MAX_ITEMS - 1 {
