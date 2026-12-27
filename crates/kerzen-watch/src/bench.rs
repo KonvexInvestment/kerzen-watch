@@ -552,6 +552,77 @@ mod tests {
     use super::*;
     use kw_core::view::SUBPIXEL;
 
+    /// Fadenkreuz im Raster, von der Eingabe bis zur fertigen Szene ohne GPU.
+    /// `cargo test --release -p kerzen-watch bench_crosshair_grid -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_crosshair_grid() {
+        use crate::pane::{Extras, Pane, compose};
+        use kw_core::raster::{Grid, cells};
+        let metrics = kw_render::metrics();
+        let area = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 2560,
+            height: 1440,
+        };
+        for (side, n, full) in [
+            (1, BARS, true),
+            (4, 20_000, false),
+            (4, 20_000, true),
+            (4, BARS, true),
+        ] {
+            let cells = cells(area, Grid::new(side, side).unwrap(), 1);
+            let mut panes = Vec::new();
+            for (i, &cell) in cells.iter().enumerate() {
+                let mut chart = Chart::synthetic();
+                chart.bars.truncate(n);
+                let mut p = Pane::new(i as u64, chart, None, metrics);
+                p.raster = side > 1;
+                p.view(cell, 1.0).unwrap();
+                if full {
+                    p.input(Input::Pinch(-10.0), cell, 1.0);
+                }
+                panes.push(p);
+            }
+            let visible = panes[0].nav.view().unwrap().drawn_range(n).len();
+            let mut times = Vec::new();
+            let mut prev = None;
+            for i in 0..110 {
+                let start = Instant::now();
+                let x = 25.0 + f64::from(i * 7 % 450);
+                let y = 55.0 + f64::from(i * 3 % 180);
+                panes[0].input(Input::CursorMoved { x, y }, cells[0], 1.0);
+                let sync = panes[0].sync_time_at(cells[0], 1.0);
+                let extras = panes
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| Extras {
+                        name: Some(format!("SYN{k} · 1m")),
+                        show_log: p.shows_log(true),
+                        show_grid: true,
+                        show_jump: true,
+                        show_last_price: true,
+                        sync_time: if k == 0 { None } else { sync },
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>();
+                let (scene, crosses) = compose(&mut panes, &cells, area, 0, 1.0, &extras);
+                std::hint::black_box((&scene, &crosses));
+                let elapsed = start.elapsed();
+                if i >= 10 {
+                    assert_ne!(prev, crosses[0]);
+                    times.push(elapsed);
+                }
+                prev = crosses[0];
+            }
+            println!(
+                "{side}×{side}, {visible}/{n} sichtbar, ms: {:?}",
+                Stats::of(&times)
+            );
+        }
+    }
+
     #[test]
     fn synthetic_bars_are_valid_and_repeatable() {
         let a = synthetic_bars(10_000);
