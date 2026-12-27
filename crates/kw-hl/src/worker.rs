@@ -19,6 +19,7 @@
 //! - Sobald IB nach dem Wochenende eine neue Kerze liefert oder das Fenster
 //!   endet, sendet er [`WeekendEvent::ChartClear`] und trennt den WebSocket.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -847,8 +848,15 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         let Some((coins, _)) = self.active_coins.clone() else {
             return;
         };
-        let watches = self.charts.clone();
-        for watch in &watches {
+        // Auch beim Blick auf spätere Charts jeden Markt nur einmal suchen,
+        // im laufenden Betrieb weiter erst nach Prüfung des IB-Ankers.
+        let watches: Vec<_> = self
+            .charts
+            .iter()
+            .map(|watch| (watch.clone(), OnceCell::new()))
+            .collect();
+        let mut snapshots = HashMap::<_, Vec<Bar>>::new();
+        for (i, (watch, matched)) in watches.iter().enumerate() {
             let clear = |states: &mut HashMap<u64, ActiveChart>, events: &mut Vec<WeekendEvent>| {
                 if let Some(old) = states.remove(&watch.chart) {
                     events.push(WeekendEvent::ChartClear {
@@ -921,13 +929,14 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     continue;
                 }
             };
-            let Some(matched) = match_instrument(&watch.instrument, &coins) else {
+            let Some(matched) = matched.get_or_init(|| match_instrument(&watch.instrument, &coins))
+            else {
                 clear(&mut self.chart_states, events);
                 continue;
             };
             let sig = ChartSignature::of(watch, anchor_time, ib_close, window);
             let same_identity = self.chart_states.get(&watch.chart).is_some_and(|st| {
-                st.generation == watch.generation && st.signature == sig && st.matched == matched
+                st.generation == watch.generation && st.signature == sig && &st.matched == matched
             });
             // Hat sich Anker, Generation oder zugeordneter Markt geändert,
             // veraltete Überlagerung sofort räumen, bevor der neue Abruf
@@ -938,7 +947,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             if self
                 .rejected_charts
                 .get(&watch.chart)
-                .is_some_and(|(g, s, m)| *g == watch.generation && *s == sig && *m == matched)
+                .is_some_and(|(g, s, m)| *g == watch.generation && *s == sig && m == matched)
             {
                 continue;
             }
@@ -951,6 +960,26 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             }
 
             let end_sec = wall.as_second().min(window.end);
+            // Nur erfolgreiche Antworten dieses Durchlaufs teilen, nie Anker
+            // oder Wiederholungsfristen. Nur dann eine Kopie behalten, wenn
+            // ein weiterer Chart denselben Perp im selben Rohintervall braucht.
+            let mut fetch = |source: &S, from: i64, to: i64| -> Result<Vec<Bar>, HlError> {
+                let key = (matched.coin.as_str(), interval, from, to);
+                if let Some(bars) = snapshots.get(&key) {
+                    return Ok(bars.clone());
+                }
+                let bars = source.candle_snapshot(&matched.coin, interval, from, to)?;
+                if watches[i + 1..].iter().any(|(other, market)| {
+                    hl_interval(other.bar_size) == Some(interval)
+                        && market
+                            .get_or_init(|| match_instrument(&other.instrument, &coins))
+                            .as_ref()
+                            .is_some_and(|m| m.coin == matched.coin)
+                }) {
+                    snapshots.insert(key, bars.clone());
+                }
+                Ok(bars)
+            };
 
             // Kurzer Lückenabgleich ab dem gesicherten `resync_from` (bleibt
             // bei fehlgeschlagenen Versuchen unverändert, auch wenn der WS
@@ -960,18 +989,14 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 .flatten()
             {
                 let fetch_end = end_sec.max(gap_start.saturating_add(1)).min(window.end);
-                let delta =
-                    match self
-                        .source
-                        .candle_snapshot(&matched.coin, interval, gap_start, fetch_end)
-                    {
-                        Ok(bars) => bars,
-                        Err(e) => {
-                            log::warn!("Hyperliquid Lückenabgleich {}: {e}", matched.coin);
-                            self.chart_retry.insert(retry_key, now + FETCH_RETRY);
-                            continue;
-                        }
-                    };
+                let delta = match fetch(&self.source, gap_start, fetch_end) {
+                    Ok(bars) => bars,
+                    Err(e) => {
+                        log::warn!("Hyperliquid Lückenabgleich {}: {e}", matched.coin);
+                        self.chart_retry.insert(retry_key, now + FETCH_RETRY);
+                        continue;
+                    }
+                };
                 self.chart_retry.remove(&retry_key);
                 let st = self.chart_states.get_mut(&watch.chart).unwrap();
                 for b in delta {
@@ -1025,24 +1050,20 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     hl_anchor
                 );
                 self.rejected_charts
-                    .insert(watch.chart, (watch.generation, sig, matched));
+                    .insert(watch.chart, (watch.generation, sig, matched.clone()));
                 clear(&mut self.chart_states, events);
                 continue;
             }
             self.rejected_charts.remove(&watch.chart);
             let start_sec = window.start.max(anchor_time);
-            let mut raw_hl_bars =
-                match self
-                    .source
-                    .candle_snapshot(&matched.coin, interval, start_sec, end_sec)
-                {
-                    Ok(bars) => bars,
-                    Err(e) => {
-                        log::warn!("Hyperliquid Kerzen {}: {e}", matched.coin);
-                        self.chart_retry.insert(retry_key, now + FETCH_RETRY);
-                        continue;
-                    }
-                };
+            let mut raw_hl_bars = match fetch(&self.source, start_sec, end_sec) {
+                Ok(bars) => bars,
+                Err(e) => {
+                    log::warn!("Hyperliquid Kerzen {}: {e}", matched.coin);
+                    self.chart_retry.insert(retry_key, now + FETCH_RETRY);
+                    continue;
+                }
+            };
             self.chart_retry.remove(&retry_key);
             raw_hl_bars.retain(|b| b.validate().is_ok());
             raw_hl_bars.sort_by_key(|b| b.time);
@@ -1086,7 +1107,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 ActiveChart {
                     generation: watch.generation,
                     signature: sig,
-                    matched,
+                    matched: matched.clone(),
                     interval,
                     anchor,
                     window,
@@ -1813,6 +1834,122 @@ mod tests {
             calls_after_first,
             "abgelehnte Basis wird nicht auf jedem Takt wiederholt"
         );
+    }
+
+    #[test]
+    fn only_identical_candles_are_shared_and_only_within_one_sync() {
+        let start = ts("2026-12-04T21:00:00Z").as_second();
+        let sat = ts("2026-12-05T12:00:00Z");
+        let bar = |time, price| Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 0.0,
+        };
+        let src = FakeSource {
+            coins: Mutex::new(vec!["xyz:SP500".into(), "xyz:XYZ100".into()]),
+            anchors: Mutex::new(HashMap::from([
+                ("xyz:SP500".into(), 100.0),
+                ("xyz:XYZ100".into(), 100.0),
+            ])),
+            candles: Mutex::new(HashMap::from([(
+                ("xyz:SP500".into(), "1h".into()),
+                vec![bar(start, 100.0), bar(start + 3600, 110.0)],
+            )])),
+            fail_candles: Mutex::new(false),
+            mids: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut engine = Engine::new(src, true);
+        let mut events = Vec::new();
+        let watch = |chart, symbol, bar_size: BarSize, price| ChartWatch {
+            chart,
+            generation: 1,
+            instrument: stock(chart as i64, symbol),
+            bar_size,
+            last_ib_bar: Some(bar(start - bar_size.seconds(), price)),
+            ib_covered_at: Some(start),
+            ib_live: false,
+            extended_hours: false,
+        };
+        engine.set_charts(
+            vec![
+                watch(1, "SPY", BarSize::H1, 200.0),
+                watch(2, "QQQ", BarSize::H1, 250.0),
+                watch(3, "SPY", BarSize::M5, 200.0),
+                watch(4, "VOO", BarSize::H4, 300.0),
+                watch(5, "IVV", BarSize::H1, 400.0),
+            ],
+            &mut events,
+        );
+        let take_requests = |engine: &Engine<FakeSource>| {
+            engine
+                .source
+                .calls
+                .lock()
+                .unwrap()
+                .drain(..)
+                .filter(|s| s.starts_with("candles:"))
+                .count()
+        };
+        let t = Instant::now();
+        engine.step(sat, t, &mut events);
+        // H1 und H4 holen beide 1h. Andere Coins oder Intervalle bleiben getrennt.
+        assert_eq!(take_requests(&engine), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WeekendEvent::ChartSnapshot { .. }))
+                .count(),
+            5
+        );
+        for (chart, close) in [(1, 220.0), (4, 330.0), (5, 440.0)] {
+            assert!(events.iter().any(|e| matches!(e,
+                WeekendEvent::ChartSnapshot { chart: id, info, bars, .. }
+                if *id == chart && info.stale && bars.last().unwrap().close == close)));
+        }
+        let wanted = engine.wanted_subs(sat);
+        engine.on_ws_connected();
+        engine.on_ws_subs_synced(&wanted);
+        // Ein Chart braucht die ganze Lücke, die beiden anderen nur die letzte Stunde.
+        engine.chart_states.get_mut(&1).unwrap().resync_from = Some(start);
+        engine
+            .source
+            .candles
+            .lock()
+            .unwrap()
+            .get_mut(&("xyz:SP500".into(), "1h".into()))
+            .unwrap()[1] = bar(start + 3600, 120.0);
+        events.clear();
+        engine.step(sat, t + Duration::from_secs(1), &mut events);
+        assert_eq!(take_requests(&engine), 4);
+        for (chart, close) in [(1, 240.0), (4, 360.0), (5, 480.0)] {
+            assert!(events.iter().any(|e| matches!(e,
+                WeekendEvent::ChartSnapshot { chart: id, info, bars, .. }
+                if *id == chart && !info.stale && bars.last().unwrap().close == close)));
+        }
+
+        // Bei einem Fehler darf der nächste Chart selbst anfragen. Jeder Chart
+        // behält seinen Lückenanfang und die eigene Frist für den nächsten Versuch.
+        let lost = t + Duration::from_secs(2);
+        engine.on_ws_disconnected(lost, &mut events);
+        engine.on_ws_connected();
+        engine.on_ws_subs_synced(&wanted);
+        *engine.source.fail_candles.lock().unwrap() = true;
+        events.clear();
+        engine.step(sat, lost, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(take_requests(&engine), 5);
+        assert_eq!(engine.chart_retry.len(), 5);
+        *engine.source.fail_candles.lock().unwrap() = false;
+        engine.step(sat, lost + Duration::from_secs(1), &mut events);
+        assert_eq!(take_requests(&engine), 0);
+        engine.step(sat, lost + FETCH_RETRY, &mut events);
+        assert_eq!(take_requests(&engine), 3);
+        assert!(engine.chart_retry.is_empty());
+        assert_eq!(events.len(), 5);
     }
 
     #[test]
