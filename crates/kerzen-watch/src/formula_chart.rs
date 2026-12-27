@@ -610,6 +610,182 @@ mod tests {
         pane
     }
 
+    fn dated_pane(text: &str, size: BarSize) -> Pane {
+        let f = offline(Formula::parse(text).unwrap(), size, 10);
+        let mut pane = Pane::new(1, f.empty_chart(), None, metrics());
+        pane.formula = Some(f);
+        pane.event_from(10, stock(1, "AAA"));
+        let LiveEvent::Instrument(mut b) = stock(2, "BBB") else {
+            unreachable!()
+        };
+        b.time_zone = "Europe/Berlin".into();
+        pane.event_from(11, LiveEvent::Instrument(b));
+        pane
+    }
+
+    fn dated_bar(id: u64, day: jiff::civil::Date, price: f64) -> Bar {
+        let zone = if id == 10 {
+            "US/Eastern"
+        } else {
+            "Europe/Berlin"
+        };
+        let time = kw_core::tz::exchange_zone(zone)
+            .unwrap()
+            .to_timestamp(day.at(0, 0, 0, 0))
+            .unwrap()
+            .as_second();
+        Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 100.0,
+        }
+    }
+
+    fn dated_snapshot(bars: Vec<Bar>, session: u64) -> LiveEvent {
+        LiveEvent::Snapshot {
+            session,
+            span: Span {
+                from: bars[0].time,
+                to: bars.last().unwrap().time + 1,
+            },
+            bars,
+            rejected: 0,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn dated_updates_follow_local_days_across_dst_and_gaps() {
+        // Montags in New York und Berlin. Im März wechseln beide Börsen
+        // an verschiedenen Wochenenden auf Sommerzeit.
+        let at = |id, day, value| dated_bar(id, jiff::civil::date(2026, 3, day), value);
+        for size in [BarSize::D1, BarSize::W1] {
+            let mut pane = dated_pane("AAA/BBB", size);
+            for (id, price) in [(10, 125.0), (11, 100.0)] {
+                let bars = vec![at(id, 2, price), at(id, 9, price)];
+                pane.event_from(id, dated_snapshot(bars, 1));
+            }
+            for (id, day, value, len) in [
+                (10, 9, 126., 2),
+                (11, 9, 105., 2),
+                (10, 16, 130., 2),
+                (10, 23, 135., 2),
+                (11, 23, 110., 3),
+                (11, 16, 107., 4), // nachgereicht
+                (10, 2, 123., 4),  // ältere Korrektur
+                (11, 30, 115., 4),
+                (10, 30, 137., 5),
+                (11, 30, 116., 5),
+            ] {
+                let bar = at(id, day, value);
+                pane.event_from(id, LiveEvent::Update { session: 1, bar });
+                assert_eq!(pane.chart.bars.len(), len);
+                assert_eq!(pane.chart.bars, full_recombine(&pane));
+            }
+            assert_eq!(pane.chart.bars[4].time, at(10, 30, 137.).time);
+        }
+    }
+
+    #[test]
+    fn dated_updates_recompute_tick_and_omit_undefined_values() {
+        let mut pane = dated_pane("AAA/(BBB-100)", BarSize::D1);
+        let at = |id, day, value| dated_bar(id, jiff::civil::date(2026, 3, day), value);
+        for (id, price) in [(10, 1.23456), (11, 101.)] {
+            let bars = vec![at(id, 2, price), at(id, 3, price)];
+            pane.event_from(id, dated_snapshot(bars, 1));
+        }
+        let first = pane.chart.bars[0];
+        for (price, len, tick) in [(100.05, 2, 0.001), (100., 1, 0.0001), (101., 2, 0.0001)] {
+            let bar = at(11, 3, price);
+            pane.event_from(11, LiveEvent::Update { session: 1, bar });
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+            assert_eq!(pane.chart.bars.len(), len);
+            assert_eq!(pane.chart.min_tick, tick);
+            assert_eq!(pane.chart.bars[0] == first, tick == 0.0001);
+        }
+
+        // Zweite Uhrzeit am selben Datum, neuer Snapshot, verspätetes
+        // Update aus der alten Sitzung, danach die neue laufende Kerze.
+        let mut duplicate = at(11, 3, 110.);
+        duplicate.time += 3600;
+        for event in [
+            LiveEvent::Update {
+                session: 1,
+                bar: duplicate,
+            },
+            dated_snapshot(vec![at(11, 2, 103.), at(11, 3, 102.)], 2),
+            LiveEvent::Update {
+                session: 1,
+                bar: at(11, 3, 109.),
+            },
+            LiveEvent::Update {
+                session: 2,
+                bar: at(11, 3, 104.),
+            },
+        ] {
+            pane.event_from(11, event);
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+        }
+    }
+
+    /// Optimiert, ohne Netzwerk. Zeit pro Update inklusive Achsen und Indikatoren.
+    #[test]
+    #[ignore = "Laufzeitmessung mit --release --ignored --nocapture"]
+    fn bench_10wh_live_formula() {
+        use std::{hint::black_box, time::Instant};
+        for (size, n) in [
+            (BarSize::D1, 252),
+            (BarSize::D1, 1260),
+            (BarSize::D1, 5040),
+            (BarSize::D1, 12_600),
+            (BarSize::W1, 1040),
+        ] {
+            let mut pane = dated_pane("AAA/BBB", size);
+            let mut day = jiff::civil::date(2026, 12, 21);
+            let mut days = Vec::with_capacity(n);
+            while days.len() < n {
+                let weekday = day.weekday().to_monday_zero_offset();
+                if weekday == 0 || (size == BarSize::D1 && weekday < 5) {
+                    days.push(day);
+                }
+                day = day.yesterday().unwrap();
+            }
+            for (id, start) in [(10, 125.), (11, 100.)] {
+                let bars = days
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, &d)| dated_bar(id, d, start + (i as f64 * 0.073).sin() * 3.))
+                    .collect();
+                pane.event_from(id, dated_snapshot(bars, 1));
+            }
+            assert_eq!(pane.chart.bars.len(), n);
+            let mut samples = Vec::with_capacity(61);
+            for i in 0..68 {
+                let bar = dated_bar(10, days[0], 125.0 + f64::from(i % 2) * 0.1);
+                let update = LiveEvent::Update { session: 1, bar };
+                let start = Instant::now();
+                let changed = black_box(pane.event_from(10, black_box(update)));
+                let ns = start.elapsed().as_nanos();
+                assert!(changed.frame);
+                if i >= 7 {
+                    samples.push(ns);
+                }
+            }
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+            samples.sort_unstable();
+            println!(
+                "{} {n} Kerzen: Median {} ns, p90 {} ns",
+                size.as_str(),
+                samples[30],
+                samples[54]
+            );
+        }
+    }
+
     #[test]
     fn a_ratio_follows_its_parts_and_is_kept_once_all_have_loaded() {
         let mut pane = pane_with("spy/qqq");
@@ -689,6 +865,7 @@ mod tests {
             })
             .collect();
         let raw = combine(&f.formula, &parts, f.bar_size, &pane.chart.time_zone);
+        assert_eq!(f.raw, raw, "Ungerundete Rechnung");
         let ticks: Vec<f64> = f
             .parts
             .iter()
