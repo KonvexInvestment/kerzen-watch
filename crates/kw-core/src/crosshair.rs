@@ -635,8 +635,119 @@ mod tests {
         assert_eq!(legend_part_chars(&up, Tick::of(0.01)), 9);
     }
 
+    fn check_stats(bars: &[Bar], tick: Option<Tick>) {
+        let expected = bars.iter().fold(PriceStats::EMPTY, |s, b| s.with(b, tick));
+        let got = PriceStats::of(bars, tick);
+        assert_eq!(got, expected, "Tick {tick:?}, Kerzen {bars:?}");
+        assert_eq!(got.lo.to_bits(), expected.lo.to_bits());
+        assert_eq!(got.hi.to_bits(), expected.hi.to_bits());
+        assert_eq!(got.top.to_bits(), expected.top.to_bits());
+    }
+
+    #[test]
+    fn price_stats_keep_all_digits_and_the_bond_grid_independently() {
+        let bars = [
+            b(-0., 0., -0., 0.),
+            b(0., -0., 0., -0.),
+            b(1., 1.25, 0.5, 1.125),
+            b(112.5, 112.515625, 112.25, 112.50390625),
+            b(0.1, 0.1 + 0.2, -0.03, 0.3),
+            b(f64::from_bits(1), f64::MAX, f64::MIN, 1e-8),
+            b(f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN),
+        ];
+        for tick in [
+            0.,
+            1.,
+            0.25,
+            0.01,
+            1. / 32.,
+            1. / 64.,
+            1. / 128.,
+            1. / 256.,
+            1e-12,
+        ] {
+            for n in 0..=bars.len() {
+                check_stats(&bars[..n], Tick::of(tick));
+            }
+        }
+        let tick = Tick::of(1. / 256.);
+        assert!(!PriceStats::of(&bars[..4], tick).off_grid);
+        assert!(PriceStats::of(&bars[..5], tick).off_grid);
+    }
+
+    #[test]
+    #[ignore = "Laufzeitmessung mit künstlichen Kursen im Release-Build"]
+    fn bench_price_stats() {
+        use std::{hint::black_box, time::Instant};
+
+        for (name, scale, n) in [
+            ("klein", 4., 10),
+            ("kurz", 4., 1_500),
+            ("mittel", 4., 10_000),
+            ("viertel", 4., 100_000),
+            ("cent", 100., 100_000),
+            ("anleihe", 64., 100_000),
+            ("feiner", 100., 100_000),
+        ] {
+            let tick = Tick::of(1. / scale);
+            let mut bars: Vec<_> = (0..n)
+                .map(|i| {
+                    let p = 10_000. + (i * 13 % 1253) as f64;
+                    b(
+                        p / scale,
+                        (p + 3.) / scale,
+                        (p - 2.) / scale,
+                        (p + 1.) / scale,
+                    )
+                })
+                .collect();
+            if name == "feiner" {
+                bars[n / 2].high = 120.123456789;
+            }
+            let mut samples = [0; 11];
+            let runs = (1_500 / n).max(1);
+            black_box(PriceStats::of(&bars, tick));
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    black_box(PriceStats::of(black_box(&bars), black_box(tick)));
+                }
+                *sample = start.elapsed().as_nanos() / runs as u128;
+            }
+            samples.sort_unstable();
+            println!(
+                "{name} {n} Kerzen, Median {} ns, p90 {} ns",
+                samples[5], samples[9]
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
+
+        #[test]
+        fn price_stats_match_individual_bars(
+            bits in prop::collection::vec(any::<[u64; 4]>(), 0..24),
+            tick in prop_oneof![
+                any::<u64>().prop_map(f64::from_bits),
+                (0i32..=16).prop_map(|d| 10f64.powi(-d)),
+                (5i32..=8).prop_map(|k| 2f64.powi(-k)),
+            ],
+            scale in 0i32..=8,
+        ) {
+            let tick = Tick::of(tick);
+            let divisor = 10f64.powi(scale);
+            for raw in [true, false] {
+                let price = |x: u64| {
+                    if raw { f64::from_bits(x) } else { (x as i32) as f64 / divisor }
+                };
+                let bars: Vec<_> = bits.iter().map(|row| {
+                    let [o, h, l, c] = row.map(price);
+                    b(o, h, l, c)
+                }).collect();
+                check_stats(&bars, tick);
+            }
+        }
 
         /// Der Treffer ist die gezeichnete Spalte: unter einem Pixel je
         /// Kerze genau die Spalte aus `columns`, darüber die Kerze, in deren
