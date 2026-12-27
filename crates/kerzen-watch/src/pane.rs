@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use kw_core::PriceFormat;
 use kw_core::YearOpen;
-use kw_core::chart::{MAX_PRICE_CHARS, price_chars_for_range};
+use kw_core::chart::{MAX_PRICE_CHARS, SeriesCache, chart_scene_cached, price_chars_for_range};
 use kw_core::holdings::position_lines_with;
 use kw_core::indicators::{self, Indicator, IndicatorSet};
 use kw_core::raster;
@@ -25,7 +25,7 @@ use kw_core::{
     PlotRect, PriceLine, Scene, SyncPoint, Target, TargetTag, TextMetrics, TextStyle, Tick,
     bar_countdown_session, countdown_min_chars, crosshair, sync_column_at,
 };
-use kw_core::{Bar, ChartStyle, SeriesLook, chart_scene_styled, heikin_ashi, update_heikin_ashi};
+use kw_core::{Bar, ChartStyle, SeriesLook, heikin_ashi, update_heikin_ashi};
 use kw_core::{OptionDecor, OptionGreeks, expected_move_lines, option_decor, option_overlay};
 use kw_hl::worker::{ChartWatch, WeekendEvent};
 use kw_ib::backfill::{OlderBars, OlderRequest};
@@ -99,6 +99,8 @@ pub struct Pane {
     /// Bei Heikin-Ashi die umgerechneten Kerzen der Reihe, sonst leer;
     /// nachgeführt wie die Indikatoren ([`Self::data_changed`]).
     heikin_ashi: Vec<Bar>,
+    /// Nur die Geometrie der aktuellen Reihe vor dem Verschieben ins Raster.
+    series_cache: SeriesCache,
     /// Jahreseröffnungen des gezeigten Kontrakts aus dem Hub
     /// ([`kw_ib::year_open`]); nur mit dem Indikator, sonst `None`
     /// ([`crate::app`] gleicht sie in jeder Runde ab).
@@ -169,6 +171,7 @@ impl Pane {
             raster: false,
             style: ChartStyle::default(),
             heikin_ashi: Vec::new(),
+            series_cache: SeriesCache::default(),
         }
     }
 
@@ -840,6 +843,7 @@ impl Pane {
     /// (Codex und Gemini S5 R1). `true`, wenn sich die Mindestgröße
     /// änderte; das Fenster führt dann seine nach.
     pub fn data_changed(&mut self, change: Change) -> bool {
+        self.series_cache.invalidate();
         let before = (self.axes.min_window, self.axes.min_cell);
         // Werte bis null (Formel): zurück auf die lineare Skala.
         let below = match change {
@@ -1286,6 +1290,7 @@ impl Pane {
         } else {
             &[]
         };
+        let mut cache = std::mem::take(&mut self.series_cache);
         let decor = Decor {
             studies: Some(&layer),
             status: extra.status.as_deref(),
@@ -1312,7 +1317,16 @@ impl Pane {
             style: self.style,
             heikin_ashi: &self.heikin_ashi,
         };
-        let scene = chart_scene_styled(&self.chart.bars, look, &view, &layout, decor, cursor);
+        let scene = chart_scene_cached(
+            &self.chart.bars,
+            look,
+            &view,
+            &layout,
+            decor,
+            cursor,
+            &mut cache,
+        );
+        self.series_cache = cache;
         let cross = self
             .key_at(&layout, &view, cursor)
             .or_else(|| sync_col.map(|c| (c.first, c.last, i64::MIN)));
@@ -1473,6 +1487,130 @@ mod tests {
             bar_size: BarSize::M5,
             kind: kw_core::InstrumentKind::Stock,
         }
+    }
+
+    /// Das Referenzbild entsteht mit leerem Speicher. Vor und nach Änderungen
+    /// prüfen, damit auch die erste Darstellung nach einem Wechsel stimmt.
+    fn compare_fresh(pane: &mut Pane, cell: PlotRect, extra: &Extras) -> Scene {
+        let frame = pane.scene_with(cell, 1.0, extra, None);
+        let cache = std::mem::take(&mut pane.series_cache);
+        assert_eq!(frame, pane.scene_with(cell, 1.0, extra, None));
+        pane.series_cache = cache;
+        frame.0
+    }
+
+    #[test]
+    fn dense_crosshair_matches_fresh_scene_through_style_and_view_changes() {
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let mut p = Pane::new(1, dropping_chart(6000, 3300), None, kw_render::metrics());
+        let mut extra = Extras {
+            show_grid: true,
+            show_last_price: true,
+            ..Default::default()
+        };
+        compare_fresh(&mut p, cell, &extra);
+        p.input(Input::Pinch(-10.0), cell, 1.0);
+        for style in ChartStyle::ALL {
+            p.set_chart_style(style);
+            for indicators in [
+                vec![Indicator::Volume, Indicator::Sma(20)],
+                vec![Indicator::Sma(20)],
+            ] {
+                p.set_indicators(&indicators);
+                for x in [80., 125., 385.] {
+                    p.input(Input::CursorMoved { x, y: 170. }, cell, 1.0);
+                    extra.show_grid = !extra.show_grid;
+                    extra.countdown = Some(format!("0:{:02}", x as u32 % 60));
+                    let scene = compare_fresh(&mut p, cell, &extra);
+                    assert_eq!(
+                        scene
+                            .fills
+                            .iter()
+                            .any(|f| matches!(f.ink, kw_core::Ink::Volume(_))),
+                        indicators.contains(&Indicator::Volume)
+                    );
+                }
+            }
+        }
+        p.set_log_scale(cell, 1.0, true);
+        compare_fresh(&mut p, cell, &extra);
+        compare_fresh(&mut p, cell, &extra);
+        assert!(p.input(Input::Pixels { x: 7., y: 0. }, cell, 1.0));
+        compare_fresh(&mut p, cell, &extra);
+        compare_fresh(
+            &mut p,
+            PlotRect {
+                width: 1050,
+                ..cell
+            },
+            &extra,
+        );
+    }
+
+    #[test]
+    fn dense_scene_tracks_live_changes_and_disconnects() {
+        use kw_ib::live::Status;
+        let cell = PlotRect {
+            x0: 0,
+            y0: 0,
+            width: 800,
+            height: 500,
+        };
+        let live = Live::new("DEMO", BarSize::M5, None);
+        let mut p = Pane::new(1, live.empty_chart(), Some(live), kw_render::metrics());
+        let mut bars = dropping_chart(6000, 3000).bars;
+        let span = kw_core::Span {
+            from: bars[0].time,
+            to: bars.last().unwrap().time + 300,
+        };
+        p.live_event(LiveEvent::Snapshot {
+            session: 1,
+            span,
+            bars: bars.clone(),
+            rejected: 0,
+            epoch: 0,
+        });
+        p.input(Input::Pinch(-10.0), cell, 1.0);
+        let mut extra = Extras::default();
+        compare_fresh(&mut p, cell, &extra);
+        let original = compare_fresh(&mut p, cell, &extra);
+        // Nur das Volumen ändert sich, der sichtbare Bereich bleibt gleich.
+        let mut bar = *bars.last().unwrap();
+        bar.volume *= 10.;
+        p.live_event(LiveEvent::Update { session: 1, bar });
+        let tick = compare_fresh(&mut p, cell, &extra);
+        assert_ne!(original.fills, tick.fills);
+        p.live_event(LiveEvent::Status(Status::Disconnected { retry_in: 3 }));
+        extra.status = p.overlay_text();
+        let disconnected = compare_fresh(&mut p, cell, &extra);
+        assert!(
+            disconnected
+                .labels
+                .iter()
+                .any(|l| l.text.contains("getrennt"))
+        );
+        bars[1000].volume = 99.;
+        p.live_event(LiveEvent::Snapshot {
+            session: 2,
+            span,
+            bars,
+            rejected: 0,
+            epoch: 1,
+        });
+        extra.status = None;
+        let reloaded = compare_fresh(&mut p, cell, &extra);
+        assert_ne!(tick.fills, reloaded.fills);
+        bar.time += 300;
+        p.live_event(LiveEvent::Update { session: 2, bar });
+        compare_fresh(&mut p, cell, &extra);
+        assert_eq!(p.chart.bars.len(), 6001);
+        p.live_event(LiveEvent::Status(Status::NoData));
+        assert!(compare_fresh(&mut p, cell, &extra).rects.is_empty());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use jiff::civil::{Date, Weekday};
 use jiff::tz::TimeZone;
 
 use crate::bar::{Bar, BarSize};
-use crate::chart_style::{self, SeriesLook};
+use crate::chart_style::{self, ChartStyle, SeriesLook};
 use crate::continuous::RollMark;
 use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
@@ -1232,7 +1232,79 @@ pub fn chart_scene_styled(
     decor: Decor<'_>,
     cursor: Option<(f64, f64)>,
 ) -> Scene {
-    let mut scene = chart_style::series_scene(look.style, &look.drawn(bars), view);
+    chart_scene_cached(
+        bars,
+        look,
+        view,
+        layout,
+        decor,
+        cursor,
+        &mut SeriesCache::default(),
+    )
+}
+
+/// Kerzen und Volumenbalken einer einzigen verdichteten Ansicht. Die Zahl der
+/// Elemente ist durch die Breite der Zeichenfläche begrenzt. Achsen,
+/// Fadenkreuz, Indikatorwerte und Zusätze entstehen in jedem Bild neu.
+#[derive(Default)]
+pub struct SeriesCache {
+    key: Option<(Viewport, ChartStyle, bool)>,
+    scene: Option<Scene>,
+}
+
+impl SeriesCache {
+    /// Bei jeder Änderung der Kerzen aufrufen, auch bei gleicher Länge.
+    /// Bei gleichbleibender Ansicht lässt sich die nächste Zeichnung sofort
+    /// wiederverwenden, etwa nach einem einzelnen Kursupdate.
+    pub fn invalidate(&mut self) {
+        self.scene = None;
+    }
+
+    fn series(
+        &mut self,
+        bars: &[Bar],
+        look: SeriesLook<'_>,
+        view: &Viewport,
+        volume: bool,
+    ) -> Scene {
+        let build = || {
+            let mut scene = chart_style::series_scene(look.style, &look.drawn(bars), view);
+            if volume {
+                studies::draw_volume(&mut scene, bars, view);
+            }
+            scene
+        };
+        // Ab einem Pixel je Kerze gibt es keine Verdichtung. Bei einem
+        // Wechsel der Ansicht zunächst nur den Schlüssel merken, damit
+        // Verschieben und Zoomen ohne zusätzliche Kopien bleiben.
+        let key = (view.spacing < crate::view::SUBPIXEL && !bars.is_empty())
+            .then_some((*view, look.style, volume));
+        if key.is_some() && self.key == key {
+            return self.scene.get_or_insert_with(build).clone();
+        }
+        self.key = key;
+        self.scene = None;
+        build()
+    }
+}
+
+/// Wie [`chart_scene_styled`], mit einem Speicher für die aktuelle Reihe.
+/// Bei Änderungen der Kerzen [`SeriesCache::invalidate`] aufrufen.
+pub fn chart_scene_cached(
+    bars: &[Bar],
+    look: SeriesLook<'_>,
+    view: &Viewport,
+    layout: &ChartLayout,
+    decor: Decor<'_>,
+    cursor: Option<(f64, f64)>,
+    cache: &mut SeriesCache,
+) -> Scene {
+    // Fenster über i32::MAX Pixel gibt es nicht; so passt jede Rechnung
+    // unten in i64 und jedes Ergebnis wieder in i32 (Codex S4 R1).
+    let fits_i32 = i32::try_from(layout.width).is_ok() && i32::try_from(layout.height).is_ok();
+    let drawable = layout.plot.is_drawable() && view.plot == layout.plot && fits_i32;
+    let volume = drawable && decor.studies.is_some_and(StudyLayer::shows_volume);
+    let mut scene = cache.series(bars, look, view, volume);
     if let Some(status) = decor.status {
         for hint in &mut scene.hints {
             hint.text = status.to_owned();
@@ -1248,10 +1320,7 @@ pub fn chart_scene_styled(
         });
     }
     let p = layout.plot;
-    // Fenster über i32::MAX Pixel gibt es nicht; so passt jede Rechnung
-    // unten in i64 und jedes Ergebnis wieder in i32 (Codex S4 R1).
-    let fits_i32 = i32::try_from(layout.width).is_ok() && i32::try_from(layout.height).is_ok();
-    if !p.is_drawable() || view.plot != p || !fits_i32 {
+    if !drawable {
         return scene;
     }
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
@@ -1406,13 +1475,14 @@ pub fn chart_scene_styled(
             }
         }
     }
-    // Volumen unter die Kerzen, Linien der Indikatoren darüber.
+    // Profil und Linien der Indikatoren ergänzen. Die Volumenbalken
+    // stammen schon aus der Szene der Reihe.
     if let Some(layer) = decor.studies {
         // Neben dem Auszahlungsprofil der Optionen, nicht darunter.
         let inset = decor
             .options
             .map_or(0.0, |o| crate::option_view::payoff_strip_width(o, layout));
-        studies::draw_plot_beside(&mut scene, bars, view, layer, inset);
+        studies::draw_indicators_beside(&mut scene, bars, view, layer, inset);
     }
     let mut legend_right = 0;
     let mut legend_bottom = decor.top;
@@ -2345,6 +2415,33 @@ mod tests {
             && b.left < a.left + aw
             && a.top < b.top + box_h
             && b.top < a.top + box_h
+    }
+
+    #[test]
+    fn only_a_repeated_dense_view_keeps_geometry() {
+        let bars = bars(5000);
+        let plot = ChartLayout::new(700, 500, 1.0, METRICS, 7).plot;
+        let mut view = Viewport::with_left_edge(0.0, 0.1, 3990.0, 4020.0, plot, 1.0);
+        let mut cache = SeriesCache::default();
+        for _ in 0..2 {
+            cache.series(&bars, SeriesLook::default(), &view, true);
+            assert!(cache.scene.is_none());
+            view.anchor_center += 1;
+        }
+        let first = cache.series(&bars, SeriesLook::default(), &view, true);
+        let second = cache.series(&bars, SeriesLook::default(), &view, true);
+        assert_eq!(first, second);
+        assert_eq!(cache.scene.as_ref(), Some(&first));
+        assert!(first.rects.len() <= 2 * plot.width as usize);
+        cache.invalidate();
+        assert!(cache.scene.is_none());
+        cache.series(&bars, SeriesLook::default(), &view, true);
+        assert!(cache.scene.is_some());
+        view.spacing = crate::view::SUBPIXEL;
+        for _ in 0..2 {
+            cache.series(&bars, SeriesLook::default(), &view, true);
+            assert!(cache.scene.is_none());
+        }
     }
 
     #[test]
