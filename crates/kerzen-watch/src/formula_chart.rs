@@ -26,6 +26,7 @@
 
 use std::rc::Rc;
 
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use kw_core::price_lines::snap;
 use kw_core::{
@@ -81,6 +82,9 @@ pub struct FormulaChart {
     /// seinen Tick gerundet. Damit rundet ein neuer Kurs nur die Kerzen ab
     /// der ersten geänderten ([`Self::recombine`]).
     raw: Vec<Bar>,
+    /// Für die binäre Suche nach Handelstagen müssen die lokalen Daten
+    /// aller Teile eindeutig und aufsteigend sein.
+    ordered_days: bool,
 }
 
 impl FormulaChart {
@@ -109,6 +113,7 @@ impl FormulaChart {
             kept: None,
             kept_continuous: false,
             raw: Vec::new(),
+            ordered_days: false,
         })
     }
 
@@ -274,12 +279,37 @@ impl FormulaChart {
         out
     }
 
+    /// Die Reihen sind nach Zeit sortiert, aber zwei Zeitstempel können
+    /// zum selben lokalen Tag gehören. Dann bleibt es beim vollen Abgleich.
+    fn tail_start(&mut self, hint: Option<(usize, Change)>) -> Option<TailStart> {
+        let Some((k, Change::LastBar | Change::Appended)) = hint else {
+            self.ordered_days = self.bar_size.is_dated()
+                && self
+                    .parts
+                    .iter()
+                    .all(|p| days_in_order(&p.chart.bars, &p.chart.time_zone));
+            return None;
+        };
+        let part = &self.parts.get(k)?.chart;
+        let bars = &part.bars;
+        let last_two = &bars[bars.len().saturating_sub(2)..];
+        if !self.bar_size.is_dated() {
+            return Some(TailStart::Time(last_two.first()?.time));
+        }
+        // Nur eine neue Kerze kann die Reihenfolge am Ende ändern.
+        self.ordered_days &= days_in_order(last_two, &part.time_zone);
+        if !self.ordered_days {
+            return None;
+        }
+        Some(TailStart::Day(day_of(bars.last()?.time, &part.time_zone)?))
+    }
+
     /// Rechnet die Formelreihe aus den Teilen neu; die Art der Änderung,
     /// `None` ohne Änderung.
     ///
     /// - Ein neuer Kurs oder eine neue Kerze eines Teils (`hint`) rechnet
-    ///   unter einem Tag nur das Ende ab der vorletzten Kerze dieses Teils:
-    ///   Gemeinsame Kerzen davor bleiben, die Zeiten sind genau.
+    ///   intraday ab der vorletzten Kerze dieses Teils, bei Tages- und
+    ///   Wochenkerzen ab dem betroffenen Handelstag in jeder Börsenzeitzone.
     /// - Der Tick folgt jedes Mal aus der ganzen Reihe (Median in linearer
     ///   Zeit), damit dieselben Kerzen immer gleich aussehen.
     /// - Gerundet und verglichen wird nur das neu gerechnete Ende; ändert
@@ -295,20 +325,14 @@ impl FormulaChart {
         // Der Chart zeigt genau die letzte Rechnung.
         let shown =
             chart.bars.len() == self.raw.len() && zone == chart.time_zone && kind == chart.kind;
-        let from = match hint {
-            Some((k, Change::LastBar | Change::Appended))
-                if shown && !self.raw.is_empty() && !self.bar_size.is_dated() =>
-            {
-                let bars = &self.parts.get(k)?.chart.bars;
-                bars.get(bars.len().saturating_sub(2)).map(|b| b.time)
-            }
-            _ => None,
-        };
+        let from = self
+            .tail_start(hint)
+            .filter(|_| shown && !self.raw.is_empty());
         let parts: Vec<PartBars<'_>> = self
             .parts
             .iter()
             .map(|p| {
-                let skip = from.map_or(0, |t| p.chart.bars.partition_point(|b| b.time < t));
+                let skip = from.map_or(0, |t| t.skip(&p.chart.bars, &p.chart.time_zone));
                 PartBars {
                     bars: &p.chart.bars[skip..],
                     zone: &p.chart.time_zone,
@@ -316,7 +340,7 @@ impl FormulaChart {
             })
             .collect();
         let tail = combine(&self.formula, &parts, self.bar_size, &zone);
-        let cut = from.map_or(0, |t| self.raw.partition_point(|b| b.time < t));
+        let cut = from.map_or(0, |t| t.skip(&self.raw, &zone));
         self.raw.truncate(cut);
         self.raw.extend(tail);
         let ticks: Vec<f64> = self
@@ -469,6 +493,36 @@ fn snap_bar(b: &Bar, tick: f64) -> Bar {
     }
 }
 
+/// Dieselbe Schnittstelle für die Eingabereihen und die bisherige Rechnung.
+#[derive(Clone, Copy)]
+enum TailStart {
+    Time(i64),
+    Day(Date),
+}
+
+impl TailStart {
+    fn skip(self, bars: &[Bar], zone: &TimeZone) -> usize {
+        match self {
+            Self::Time(t) => bars.partition_point(|b| b.time < t),
+            Self::Day(d) => bars.partition_point(|b| day_of(b.time, zone) < Some(d)),
+        }
+    }
+}
+
+fn days_in_order(bars: &[Bar], zone: &TimeZone) -> bool {
+    let mut previous = None;
+    for b in bars {
+        let Some(day) = day_of(b.time, zone) else {
+            return false;
+        };
+        if previous.is_some_and(|prev| prev >= day) {
+            return false;
+        }
+        previous = Some(day);
+    }
+    true
+}
+
 /// Datum einer Zeit in `zone`.
 fn day_of(time: i64, zone: &TimeZone) -> Option<jiff::civil::Date> {
     let at = jiff::Timestamp::from_second(time).ok()?;
@@ -533,6 +587,7 @@ pub fn offline(formula: Formula, bar_size: BarSize, first_id: u64) -> FormulaCha
         kept: None,
         kept_continuous: false,
         raw: Vec::new(),
+        ordered_days: false,
     }
 }
 
