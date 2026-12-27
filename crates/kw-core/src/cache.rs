@@ -155,13 +155,15 @@ impl CachedSeries {
 
     /// Stand einer Live-Reihe; ihre Kerzen sind schon geprüft.
     pub fn of(series: &LiveSeries, verified: i64) -> CachedSeries {
+        // Die Live-Reihe kann nach dem Nachladen viel länger als der Cache sein.
+        let bars = series.bars();
+        let start = bars.len().saturating_sub(MAX_CACHED_BARS);
         CachedSeries {
             bar_size: series.bar_size(),
-            bars: series.bars().to_vec(),
+            bars: bars[start..].to_vec(),
             verified,
             saved_at: None,
         }
-        .trimmed()
     }
 
     /// Zeitpunkt (Unix-Sekunden), bis zu dem IB-Daten diese Reihe abdecken.
@@ -756,6 +758,63 @@ mod tests {
             CachedSeries::from_json(&broken, "SPY", BarSize::M1),
             Err(CacheError::Series(_))
         ));
+    }
+
+    #[test]
+    #[ignore = "Laufzeit und Kapazität der Cache-Kopie nach dem Nachladen, mit --release"]
+    fn bench_live_cache_copy() {
+        use std::{hint::black_box, time::Instant};
+
+        for n in [2_000, 20_000, 100_000, 500_000] {
+            let end = (n - 1) * M1;
+            let mut live = LiveSeries::seeded(BarSize::M1, vec![bar(end, 12.)]).unwrap();
+            let older = (0..n - 1).map(|i| bar(i * M1, 11.)).collect();
+            assert_eq!(live.prepend(older).unwrap(), n as usize - 1);
+            let mut times = Vec::new();
+            for i in 0..58 {
+                let start = Instant::now();
+                let cached = black_box(CachedSeries::of(black_box(&live), end));
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(cached.bars().len(), MAX_CACHED_BARS.min(n as usize));
+                if i >= 7 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_unstable();
+            let cached = CachedSeries::of(&live, end);
+            println!(
+                "{n} Kerzen, Median {} ns, p90 {} ns, Kapazität {} Bytes",
+                times[25],
+                times[45],
+                cached.bars.capacity() * size_of::<Bar>()
+            );
+        }
+    }
+
+    #[test]
+    fn live_cache_copies_only_the_newest_bars() {
+        for n in [
+            0,
+            1,
+            MAX_CACHED_BARS - 1,
+            MAX_CACHED_BARS,
+            MAX_CACHED_BARS + 7,
+            2 * MAX_CACHED_BARS,
+        ] {
+            let bars = (0..n)
+                .map(|i| bar(i as i64 * M1, 10. + (i % 7) as f64))
+                .collect();
+            let live = LiveSeries::seeded(BarSize::M1, bars).unwrap();
+            let verified = (n as i64 - 2) * M1;
+            let expected = CachedSeries::new(BarSize::M1, live.bars().to_vec(), verified).unwrap();
+            assert_eq!(expected.bars().len(), n);
+            let cached = CachedSeries::of(&live, verified);
+            assert_eq!(cached, expected.trimmed());
+            assert_eq!(cached.bars.capacity(), n.min(MAX_CACHED_BARS));
+            assert_eq!(cached.verified_count(), cached.bars.len().saturating_sub(2));
+            assert_eq!(cached.saved_at(), None);
+            assert_eq!(cached.with_saved_at(Some(42)).saved_at(), Some(42));
+        }
     }
 
     #[test]
