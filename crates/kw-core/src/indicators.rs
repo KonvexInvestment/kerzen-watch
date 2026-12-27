@@ -1986,6 +1986,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Laufzeit pro vollständiger Indikatorberechnung im Release-Build"]
+    fn bench_full_indicators() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n, charts, indicator) in [
+            (1_500, 1, Indicator::Volume),
+            (20_000, 1, Indicator::Volume),
+            (100_000, 1, Indicator::Volume),
+            (100_000, 1, Indicator::VolumeProfile(24)),
+            (100_000, 1, Indicator::YearlyOpen),
+            (100_000, 1, Indicator::Sma(20)),
+            (100_000, 16, Indicator::Volume),
+        ] {
+            let bars = mixed_bars(n * charts);
+            let mut sets = vec![IndicatorSet::new(&[indicator], stock_rule()); charts];
+            let mut run = || {
+                for (set, series) in sets.iter_mut().zip(bars.chunks_exact(n)) {
+                    set.update(black_box(series), Change::Full);
+                    black_box(&*set);
+                }
+            };
+            run();
+            let start = Instant::now();
+            run();
+            let batch = (1_000_000 / start.elapsed().as_nanos().max(1)).clamp(1, 10_000);
+            let mut samples = [0; 11];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    run();
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            samples.sort_unstable();
+            println!(
+                "{indicator:?}, {charts} × {n} Kerzen, Median {} ns, p90 {} ns",
+                samples[5], samples[9]
+            );
+        }
+    }
+
+    #[test]
     fn line_counts_and_lengths() {
         let bars = closes(&[10.0, 11.0, 12.0]);
         let list = [
