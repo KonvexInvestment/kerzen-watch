@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChartNavigation: View {
     @Environment(Reader.self) private var reader
+    @Environment(\.dynamicTypeSize) private var typeSize
     var compact = false
 
     private var position: SymbolRoute.Position? {
@@ -16,21 +17,16 @@ struct ChartNavigation: View {
             HStack(spacing: compact ? 0 : 6) {
                 move(position.previous, forward: false)
                 if !compact {
-                    VStack(spacing: 1) {
-                        Text(position.title).font(.caption.weight(.medium))
-                        Text("\(position.index + 1) von \(position.total)")
-                            .font(.caption2.monospacedDigit())
-                    }
-                    .foregroundStyle(Ink.muted)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityElement(children: .combine)
+                    Text((typeSize.isAccessibilitySize ? "" : position.title + ", ") + "\(position.index + 1) von \(position.total)")
+                        .font(.footnote).monospacedDigit()
+                        .foregroundStyle(Ink.muted)
+                        .layoutPriority(1)
                 }
                 move(position.next, forward: true)
             }
-            .font(.subheadline.weight(.semibold))
+            .font(.subheadline)
             .lineLimit(1).minimumScaleFactor(0.7)
-            .padding(.horizontal, compact ? 0 : 8)
-            .panel(radius: compact ? 22 : 14)
+            .buttonStyle(.plain)
             .sensoryFeedback(.selection, trigger: position.index)
         }
     }
@@ -41,11 +37,12 @@ struct ChartNavigation: View {
                 reader.selection = Selection(symbol: row.id, interval: reader.interval)
             }
         } label: {
-            HStack(spacing: 6) {
-                if !forward { Image(systemName: "chevron.left") }
+            HStack(spacing: 8) {
+                if !forward { Image(systemName: "chevron.left").font(.footnote.weight(.semibold)) }
                 if !compact, let row { Text(row.name) }
-                if forward { Image(systemName: "chevron.right") }
+                if forward { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)) }
             }
+            .foregroundStyle(row == nil ? Ink.faint : Ink.bright)
             .frame(minWidth: 44, maxWidth: compact ? 44 : .infinity, minHeight: 44,
                    alignment: compact ? .center : forward ? .trailing : .leading)
             .contentShape(Rectangle())

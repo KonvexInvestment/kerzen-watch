@@ -17,7 +17,7 @@ struct InteractivePlot: View {
             let axis = PriceChart.margin(width: geo.size.width, series: series)
             let width = max(1, geo.size.width - axis)
             let saved = reader.drawings.drawings(for: series.selection)
-            let area = CGSize(width: width, height: geo.size.height - 25 * PriceChart.unit)
+            let area = CGSize(width: width, height: geo.size.height - PriceChart.footer)
             PriceChart(series: series, window: window, type: plot, showVolume: volume)
                 .overlay {
                     if !saved.isEmpty || drawing.first != nil,
@@ -122,20 +122,22 @@ struct InteractivePlot: View {
     }
 }
 
+/// Schlichte Reiter. Die graue Fläche ist kleiner als die Trefferfläche,
+/// damit die Zeile leicht wirkt und trotzdem sicher zu treffen ist.
 struct IntervalStrip: View {
     @Environment(Reader.self) private var reader
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            strip(minWidth: typeSize.isAccessibilitySize ? 75 : 37)
+            strip(minWidth: typeSize.isAccessibilitySize ? 86 : 37)
             ScrollViewReader { proxy in
-                ScrollView(.horizontal) { strip(minWidth: typeSize.isAccessibilitySize ? 75 : 43) }
+                ScrollView(.horizontal) { strip(minWidth: typeSize.isAccessibilitySize ? 86 : 43) }
                     .scrollIndicators(.hidden)
                     .onChange(of: reader.interval, initial: true) { proxy.scrollTo(reader.interval, anchor: .center) }
             }
         }
-        .padding(3).background(Ink.panel, in: .rect(cornerRadius: 16))
+        .frame(maxWidth: .infinity, alignment: .leading)
         .sensoryFeedback(.selection, trigger: reader.interval)
     }
 
@@ -145,11 +147,12 @@ struct IntervalStrip: View {
                 let selected = reader.interval == interval
                 Button { reader.interval = interval } label: {
                     Text(interval.title)
-                        .font(.subheadline.weight(selected ? .bold : .medium))
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
                         .lineLimit(1).minimumScaleFactor(0.72)
-                        .foregroundStyle(selected ? Ink.base : Ink.bright)
-                        .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 39)
-                        .background(selected ? Ink.accent : .clear, in: .rect(cornerRadius: 13))
+                        .foregroundStyle(selected ? Ink.bright : Ink.muted)
+                        .frame(minWidth: minWidth, maxWidth: 72, minHeight: 32)
+                        .background(selected ? Ink.selected : .clear, in: .rect(cornerRadius: Space.controlRadius))
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -168,11 +171,11 @@ struct PlotStyleButton: View {
         Button {
             plot = plot == .candles ? .line : .candles
         } label: {
-            if plot == .candles {
-                Image(systemName: "chart.xyaxis.line").frame(width: 44, height: 44)
-            } else {
-                Brand().frame(width: 38, height: 38).frame(width: 44, height: 44)
+            SwiftUI.Group {
+                if plot == .candles { Image(systemName: "chart.xyaxis.line") }
+                else { CandleGlyph().frame(width: 18, height: 18) }
             }
+            .chartTool()
         }
         .accessibilityLabel(plot == .candles ? "Linie anzeigen" : "Kerzen anzeigen")
         .accessibilityIdentifier("chart.plot")
@@ -187,15 +190,57 @@ struct LatestButton: View {
             window.through = nil
             window.inspection = nil
         } label: {
-            Image(systemName: "forward.end.fill")
-                .frame(width: 44, height: 44)
-                .background(Ink.accent.opacity(0.14), in: Circle())
+            Image(systemName: "forward.end").chartTool()
         }
         .accessibilityLabel("Zur neuesten Kerze")
         .accessibilityIdentifier("chart.latest")
     }
 }
 
+/// Zwei Kerzen als Gegenstück zum Liniensymbol, einfarbig wie die Nachbarn.
+private struct CandleGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for (x, top, bottom) in [(0.28, 0.24, 0.80), (0.72, 0.12, 0.62)] {
+            let center = rect.minX + x * rect.width
+            let y = rect.minY + top * rect.height
+            let height = (bottom - top) * rect.height
+            path.addRoundedRect(in: CGRect(x: center - 0.14 * rect.width, y: y, width: 0.28 * rect.width, height: height),
+                                cornerSize: CGSize(width: 1.5, height: 1.5))
+            path.addRect(CGRect(x: center - 0.035 * rect.width, y: y - 0.12 * rect.height,
+                                width: 0.07 * rect.width, height: 0.12 * rect.height))
+            path.addRect(CGRect(x: center - 0.035 * rect.width, y: y + height,
+                                width: 0.07 * rect.width, height: 0.14 * rect.height))
+        }
+        return path
+    }
+}
+
+extension View {
+    /// Ein Werkzeug des Charts: ohne Fläche in Ruhe, grau hinterlegt, solange es wirkt.
+    func chartTool(active: Bool = false) -> some View {
+        modifier(ChartToolStyle(active: active))
+    }
+}
+
+private struct ChartToolStyle: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .font(.body)
+            // Größere Symbole würden aus der Trefferfläche ragen.
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .foregroundStyle(!enabled ? Ink.faint : Ink.bright)
+            .frame(width: 36, height: 32)
+            .background(active ? Ink.selected : .clear, in: .rect(cornerRadius: Space.controlRadius))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+/// Eine Zeile ohne Flächen: links der Ausschnitt, rechts die Werkzeuge.
 struct PlotControls: View {
     let series: Series
     @Binding var drawing: DrawingSession
@@ -204,52 +249,52 @@ struct PlotControls: View {
     var expand: (() -> Void)?
 
     var body: some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: 8) { controls }
-        } else {
-            controls
-        }
-    }
-
-    private var controls: some View {
         let count = window.range(in: series.bars).count
-        return HStack(spacing: 5) {
-            HStack(spacing: 0) {
-                Button { window.zoom(to: min(series.bars.count, count * 2)) } label: {
-                    Image(systemName: "minus").frame(width: 44, height: 44)
-                }
-                .disabled(count >= series.bars.count)
-                .accessibilityLabel("Herauszoomen")
-                .accessibilityIdentifier("chart.out")
-                Text("\(count)").monospacedDigit().font(.subheadline.weight(.semibold))
-                    .frame(minWidth: 29)
-                    .accessibilityLabel("\(count) Kerzen")
-                    .accessibilityIdentifier("chart.count")
-                Button { window.zoom(to: count / 2) } label: {
-                    Image(systemName: "plus").frame(width: 44, height: 44)
-                }
-                .disabled(count <= 12)
-                .accessibilityLabel("Hineinzoomen")
-                .accessibilityIdentifier("chart.in")
+        HStack(spacing: 0) {
+            Button { window.zoom(to: min(series.bars.count, count * 2)) } label: {
+                Image(systemName: "minus").chartTool()
             }
-            .floatingControls()
+            .disabled(count >= series.bars.count)
+            .accessibilityLabel("Herauszoomen")
+            .accessibilityIdentifier("chart.out")
+            Text("\(count) Kerzen")
+                .font(.subheadline).monospacedDigit().foregroundStyle(Ink.muted)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .accessibilityIdentifier("chart.count")
+            Button { window.zoom(to: count / 2) } label: {
+                Image(systemName: "plus").chartTool()
+            }
+            .disabled(count <= 12)
+            .accessibilityLabel("Hineinzoomen")
+            .accessibilityIdentifier("chart.in")
             Spacer(minLength: 0)
             if window.inspection != nil || window.through != nil {
                 LatestButton(window: $window)
             }
-            HStack(spacing: 0) {
-                DrawingMenu(series: series, window: $window, drawing: $drawing)
-                PlotStyleButton(plot: $plot)
-                if let expand {
-                    Button(action: expand) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Vollbild")
-                    .accessibilityIdentifier("chart.expand")
+            DrawingMenu(series: series, window: $window, drawing: $drawing)
+            PlotStyleButton(plot: $plot)
+            if let expand {
+                Button(action: expand) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").chartTool()
                 }
+                .accessibilityLabel("Vollbild")
+                .accessibilityIdentifier("chart.expand")
             }
-            .floatingControls()
         }
-        .font(.body.weight(.medium))
+        .buttonStyle(.plain)
+        // Die Symbole schließen optisch mit dem Chart ab, ihre Trefferflächen ragen in den Rand.
+        .padding(.horizontal, -12)
+    }
+}
+
+/// Haarlinie zwischen den Bereichen der Chartansicht.
+struct ChartRule: View {
+    @Environment(\.displayScale) private var scale
+    var vertical = false
+
+    var body: some View {
+        Rectangle().fill(Ink.line)
+            .frame(width: vertical ? 1 / scale : nil, height: vertical ? nil : 1 / scale)
+            .accessibilityHidden(true)
     }
 }

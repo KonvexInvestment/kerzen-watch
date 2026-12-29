@@ -46,9 +46,7 @@ struct DrawingMenu: View {
                 .accessibilityIdentifier("drawing.undo")
             }
         } label: {
-            Image(systemName: drawing.tool?.icon ?? "pencil.and.ruler")
-                .frame(width: 44, height: 44)
-                .background(drawing.tool == nil ? .clear : Ink.accent.opacity(0.18), in: Circle())
+            Image(systemName: drawing.tool?.icon ?? "pencil.and.ruler").chartTool(active: drawing.tool != nil)
         }
         .accessibilityLabel("Messen und zeichnen")
         .accessibilityValue("\(saved.count) Linien")
@@ -72,7 +70,7 @@ private struct DrawingList: View {
                     ForEach(lines.reversed()) { item in
                         let tool: DrawingTool = item.end == nil ? .level : .trend
                         HStack(spacing: 12) {
-                            Image(systemName: tool.icon).foregroundStyle(Ink.accent)
+                            Image(systemName: tool.icon).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(tool.title).font(.subheadline)
                                 Text(series.prices.text(item.start.price) + (item.end.map {
@@ -90,16 +88,20 @@ private struct DrawingList: View {
                             }
                             .buttonStyle(.borderless)
                             .labelStyle(.iconOnly)
+                            .foregroundStyle(Ink.muted)
                             .frame(width: 44, height: 44)
                             .accessibilityIdentifier("drawing.delete")
                         }
                     }
+                    .listRowBackground(Ink.panel)
                 } header: {
                     Text("\(series.title) · \(series.interval.title)")
                 } footer: {
                     Text("Diese Linien bleiben auf diesem Gerät und sind nur in diesem Intervall sichtbar.")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(PhoneBackground())
             .navigationTitle("Zeichnungen")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -121,15 +123,15 @@ struct DrawingReadout: View {
     var body: some View {
         if let tool = drawing.tool {
             HStack(spacing: 10) {
-                Image(systemName: tool.icon).foregroundStyle(Ink.accent)
+                Image(systemName: tool.icon).foregroundStyle(Ink.muted)
                 VStack(alignment: .leading, spacing: 2) {
                     if let result = drawing.measurement {
                         let amount = (result.difference > 0 ? "+" : "") + series.prices.text(result.difference)
-                        Text(amount + (result.percent.map { "  ·  " + ReturnPeriod.percent($0) } ?? ""))
+                        Text(amount + (result.percent.map { "   " + ReturnPeriod.percent($0) } ?? ""))
                             .foregroundStyle(result.difference < 0 ? Ink.down : result.difference > 0 ? Ink.up : Ink.bright)
                             .accessibilityIdentifier("drawing.result")
                         let count = result.intervals == 1 ? "1 Intervall" : "\(result.intervals) Intervalle"
-                        Text("\(series.prices.text(result.from.price)) → \(series.prices.text(result.to.price))  ·  \(count)")
+                        Text("\(series.prices.text(result.from.price)) → \(series.prices.text(result.to.price)), \(count)")
                             .font(.caption).foregroundStyle(Ink.muted)
                     } else {
                         Text(tool.title)
@@ -144,6 +146,7 @@ struct DrawingReadout: View {
                 Spacer(minLength: 0)
                 Button(drawing.measurement == nil ? "Abbrechen" : "Fertig") { drawing = DrawingSession() }
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Ink.accent)
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("drawing.finish")
             }
@@ -177,7 +180,7 @@ struct DrawingOverlay: View {
                 return CGPoint(x: scale.x(i), y: y)
             }
             func dot(_ p: CGPoint, color: Color) {
-                let rect = CGRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8)
+                let rect = CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)
                 context.fill(Path(ellipseIn: rect), with: .color(color))
                 context.stroke(Path(ellipseIn: rect), with: .color(Ink.base), lineWidth: 1)
             }
@@ -185,7 +188,7 @@ struct DrawingOverlay: View {
                 context.stroke(Path { path in
                     path.move(to: from)
                     path.addLine(to: to)
-                }, with: .color(color), lineWidth: 1.8)
+                }, with: .color(color), lineWidth: 1.5)
                 dot(from, color: color)
                 dot(to, color: color)
             }
@@ -201,15 +204,15 @@ struct DrawingOverlay: View {
                     context.stroke(Path { path in
                         path.move(to: CGPoint(x: 0, y: y))
                         path.addLine(to: CGPoint(x: scale.size.width, y: y))
-                    }, with: .color(Ink.star), style: StrokeStyle(lineWidth: 1.4, dash: [7, 3]))
+                    }, with: .color(Ink.accent), lineWidth: 1)
                     let cy = min(scale.size.height - 10, max(10, y))
                     guard !labeled.contains(where: { abs($0 - cy) < 20 }) else { continue }
                     labeled.append(cy)
                     let label = context.resolve(Text(series.prices.text(item.start.price))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Ink.star))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit()).foregroundStyle(Ink.accent))
                     let width = label.measure(in: scale.size).width + 10
-                    let box = CGRect(x: 1, y: cy - 9, width: width, height: 18)
-                    context.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(Ink.panel))
+                    let box = CGRect(x: 0, y: cy - 9, width: width, height: 18)
+                    context.fill(Path(box), with: .color(Ink.base))
                     context.draw(label, at: CGPoint(x: box.midX, y: box.midY))
                 }
             }
@@ -217,7 +220,7 @@ struct DrawingOverlay: View {
                 if let result = draft.measurement, let b = position(result.to) {
                     let color = result.difference == 0 ? Ink.accent : result.difference > 0 ? Ink.up : Ink.down
                     let box = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
-                    context.fill(Path(box), with: .color(color.opacity(0.14)))
+                    context.fill(Path(box), with: .color(color.opacity(0.1)))
                     context.stroke(Path(box), with: .color(color), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     segment(a, b, color: color)
                 } else {
