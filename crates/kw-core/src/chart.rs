@@ -22,6 +22,10 @@
 //! Zeilen, und ihr Kasten wächst nach oben über die Fläche. Ab der
 //! Mindestgröße [`min_window_logical`] passt so jeder Text in seinen
 //! Ausschnitt (Codex S4 R1).
+//!
+//! Name, Werte, Zustand und Linientexte stehen ohne sichtbaren Kasten auf
+//! dem Grund des Charts ([`plot_text`]). An den Achsen haben Kurs, Linien
+//! und Fadenkreuz Schilder in einer Form.
 
 use jiff::Timestamp;
 use jiff::civil::{Date, Weekday};
@@ -34,7 +38,7 @@ use crate::crosshair::{self, PriceStats, legend_parts};
 use crate::decimal::{MAX_DECIMALS, Tick};
 use crate::drawings::{self, DrawingLayer};
 use crate::geometry::{
-    Column, Direction, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
+    Column, Direction, Face, Hint, Ink, Label, Overlay, Scene, Target, TargetTag, TextStyle,
 };
 use crate::indicators::yearly_open::YearOpen;
 use crate::instrument::InstrumentKind;
@@ -42,12 +46,22 @@ use crate::nav::normalize_scale;
 use crate::option_view::{self, OptionDecor};
 use crate::price_axis::price_axis;
 use crate::price_format::PriceFormat;
-use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, PriceLine};
+use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, LineKind, PriceLine};
 use crate::roll_view;
 use crate::studies::{self, StudyLayer};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
+use crate::topbar::UiBox;
+use crate::ui::Control;
 use crate::view::{PRICE_PADDING, PlotRect, Viewport};
+
+pub(crate) mod plot_text;
+
+pub use plot_text::ui_width;
+use plot_text::{
+    Notice, Piece, PlotText, axis_tag, line_pieces, name_pieces, piece, tag_price, time_tag,
+    value_pieces,
+};
 
 /// Innenabstand der Achsen und Kästen in logischen Pixeln.
 pub const PAD_X_LOGICAL: f64 = 8.0;
@@ -65,6 +79,10 @@ pub const MIN_WINDOW_LOGICAL: (f64, f64) = (360.0, 240.0);
 /// Laptop-Bildschirm passen; die Texte des Fadenkreuzes bleiben ganz
 /// ([`min_cell_logical`]).
 pub const MIN_CELL_LOGICAL: (f64, f64) = (240.0, 160.0);
+
+/// Ab dieser Fläche in logischen Pixeln bekommen die Texte in ihr mehr Luft
+/// ([`ChartLayout::is_roomy`]).
+const ROOMY_LOGICAL: (f64, f64) = (440.0, 280.0);
 
 /// Aufteilung eines Fensters von `width × height` physischen Pixeln.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -151,6 +169,15 @@ impl ChartLayout {
         self.pane_h = pane_h;
         self.plot.height = avail - count * (pane_h + 1);
         self
+    }
+
+    /// `true`, wenn die Fläche Platz für die großen Abstände der Texte hat;
+    /// kleine Zellen im Raster bleiben eng. Zählt die Unterflächen mit,
+    /// damit ein Oszillator die Legende nicht verschiebt.
+    pub(crate) fn is_roomy(&self) -> bool {
+        let height = f64::from(self.plot.height) + f64::from(self.strip());
+        f64::from(self.plot.width) >= ROOMY_LOGICAL.0 * self.scale
+            && height >= ROOMY_LOGICAL.1 * self.scale
     }
 
     /// Höhe aller Unterflächen samt ihren Trennlinien.
@@ -994,10 +1021,10 @@ struct LineLabels {
     /// Wird gemeinsam mit horizontalen Zeichnungen gestapelt, bevor Hintergründe
     /// und Texte ausgegeben werden.
     axis: Vec<(i64, Ink, Label)>,
-    /// In der Fläche: Hintergrund (links, oben, Breite, Höhe) und Text. Die
-    /// Hintergründe zeichnet [`chart_scene`] erst, wenn klar ist, welche
-    /// Texte dem Fadenkreuz weichen.
-    plot: Vec<((i64, i64, i64, i64), Label)>,
+    /// In der Fläche: Kasten (links, oben, Breite, Höhe) und Text. Den Grund
+    /// dahinter zeichnet [`chart_scene`] erst, wenn klar ist, welche Texte
+    /// dem Fadenkreuz weichen.
+    plot: Vec<(UiBox, Vec<Label>)>,
 }
 
 /// Bricht jede Zeile von `text`, die breiter als `inner` Pixel ist
@@ -1051,6 +1078,32 @@ pub(crate) fn drop_parts(text: &str, inner: i64, width_of: impl Fn(&str) -> i64)
         end = i;
     }
     text[..end].to_owned()
+}
+
+/// Text eines Schilds an der Achse in der Farbe seiner Linie.
+fn tag_style(ink: Ink) -> TextStyle {
+    match ink {
+        Ink::Line(kind) => TextStyle::Line(kind),
+        Ink::Drawing(color) => TextStyle::Drawing(color),
+        _ => TextStyle::Crosshair,
+    }
+}
+
+/// Zeilen eines Hinweises mittig in seiner Fläche, in Inter.
+fn hint_labels(hint: &Hint, text: &PlotText, style: TextStyle) -> Vec<Label> {
+    let rows = hint.text.lines().count() as f64;
+    let top = hint.center_y - rows * text.box_h as f64 / 2.0;
+    hint.text
+        .lines()
+        .enumerate()
+        .flat_map(|(k, row)| {
+            let row = vec![piece(row, Face::Body, style, 0.0)];
+            let left = hint.center_x - text.row_width(&row) as f64 / 2.0;
+            let top = top.round() as i64 + k as i64 * text.box_h;
+            text.labels(row, left.round() as i64, top, hint.clip)
+        })
+        .map(|(_, l)| l)
+        .collect()
 }
 
 /// Name des Charts in höchstens `room` Pixeln (`width_of`): Zuerst fallen
@@ -1107,11 +1160,15 @@ fn stack(tops: &mut [i64], step: i64, lo: i64, hi: i64) {
 }
 
 /// Preislinien ([`crate::price_lines`]): In der Ansicht eine Linie über
-/// die Fläche (gestrichelt beim Breakeven) und ein Kasten an der Achse in
+/// die Fläche (gestrichelt beim Breakeven) und ein Schild an der Achse in
 /// ihrer Farbe; Texte rechts in der Fläche auf der Höhe ihrer Linie,
-/// Linien außerhalb der Ansicht mit ▲ oben bzw. ▼ unten. Kästen, die sich
-/// überlappen würden, rücken auseinander. Texte in der Fläche beginnen
-/// nicht über `pin_top`.
+/// Linien außerhalb der Ansicht mit ▲ oben bzw. ▼ unten. Schilder und
+/// Texte, die sich überlappen würden, rücken auseinander. Texte in der
+/// Fläche beginnen nicht über `pin_top`.
+///
+/// Vortag, Vorbörse und Nacht ([`LineKind::KeyLevel`]) treten in kleinen
+/// Flächen zurück: Ihr Text steht nur, wenn er höchstens die halbe Breite
+/// braucht, und außerhalb der Ansicht fehlen sie dort.
 fn draw_lines(
     scene: &mut Scene,
     lines: &[PriceLine],
@@ -1126,12 +1183,16 @@ fn draw_lines(
     let w = i64::from(layout.width);
     let (pad_x, box_h) = (i64::from(layout.pad_x), i64::from(layout.box_h));
     let scale = layout.scale;
+    let text = PlotText::new(layout, metrics);
     let price_clip = area(pw + 1, 0, w - pw - 1, ph);
     let dash = ((DASH_LOGICAL * scale).round() as i64).max(1);
     let gap = ((GAP_LOGICAL * scale).round() as i64).max(1);
-    // (gewünschte obere Kante, Reihenfolge, Art, Text)
-    let mut axis: Vec<(i64, usize, crate::LineKind, String)> = Vec::new();
-    let mut plot: Vec<(i64, usize, crate::LineKind, String)> = Vec::new();
+    // (gewünschte obere Kante, Reihenfolge, Text, Schrift, Farbe)
+    let mut plot: Vec<(i64, usize, String, Face, TextStyle)> = Vec::new();
+    let mut out = LineLabels {
+        axis: Vec::new(),
+        plot: Vec::new(),
+    };
     for (k, l) in lines.iter().enumerate() {
         if !l.price.is_finite() {
             continue;
@@ -1144,17 +1205,23 @@ fn draw_lines(
         }
         // Einstand und Breakeven liegen nicht immer auf dem Tick.
         let price = format.exact_text(l.price);
-        let text = if l.text.is_empty() {
-            price.clone()
-        } else {
-            l.text.clone()
-        };
-        if row < 0 {
-            plot.push((i64::MIN, k, l.kind, format!("▲ {text}")));
-            continue;
-        }
-        if row >= ph {
-            plot.push((i64::MAX, k, l.kind, format!("▼ {text}")));
+        let level = l.kind == LineKind::KeyLevel;
+        let style = TextStyle::Line(l.kind);
+        if !(0..ph).contains(&row) {
+            if level && !layout.is_roomy() {
+                continue;
+            }
+            let (at, mark) = if row < 0 {
+                (i64::MIN, '▲')
+            } else {
+                (i64::MAX, '▼')
+            };
+            let (shown, face) = if l.text.is_empty() {
+                (&price, Face::Mono)
+            } else {
+                (&l.text, Face::Caption)
+            };
+            plot.push((at, k, format!("{mark} {shown}"), face, style));
             continue;
         }
         let ink = Ink::Line(l.kind);
@@ -1170,43 +1237,46 @@ fn draw_lines(
             scene.overlays.extend(overlay(0, row, pw, 1, ink));
         }
         let top = row - (box_h - 1) / 2;
-        axis.push((top, k, l.kind, price));
-        if !l.text.is_empty() {
-            plot.push((top, k, l.kind, l.text.clone()));
-        }
-    }
-    let mut out = LineLabels {
-        axis: Vec::new(),
-        plot: Vec::new(),
-    };
-    for (top, _, kind, text) in axis {
+        let (price, price_left) = tag_price(layout, &text, l.price, price, pw + 1 + pad_x);
         out.axis.extend(
-            label(text, pw + 1 + pad_x, top, TextStyle::OnLine, price_clip)
-                .map(|l| (top, Ink::Line(kind), l)),
+            label(price, price_left, top, TextStyle::OnLine, price_clip).map(|l| (top, ink, l)),
         );
+        if !l.text.is_empty() {
+            let width = |t: &str| text.row_width(&line_pieces(t, Face::Caption, style));
+            let shown = if level {
+                drop_parts(&l.text, pw / 2, width)
+            } else {
+                l.text.clone()
+            };
+            if !level || width(&shown) <= pw / 2 {
+                plot.push((top, k, shown, Face::Caption, style));
+            }
+        }
     }
     // Ist die Fläche unter `pin_top` niedriger als ein Text, steht in ihr
     // keiner (Codex Optionen R1: sonst `clamp` mit oberer < unterer Grenze).
-    let lowest = ph - box_h;
+    let pin_top = pin_top + text.edge;
+    let lowest = ph - box_h - text.edge;
     if lowest < pin_top {
         return out;
     }
     plot.sort_by_key(|&(t, k, ..)| (t, k));
     let mut tops: Vec<i64> = plot.iter().map(|a| a.0.clamp(pin_top, lowest)).collect();
-    stack(&mut tops, box_h + 1, pin_top, lowest);
-    for ((_, _, kind, text), top) in plot.into_iter().zip(tops) {
+    stack(&mut tops, box_h + text.gap(1.0), pin_top, lowest);
+    for ((_, _, shown, face, style), top) in plot.into_iter().zip(tops) {
         if top < 0 || top + box_h > ph {
             continue;
         }
-        let text = drop_parts(&text, pw - 2 * pad_x, |t| {
-            i64::from(metrics.box_width(t, scale))
+        let shown = drop_parts(&shown, pw - 2 * pad_x, |t| {
+            text.row_width(&line_pieces(t, face, style))
         });
-        let box_w = (i64::from(metrics.box_width(&text, scale)) + 2 * pad_x).min(pw);
-        let left = (pw - box_w - pad_x).max(0);
-        out.plot.extend(
-            label(text, left + pad_x, top, TextStyle::Line(kind), p)
-                .map(|l| ((left, top, box_w, box_h), l)),
-        );
+        let pieces = line_pieces(&shown, face, style);
+        let width = text.row_width(&pieces);
+        let left = (pw - pad_x - width).max(0);
+        let rect = (left - text.clear, top, width + 2 * text.clear, box_h);
+        let labels = text.labels(pieces, left, top, p);
+        out.plot
+            .push((rect, labels.into_iter().map(|(_, l)| l).collect()));
     }
     out
 }
@@ -1308,19 +1378,18 @@ pub fn chart_scene_cached(
     let drawable = layout.plot.is_drawable() && view.plot == layout.plot && fits_i32;
     let volume = drawable && decor.studies.is_some_and(StudyLayer::shows_volume);
     let mut scene = cache.series(bars, look, view, volume);
-    if let Some(status) = decor.status {
-        for hint in &mut scene.hints {
-            hint.text = status.to_owned();
-        }
-    }
+    let text = PlotText::new(layout, decor.metrics);
+    let notice = decor.status.map(Notice::of);
     // Breiter als die Fläche, etwa ein Zustand in einer kleinen Zelle des
     // Rasters: umbrechen statt links und rechts abschneiden (Bildprüfung
     // Raster).
     let hint_inner = i64::from(layout.plot.width) - 2 * i64::from(layout.pad_x);
+    let hint_face = notice.as_ref().map_or(Face::Body, Notice::face);
     for hint in &mut scene.hints {
-        hint.text = wrap_rows(&hint.text, hint_inner, |t| {
-            i64::from(decor.metrics.box_width(t, layout.scale))
-        });
+        if let Some(n) = &notice {
+            hint.text.clone_from(&n.text);
+        }
+        hint.text = wrap_rows(&hint.text, hint_inner, |t| text.width(t, hint_face));
     }
     let p = layout.plot;
     if !drawable {
@@ -1458,7 +1527,11 @@ pub fn chart_scene_cached(
             }
         }
     }
-    let axis = price_axis(view, decor.tick, layout.box_h);
+    let mut axis = price_axis(view, decor.tick, layout.box_h);
+    // Ohne Kerzen gibt es keine Preise, nur eine gedachte Spanne 0 bis 1.
+    if bars.is_empty() {
+        axis.labels.clear();
+    }
     let time_labels = decor.index.labels(view, metrics, scale, w);
     // Dezente Rasterlinien an Preis- und Zeitachse, über Sitzungstönungen
     // aber unter Volumen und Kerzen.
@@ -1487,8 +1560,10 @@ pub fn chart_scene_cached(
             .map_or(0.0, |o| crate::option_view::payoff_strip_width(o, layout));
         studies::draw_indicators_beside(&mut scene, bars, view, layer, inset);
     }
+    // Rechte Kante der Legende und die obere Kante ihrer nächsten Zeile.
     let mut legend_right = 0;
-    let mut legend_bottom = decor.top;
+    let legend_top = decor.top + text.top;
+    let mut legend_bottom = legend_top;
     let name = decor.name.filter(|n| !n.is_empty());
 
     let price_x = pw + 1 + pad_x;
@@ -1521,14 +1596,15 @@ pub fn chart_scene_cached(
             label(l.text, left, top, TextStyle::Normal, price_clip).map(|lab| (top, lab))
         })
         .collect();
-    // Preislinien unter dem Fadenkreuz; ihre Kästen an der Achse
+    // Preislinien unter dem Fadenkreuz; ihre Schilder an der Achse
     // verdrängen die Beschriftung dort. Ihre Texte in der Fläche beginnen
     // unter dem Zustand oben rechts.
-    let status_rows = decor.status.map_or(0, |s| s.lines().count().max(1)) as i64;
-    let status_h = if decor.status.is_some() && !bars.is_empty() {
-        status_rows * box_h + 2 * pad_y + 1
-    } else {
-        0
+    let status_h = match &notice {
+        Some(n) if !bars.is_empty() => {
+            let rows = n.text.lines().count().max(1) as i64;
+            text.top + rows * text.row_h + if n.typed { 2 * pad_y } else { 0 }
+        }
+        _ => 0,
     };
     let mut line_labels = draw_lines(
         &mut scene,
@@ -1587,7 +1663,9 @@ pub fn chart_scene_cached(
                 draw_time_axis.push(entry);
             }
         }
-        line_labels.plot.extend(dl.plot);
+        line_labels
+            .plot
+            .extend(dl.plot.into_iter().map(|(r, l)| (r, vec![l])));
     }
     // Optionen: Auszahlungsprofil (Füllungen unter den Kerzen) und
     // Verfallsmarken; deren Texte stehen oben in der Fläche wie die Texte
@@ -1600,11 +1678,13 @@ pub fn chart_scene_cached(
             view,
             layout,
             metrics,
-            decor.top + status_h,
+            decor.top + status_h + text.edge,
             opts,
             &taken,
         );
-        line_labels.plot.extend(marks);
+        line_labels
+            .plot
+            .extend(marks.into_iter().map(|(r, l)| (r, vec![l])));
     }
     // Rolls des fortlaufenden Charts: Linien hier mit den Verfallsmarken,
     // Texte unten, wenn Name, Legende und Fadenkreuz stehen.
@@ -1623,7 +1703,9 @@ pub fn chart_scene_cached(
             decor.top + status_h,
             &taken,
         );
-        line_labels.plot.extend(pieces);
+        line_labels
+            .plot
+            .extend(pieces.into_iter().map(|(r, l)| (r, vec![l])));
     }
     let rolls_shown = roll_view::draw_roll_lines(&mut scene, bars, view, layout, decor.rolls);
     // Aktuelle Preislinie, Preis-Badge und optional Kerzen-Countdown.
@@ -1843,10 +1925,9 @@ pub fn chart_scene_cached(
             }
         }
         let gutter_end = if draw_time_box {
-            scene
-                .overlays
-                .extend(overlay(left, box_top, box_w, h - box_top, Ink::LabelBack));
-            cross_boxes.push((left, box_top, box_w, h - box_top));
+            let rect = (left, box_top, box_w, h - box_top);
+            scene.overlays.extend(time_tag(rect, scale, Ink::LabelBack));
+            cross_boxes.push(rect);
             let clip = area(0, box_top, w, h - box_top);
             for (k, text) in lines.into_iter().enumerate() {
                 let top = box_top + pad_y + k as i64 * box_h;
@@ -1882,10 +1963,9 @@ pub fn chart_scene_cached(
         // Fläche oder in den Zeitkasten hinein.
         if let Some(c) = &cross {
             let top = (c.row - (box_h - 1) / 2).clamp(0, (gutter_end - box_h).max(0));
-            scene.overlays.extend(overlay(
-                pw + 1,
+            scene.overlays.extend(axis_tag(
+                layout,
                 top,
-                w - pw - 1,
                 box_h.min(gutter_end - top),
                 Ink::LabelBack,
             ));
@@ -1920,65 +2000,58 @@ pub fn chart_scene_cached(
         // ([`name_candidates`], Bildprüfung Formeln); in der Höhe gehen die
         // Werte weiter vor.
         let parts = legend_parts(&column, decor.tick);
-        let avail = pw - 2 * pad_x;
-        let wide = |ls: &Vec<String>| ls.iter().all(|t| width_of(t) <= avail);
-        let tall = |ls: &Vec<String>| ls.len() as i64 * box_h + 2 * pad_y <= ph - decor.top;
-        let halves = [
-            format!("{}  {}", parts[0], parts[1]),
-            format!("{}  {}", parts[2], parts[3]),
-        ];
-        let named: Vec<Vec<String>> = name.map_or_else(Vec::new, |n| {
-            name_candidates(n, avail, width_of)
+        let avail = pw - 2 * text.left;
+        let wide = |rows: &Vec<Vec<Piece>>| rows.iter().all(|r| text.row_width(r) <= avail);
+        let tall =
+            |rows: &Vec<Vec<Piece>>| legend_top + rows.len() as i64 * text.row_h + pad_y <= ph;
+        let halves = || vec![value_pieces(&parts[..2]), value_pieces(&parts[2..])];
+        let single = || parts.iter().map(|p| value_pieces([p])).collect();
+        let named: Vec<Vec<Vec<Piece>>> = name.map_or_else(Vec::new, |n| {
+            name_candidates(n, avail, |t| text.row_width(&name_pieces(t)))
                 .into_iter()
                 .flat_map(|n| {
+                    let name = || name_pieces(&n);
+                    let before = |rows: Vec<Vec<Piece>>| {
+                        std::iter::once(name()).chain(rows).collect::<Vec<_>>()
+                    };
+                    let mut first = halves();
+                    first[0].splice(0..0, name());
                     [
-                        vec![format!("{n}  {}", parts.join("  "))],
-                        vec![format!("{n}  {}", halves[0]), halves[1].clone()],
-                        vec![n.clone(), halves[0].clone(), halves[1].clone()],
-                        std::iter::once(n).chain(parts.clone()).collect(),
+                        vec![name().into_iter().chain(value_pieces(&parts)).collect()],
+                        first,
+                        before(halves()),
+                        before(single()),
                     ]
                 })
                 .collect()
         });
-        let plain = [vec![parts.join("  ")], halves.to_vec()];
-        let lines = named
+        let plain = [vec![value_pieces(&parts)], halves()];
+        let rows = named
             .into_iter()
-            .find(|ls| wide(ls) && tall(ls))
+            .find(|rows| wide(rows) && tall(rows))
             .or_else(|| plain.into_iter().find(wide))
-            .unwrap_or_else(|| parts.to_vec());
-        let legend_w = lines.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
-        let legend_h = lines.len() as i64 * box_h + 2 * pad_y;
-        legend_right = legend_w.min(pw);
-        legend_bottom = decor.top + legend_h.min(ph - decor.top);
-        cross_boxes.push((0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)));
-        crate::ui::surface(
-            &mut scene,
-            (0, decor.top, legend_w.min(pw), legend_h.min(ph - decor.top)),
-            scale,
-            5.0,
-            Ink::PanelBack,
-        );
-        for (k, text) in lines.into_iter().enumerate() {
-            let top = decor.top + pad_y + k as i64 * box_h;
-            scene
-                .labels
-                .extend(label(text, pad_x, top, TextStyle::Crosshair, p));
+            .unwrap_or_else(single);
+        for row in rows {
+            let (_, right) = text.legend_row(&mut scene, row, text.left, legend_bottom, p);
+            legend_right = legend_right.max(right);
+            legend_bottom += text.row_h;
         }
+        cross_boxes.push((0, decor.top, legend_right, legend_bottom - decor.top));
     }
-    // Ohne Fadenkreuz steht an seiner Stelle nur der Name, schlicht im
-    // Kasten der Werte (Raster, Wunsch nach dem Live-Test). Ohne Kerzen
-    // rückt der mittige Hinweis unter ihn (Bildprüfung Raster); passt er
-    // dort nicht ganz, etwa die Treffer der Tickersuche in einer kleinen
-    // Zelle, geht er vor und der Name fehlt (Codex Raster R2). Zu breit
-    // fallen erst seine hinteren Teile weg, dann endet er mit `…`
-    // ([`fit_name`], Bildprüfung Formeln).
+    // Ohne Fadenkreuz steht an seiner Stelle nur der Name (Raster, Wunsch
+    // nach dem Live-Test). Ohne Kerzen rückt der mittige Hinweis unter ihn
+    // (Bildprüfung Raster); passt er dort nicht ganz, etwa die Treffer der
+    // Tickersuche in einer kleinen Zelle, geht er vor und der Name fehlt
+    // (Codex Raster R2). Zu breit fallen erst seine hinteren Teile weg, dann
+    // endet er mit `…` ([`fit_name`], Bildprüfung Formeln).
     if legend_right == 0
         && let Some(n) = name
     {
-        let n = fit_name(n, pw - 2 * pad_x, width_of);
-        let box_w = width_of(&n) + 2 * pad_x;
-        let name_h = box_h + 2 * pad_y;
-        let below = (decor.top + name_h + pad_y) as f64;
+        let n = fit_name(n, pw - 2 * text.left, |t| text.row_width(&name_pieces(t)));
+        let row = name_pieces(&n);
+        let right = text.left + text.row_width(&row);
+        let bottom = legend_top + text.row_h;
+        let below = (bottom + pad_y) as f64;
         let y0 = f64::from(p.y0);
         let moved: Option<Vec<f64>> = scene
             .hints
@@ -1994,43 +2067,39 @@ pub fn chart_scene_cached(
                 }
             })
             .collect();
-        if box_w <= pw
-            && decor.top + name_h <= ph
+        if right <= pw
+            && bottom <= ph
             && let Some(moved) = moved
         {
             for (hint, y) in scene.hints.iter_mut().zip(moved) {
                 hint.center_y = y;
             }
-            legend_right = box_w;
-            legend_bottom = decor.top + name_h;
-            cross_boxes.push((0, decor.top, box_w, name_h));
-            crate::ui::surface(
-                &mut scene,
-                (0, decor.top, box_w, name_h),
-                scale,
-                5.0,
-                Ink::PanelBack,
-            );
-            scene
-                .labels
-                .extend(label(n, pad_x, decor.top + pad_y, TextStyle::Crosshair, p));
+            text.legend_row(&mut scene, row, text.left, legend_top, p);
+            legend_right = right;
+            legend_bottom = bottom;
+            cross_boxes.push((0, decor.top, right, bottom - decor.top));
+        }
+    }
+    // Zustand einer leeren Fläche in der Schrift der Bedienung; nur die
+    // getippte Eingabe behält die Spalten der Treffer.
+    if hint_face != Face::Mono {
+        let style = notice.as_ref().map_or(TextStyle::Normal, Notice::style);
+        for hint in std::mem::take(&mut scene.hints) {
+            scene.labels.extend(hint_labels(&hint, &text, style));
         }
     }
     // Indikatoren: Zeilen unter den Werten des Fadenkreuzes bzw. dem Namen,
     // Unterflächen samt ihrem Fadenkreuz. Werte an der Spalte der Maus,
     // sonst an der letzten Kerze.
-    if let Some(layer) = decor.studies {
+    // Beim Laden stehen sie noch nicht da.
+    if let Some(layer) = decor.studies.filter(|_| !bars.is_empty()) {
         // Erste und letzte Kerze der Spalte: Linien zeigen die letzte, das
         // Volumen das größte, wie gezeichnet (Codex Indikatoren R1).
         let span = column
             .map(|c| (c.first, c.last))
             .or(bars.len().checked_sub(1).map(|l| (l, l)));
         let (tick_decimals, _) = studies::tick_parts(decor.tick);
-        let top = if legend_bottom > decor.top {
-            legend_bottom
-        } else {
-            decor.top
-        };
+        let top = legend_bottom;
         if let Some((right, bottom)) = studies::legend(
             &mut scene,
             bars,
@@ -2063,17 +2132,21 @@ pub fn chart_scene_cached(
             cursor.filter(|_| column.is_some()),
         );
     }
-    // Zustand oben rechts in der Fläche, mit kleinem Abstand unter der
-    // Leiste der Kerzengrößen. Mehrere Zeilen (Eingabe und Treffer der
-    // Tickersuche) stehen linksbündig in einem Kasten: die erste und eine
-    // mit `>` beginnende betont, die übrigen gedimmt. Neben den Werten des
-    // Fadenkreuzes, wenn er dort ungekürzt passt; sonst darunter, wenn er
-    // dort ungekürzt passt; sonst gekürzt, wo die erste Zeile ganz passt.
-    // Zeilen, die unten nicht mehr passen, fallen weg. Passt nicht einmal die erste Zeile, steht er nur im Fenstertitel
-    // (Bildprüfung Paket 2).
-    if let Some(status) = decor.status.filter(|_| !bars.is_empty()) {
-        let rows: Vec<&str> = status.lines().collect();
-        let gap = if decor.top > 0 { (pad_y / 2).max(1) } else { 0 };
+    // Zustand oben rechts in der Fläche auf der Höhe der ersten Zeile der
+    // Legende. Nur eine Eingabe mit ihren Treffern steht als Menü da, mit
+    // linksbündigen Zeilen: die erste und eine mit `>` beginnende betont,
+    // die übrigen gedimmt. Neben den Werten des Fadenkreuzes, wenn er dort
+    // ungekürzt passt; sonst darunter, wenn er dort ungekürzt passt; sonst
+    // gekürzt, wo die erste Zeile ganz passt. Zeilen, die unten nicht mehr
+    // passen, fallen weg. Passt nicht einmal die erste Zeile, steht er nur
+    // im Fenstertitel (Bildprüfung Paket 2).
+    if let Some(notice) = notice.filter(|_| !bars.is_empty()) {
+        let face = notice.face();
+        let width_of = |t: &str| text.width(t, face);
+        let rows: Vec<&str> = notice.text.lines().collect();
+        // Rand des Menüs um die Eingabe; ein Zustand hat keinen.
+        let pad = if notice.typed { pad_x } else { 0 };
+        let pad_v = if notice.typed { pad_y } else { 0 };
         // Gekürzt wird an einer Wortgrenze, damit kein halbes Wort wie „S“
         // von „STK“ stehen bleibt.
         let fit = |text: &str, inner: i64| -> String {
@@ -2090,12 +2163,12 @@ pub fn chart_scene_cached(
         // Kasten mit Breite höchstens `avail` ab `top`: Zeilen und Breite,
         // oder `None`, wenn die erste Zeile nicht ganz hineinpasst.
         let place = |avail: i64, top: i64| -> Option<(Vec<String>, i64)> {
-            let inner = avail - 2 * pad_x;
+            let inner = avail - 2 * pad;
             let first = *rows.first()?;
-            if width_of(first) > inner || top + box_h + 2 * pad_y > ph {
+            if width_of(first) > inner || top + text.row_h + 2 * pad_v > ph {
                 return None;
             }
-            let fits_rows = usize::try_from((ph - top - 2 * pad_y) / box_h).unwrap_or(0);
+            let fits_rows = usize::try_from((ph - top - 2 * pad_v) / text.row_h).unwrap_or(0);
             // Passen nicht alle Zeilen, bleibt die gewählte (`>`) sichtbar:
             // Die Zeilen darüber fallen dann weg, die erste bleibt (Codex
             // Paket 2 R1).
@@ -2114,14 +2187,19 @@ pub fn chart_scene_cached(
                 .map(|r| fit(r, inner))
                 .filter(|t| !t.is_empty())
                 .collect();
-            let box_w = texts.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad_x;
+            let box_w = texts.iter().map(|t| width_of(t)).max().unwrap_or(0) + 2 * pad;
             Some((texts, box_w))
         };
-        let beside_top = decor.top + gap;
-        let below_top = legend_bottom + gap;
-        let beside = place(pw - legend_right, beside_top).map(|p| (beside_top, p));
-        let below = (legend_bottom > decor.top)
-            .then(|| place(pw, below_top).map(|p| (below_top, p)))
+        let edge = pw - text.left;
+        let left_of = if legend_right > 0 {
+            legend_right + text.gap(16.0)
+        } else {
+            text.left
+        };
+        let beside = place(edge - left_of, legend_top).map(|p| (legend_top, p));
+        let below_top = legend_bottom + text.clear;
+        let below = (legend_bottom > legend_top)
+            .then(|| place(edge - text.left, below_top).map(|p| (below_top, p)))
             .flatten();
         let whole = |c: &Option<(i64, (Vec<String>, i64))>| {
             c.as_ref()
@@ -2133,29 +2211,27 @@ pub fn chart_scene_cached(
             below.or(beside)
         };
         if let Some((top, (texts, box_w))) = chosen {
-            let left = pw - box_w;
-            let height = texts.len() as i64 * box_h + 2 * pad_y;
-            crate::ui::surface(
-                &mut scene,
-                (left, top, box_w, height),
-                scale,
-                5.0,
-                Ink::LabelBack,
-            );
-            cross_boxes.push((left, top, box_w, height));
+            let left = edge - box_w;
+            let height = texts.len() as i64 * text.row_h + 2 * pad_v;
+            let rect = (left, top, box_w, height);
+            if notice.typed {
+                crate::ui::popup(&mut scene, rect, scale);
+            }
+            cross_boxes.push(rect);
             for (k, row) in texts.into_iter().enumerate() {
+                let y = top + pad_v + k as i64 * text.row_h;
+                if !notice.typed {
+                    let row = vec![piece(row, face, notice.style(), 0.0)];
+                    text.legend_row(&mut scene, row, left, y, p);
+                    continue;
+                }
                 let style = if k == 0 || row.starts_with('>') {
                     TextStyle::Crosshair
                 } else {
                     TextStyle::Normal
                 };
-                scene.labels.extend(label(
-                    row,
-                    left + pad_x,
-                    top + pad_y + k as i64 * box_h,
-                    style,
-                    p,
-                ));
+                let y = y + (text.row_h - box_h) / 2;
+                scene.labels.extend(label(row, left + pad, y, style, p));
             }
         }
     }
@@ -2172,23 +2248,25 @@ pub fn chart_scene_cached(
             rolls_shown,
             layout,
             metrics,
-            decor.top + status_h,
+            decor.top + status_h + text.edge,
             &taken,
         );
-        line_labels.plot.extend(marks);
+        line_labels
+            .plot
+            .extend(marks.into_iter().map(|(r, l)| (r, vec![l])));
     }
-    // Kästen der Positions-, Zeichnungs- und aktuellen Preislinie an den
+    // Schilder der Positions-, Zeichnungs- und aktuellen Preislinie an den
     // Achsen (unter dem Fadenkreuz, über der regulären Achsenbeschriftung).
+    // Nur der Kurs ist in seiner Farbe gefüllt; die übrigen tragen ihre
+    // Farbe im Text.
     let mut axis_backs: Vec<Overlay> = Vec::new();
-    for &(top, ink, _) in &stacked_price_axis {
-        axis_backs.extend(overlay(pw + 1, top, w - pw - 1, box_h, ink));
+    for (top, ink, label) in &mut stacked_price_axis {
+        axis_backs.extend(axis_tag(layout, *top, box_h, Ink::LabelBack));
+        label.style = tag_style(*ink);
     }
     let mut last_price_labels: Vec<Label> = Vec::new();
     if let Some((lp_top, lp_h, ink, p_lab, cd_lab)) = last_price_tag {
-        if let Some(mut tag) = overlay(pw + 1, lp_top, w - pw - 1, lp_h, ink) {
-            tag.radius = (4.0 * scale).round() as u16;
-            axis_backs.push(tag);
-        }
+        axis_backs.extend(axis_tag(layout, lp_top, lp_h, ink));
         last_price_labels.push(p_lab);
         last_price_labels.extend(cd_lab);
     }
@@ -2211,84 +2289,30 @@ pub fn chart_scene_cached(
         times.retain(|(l, r, _)| *r + pad_x <= bx || *l >= bx + bw);
         draw_time_axis.retain(|&(dl, dw, _, _)| dl + dw <= bx || dl >= bx + bw);
     }
-    for &(left, box_w, ink, _) in &draw_time_axis {
-        axis_backs.extend(overlay(left, tt + 1, box_w, h - tt - 1, ink));
+    for (left, box_w, ink, label) in &mut draw_time_axis {
+        let rect = (*left, tt + 1, *box_w, h - tt - 1);
+        axis_backs.extend(time_tag(rect, scale, Ink::LabelBack));
+        label.style = tag_style(*ink);
     }
-    let mut scale_labels: Vec<Label> = Vec::new();
-    if show_log.is_some() || show_auto.is_some() {
-        let corner_y = tt + 1;
-        let corner_h = h - corner_y;
-        axis_backs.extend(overlay(pw, corner_y, 1, corner_h, Ink::Axis));
-    }
-    if let Some((log_state, (lx, ly, lw, lh))) = show_log {
-        let back = if log_state.active {
-            Ink::ActiveCell
-        } else if log_state.hovered {
-            Ink::HoverBack
-        } else {
-            Ink::PanelBack
+    // Ohne Fläche im Ruhezustand; eingeschaltet grau wie jede Auswahl.
+    let mut buttons = Scene::default();
+    let corner = [
+        show_log.map(|(s, r)| (r, "Log", "L", Control::choice(s.active), s.hovered)),
+        show_auto.map(|(s, r)| (r, "Auto", "A", Control::Quiet, s == AutoButton::Hovered)),
+    ];
+    for (rect, long, short, control, hover) in corner.into_iter().flatten() {
+        let (_, _, bw, bh) = rect;
+        let Some(name) = [long, short].into_iter().find(|t| width_of(t) + 2 <= bw) else {
+            continue;
         };
-        axis_backs.extend(overlay(lx, ly, lw, lh, back));
-        let text = if width_of("Log") + 2 <= lw {
-            Some("Log")
-        } else if width_of("L") + 2 <= lw {
-            Some("L")
-        } else {
-            None
-        };
-        if let Some(text) = text
-            && box_h <= lh
-        {
-            let tw = width_of(text);
-            let style = if log_state.active {
-                TextStyle::Accent
-            } else if log_state.hovered {
-                TextStyle::Crosshair
-            } else {
-                TextStyle::Normal
-            };
-            scale_labels.extend(label(
-                text.to_owned(),
-                lx + (lw - tw) / 2,
-                ly + (lh - box_h) / 2,
-                style,
-                area(lx, ly, lw, lh),
-            ));
+        let inset = (2.0 * scale).round() as i64;
+        if box_h <= bh {
+            let rect = crate::ui::inset(rect, inset, inset);
+            crate::ui::button(&mut buttons, rect, box_h, scale, name, control, hover);
         }
     }
-    if let (Some((_, (lx, ly, lw, lh))), Some(_)) = (show_log, show_auto) {
-        axis_backs.extend(overlay(lx + lw, ly, 1, lh, Ink::Axis));
-    }
-    if let Some((auto_state, (ax, ay, aw, ah))) = show_auto {
-        let back = match auto_state {
-            AutoButton::Shown => Ink::HoverBack,
-            AutoButton::Hovered => Ink::ActiveCell,
-        };
-        axis_backs.extend(overlay(ax, ay, aw, ah, back));
-        let text = if width_of("Auto") + 2 <= aw {
-            Some("Auto")
-        } else if width_of("A") + 2 <= aw {
-            Some("A")
-        } else {
-            None
-        };
-        if let Some(text) = text
-            && box_h <= ah
-        {
-            let tw = width_of(text);
-            let style = match auto_state {
-                AutoButton::Shown => TextStyle::Accent,
-                AutoButton::Hovered => TextStyle::Crosshair,
-            };
-            scale_labels.extend(label(
-                text.to_owned(),
-                ax + (aw - tw) / 2,
-                ay + (ah - box_h) / 2,
-                style,
-                area(ax, ay, aw, ah),
-            ));
-        }
-    }
+    axis_backs.append(&mut buttons.overlays);
+    let scale_labels = buttons.labels;
     // Schaltfläche „»“ unten rechts in der Kerzenfläche, wenn die neueste
     // Kerze außerhalb des Bildes liegt. Der Zeitkasten des Fadenkreuzes ist
     // bereits ausgewichen, sodass der Button auch unter dem Mauszeiger
@@ -2298,31 +2322,31 @@ pub fn chart_scene_cached(
         && !cross_boxes.iter().any(|c| intersects(jrect, *c))
     {
         cross_boxes.push(jrect);
-        let back = match jb {
-            JumpButton::Shown => Ink::PanelBack,
-            JumpButton::Hovered => Ink::ActiveCell,
+        let mut button = Scene::default();
+        let hovered = jb == JumpButton::Hovered;
+        let back = if hovered {
+            Ink::HoverBack
+        } else {
+            Ink::PopupBack
         };
-        axis_backs.extend(overlay(jx, jy, jw, jh, back));
-        for (fx, fy, fw, fh) in [
-            (jx, jy, jw, 1),
-            (jx, jy + jh - 1, jw, 1),
-            (jx, jy, 1, jh),
-            (jx + jw - 1, jy, 1, jh),
-        ] {
-            axis_backs.extend(overlay(fx, fy, fw, fh, Ink::Axis));
-        }
-        let tw = width_of("»");
-        let style = match jb {
-            JumpButton::Shown => TextStyle::Strong,
-            JumpButton::Hovered => TextStyle::Crosshair,
-        };
-        jump_label = label(
-            "»".to_owned(),
-            jx + (jw - tw) / 2,
-            jy + (jh - box_h) / 2,
-            style,
-            area(jx, jy, jw, jh),
+        crate::ui::outlined(
+            &mut button,
+            jrect,
+            scale,
+            crate::ui::CONTROL_RADIUS,
+            back,
+            Ink::Edge,
         );
+        crate::ui::text(
+            &mut button,
+            jrect,
+            box_h,
+            "»",
+            Face::Button,
+            TextStyle::Strong,
+        );
+        axis_backs.append(&mut button.overlays);
+        jump_label = button.labels.pop();
         scene.targets.push(Target {
             rect: area(jx, jy, jw, jh),
             tag: TargetTag::JumpToLatest,
@@ -2367,7 +2391,7 @@ pub fn chart_scene_cached(
             line_labels
                 .plot
                 .iter()
-                .filter_map(|&((x, y, bw, bh), _)| overlay(x, y, bw, bh, Ink::LabelBack)),
+                .filter_map(|&(rect, _)| text.ground(rect)),
         )
         .collect();
     scene.overlays.splice(plot_backs_at..plot_backs_at, backs);
@@ -2380,7 +2404,7 @@ pub fn chart_scene_cached(
     labels.extend(scale_labels);
     labels.extend(jump_label);
     labels.extend(mark_texts);
-    labels.extend(line_labels.plot.into_iter().map(|(_, l)| l));
+    labels.extend(line_labels.plot.into_iter().flat_map(|(_, l)| l));
     labels.append(&mut scene.labels);
     scene.labels = labels;
     scene
@@ -2388,6 +2412,7 @@ pub fn chart_scene_cached(
 
 #[cfg(test)]
 mod tests {
+    use super::plot_text::testing::{rows, text_box};
     use super::*;
     use crate::decimal::format_fixed;
     use crate::geometry;
@@ -2415,13 +2440,10 @@ mod tests {
             .collect()
     }
 
-    fn overlaps(a: &Label, b: &Label, metrics: TextMetrics, scale: f64, box_h: i32) -> bool {
-        let aw = metrics.box_width(&a.text, scale) as i32;
-        let bw = metrics.box_width(&b.text, scale) as i32;
-        a.left < b.left + bw
-            && b.left < a.left + aw
-            && a.top < b.top + box_h
-            && b.top < a.top + box_h
+    fn overlaps(a: &Label, b: &Label, metrics: TextMetrics, scale: f64) -> bool {
+        let a = text_box(a, metrics, scale);
+        let b = text_box(b, metrics, scale);
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
     }
 
     #[test]
@@ -2649,7 +2671,6 @@ mod tests {
                     }
                     views.push(nav.layout(&data, layout.plot, scale));
                     assert!(views[1].spacing_px() < 1.0);
-                    let box_h = i64::from(layout.box_h);
                     for view in &views {
                         let mut hit_count = 0usize;
                         for k in 0..24 {
@@ -2668,14 +2689,13 @@ mod tests {
                                     assert!(cross >= 3, "{w}×{h} @{scale}: {cross}");
                                 }
                                 for l in &scene.labels {
-                                    let width = i64::from(METRICS.box_width(&l.text, scale));
+                                    let (left, top, right, bottom) = text_box(l, METRICS, scale);
                                     let c = l.clip;
-                                    let (left, top) = (i64::from(l.left), i64::from(l.top));
                                     assert!(
                                         left >= i64::from(c.x0)
-                                            && left + width <= i64::from(c.x0) + i64::from(c.width)
+                                            && right <= i64::from(c.x0) + i64::from(c.width)
                                             && top >= i64::from(c.y0)
-                                            && top + box_h <= i64::from(c.y0) + i64::from(c.height),
+                                            && bottom <= i64::from(c.y0) + i64::from(c.height),
                                         "{w}×{h} @{scale}: {l:?}"
                                     );
                                 }
@@ -2692,9 +2712,8 @@ mod tests {
                                     .labels
                                     .iter()
                                     .map(|l| {
-                                        let (x, y) = (i64::from(l.left), i64::from(l.top));
-                                        let wd = i64::from(METRICS.box_width(&l.text, scale));
-                                        (x, y, x + wd, y + box_h, l.text.as_str())
+                                        let (x0, y0, x1, y1) = text_box(l, METRICS, scale);
+                                        (x0, y0, x1, y1, l.text.as_str())
                                     })
                                     .collect();
                                 for (i, a) in rects.iter().enumerate() {
@@ -2789,8 +2808,13 @@ mod tests {
                 .iter()
                 .filter(|l| l.style == TextStyle::Crosshair)
                 .collect();
-            assert_eq!(cross.len(), 3);
-            assert!(cross[2].text.starts_with("O "));
+            // Zeit, Preis und die vier Werte der Kerze in einer Zeile.
+            assert_eq!(cross.len(), 6);
+            let rows = rows(&scene, METRICS, scale);
+            assert!(
+                rows.iter()
+                    .any(|r| r.starts_with("O  ") && r.contains("  C  "))
+            );
             assert_eq!(
                 scene
                     .overlays
@@ -2799,11 +2823,10 @@ mod tests {
                     .count(),
                 2
             );
-            let box_h = layout.box_h as i32;
             for (i, a) in scene.labels.iter().enumerate() {
                 for b in &scene.labels[i + 1..] {
                     if a.clip == b.clip {
-                        assert!(!overlaps(a, b, METRICS, scale, box_h), "{a:?} / {b:?}");
+                        assert!(!overlaps(a, b, METRICS, scale), "{a:?} / {b:?}");
                     }
                 }
             }
@@ -2852,23 +2875,35 @@ mod tests {
             rolls: &[],
             year_opens: &[],
         };
+        // Mittig, in Inter, ohne Kasten und ohne Preise einer gedachten Spanne.
         let scene = chart_scene(&[], &view, &layout, decor, None);
-        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
-        assert_eq!(texts, ["lädt"]);
-        // Ohne Kerzen kein Kasten oben rechts.
-        assert!(scene.labels.iter().all(|l| l.text != "lädt"));
+        assert!(scene.hints.is_empty());
+        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["Lädt …"]);
+        let (left, top, right, bottom) = text_box(&scene.labels[0], METRICS, 1.0);
+        let p = layout.plot;
+        assert!((left + right - i64::from(p.width)).abs() <= 2);
+        assert!((top + bottom - i64::from(p.height)).abs() <= 2);
+        assert!(scene.overlays.iter().all(|o| o.ink == Ink::Axis));
+        // Eine getippte Eingabe behält ihre Spalten.
+        let typed = Decor {
+            status: Some("Eingabe: X"),
+            ..decor
+        };
+        let scene = chart_scene(&[], &view, &layout, typed, None);
+        assert_eq!(scene.hints[0].text, "Eingabe: X");
         let plain = Decor {
             status: None,
             ..decor
         };
         let scene = chart_scene(&[], &view, &layout, plain, None);
-        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
+        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, [geometry::EMPTY_HINT]);
     }
 
     #[test]
     fn a_wide_status_wraps_in_a_narrow_plot() {
-        // Fläche 220 − (32 + 17) = 171 breit, innen 155: 19 Zeichen.
+        // Fläche 220 − (32 + 17) = 171 breit, innen 155.
         let index = TimeIndex::new(&[], chicago(), 300);
         let layout = ChartLayout::new(220, 300, 1.0, METRICS, 4);
         let view = Navigator::new(0.25).layout(&[], layout.plot, 1.0);
@@ -2897,13 +2932,18 @@ mod tests {
             year_opens: &[],
         };
         let scene = chart_scene(&[], &view, &layout, decor, None);
-        let texts: Vec<&str> = scene.hints.iter().map(|h| h.text.as_str()).collect();
-        assert_eq!(texts, ["getrennt, neuer\nVersuch in 5 s"]);
+        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["TWS getrennt, neuer", "Versuch in 5 s"]);
+        for l in &scene.labels {
+            let (left, _, right, _) = text_box(l, METRICS, 1.0);
+            assert!(left >= 8 && right <= 163, "{l:?}");
+            assert_eq!(l.style, TextStyle::Drawing(crate::DrawingColor::Amber));
+        }
         // Breit genug: unverändert.
         let wide = ChartLayout::new(1200, 300, 1.0, METRICS, 4);
         let view = Navigator::new(0.25).layout(&[], wide.plot, 1.0);
         let scene = chart_scene(&[], &view, &wide, decor, None);
-        assert_eq!(scene.hints[0].text, "getrennt, neuer Versuch in 5 s");
+        assert_eq!(scene.labels[0].text, "TWS getrennt, neuer Versuch in 5 s");
     }
 
     #[test]
@@ -2975,23 +3015,31 @@ mod tests {
             rolls: &[],
             year_opens: &[],
         };
-        for (width, whole) in [(1200, true), (260, false)] {
+        for (width, whole) in [(1200, true), (240, false)] {
             let layout = ChartLayout::new(width, 300, 1.0, METRICS, price_chars(&data, tick));
             let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
             let scene = chart_scene(&data, &view, &layout, decor, None);
-            let l = scene
+            let first = scene
                 .labels
                 .iter()
-                .find(|l| l.style == TextStyle::Line(LineKind::ShortPut))
+                .position(|l| l.face == Face::Caption)
                 .expect("Text der Linie");
-            assert_eq!(l.text == text, whole, "{width}: {}", l.text);
-            assert!(text.starts_with(&l.text));
-            assert!(text[l.text.len()..].is_empty() || text[l.text.len()..].starts_with(" · "));
-            let right = l.left + METRICS.box_width(&l.text, 1.0) as i32;
-            assert!(
-                right <= l.clip.x0 + l.clip.width as i32,
-                "{width}: ganz sichtbar"
-            );
+            let pieces: Vec<&Label> = scene.labels[first..]
+                .iter()
+                .take_while(|l| l.face == Face::Caption)
+                .collect();
+            let shown: Vec<&str> = pieces.iter().map(|l| l.text.as_str()).collect();
+            let shown = shown.join(" · ");
+            assert_eq!(shown == text, whole, "{width}: {shown}");
+            assert!(text.starts_with(&shown));
+            assert!(text[shown.len()..].is_empty() || text[shown.len()..].starts_with(" · "));
+            for l in pieces {
+                let (left, _, right, _) = text_box(l, METRICS, 1.0);
+                assert!(
+                    left >= 0 && right <= i64::from(layout.plot.width),
+                    "{width}: ganz sichtbar"
+                );
+            }
         }
     }
 
@@ -3032,11 +3080,11 @@ mod tests {
         let (pw, ph) = (layout.plot.width, f64::from(layout.plot.height));
         let cursor = Some((f64::from(pw) / 2.0, ph / 2.0));
         let scene = chart_scene(&data, &view, &layout, decor, cursor);
-        let s = scene.labels.iter().find(|l| l.text == status).unwrap();
-        // Mit kleinem Abstand unter der Leiste, damit beide Kästen nicht
-        // verschmelzen (Bildprüfung Paket 2).
-        let gap = (layout.pad_y as i32 / 2).max(1);
-        assert_eq!(s.top, 40 + gap + layout.pad_y as i32);
+        let s = scene.labels.iter().find(|l| l.text == "Lädt …").unwrap();
+        // Mit Abstand unter der Leiste, auf der Höhe der ersten Werte.
+        let o = scene.labels.iter().find(|l| l.text == "O").unwrap();
+        assert!(s.top > 40 + layout.pad_y as i32);
+        assert_eq!(s.top, o.top);
         // Nichts in der Fläche liegt mehr unter der Leiste, außer Linien.
         assert!(
             scene
@@ -3049,7 +3097,7 @@ mod tests {
             scene
                 .overlays
                 .iter()
-                .filter(|o| o.ink == Ink::LabelBack)
+                .filter(|o| matches!(o.ink, Ink::LabelBack | Ink::Background))
                 .all(|o| o.y >= 40)
         );
     }
@@ -3087,21 +3135,23 @@ mod tests {
         let layout = ChartLayout::new(1800, 1050, 2.0, METRICS, pc);
         let mut nav = Navigator::new(0.25);
         let view = nav.layout(&data, layout.plot, 2.0);
-        let pad_y = layout.pad_y as i32;
-        // Ohne Fadenkreuz: nur der Name, links unter der Leiste, im Kasten;
-        // der Zustand steht rechts daneben.
+        // Ohne Fadenkreuz: nur der Name, links unter der Leiste, auf dem
+        // Grund des Charts; der Zustand steht rechts daneben.
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let n = scene.labels.iter().find(|l| l.text == "TESTZ6").unwrap();
-        assert_eq!((n.left, n.top), (layout.pad_x as i32, 40 + pad_y));
-        assert_eq!(n.style, TextStyle::Crosshair);
+        let (left, top, right, bottom) = text_box(n, METRICS, 2.0);
+        assert_eq!((left, top), (24, 40 + 16 + 4));
+        assert_eq!((n.style, n.face), (TextStyle::Crosshair, Face::Title));
         let back = scene
             .overlays
             .iter()
-            .find(|o| o.ink == Ink::PanelBack && o.x == 0 && o.y == 40)
+            .find(|o| o.ink == Ink::Background && o.y == 40 + 16)
             .unwrap();
-        assert_eq!(back.h, layout.box_h + 2 * layout.pad_y);
-        let s = scene.labels.iter().find(|l| l.text == "lädt").unwrap();
-        assert!(s.left > n.left + back.w as i32);
+        assert!(i64::from(back.x) < left && right < i64::from(back.x) + i64::from(back.w));
+        assert!(bottom < i64::from(back.y) + i64::from(back.h));
+        let s = scene.labels.iter().find(|l| l.text == "Lädt …").unwrap();
+        assert!(s.left > back.x + back.w as i32);
+        assert_eq!(text_box(s, METRICS, 2.0).1, top, "auf einer Linie");
         // Mit Fadenkreuz steht er vor den Werten, nicht zweimal.
         let (pw, ph) = (layout.plot.width, f64::from(layout.plot.height));
         let cursor = Some((f64::from(pw) / 2.0, ph / 2.0));
@@ -3112,27 +3162,25 @@ mod tests {
             .filter(|l| l.text.contains("TESTZ6"))
             .collect();
         assert_eq!(named.len(), 1);
-        assert!(named[0].text.starts_with("TESTZ6  O "), "{}", named[0].text);
+        let row = rows(&crossed, METRICS, 2.0)
+            .into_iter()
+            .find(|r| r.contains("TESTZ6"))
+            .unwrap();
+        assert!(row.starts_with("TESTZ6  O  "), "{row}");
         // Ohne Kerzen rückt der Hinweis unter den Namen.
         let flat = ChartLayout::new(600, 190, 2.0, METRICS, pc);
         let empty_view = Navigator::new(0.25).layout(&[], flat.plot, 2.0);
         let empty = chart_scene(&[], &empty_view, &flat, decor, None);
-        let name_box = empty
-            .overlays
-            .iter()
-            .find(|o| o.ink == Ink::PanelBack && o.y == 40)
-            .unwrap();
-        let hint = &empty.hints[0];
+        let of = |text: &str| {
+            let l = empty.labels.iter().find(|l| l.text == text).unwrap();
+            text_box(l, METRICS, 2.0)
+        };
+        let (name, hint) = (of("TESTZ6"), of("Lädt …"));
         assert!(
-            hint.center_y > f64::from(flat.plot.height) / 2.0,
+            (hint.1 + hint.3) / 2 > i64::from(flat.plot.height) / 2,
             "gerückt: {hint:?}"
         );
-        let rows = hint.text.lines().count() as f64;
-        let hint_top = hint.center_y - rows * f64::from(flat.box_h) / 2.0;
-        assert!(
-            hint_top >= f64::from(name_box.y) + f64::from(name_box.h),
-            "{hint:?}"
-        );
+        assert!(hint.1 >= name.3, "{hint:?}");
         // Passen die Treffer der Suche nicht unter den Namen, gehen sie vor.
         let rows = "Eingabe: ABC\n> ABCD  STK\n  ABCE  STK";
         let search = Decor {
@@ -3157,7 +3205,7 @@ mod tests {
             .min_by_key(|l| l.top)
             .unwrap();
         assert_eq!(first.text, "TESTZ6");
-        // Ohne Namen bleibt alles wie bisher.
+        // Ohne Namen fehlt nur er.
         let plain = chart_scene(
             &data,
             &view,
@@ -3205,17 +3253,17 @@ mod tests {
         };
         let pc = price_chars(&data, tick);
         for scale in [1.0, 2.0] {
-            let width_of = |t: &str| i64::from(METRICS.box_width(t, scale));
-            // Fläche 400 bzw. 200 logische px: Der Name passt ohne Größe
+            let width_of = |t: &str| ui_width(t, Face::Title, scale).ceil() as i64;
+            // Fläche 530 bzw. 200 logische px: Der Name passt ohne Größe
             // bzw. nur gekürzt.
-            for (lw, whole) in [(472.0, true), (272.0, false)] {
+            for (lw, whole) in [(602.0, true), (272.0, false)] {
                 let w = (lw * scale) as u32;
                 let layout = ChartLayout::new(w, (600.0 * scale) as u32, scale, METRICS, pc);
                 let pw = i64::from(layout.plot.width);
-                let room = pw - 2 * i64::from(layout.pad_x);
+                let room = pw - 2 * PlotText::new(&layout, METRICS).left;
                 let view = Navigator::new(0.25).layout(&data, layout.plot, scale);
                 let at = format!("{lw} {scale}");
-                // Ohne Fadenkreuz: der Name allein in seinem Kasten.
+                // Ohne Fadenkreuz: der Name allein.
                 let scene = chart_scene(&data, &view, &layout, decor, None);
                 let name = scene
                     .labels
@@ -3234,9 +3282,9 @@ mod tests {
                 let back = scene
                     .overlays
                     .iter()
-                    .find(|o| o.ink == Ink::PanelBack && o.x == 0 && o.y == 40)
+                    .find(|o| o.ink == Ink::Background)
                     .expect(&at);
-                assert!(i64::from(back.w) <= pw, "{at}");
+                assert!(i64::from(back.x) + i64::from(back.w) <= pw, "{at}");
                 // Mit Fadenkreuz: derselbe Name als erste Zeile der Werte.
                 let cursor = Some((pw as f64 / 2.0, 300.0 * scale));
                 let crossed = chart_scene(&data, &view, &layout, decor, cursor);
@@ -3451,9 +3499,10 @@ mod tests {
         let back = scene
             .overlays
             .iter()
-            .find(|o| o.ink == Ink::LabelBack && o.y == 0)
+            .find(|o| o.ink == Ink::PopupBack)
             .unwrap();
-        assert_eq!(back.x + back.w as i32, layout.plot.width as i32);
+        assert!(back.x < rows[0].left && back.y < rows[0].top);
+        assert!(back.x + (back.w as i32) < layout.plot.width as i32);
         assert!(back.y + back.h as i32 > rows[2].top);
         assert_eq!(rows[0].style, TextStyle::Crosshair);
         assert_eq!(rows[1].style, TextStyle::Crosshair, "gewählt");
@@ -3500,6 +3549,7 @@ mod tests {
         let tick = Tick::of(0.25);
         let index = TimeIndex::new(&data, chicago(), 300);
         let status = "getrennt, neuer Versuch in 15 s";
+        let shown = "TWS getrennt, neuer Versuch in 15 s";
         let decor = Decor {
             index: &index,
             tick,
@@ -3532,46 +3582,44 @@ mod tests {
         for cursor in [None, Some((f64::from(pw) / 2.0, ph / 2.0))] {
             let scene = chart_scene(&data, &view, &layout, decor, cursor);
             assert!(scene.hints.is_empty());
-            let l = scene.labels.iter().find(|l| l.text == status).unwrap();
-            let width = METRICS.box_width(status, 2.0) as i32;
-            assert_eq!(l.left + width + layout.pad_x as i32, pw);
-            assert_eq!(l.top, layout.pad_y as i32);
-            assert_eq!(l.style, TextStyle::Crosshair);
-            assert!(
-                scene
-                    .overlays
-                    .iter()
-                    .any(|o| o.ink == Ink::LabelBack && o.x + o.w as i32 == pw && o.y == 0)
-            );
+            // Klartext in der Warnfarbe, auf dem Grund des Charts.
+            let l = scene.labels.iter().find(|l| l.text == shown).unwrap();
+            let (left, top, right, _) = text_box(l, METRICS, 2.0);
+            assert_eq!((top, right), (16 + 4, i64::from(pw) - 24));
+            assert_eq!(l.style, TextStyle::Drawing(crate::DrawingColor::Amber));
+            assert!(scene.overlays.iter().any(|o| {
+                o.ink == Ink::Background
+                    && i64::from(o.x) < left
+                    && i64::from(o.x) + i64::from(o.w) > right
+            }));
         }
-        // Fläche, in die der Kasten allein passt, aber nicht neben die
+        // Fläche, in die er allein passt, aber nicht neben die
         // Werte des Fadenkreuzes: mit Fadenkreuz rückt er darunter, damit
         // eine Eingabe sichtbar bleibt (Bildprüfung Paket 2).
-        let box_w = METRICS.box_width(status, 1.0)
-            + 2 * ChartLayout::new(1800, 1050, 1.0, METRICS, pc).pad_x;
+        let box_w = ui_width(shown, Face::Body, 1.0).ceil() as u32 + 2 * 8;
         let axis = 1800 - ChartLayout::new(1800, 1050, 1.0, METRICS, pc).plot.width;
         let layout = ChartLayout::new(box_w + 100 + axis, 1050, 1.0, METRICS, pc);
         assert_eq!(layout.plot.width, box_w + 100);
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
         let idle = chart_scene(&data, &view, &layout, decor, None);
-        assert!(idle.labels.iter().any(|l| l.text == status));
+        assert!(idle.labels.iter().any(|l| l.text == shown));
         let x = f64::from(layout.plot.width) / 2.0;
         let crossed = chart_scene(&data, &view, &layout, decor, Some((x, 5.0)));
-        let legend = crossed
-            .labels
-            .iter()
-            .find(|l| l.text.starts_with("O "))
-            .unwrap();
-        let moved = crossed.labels.iter().find(|l| l.text == status).unwrap();
+        let legend = crossed.labels.iter().find(|l| l.text == "O").unwrap();
+        let moved = crossed.labels.iter().find(|l| l.text == shown).unwrap();
         assert!(
             moved.top > legend.top + layout.box_h as i32,
             "unter den Werten"
         );
-        // Eine Fläche, in die er gar nicht passt: kein Kasten.
+        // Eine Fläche, in die er gar nicht passt: kein Zustand.
         let narrow = ChartLayout::new(box_w - 10 + axis, 1050, 1.0, METRICS, pc);
         let view = Navigator::new(0.25).layout(&data, narrow.plot, 1.0);
         let none = chart_scene(&data, &view, &narrow, decor, None);
-        assert!(none.labels.iter().all(|l| l.text != status));
+        assert!(
+            none.labels
+                .iter()
+                .all(|l| l.style != TextStyle::Drawing(crate::DrawingColor::Amber))
+        );
     }
 
     #[test]
@@ -3628,7 +3676,7 @@ mod tests {
         let backs = |s: &Scene| {
             s.overlays
                 .iter()
-                .filter(|o| o.ink == Ink::LabelBack)
+                .filter(|o| o.ink == Ink::Background)
                 .count()
         };
         assert_eq!(
@@ -3724,29 +3772,31 @@ mod tests {
             .collect();
         assert_eq!(dashes.len() as i32, (pw + 9) / 10);
         assert!(dashes.iter().all(|o| o.h == 1 && o.w <= 6 && o.x % 10 == 0));
-        // Kasten an der Achse in der Farbe der Linie, Preis darauf.
+        // Schild an der Achse auf der Höhe der Linie, Preis in ihrer Farbe.
         let axis_box = scene
             .overlays
             .iter()
-            .find(|o| o.ink == put && o.x == pw + 1)
+            .filter(|o| o.ink == Ink::LabelBack && o.x > pw)
+            .min_by_key(|o| o.y)
             .unwrap();
         assert_eq!(axis_box.h as i32, box_h);
+        assert!(axis_box.radius > 0 && axis_box.x + (axis_box.w as i32) < 1200);
         assert!(axis_box.y <= row(4005.0) && row(4005.0) < axis_box.y + box_h);
         let price = scene.labels.iter().find(|l| l.text == "4005.00").unwrap();
-        assert_eq!(price.style, TextStyle::OnLine);
+        assert_eq!(price.style, TextStyle::Line(LineKind::ShortPut));
         // Text in der Fläche in der Farbe der Linie.
         let text = scene.labels.iter().find(|l| l.text == "-2 P 4005").unwrap();
         assert_eq!(text.style, TextStyle::Line(LineKind::ShortPut));
         assert!(text.left < pw);
         // Außerhalb: nur Text am Rand, ohne Linie; ohne eigenen Text der Preis.
         let up = scene.labels.iter().find(|l| l.text == "▲ 5000.00").unwrap();
-        assert_eq!((up.top, up.style), (0, TextStyle::Line(LineKind::Manual)));
+        assert_eq!((up.top, up.style), (8, TextStyle::Line(LineKind::Manual)));
         let down = scene
             .labels
             .iter()
             .find(|l| l.text == "▼ +1 P 3000")
             .unwrap();
-        assert_eq!(down.top, ph - box_h);
+        assert_eq!(text_box(down, METRICS, 1.0).3, i64::from(ph) - 8);
         assert!(
             !scene
                 .overlays
@@ -3757,7 +3807,7 @@ mod tests {
         let boxes: Vec<_> = scene
             .overlays
             .iter()
-            .filter(|o| matches!(o.ink, Ink::Line(_)) && o.x == pw + 1)
+            .filter(|o| o.ink == Ink::LabelBack && o.x > pw)
             .collect();
         assert_eq!(boxes.len(), 2);
         for l in scene
@@ -3957,13 +4007,12 @@ mod tests {
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
         let pw = layout.plot.width as i32;
-        let box_h = layout.box_h as i32;
         let price_labels: Vec<&Label> = scene.labels.iter().filter(|l| l.left > pw).collect();
         assert!(price_labels.len() >= 3);
         for (i, a) in price_labels.iter().enumerate() {
             for b in price_labels.iter().skip(i + 1) {
                 assert!(
-                    !overlaps(a, b, METRICS, 1.0, box_h),
+                    !overlaps(a, b, METRICS, 1.0),
                     "Preistags auf der Achse überlappen sich: {a:?} vs {b:?}"
                 );
             }
@@ -4022,15 +4071,17 @@ mod tests {
             .iter()
             .find(|l| l.text == "Auto")
             .expect("Auto-Schaltfläche");
-        assert_eq!(auto.style, TextStyle::Accent);
-        assert!(
-            scene
-                .overlays
+        assert_eq!(auto.style, TextStyle::Normal);
+        let backs = |s: &Scene| -> Vec<(i32, i32)> {
+            s.overlays
                 .iter()
-                .any(|o| { o.ink == Ink::HoverBack && o.x == ax as i32 && o.y == ay as i32 })
-        );
+                .filter(|o| o.ink == Ink::HoverBack)
+                .map(|o| (o.x, o.y))
+                .collect()
+        };
+        assert!(backs(&scene).is_empty(), "ohne Fläche im Ruhezustand");
 
-        // Gehovert: ActiveCell + Crosshair-Textfarbe.
+        // Gehovert: Fläche und kräftiger Text.
         let hovered = chart_scene(
             &data,
             &view,
@@ -4046,13 +4097,8 @@ mod tests {
             .iter()
             .find(|l| l.text == "Auto")
             .expect("Auto gehovert");
-        assert_eq!(auto_h.style, TextStyle::Crosshair);
-        assert!(
-            hovered
-                .overlays
-                .iter()
-                .any(|o| { o.ink == Ink::ActiveCell && o.x == ax as i32 && o.y == ay as i32 })
-        );
+        assert_eq!(auto_h.style, TextStyle::Strong);
+        assert_eq!(backs(&hovered), [(ax as i32 + 2, ay as i32 + 2)]);
 
         // Sehr schmale Preisachse (1 Zeichen): Fallback „A“.
         let narrow_axis = ChartLayout::new(600, 400, 1.0, METRICS, 1);
@@ -4136,7 +4182,7 @@ mod tests {
             year_opens: &[],
         };
         let scene = chart_scene(&data, &view, &layout, decor, None);
-        // Volumen im unteren Fünftel der Kerzenfläche.
+        // Volumen nur im unteren Teil der Kerzenfläche.
         let bottom = (layout.plot.y0 + layout.plot.height as i32) as f32;
         let top = bottom - layout.plot.height as f32 * studies::VOLUME_SHARE as f32 - 0.01;
         let volume: Vec<_> = scene
@@ -4179,10 +4225,10 @@ mod tests {
         tags.sort_unstable();
         assert_eq!(tags, [0, 1, 2, 3, 4]);
         // Werte der letzten Kerze in der Legende.
-        let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
-        assert!(texts.iter().any(|t| t.starts_with("SMA 20  ")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("RSI 14  ")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.starts_with("Vol  ")), "{texts:?}");
+        let rows = rows(&scene, METRICS, 1.0);
+        for name in ["SMA 20  ", "RSI 14  ", "Volumen  "] {
+            assert!(rows.iter().any(|t| t.starts_with(name)), "{rows:?}");
+        }
         // Zu wenig Höhe: keine Flächen.
         let low = ChartLayout::new(600, 160, 1.0, METRICS, 7).with_panes(2, 100);
         assert_eq!(low.panes, 0);
@@ -4382,7 +4428,7 @@ mod tests {
         for (i, a) in price_labels.iter().enumerate() {
             for b in &price_labels[i + 1..] {
                 assert!(
-                    !overlaps(a, b, METRICS, 1.0, layout.box_h as i32),
+                    !overlaps(a, b, METRICS, 1.0),
                     "Preisachse überlappt: {a:?} und {b:?}"
                 );
             }

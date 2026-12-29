@@ -1,7 +1,8 @@
 //! Zeichnen von Volumen und Indikatoren ([`crate::indicators`]), rein.
 //!
-//! - **Volumen:** halbtransparente Balken im unteren [`VOLUME_SHARE`] der
-//!   Kerzenfläche, in der Farbe ihrer Kerze, ohne eigene Achse; der höchste
+//! - **Volumen:** blasse Balken im unteren [`VOLUME_SHARE`] der
+//!   Kerzenfläche, in der Farbe ihrer Kerze, ohne eigene Achse, damit die
+//!   Kerzen klar davor stehen; der höchste
 //!   sichtbare Wert füllt die Höhe. Liegen mehrere Kerzen in einer
 //!   Pixelspalte, steht dort die mit dem größten Volumen.
 //! - **Im Chart** stehen Linien auf der Preisskala und Punkte für den SAR.
@@ -36,20 +37,23 @@
 //!   Fadenkreuzes (sonst der letzten Kerze) und `×` zum Entfernen (eine
 //!   Klickfläche, [`TargetTag::RemoveIndicator`]): Volumen und Indikatoren
 //!   im Chart unter den Werten des Fadenkreuzes, die der Unterflächen oben
-//!   links in ihrer Fläche. Hat keine der sichtbaren Kerzen Volumen (etwa
-//!   ein Index), stehen Volumen, Volumenprofil und ein VWAP ohne Wert
-//!   gedämpft als `Name · ohne Volumen` da ([`NO_VOLUME_HINT`]); passt der
-//!   Hinweis nicht, bleibt der gedämpfte Name.
+//!   links in ihrer Fläche. Namen stehen in Inter, Werte in Fira Mono, ohne
+//!   Kasten auf dem Grund des Charts ([`crate::chart`]). Hat keine der
+//!   sichtbaren Kerzen Volumen (etwa ein Index), steht statt des Volumens
+//!   [`NO_VOLUME_HINT`]; bei Volumenprofil und einem VWAP ohne Wert folgt
+//!   der Hinweis zurückgenommen auf den Namen. Passt er nicht, bleibt der
+//!   Name.
 //! - **Farben** folgen der Auswahl ([`Ink::Study`]). Mehrere Kurven wie %K
 //!   und %D bekommen eigene Farben. Trendrichtungen nutzen die Kerzenfarben.
 
 use crate::DrawingColor;
 use crate::bar::Bar;
 use crate::chart::ChartLayout;
+use crate::chart::plot_text::{Piece, PlotText, axis_tag, piece};
 use crate::crosshair::price_format_exact;
 use crate::decimal::Tick;
 use crate::geometry::{
-    Direction, Fill, Ink, Label, Overlay, Scene, Stroke, Target, TargetTag, TextStyle,
+    Direction, Face, Fill, Ink, Label, Overlay, Scene, Stroke, Target, TargetTag, TextStyle,
 };
 use crate::indicators::{
     Indicator, MACD_HISTOGRAM, MACD_LINE, MACD_SIGNAL, Output, PIVOT_HIGH, PIVOT_LOW, Place,
@@ -68,9 +72,10 @@ pub(crate) use yearly_open::draw_year_pieces;
 /// Zahl der Farben für Indikatoren (Palette in `kw-render`).
 pub const STUDY_COLORS: u8 = 8;
 /// Anteil der Kerzenfläche für das Volumen.
-pub const VOLUME_SHARE: f64 = 0.2;
-/// Deckkraft der Volumenbalken.
-pub const VOLUME_ALPHA: u8 = 0x58;
+pub const VOLUME_SHARE: f64 = 0.15;
+/// Deckkraft der Volumenbalken. Gemischt wird linear, wie beim
+/// Volumenprofil ([`PROFILE_ALPHA`]).
+pub const VOLUME_ALPHA: u8 = 0x14;
 /// Deckkraft der Fläche zwischen den Bändern eines Kanals.
 pub const BAND_ALPHA: u8 = 0x07;
 /// Kleinste halbe Höhe der Fläche des MACD in Ticks.
@@ -81,9 +86,9 @@ pub const LINE_LOGICAL: f64 = 1.5;
 pub const RSI_GUIDES: [f64; 2] = [70.0, 30.0];
 /// Zeichen zum Entfernen eines Indikators in der Legende.
 pub const REMOVE_MARK: &str = "×";
-/// Hinweis in der Legende hinter einem Indikator, der aus dem Volumen
-/// rechnet, wenn die sichtbaren Kerzen keines haben.
-pub const NO_VOLUME_HINT: &str = "ohne Volumen";
+/// Hinweis in der Legende bei einem Indikator, der aus dem Volumen rechnet,
+/// wenn die sichtbaren Kerzen keines haben.
+pub const NO_VOLUME_HINT: &str = "Volumen fehlt";
 /// Größte Breite des Volumenprofils als Anteil der Kerzenfläche.
 pub const PROFILE_SHARE: f64 = 0.25;
 /// Deckkraft der Zeilen des Volumenprofils außerhalb und innerhalb des
@@ -861,8 +866,11 @@ fn signed_volume_text(v: f64) -> String {
     format!("{sign}{}", volume_text(v.abs()))
 }
 
-/// Abstand zwischen Name und Werten einer Zeile der Legende.
-const VALUE_GAP: &str = "  ";
+/// Abstand zwischen Name und Werten einer Zeile der Legende, logisch.
+const VALUE_GAP_LOGICAL: f64 = 8.0;
+/// Abstand vor dem × und Rand seiner Klickfläche links und rechts, logisch.
+const REMOVE_GAP_LOGICAL: f64 = 8.0;
+const REMOVE_PAD_LOGICAL: f64 = 6.0;
 
 /// Zahl mit `decimals` Stellen, ohne Minus vor einer gerundeten Null
 /// (`-0.000` wird `0.000`).
@@ -998,56 +1006,63 @@ fn value_text(
             .iter()
             .map(|(s, _)| s.as_str())
             .collect::<Vec<_>>()
-            .join(VALUE_GAP)
+            .join("  ")
     })
 }
 
-/// Eine Zeile hat eine gemeinsame Breite und eine einzige Klickfläche.
-/// Farbwechsel merken sich die Byteposition im fertigen Text. So bleiben
-/// alle Werte auch bei gebrochener Skalierung im selben Zeichenraster.
-struct LegendRow {
-    text: String,
-    style: TextStyle,
-    changes: Vec<(usize, TextStyle)>,
+/// Name eines Indikators in der Legende, ausgeschrieben, wo
+/// [`Indicator::label`] ein Kürzel ist.
+fn legend_name(indicator: Indicator) -> String {
+    match indicator {
+        Indicator::Volume => "Volumen".to_owned(),
+        Indicator::VolumeProfile(rows) => format!("Volumenprofil {rows}"),
+        Indicator::TdSequential => "TD Sequential".to_owned(),
+        Indicator::YearlyOpen => "Jahreseröffnung".to_owned(),
+        i => i.label(),
+    }
 }
 
-impl LegendRow {
-    fn new(text: String, style: TextStyle) -> Self {
-        Self {
-            text,
-            style,
-            changes: Vec::new(),
+/// Stücke einer Zeile der Legende: der Name, dann von links so viele ganze
+/// Werte, wie vor dem × Platz haben. Passt nicht einmal der Name, endet er
+/// mit `…`, damit das × erreichbar bleibt.
+fn row_pieces(
+    name: &str,
+    style: TextStyle,
+    values: Vec<Piece>,
+    text: &PlotText,
+    width: i64,
+) -> Vec<Piece> {
+    let mark =
+        text.gap(REMOVE_GAP_LOGICAL + REMOVE_PAD_LOGICAL) + text.width(REMOVE_MARK, Face::Mono);
+    let room = width - text.left - mark;
+    let name = crate::sidebar::shortened(name, room, |t| text.width(t, Face::Body));
+    let mut row = vec![piece(name, Face::Body, style, 0.0)];
+    for value in values {
+        row.push(value);
+        if text.row_width(&row) > room {
+            row.pop();
+            break;
         }
     }
+    row
+}
 
-    /// Ganze Werte von links übernehmen, bis der nächste nicht mehr passt.
-    fn fitted(
-        name: &str,
-        style: TextStyle,
-        parts: &[(String, TextStyle)],
-        fits: impl Fn(&str) -> bool,
-    ) -> Option<Self> {
-        if !fits(name) {
-            return None;
-        }
-        let mut row = Self::new(name.to_owned(), style);
-        let mut current = style;
-        for (text, style) in parts {
-            let end = row.text.len();
-            row.text.push_str(VALUE_GAP);
-            let start = row.text.len();
-            row.text.push_str(text);
-            if !fits(&row.text) {
-                row.text.truncate(end);
-                break;
-            }
-            if *style != current {
-                row.changes.push((start, *style));
-                current = *style;
-            }
-        }
-        Some(row)
-    }
+/// Werte aus [`value_parts`] als Stücke in Fira Mono.
+fn value_pieces(parts: Vec<(String, TextStyle)>) -> Vec<Piece> {
+    parts
+        .into_iter()
+        .map(|(t, style)| piece(t, Face::Mono, style, VALUE_GAP_LOGICAL))
+        .collect()
+}
+
+/// Statt eines Werts, wenn das Volumen fehlt.
+fn no_volume_piece() -> Piece {
+    piece(
+        NO_VOLUME_HINT,
+        Face::Body,
+        TextStyle::Faint,
+        VALUE_GAP_LOGICAL,
+    )
 }
 
 /// Größte Zahl von Stellen bis `max`, mit der `lo` und `hi` (die breitesten
@@ -1059,67 +1074,38 @@ fn fit_decimals(lo: f64, hi: f64, max: usize, fits: impl Fn(&str) -> bool) -> us
         .unwrap_or(0)
 }
 
-/// Eine Zeile der Legende mit einem gemeinsamen × für alle Werte.
-#[allow(clippy::too_many_arguments)]
+/// Eine Zeile der Legende mit einem gemeinsamen × für alle Werte. Gibt
+/// ihre rechte Kante zurück.
 fn legend_row(
     scene: &mut Scene,
     k: usize,
-    row: &LegendRow,
-    left: i64,
+    mut row: Vec<Piece>,
     top: i64,
-    metrics: TextMetrics,
-    layout: &ChartLayout,
+    text: &PlotText,
     clip: PlotRect,
 ) -> i64 {
-    let scale = layout.scale;
-    let width_of = |t: &str| i64::from(metrics.box_width(t, scale));
-    let gap = width_of(" ");
-    let text_w = width_of(&row.text);
-    let mark_w = width_of(REMOVE_MARK);
-    let mark_left = left + text_w + gap;
-    let mut start = 0;
-    let mut style = row.style;
-    for (end, next) in row
-        .changes
-        .iter()
-        .copied()
-        .chain([(row.text.len(), row.style)])
-    {
-        let text = row.text[start..end].trim_end().to_owned();
-        scene.labels.extend(label(
-            text,
-            left + width_of(&row.text[..start]),
-            top,
-            style,
-            clip,
-        ));
-        start = end;
-        style = next;
-    }
-    scene.labels.extend(label(
-        REMOVE_MARK.to_owned(),
-        mark_left,
-        top,
-        TextStyle::Normal,
-        clip,
+    row.push(piece(
+        REMOVE_MARK,
+        Face::Mono,
+        TextStyle::Faint,
+        REMOVE_GAP_LOGICAL,
     ));
+    let (lefts, right) = text.legend_row(scene, row, text.left, top, clip);
+    let edge = i64::from(clip.x0) + i64::from(clip.width);
     // Die Klickfläche nur, soweit das × zu sehen ist (Codex Indikatoren R1).
-    let pad = i64::from(layout.pad_x) / 2;
-    let rect = area(
-        mark_left - pad,
-        top,
-        mark_w + 2 * pad,
-        i64::from(layout.box_h),
-    );
-    if let Some(rect) = intersection(rect, clip)
-        && mark_left + mark_w <= i64::from(clip.x0) + i64::from(clip.width)
+    if let Some(&mark) = lefts.last()
+        && right <= edge
     {
-        scene.targets.push(Target {
-            rect,
-            tag: TargetTag::RemoveIndicator(k),
-        });
+        let pad = text.gap(REMOVE_PAD_LOGICAL);
+        let rect = area(mark - pad, top, right - mark + 2 * pad, text.row_h);
+        scene
+            .targets
+            .extend(intersection(rect, clip).map(|rect| Target {
+                rect,
+                tag: TargetTag::RemoveIndicator(k),
+            }));
     }
-    text_w + gap + mark_w
+    right
 }
 
 /// Schnitt zweier Rechtecke; `None`, wenn er leer ist.
@@ -1177,11 +1163,10 @@ fn any_volume(bars: &[Bar]) -> bool {
 }
 
 /// Zeilen der Indikatoren im Chart (Volumen, SMA, EMA, VWAP, Bollinger) ab
-/// `top` in der Kerzenfläche, in einem Kasten wie die Werte des
-/// Fadenkreuzes. `span`: erste und letzte Kerze der Spalte der Werte;
-/// `visible`: die gezeichneten Kerzen ([`Viewport::drawn_range`]), für den
-/// Hinweis [`NO_VOLUME_HINT`]. Gibt Breite und untere Kante des Kastens
-/// zurück, `None` ohne Zeilen.
+/// `top` in der Kerzenfläche. `span`: erste und letzte Kerze der Spalte der
+/// Werte; `visible`: die gezeichneten Kerzen ([`Viewport::drawn_range`]),
+/// für den Hinweis [`NO_VOLUME_HINT`]. Gibt rechte und untere Kante der
+/// Zeilen zurück, `None` ohne Zeilen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     scene: &mut Scene,
@@ -1197,8 +1182,7 @@ pub(crate) fn legend(
 ) -> Option<(i64, i64)> {
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
-    let box_h = i64::from(layout.box_h);
-    let (pad_x, pad_y) = (i64::from(layout.pad_x), i64::from(layout.pad_y));
+    let text = PlotText::new(layout, metrics);
     let colors = colors(layer.outputs);
     // Indikatoren einer Unterfläche, für die der Platz fehlt, stehen hier,
     // damit ihr × erreichbar bleibt.
@@ -1211,12 +1195,6 @@ pub(crate) fn legend(
                 .position(|g| g.same_kind(i))
                 .is_none_or(|g| g >= layout.panes as usize)
     };
-    // Erst Platz für Name und ×, dann so viele Werte, wie passen; das gilt
-    // auch für eine Unterfläche ohne Platz, deren Zeile hier steht (Codex
-    // Analyse R2). Passt nicht einmal der Name, steht er abgeschnitten da.
-    let width_of = |t: &str| i64::from(metrics.box_width(t, layout.scale));
-    let mark_w = width_of(" ") + width_of(REMOVE_MARK);
-    let row_fits = |t: &str| pad_x + width_of(t) + mark_w <= pw;
     // Sichtbare Kerzen ohne Volumen: Volumen und Profil zeichnen nichts, der
     // VWAP hat ohne Volumen der Sitzung keinen Wert. Ohne Kerzen (etwa beim
     // Laden) kein Hinweis. Abgelaufen werden die sichtbaren Kerzen nur,
@@ -1232,8 +1210,9 @@ pub(crate) fn legend(
     let span_volume = span
         .and_then(|(a, b)| bars.get(a.min(b)..=a.max(b)))
         .is_some_and(any_volume);
-    let fits = usize::try_from((ph - top - 2 * pad_y) / box_h.max(1)).unwrap_or(0);
-    let rows = layer
+    let fits =
+        usize::try_from((ph - top - i64::from(layout.pad_y)) / text.row_h.max(1)).unwrap_or(0);
+    let rows: Vec<(usize, Vec<Piece>)> = layer
         .outputs
         .iter()
         .enumerate()
@@ -1246,7 +1225,7 @@ pub(crate) fn legend(
                     value_parts(o, bars, i, format, decimals, colors[k])
                 })
                 .unwrap_or_default();
-            let label = o.indicator.label();
+            let name = legend_name(o.indicator);
             // Ein VWAP, der seinen Wert aus der Sitzung vor dem sichtbaren
             // Bereich weiterträgt, zeigt ihn wie sonst.
             let keeps_value = match o.indicator {
@@ -1255,40 +1234,28 @@ pub(crate) fn legend(
                 _ => false,
             };
             if without_volume && needs_volume(o.indicator) && !keeps_value {
-                let hint = format!("{label} · {NO_VOLUME_HINT}");
-                let text = if row_fits(&hint) { hint } else { label };
-                return (k, LegendRow::new(text, TextStyle::Normal));
+                let row = if o.indicator == Indicator::Volume {
+                    row_pieces(NO_VOLUME_HINT, TextStyle::Faint, Vec::new(), &text, pw)
+                } else {
+                    row_pieces(&name, TextStyle::Normal, vec![no_volume_piece()], &text, pw)
+                };
+                return (k, row);
             }
             let style = match o.indicator {
                 Indicator::Volume => TextStyle::Normal,
                 Indicator::Supertrend(..) if !parts.is_empty() => parts[0].1,
                 _ => TextStyle::Study(colors[k]),
             };
-            (
-                k,
-                LegendRow::fitted(&label, style, &parts, row_fits)
-                    .unwrap_or_else(|| LegendRow::new(label, style)),
-            )
-        });
-    let backs_at = scene.overlays.len();
+            (k, row_pieces(&name, style, value_pieces(parts), &text, pw))
+        })
+        .collect();
     let mut right = 0;
-    let mut count = 0;
+    let mut bottom = top;
     for (k, row) in rows {
-        let row_top = top + pad_y + count * box_h;
-        let w = legend_row(scene, k, &row, pad_x, row_top, metrics, layout, p);
-        right = right.max(w + 2 * pad_x);
-        count += 1;
+        right = right.max(legend_row(scene, k, row, bottom, &text, p));
+        bottom += text.row_h;
     }
-    if count == 0 {
-        return None;
-    }
-    let right = right.min(pw);
-    let height = count * box_h + 2 * pad_y;
-    if let Some(mut o) = overlay(0, top, right, height, Ink::PanelBack) {
-        o.radius = (5.0 * layout.scale).round() as u16;
-        scene.overlays.insert(backs_at, o);
-    }
-    Some((right, top + height))
+    (bottom > top).then_some((right, bottom))
 }
 
 /// Feste Skalen und zugehörige Referenzlinien.
@@ -1404,6 +1371,7 @@ pub(crate) fn draw_panes(
     let pw = i64::from(layout.plot.width);
     let w = i64::from(layout.width);
     let line_w = (LINE_LOGICAL * scale) as f32;
+    let text = PlotText::new(layout, metrics);
     for (g, group) in groups.iter().enumerate() {
         let Some(rect) = layout.pane_rect(g as u32) else {
             break;
@@ -1540,7 +1508,7 @@ pub(crate) fn draw_panes(
             );
             scene
                 .overlays
-                .extend(overlay(pw + 1, top, w - pw - 1, box_h, Ink::LabelBack));
+                .extend(axis_tag(layout, top, box_h, Ink::LabelBack));
             scene.labels.extend(label(
                 text_of(v),
                 pw + 1 + pad_x,
@@ -1550,62 +1518,38 @@ pub(crate) fn draw_panes(
             ));
             cross_box = Some((top, top + box_h));
         }
-        for (y, text) in axis {
+        for (y, value) in axis {
             let top = y - (box_h - 1) / 2;
             if cross_box.is_some_and(|(a, b)| top + box_h + pad_y > a && top < b + pad_y) {
                 continue;
             }
             scene.labels.extend(label(
-                text,
+                value,
                 pw + 1 + pad_x,
                 top,
                 TextStyle::Normal,
                 axis_clip,
             ));
         }
-        // Name und Wert oben links in der Fläche, auf einem Kasten wie die
-        // Legende der Kerzenfläche.
+        // Name und Wert oben links in der Fläche, wie die Legende der
+        // Kerzenfläche.
+        let inner_top = text.top / 2;
         let rows_fit =
-            usize::try_from((i64::from(rect.height) - pad_y) / box_h.max(1)).unwrap_or(0);
-        let backs_at = scene.overlays.len();
-        let mut right = 0;
-        let mut rows = 0;
-        // Erst Platz für Name und ×, dann so viele Werte, wie passen (Codex
-        // Analyse R1).
-        let mark_w = width_of(" ") + width_of(REMOVE_MARK);
+            usize::try_from((i64::from(rect.height) - inner_top) / text.row_h.max(1)).unwrap_or(0);
         for (n, (k, o)) in members.iter().enumerate().take(rows_fit) {
-            let fits = |t: &str| pad_x + width_of(t) + mark_w <= pw;
-            let (parts, style) = if without_volume {
-                (
-                    vec![(NO_VOLUME_HINT.into(), TextStyle::Normal)],
-                    TextStyle::Normal,
-                )
+            let (values, style) = if without_volume {
+                (vec![no_volume_piece()], TextStyle::Normal)
             } else {
                 (
                     span.map(|i| value_parts(o, bars, i, format, max_decimals, colors[*k]))
+                        .map(value_pieces)
                         .unwrap_or_default(),
                     TextStyle::Study(colors[*k]),
                 )
             };
-            let Some(row) = LegendRow::fitted(&o.indicator.label(), style, &parts, fits) else {
-                continue;
-            };
-            let top = i64::from(rect.y0) + pad_y / 2 + n as i64 * box_h;
-            let w = legend_row(scene, *k, &row, pad_x, top, metrics, layout, rect);
-            right = right.max(w + 2 * pad_x);
-            rows = n + 1;
-        }
-        if rows > 0
-            && let Some(mut o) = overlay(
-                0,
-                i64::from(rect.y0),
-                right.min(pw),
-                pad_y + rows as i64 * box_h,
-                Ink::PanelBack,
-            )
-        {
-            o.radius = (5.0 * layout.scale).round() as u16;
-            scene.overlays.insert(backs_at, o);
+            let row = row_pieces(&legend_name(o.indicator), style, values, &text, pw);
+            let top = i64::from(rect.y0) + inner_top + n as i64 * text.row_h;
+            legend_row(scene, *k, row, top, &text, rect);
         }
     }
 }
@@ -1623,36 +1567,23 @@ mod tests {
     use crate::time_axis::TimeIndex;
     use crate::volume_profile::VolumeProfile;
 
-    /// Farbige Teilstücke stehen vor dem gemeinsamen ×. Auch die
-    /// Zwischenräume prüfen, damit die Legende trotz Rundung ausgerichtet bleibt.
+    /// Zeile der Legende, die mit `name` beginnt, ohne ihr ×. Die Stücke
+    /// stehen auf einer Grundlinie, ohne sich zu überlappen.
     fn displayed_row(scene: &Scene, name: &str, metrics: TextMetrics, scale: f64) -> String {
-        let start = scene
-            .labels
-            .iter()
-            .position(|l| l.text.starts_with(name))
-            .expect(name);
-        let first = &scene.labels[start];
-        let mut row = String::new();
-        for part in &scene.labels[start..] {
-            assert_eq!(part.top, first.top);
-            assert_eq!(part.clip, first.clip);
-            if part.text == REMOVE_MARK {
-                let x = first.left
-                    + metrics.box_width(&row, scale) as i32
-                    + metrics.box_width(" ", scale) as i32;
-                assert_eq!(part.left, x);
-                return row;
-            }
-            if !row.is_empty() {
-                row.push_str(VALUE_GAP);
-            }
-            assert_eq!(
-                part.left,
-                first.left + metrics.box_width(&row, scale) as i32
-            );
-            row.push_str(&part.text);
-        }
-        panic!("Entfernen fehlt für {name}")
+        crate::chart::plot_text::testing::rows(scene, metrics, scale)
+            .into_iter()
+            .find_map(|r| {
+                r.strip_suffix(REMOVE_MARK)
+                    .filter(|r| r.starts_with(name))
+                    .map(|r| r.trim_end().to_owned())
+            })
+            .unwrap_or_else(|| panic!("Zeile mit × fehlt für {name}"))
+    }
+
+    /// Rechte Kante des letzten × der Szene.
+    fn remove_mark_right(scene: &Scene) -> i64 {
+        let mark = scene.labels.iter().rfind(|l| l.text == REMOVE_MARK);
+        i64::from(mark.expect("×").left) + i64::from(METRICS.box_width(REMOVE_MARK, 1.0))
     }
 
     #[test]
@@ -2128,11 +2059,9 @@ mod tests {
             );
         }
         let texts: Vec<&str> = scene.labels.iter().map(|l| l.text.as_str()).collect();
-        assert!(texts.contains(&"VP 24"), "{texts:?}");
-        assert!(
-            texts.iter().any(|t| t.starts_with("MACD 12 26 9  ")),
-            "{texts:?}"
-        );
+        assert!(texts.contains(&"Volumenprofil 24"), "{texts:?}");
+        let macd = displayed_row(&scene, "MACD", METRICS, 1.0);
+        assert!(macd.starts_with("MACD 12 26 9  "), "{macd}");
         // Je Indikator ein ×.
         let mut tags: Vec<usize> = scene
             .targets
@@ -2404,7 +2333,7 @@ mod tests {
         let boxes: Vec<PixelBox> = scene
             .overlays
             .iter()
-            .filter(|o| matches!(o.ink, Ink::LabelBack | Ink::PanelBack))
+            .filter(|o| matches!(o.ink, Ink::LabelBack | Ink::Background))
             .map(|o| {
                 (
                     i64::from(o.x),
@@ -2462,12 +2391,11 @@ mod tests {
                 .find(|l| l.text == text)
                 .map(|l| l.style)
         };
+        let rows = |scene: &Scene| crate::chart::plot_text::testing::rows(scene, METRICS, 1.0);
         let hinted = |scene: &Scene| -> Vec<String> {
-            let mut texts: Vec<String> = scene
-                .labels
-                .iter()
-                .filter(|l| l.text.contains(NO_VOLUME_HINT))
-                .map(|l| l.text.clone())
+            let mut texts: Vec<String> = rows(scene)
+                .into_iter()
+                .filter(|r| r.contains(NO_VOLUME_HINT))
                 .collect();
             texts.sort();
             texts
@@ -2483,19 +2411,21 @@ mod tests {
         assert_eq!(
             hinted(&scene),
             [
-                "VP 24 · ohne Volumen",
-                "VWAP · ohne Volumen",
-                "Vol · ohne Volumen"
+                "VWAP  Volumen fehlt  ×",
+                "Volumen fehlt  ×",
+                "Volumenprofil 24  Volumen fehlt  ×",
             ]
         );
-        for text in hinted(&scene) {
-            assert_eq!(style_of(&scene, &text), Some(TextStyle::Normal), "{text}");
+        for name in ["VWAP", "Volumenprofil 24"] {
+            assert_eq!(style_of(&scene, name), Some(TextStyle::Normal), "{name}");
         }
+        assert_eq!(style_of(&scene, NO_VOLUME_HINT), Some(TextStyle::Faint));
         let sma = scene
             .labels
             .iter()
-            .find(|l| l.text.starts_with("SMA 20  "))
-            .expect("SMA mit Wert");
+            .find(|l| l.text == "SMA 20")
+            .expect("SMA");
+        assert!(displayed_row(&scene, "SMA 20", METRICS, 1.0).starts_with("SMA 20  "));
         assert!(matches!(sma.style, TextStyle::Study(_)));
         let removable = scene
             .targets
@@ -2509,7 +2439,7 @@ mod tests {
         let scene = chart(&bars);
         assert!(hinted(&scene).is_empty());
         assert!(matches!(
-            style_of(&scene, "VP 24"),
+            style_of(&scene, "Volumenprofil 24"),
             Some(TextStyle::Study(_))
         ));
 
@@ -2528,14 +2458,13 @@ mod tests {
         let scene = chart(&early);
         assert_eq!(
             hinted(&scene),
-            ["VP 24 · ohne Volumen", "Vol · ohne Volumen"]
+            ["Volumen fehlt  ×", "Volumenprofil 24  Volumen fehlt  ×"]
         );
-        assert!(
-            scene
-                .labels
-                .iter()
-                .any(|l| l.text.starts_with("VWAP  ") && matches!(l.style, TextStyle::Study(_)))
-        );
+        assert!(displayed_row(&scene, "VWAP", METRICS, 1.0).starts_with("VWAP  "));
+        assert!(matches!(
+            style_of(&scene, "VWAP"),
+            Some(TextStyle::Study(_))
+        ));
 
         // Ohne Kerzen (etwa beim Laden) kein Hinweis.
         let set = computed(&list, &[]);
@@ -2557,7 +2486,7 @@ mod tests {
             0..0,
         );
         assert!(hinted(&scene).is_empty());
-        assert!(style_of(&scene, "VP 24").is_some());
+        assert!(style_of(&scene, "Volumenprofil 24").is_some());
 
         // In leere Historie geschoben, Maus außerhalb: Die Legende zeigt die
         // letzte Kerze, die außerhalb des Bildes liegt und Volumen hat. Ihr
@@ -2586,12 +2515,10 @@ mod tests {
             0,
             50..150,
         );
-        assert_eq!(hinted(&scene), ["VP 24 · ohne Volumen"]);
+        assert_eq!(hinted(&scene), ["Volumenprofil 24  Volumen fehlt  ×"]);
         assert!(
-            scene
-                .labels
-                .iter()
-                .any(|l| l.text.starts_with("Vol  ") && l.style == TextStyle::Normal),
+            displayed_row(&scene, "Volumen", METRICS, 1.0).starts_with("Volumen  ")
+                && style_of(&scene, "Volumen") == Some(TextStyle::Normal),
             "{:?}",
             scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
@@ -2601,7 +2528,7 @@ mod tests {
         let layer = StudyLayer {
             outputs: set.outputs(),
         };
-        let narrow = ChartLayout::new(150, 700, 1.0, METRICS, 7);
+        let narrow = ChartLayout::new(210, 700, 1.0, METRICS, 7);
         let last = index.len() - 1;
         let mut scene = Scene::default();
         legend(
@@ -2616,8 +2543,10 @@ mod tests {
             0,
             0..index.len(),
         );
-        assert!(hinted(&scene).is_empty());
-        assert_eq!(style_of(&scene, "VP 24"), Some(TextStyle::Normal));
+        assert_eq!(hinted(&scene), ["Volumen fehlt  ×"], "nur beim Volumen");
+        for name in ["Volumenprofil 24", "VWAP"] {
+            assert_eq!(style_of(&scene, name), Some(TextStyle::Normal), "{name}");
+        }
     }
 
     // ---- Codex Analyse R1 -----------------------------------------------
@@ -2886,7 +2815,7 @@ mod tests {
                 scene
                     .labels
                     .iter()
-                    .any(|l| l.text.contains(NO_VOLUME_HINT) && l.style == TextStyle::Normal)
+                    .any(|l| l.text == NO_VOLUME_HINT && l.style == TextStyle::Faint)
             );
             assert_eq!(scene.targets[0].tag, TargetTag::RemoveIndicator(0));
         }
@@ -2940,12 +2869,6 @@ mod tests {
         let layout = ChartLayout::new(240, 700, 1.0, METRICS, 7).with_panes(1, 300);
         assert_eq!(layout.panes, 1);
         let scene = pane_scene(&bars, &set, &layout, None);
-        let width = |t: &str| i64::from(METRICS.box_width(t, 1.0));
-        let row = scene
-            .labels
-            .iter()
-            .find(|l| l.text.starts_with("MACD 12 26 9"))
-            .expect("Name in der Fläche");
         let last = bars.len() - 1;
         let all = value_parts(
             &set.outputs()[0],
@@ -2956,12 +2879,11 @@ mod tests {
             0,
         );
         assert_eq!(all.len(), 3);
-        assert_eq!(row.text, format!("MACD 12 26 9  {}", all[0].0));
-        assert_eq!(displayed_row(&scene, "MACD", METRICS, 1.), row.text);
-        assert!(
-            i64::from(layout.pad_x) + width(&row.text) + width(" ") + width(REMOVE_MARK)
-                <= i64::from(layout.plot.width)
+        assert_eq!(
+            displayed_row(&scene, "MACD", METRICS, 1.),
+            format!("MACD 12 26 9  {}", all[0].0)
         );
+        assert!(remove_mark_right(&scene) <= i64::from(layout.plot.width));
         assert!(
             scene
                 .targets
@@ -2977,25 +2899,32 @@ mod tests {
             ("-3.550".into(), TextStyle::Study(1)),
             ("-0.807".into(), TextStyle::Down),
         ];
-        let fits = |max: usize| move |t: &str| t.chars().count() <= max;
-        let fitted_row =
-            |name: &str, values: &[(String, TextStyle)], fits: &dyn Fn(&str) -> bool| {
-                LegendRow::fitted(name, TextStyle::Study(0), values, fits).map(|row| row.text)
-            };
-        assert_eq!(
-            fitted_row("MACD 12 26 9", &parts, &fits(40)).unwrap(),
-            "MACD 12 26 9  -4.357  -3.550  -0.807"
-        );
-        assert_eq!(
-            fitted_row("MACD 12 26 9", &parts, &fits(30)).unwrap(),
-            "MACD 12 26 9  -4.357  -3.550"
-        );
-        assert_eq!(
-            fitted_row("MACD 12 26 9", &parts, &fits(12)).unwrap(),
-            "MACD 12 26 9"
-        );
-        assert_eq!(fitted_row("MACD 12 26 9", &parts, &fits(11)), None);
-        assert_eq!(fitted_row("ATR 14", &[], &fits(6)).unwrap(), "ATR 14");
+        let layout = ChartLayout::new(900, 700, 1.0, METRICS, 7);
+        let text = PlotText::new(&layout, METRICS);
+        let name = "MACD 12 26 9";
+        let shown = |parts: &[(String, TextStyle)], width: i64| -> Vec<String> {
+            let values = value_pieces(parts.to_vec());
+            row_pieces(name, TextStyle::Study(0), values, &text, width)
+                .into_iter()
+                .map(|p| p.text)
+                .collect()
+        };
+        // Breite, bei der Name und die ersten `n` Werte samt × genau passen.
+        let exact = |n: usize| {
+            let mut row = vec![piece(name, Face::Body, TextStyle::Study(0), 0.0)];
+            row.extend(value_pieces(parts[..n].to_vec()));
+            let mark = text.gap(REMOVE_GAP_LOGICAL + REMOVE_PAD_LOGICAL);
+            text.left + text.row_width(&row) + mark + text.width(REMOVE_MARK, Face::Mono)
+        };
+        let all = [name, "-4.357", "-3.550", "-0.807"];
+        assert_eq!(shown(&parts, exact(3)), all);
+        assert_eq!(shown(&parts, exact(3) - 1), all[..3]);
+        assert_eq!(shown(&parts, exact(0)), all[..1]);
+        // Passt nicht einmal der Name, bleibt er gekürzt vor dem ×.
+        let short = shown(&parts, exact(0) - 1);
+        assert_eq!(short.len(), 1);
+        assert!(short[0].ends_with('…'), "{short:?}");
+        assert_eq!(shown(&[], 900), all[..1]);
     }
 
     #[test]
@@ -3275,20 +3204,13 @@ mod tests {
         );
         assert!(legend_box.is_some());
         let pw = i64::from(layout.plot.width);
-        let width = |t: &str| i64::from(METRICS.box_width(t, 1.0));
-        let row = scene
-            .labels
-            .iter()
-            .find(|l| l.text.starts_with("MACD 12 26 9"))
-            .expect("Zeile des MACD");
         let all = value_parts(&set.outputs()[1], &bars, (last, last), &format, 3, 0);
         assert_eq!(all.len(), 3);
-        assert!(row.text.len() > "MACD 12 26 9".len(), "{}", row.text);
         let all: Vec<_> = all.into_iter().map(|v| v.0).collect();
         let text = displayed_row(&scene, "MACD", METRICS, 1.);
         assert_ne!(text, format!("MACD 12 26 9  {}", all.join("  ")));
-        assert_eq!(text, row.text);
-        assert!(i64::from(layout.pad_x) + width(&row.text) + width(" ") + width(REMOVE_MARK) <= pw);
+        assert!(text.len() > "MACD 12 26 9".len(), "{text}");
+        assert!(remove_mark_right(&scene) <= pw);
         let right = i64::from(layout.plot.x0) + pw;
         let marks: Vec<_> = scene
             .targets
