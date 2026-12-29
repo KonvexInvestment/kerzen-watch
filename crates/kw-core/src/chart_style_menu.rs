@@ -1,27 +1,27 @@
 //! Menü der Darstellung unter ihrem Feld in der Kopfleiste
-//! ([`crate::topbar`]): je Art aus [`ChartStyle::ALL`] eine Zeile mit
-//! Haken bei der aktiven, Namen und kurzer Beschreibung. Ein Klick wählt die
-//! Art für die aktive Zelle; das Menü schließt dann.
+//! ([`crate::topbar`]): je Art aus [`ChartStyle::ALL`] eine Zeile mit dem
+//! Symbol aus der Kopfleiste, Namen, kurzer Beschreibung und einem Haken bei
+//! der aktiven. Ein Klick wählt die Art für die aktive Zelle; das Menü
+//! schließt dann.
 //!
 //! ```text
-//! ┌────────────────────────────────────────────────┐
-//! │ Darstellung                                    │
-//! ├────────────────────────────────────────────────┤
-//! │ ✓ Kerzen       Körper und Docht                │
-//! │   Balken       Eröffnung links, Schluss rechts │
-//! │   Linie        Schlusskurse                    │
-//! │   Fläche       Schlusskurse, gefüllt           │
-//! │   Heikin-Ashi  Geglättete Kerzen               │
-//! └────────────────────────────────────────────────┘
+//! ┌───────────────────────────────────────────────────┐
+//! │ Darstellung                                       │
+//! │ ▯▮  Kerzen       Körper und Docht               ✓ │
+//! │ ├┤  Balken       Eröffnung links, Schluss rechts   │
+//! │ ╱╲  Linie        Schlusskurse                      │
+//! │ ◿   Fläche       Schlusskurse, gefüllt             │
+//! │ ▖▘  Heikin-Ashi  Geglättete Kerzen                 │
+//! └───────────────────────────────────────────────────┘
 //! ```
 
 use crate::chart::PAD_Y_LOGICAL;
 use crate::chart_style::ChartStyle;
-use crate::geometry::{Ink, Scene, TextStyle};
+use crate::geometry::{DrawingColor, Face, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::topbar::{UiBox, area, overlay, push_ui_line};
-use crate::{Face, ui};
+use crate::topbar::{POPOVER_GAP_LOGICAL, UiBox, area, push_ui_line, style_icon, ui_width};
+use crate::ui;
 
 /// Überschrift des Menüs.
 pub const CHART_STYLE_TITLE: &str = "Darstellung";
@@ -53,12 +53,13 @@ pub struct ChartStyleMenuLayout {
     rows: Vec<(UiBox, ChartStyle)>,
     /// Aktive Art (mit Haken).
     current: ChartStyle,
+    pad: i64,
     /// Abstand des Namens und der Beschreibung vom linken Rand.
     name_x: i64,
     desc_x: i64,
     /// Mit Beschreibungen (sonst zu schmal).
     with_desc: bool,
-    row_pad: i64,
+    header_h: i64,
 }
 
 impl ChartStyleMenuLayout {
@@ -73,52 +74,55 @@ impl ChartStyleMenuLayout {
         current: ChartStyle,
     ) -> Option<ChartStyleMenuLayout> {
         let scale = normalize_scale(scale);
-        let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
-        let pad = (10.0 * scale).round() as i64;
-        let pad_y = (if f64::from(win_h) >= 260.0 * scale {
-            9.0
+        let px = |n: f64| (n * scale).round() as i64;
+        let pad = px(12.0);
+        let pad_y = px(if f64::from(win_h) >= 260.0 * scale {
+            8.0
         } else {
             PAD_Y_LOGICAL
-        } * scale)
-            .round() as i64;
-        let box_h = i64::from(metrics.box_height(scale));
-        let row_h = box_h + 2 * pad_y;
-        let check_w = (18.0 * scale).round() as i64;
-        let col_gap = (14.0 * scale).round() as i64;
+        });
+        let row_h = i64::from(metrics.box_height(scale)) + 2 * pad_y;
         let sep = scale.round().max(1.0) as i64;
         let widest = |f: fn(ChartStyle) -> &'static str| {
             ChartStyle::ALL
                 .iter()
-                .map(|&s| text_w(f(s)))
+                .map(|&s| ui_width(f(s), Face::Body, metrics, scale))
                 .max()
                 .unwrap_or(0)
         };
+        let name_x = pad + px(16.0 + 10.0);
         let name_w = widest(ChartStyle::label);
-        let desc_w = widest(description);
+        let desc_x = name_x + name_w + px(16.0);
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
+        // Rechts Platz für den Haken.
         let width_with = |desc: bool| {
-            let rows_w = check_w + name_w + if desc { col_gap + desc_w } else { 0 };
-            rows_w.max(text_w(CHART_STYLE_TITLE)) + 2 * pad
+            let end = if desc {
+                desc_x + widest(description)
+            } else {
+                name_x + name_w
+            };
+            end + px(11.0 + 12.0) + pad
         };
         // In schmalen Fenstern ohne Beschreibung.
         let with_desc = width_with(true) <= ww;
         let w = width_with(with_desc);
-        let header_h = row_h;
-        let h = header_h + sep + ChartStyle::ALL.len() as i64 * row_h + pad_y;
+        let h = row_h + ChartStyle::ALL.len() as i64 * row_h + px(4.0);
         if w > ww || h > wh {
             return None;
         }
         let (ax, ay, aw, ah) = anchor;
-        let margin = (4.0 * scale).round() as i64;
+        let margin = px(4.0);
         let mx = margin.min((ww - w).max(0) / 2);
         let my = margin.min((wh - h).max(0) / 2);
         let x0 = (ax + aw - w).clamp(mx, ww - w - mx);
-        let y0 = (ay + ah + (4.0 * scale).round() as i64).clamp(my, wh - h - my);
-        let top = y0 + header_h + sep;
+        let y0 = (ay + ah + px(POPOVER_GAP_LOGICAL)).clamp(my, wh - h - my);
         let rows = ChartStyle::ALL
             .iter()
             .enumerate()
-            .map(|(k, &s)| ((x0 + sep, top + k as i64 * row_h, w - 2 * sep, row_h), s))
+            .map(|(k, &s)| {
+                let y = y0 + row_h + k as i64 * row_h;
+                ((x0 + sep, y, w - 2 * sep, row_h), s)
+            })
             .collect();
         Some(ChartStyleMenuLayout {
             x0,
@@ -129,10 +133,11 @@ impl ChartStyleMenuLayout {
             metrics,
             rows,
             current,
-            name_x: pad + check_w,
-            desc_x: pad + check_w + name_w + col_gap,
+            pad,
+            name_x,
+            desc_x,
             with_desc,
-            row_pad: pad_y,
+            header_h: row_h,
         })
     }
 
@@ -161,79 +166,56 @@ pub fn chart_style_menu_scene(
     scene: &mut Scene,
 ) {
     let scene = scene.layer();
-    let sep = l.scale.round().max(1.0) as i64;
-    let pad = (10.0 * l.scale).round() as i64;
-    let pad_y = l.row_pad;
-    let box_h = i64::from(l.metrics.box_height(l.scale));
-    let header_h = box_h + 2 * pad_y;
+    let s = l.scale;
+    let box_h = i64::from(l.metrics.box_height(s));
     let clip = area(l.x0, l.y0, l.width, l.height);
 
-    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0 + header_h, l.width, sep, Ink::Axis));
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), s);
     ui::text(
         scene,
-        (l.x0 + pad, l.y0, l.width - 2 * pad, header_h),
+        (l.x0 + l.pad, l.y0, l.width - 2 * l.pad, l.header_h),
         box_h,
         CHART_STYLE_TITLE,
-        Face::Title,
-        TextStyle::Strong,
+        Face::Caption,
+        TextStyle::Normal,
     );
 
-    let stroke = (1.6 * l.scale).max(1.0) as f32;
-    for &((rx, ry, rw, rh), style) in &l.rows {
+    let strong = Ink::Drawing(DrawingColor::Gray);
+    for &(row, style) in &l.rows {
+        let (_, ry, _, rh) = row;
         let chosen = style == l.current;
-        ui::menu_row(
+        ui::menu_row(scene, row, s, chosen, hover == Some(style));
+        let cy = ry as f64 + rh as f64 * 0.5;
+        let at = ((l.x0 + l.pad) as f64 + 8.0 * s, cy);
+        style_icon(
             scene,
-            (rx, ry, rw, rh),
-            l.scale,
-            chosen,
-            hover == Some(style),
+            style,
+            at,
+            s,
+            if chosen { strong } else { Ink::Icon },
+            clip,
         );
         if chosen {
-            // Haken links in der Zeile.
-            let cx = (l.x0 + pad) as f64;
-            let cy = ry as f64 + rh as f64 * 0.5;
-            let s = l.scale;
-            push_ui_line(
-                scene,
-                cx,
-                cy,
-                cx + 3.5 * s,
-                cy + 3.5 * s,
-                stroke,
-                Ink::Accent,
-                clip,
-            );
-            push_ui_line(
-                scene,
-                cx + 3.5 * s,
-                cy + 3.5 * s,
-                cx + 10.0 * s,
-                cy - 4.0 * s,
-                stroke,
-                Ink::Accent,
-                clip,
-            );
+            // Haken rechts in der Zeile.
+            let x = (l.x0 + l.width - l.pad) as f64;
+            let corner = (x - 7.0 * s, cy + 4.0 * s);
+            for (px, py) in [(x - 11.0 * s, cy), (x, cy - 4.0 * s)] {
+                let width = (1.6 * s).max(1.0) as f32;
+                push_ui_line(scene, px, py, corner.0, corner.1, width, strong, clip);
+            }
         }
-        let name_style = if chosen {
-            TextStyle::Crosshair
-        } else {
-            TextStyle::Strong
-        };
         ui::text(
             scene,
             (l.x0 + l.name_x, ry, l.desc_x - l.name_x, rh),
             box_h,
             style.label(),
             Face::Body,
-            name_style,
+            TextStyle::Strong,
         );
         if l.with_desc {
             ui::text(
                 scene,
-                (l.x0 + l.desc_x, ry, l.width - l.desc_x - pad / 2, rh),
+                (l.x0 + l.desc_x, ry, l.width - l.desc_x - l.pad, rh),
                 box_h,
                 description(style),
                 Face::Body,
@@ -289,17 +271,29 @@ mod tests {
             assert!(texts.contains(&s.label()), "{s:?}");
             assert!(texts.contains(&description(s)), "{s:?}");
         }
-        // Der Name der aktiven Art ist betont, ein Haken (zwei Striche) steht
-        // in ihrer Zeile, die überfahrene Zeile ist hinterlegt.
-        let active = menu.labels.iter().find(|t| t.text == "Balken").unwrap();
-        assert_eq!(active.style, TextStyle::Crosshair);
-        assert_eq!(menu.ui_strokes.len(), 2);
-        let ((_, ry, _, rh), _) = l.rows[1];
-        assert!(
+        // Jede Zeile beginnt mit ihrem Symbol; nur die aktive ist grau
+        // hinterlegt und trägt rechts einen Haken (zwei Striche).
+        let strokes = |k: usize, right: bool| {
+            let ((rx, ry, rw, rh), _) = l.rows[k];
+            let middle = (rx + rw / 2) as f32;
             menu.ui_strokes
                 .iter()
-                .all(|k| (ry as f32..(ry + rh) as f32).contains(&k.y0))
-        );
+                .filter(|s| (ry as f32..(ry + rh) as f32).contains(&s.y0))
+                .filter(|s| (s.x0 > middle) == right)
+                .count()
+        };
+        for (k, s) in ChartStyle::ALL.into_iter().enumerate() {
+            assert!(strokes(k, false) > 0, "{s:?}");
+            let check = if s == ChartStyle::Bars { 2 } else { 0 };
+            assert_eq!(strokes(k, true), check, "{s:?}");
+        }
+        let backs: Vec<i64> = menu
+            .overlays
+            .iter()
+            .filter(|o| o.ink == Ink::ActiveCell)
+            .map(|o| i64::from(o.y))
+            .collect();
+        assert_eq!(backs, [l.rows[1].0.1 + 2]);
         let ((hx, hy, hw, hh), _) = l.rows[2];
         let hovered = menu
             .overlays

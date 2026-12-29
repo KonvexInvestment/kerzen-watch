@@ -1034,7 +1034,7 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
     };
     assert_eq!(
         positions_entry(&w),
-        Some(("Positionen".to_owned(), Some(true)))
+        Some(("Positionen im Chart".to_owned(), Some(true)))
     );
     let off = Settings {
         positions: false,
@@ -1043,7 +1043,7 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
     w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, off);
     assert_eq!(
         positions_entry(&w),
-        Some(("Positionen".to_owned(), Some(false)))
+        Some(("Positionen im Chart".to_owned(), Some(false)))
     );
     for (now, want) in [(settings, false), (off, true)] {
         assert_eq!(

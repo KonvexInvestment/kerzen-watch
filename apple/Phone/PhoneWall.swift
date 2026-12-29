@@ -49,25 +49,27 @@ struct PhoneWall: View {
         let legacy = snapshot.grid == nil
         let request = detail || legacy ? nil : page.request(interval)
         let scopes = [WatchScope.all, .favorites] + snapshot.groups.map { .group($0.title) }
-        return VStack(spacing: compact ? 4 : 10) {
-            HStack(spacing: 8) {
+        return VStack(spacing: compact ? 4 : 8) {
+            HStack(spacing: 4) {
                 Button(action: close) {
-                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                    Image(systemName: "xmark").font(.body.weight(.medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
+                .padding(.leading, -14)
                 .accessibilityLabel("Raster schließen")
                 .accessibilityIdentifier("wall.close")
                 .keyboardShortcut(.cancelAction)
-                .floatingControls()
                 Menu {
                     Picker("Gruppe", selection: $scope) {
                         ForEach(scopes, id: \.self) { Text($0.title).tag($0) }
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Text(scope.title).font(.system(.headline, design: .rounded))
-                        Image(systemName: "chevron.down").font(.caption.bold())
+                        Text(scope.title).font(.headline)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            .foregroundStyle(Ink.muted)
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Gruppe")
                 .accessibilityValue(scope.title)
@@ -101,11 +103,10 @@ struct PhoneWall: View {
                         .accessibilityIdentifier("wall.size")
                     }
                 }
-                .padding(.horizontal, 6)
-                .floatingControls()
                 if compact { paging(page, rows) }
             }
-            .font(.body.weight(.medium))
+            .buttonStyle(.plain)
+            .foregroundStyle(Ink.bright)
             .lineLimit(1).minimumScaleFactor(0.7)
             if legacy {
                 Label("Tagesverläufe · Kerzen ab Mac-Build 6", systemImage: "info.circle")
@@ -138,7 +139,7 @@ struct PhoneWall: View {
                 }
             }
         }
-        .padding(.horizontal, isPad ? 18 : 10)
+        .padding(.horizontal, isPad ? 24 : 16)
         .padding(.vertical, compact ? 2 : 8)
         .onChange(of: scope) { anchor = nil }
         .onChange(of: scopes) { if !scopes.contains(scope) { scope = .all } }
@@ -147,37 +148,39 @@ struct PhoneWall: View {
     }
 
     private func menuLabel(_ text: String) -> some View {
-        HStack(spacing: 3) {
-            Text(text)
-            Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+        HStack(spacing: 4) {
+            Text(text).font(.subheadline).monospacedDigit()
+            Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(Ink.muted)
         }
         .frame(minWidth: 48, minHeight: 44)
         .padding(.horizontal, 4)
+        .contentShape(Rectangle())
     }
 
     private func paging(_ page: ChartPage, _ rows: [Quote]) -> some View {
         HStack(spacing: 0) {
             Button { turn(page, rows, by: -1) } label: {
-                Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                Image(systemName: "chevron.left").chartTool()
             }
             .accessibilityLabel("Vorige Seite")
             .accessibilityIdentifier("wall.previous")
             .keyboardShortcut(.leftArrow, modifiers: .command)
             .disabled(page.index == 0)
-            Text("\(page.index + 1) / \(page.total)")
-                .font(.subheadline.monospacedDigit().weight(.medium))
+            Text("\(page.index + 1) von \(page.total)")
+                .font(.footnote).monospacedDigit().foregroundStyle(Ink.muted)
                 .lineLimit(1).minimumScaleFactor(0.65)
                 .accessibilityLabel("Seite \(page.index + 1) von \(page.total)")
                 .accessibilityIdentifier("wall.page")
             Button { turn(page, rows, by: 1) } label: {
-                Image(systemName: "chevron.right").frame(width: 44, height: 44)
+                Image(systemName: "chevron.right").chartTool()
             }
             .accessibilityLabel("Nächste Seite")
             .accessibilityIdentifier("wall.next")
             .keyboardShortcut(.rightArrow, modifiers: .command)
             .disabled(page.index + 1 >= page.total)
         }
-        .floatingControls()
+        .buttonStyle(.plain)
+        .padding(.trailing, -12)
     }
 
     private func turn(_ page: ChartPage, _ rows: [Quote], by delta: Int) {
@@ -192,7 +195,8 @@ struct PhoneWall: View {
     private func tiles(_ page: ChartPage, _ snapshot: Snapshot, _ rows: [Quote]) -> some View {
         let charts = Dictionary(uniqueKeysWithValues: (snapshot.grid ?? [])
             .filter { $0.interval == interval }.map { ($0.id, $0) })
-        let gap: CGFloat = 9
+        // Die Haarlinie liegt in der Mitte des Abstands.
+        let gap: CGFloat = 20
         return GeometryReader { geo in
             let width = max(1, (geo.size.width + gap) / CGFloat(page.columns) - gap)
             let height = max(1, (geo.size.height + gap) / CGFloat(page.rowCount) - gap)
@@ -216,8 +220,7 @@ struct PhoneWall: View {
                                               offline: reader.cached, compact: height < 147,
                                               width: width)
                                         .frame(width: width, height: height)
-                                        .panel(radius: 16)
-                                        .contentShape(.rect(cornerRadius: 16))
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("\(quote.name), \(quote.priceText), \(quote.change)")
@@ -233,6 +236,16 @@ struct PhoneWall: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .background(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    ForEach(1..<max(1, page.rowCount), id: \.self) { row in
+                        ChartRule().offset(y: CGFloat(row) * (height + gap) - gap / 2)
+                    }
+                    ForEach(1..<max(1, page.columns), id: \.self) { column in
+                        ChartRule(vertical: true).offset(x: CGFloat(column) * (width + gap) - gap / 2)
+                    }
+                }
+            }
         }
     }
 }
@@ -248,18 +261,28 @@ private struct PhoneTile: View {
     let width: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 8) {
-            HStack(spacing: 5) {
-                Text(quote.name).font(.system(.headline, design: .rounded))
-                Spacer(minLength: 0)
-                if quote.stale {
-                    Image(systemName: "clock").foregroundStyle(Ink.warning)
-                        .accessibilityLabel("Kurs veraltet")
+        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+            let header = compact || width > 300
+                ? AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
+            header {
+                HStack(spacing: 5) {
+                    Text(quote.name).font(.subheadline.weight(.semibold))
+                    if quote.stale {
+                        Image(systemName: "clock").font(.caption).foregroundStyle(Ink.warning)
+                            .accessibilityLabel("Kurs veraltet")
+                    }
                 }
-                if compact || width > 300 { price }
-                ChangeBadge(quote: quote)
+                .frame(maxWidth: compact || width > 300 ? .infinity : nil, alignment: .leading)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(quote.priceText)
+                        .font(compact ? .subheadline.weight(.semibold) : .title3.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(quote.stale ? Ink.muted : Ink.bright)
+                    ChangeBadge(quote: quote)
+                }
+                .layoutPriority(1)
             }
-            if !compact && width <= 300 { price }
             if let series, !series.bars.isEmpty {
                 PriceChart(series: series, window: ChartWindow(count: width < 220 ? 34 : 56),
                            type: plot, showVolume: false, showStudies: false, showsAxes: false)
@@ -268,8 +291,8 @@ private struct PhoneTile: View {
                         if !["live", "Testdaten"].contains(series.status) {
                             Text(series.status).font(.caption2.weight(.medium))
                                 .foregroundStyle(Ink.warning)
-                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(Ink.base.opacity(0.85), in: Capsule())
+                                .padding(.trailing, 5).padding(.top, 2)
+                                .background(Ink.base.opacity(0.85))
                         }
                     }
             } else if legacy && quote.spark.count > 1 {
@@ -285,13 +308,5 @@ private struct PhoneTile: View {
             }
         }
         .lineLimit(1).minimumScaleFactor(0.63)
-        .padding(compact ? 7 : 12)
-    }
-
-    private var price: some View {
-        Text(quote.priceText)
-            .font(.system(compact ? .subheadline : .title3, design: .rounded, weight: .semibold))
-            .monospacedDigit()
-            .foregroundStyle(quote.stale ? Ink.muted : Ink.bright)
     }
 }

@@ -50,7 +50,7 @@ struct ReadCourses: AppIntent {
 
 struct ReadMovers: AppIntent {
     static let title: LocalizedStringResource = "Größte Tagesbewegungen vorlesen"
-    static let description = IntentDescription("Nennt die größten prozentualen Bewegungen der ausgewählten Titel, unabhängig vom Vorzeichen.")
+    static let description = IntentDescription("Nennt die Titel deiner Auswahl, die heute am stärksten gestiegen oder gefallen sind.")
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<String> {
@@ -61,7 +61,7 @@ struct ReadMovers: AppIntent {
 
 struct ReadHoldings: AppIntent {
     static let title: LocalizedStringResource = "Depotkurse vorlesen"
-    static let description = IntentDescription("Benötigt eine eigene Freigabe auf diesem Gerät und eine aktive Depotfreigabe am Mac.")
+    static let description = IntentDescription("Liest die ersten Depotkurse vor. Dafür muss das Depot am Mac und in kerzen-watch unter „Siri & CarPlay“ freigegeben sein.")
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<String> {
@@ -72,7 +72,7 @@ struct ReadHoldings: AppIntent {
 
 struct ReadCourse: AppIntent {
     static let title: LocalizedStringResource = "Einzelkurs vorlesen"
-    static let description = IntentDescription("Ruft einen einzelnen Titel aus der Siri-Auswahl ab.")
+    static let description = IntentDescription("Liest den Kurs eines Titels aus deiner Auswahl für Siri vor.")
     static let authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     @Parameter(title: "Symbol", requestValueDialog: "Welchen Titel soll ich vorlesen?")

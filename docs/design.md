@@ -1,6 +1,6 @@
 # Gestaltung von kerzen-watch
 
-Gilt für Mac, Windows, iPhone, iPad, Apple Watch, Apple TV und Widget. Die Werte stehen in `crates/kw-render/src/color.rs` (`Palette`), `crates/kw-core/src/ui.rs` und `apple/Viewer/Design.swift` (`Ink`, `Space`). Neue Ansichten verwenden diese Rollen, keine eigenen Farbwerte.
+Gilt für Mac, Windows, iPhone, iPad, Apple Watch, Apple TV und Widget. Die Werte stehen in `crates/kw-render/src/color.rs` (`Palette`), `crates/kw-core/src/ui.rs` und `apple/Viewer/Design.swift` (`Ink`, `Space`). Das Kurswidget hat dieselben Werte als `CardInk` in `apple/Drive/CourseCard.swift`, weil es den Ordner Viewer nicht enthält. Neue Ansichten verwenden diese Rollen, keine eigenen Farbwerte.
 
 ## Leitgedanke
 

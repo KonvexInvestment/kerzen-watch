@@ -28,6 +28,8 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use kw_core::geometry::Face;
+use kw_core::ui::ui_width_px;
 use kw_core::{ChartLayout, Ink, Label, Scene, TextMetrics, TextStyle, Viewport, chart_scene};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -310,17 +312,25 @@ struct Shown {
 }
 
 /// Liest die Texte des Fadenkreuzes und prüft ihre Lage: jeder ganz in
-/// seinem Ausschnitt und im Fenster, keine zwei übereinander.
+/// seinem Ausschnitt und im Fenster, keine zwei übereinander. Die
+/// Buchstaben vor den Werten der Kerze sind zurückgenommen, gehören aber
+/// dazu.
 fn shown(scene: &Scene, layout: &ChartLayout, w: u32, h: u32) -> Shown {
     let cross: Vec<&Label> = scene
         .labels
         .iter()
-        .filter(|l| l.style == TextStyle::Crosshair)
+        .filter(|l| {
+            l.style == TextStyle::Crosshair
+                || (l.clip == layout.plot && ["O", "H", "L", "C"].contains(&l.text.as_str()))
+        })
         .collect();
     let box_h = i64::from(layout.box_h);
     let rect = |l: &Label| {
         let (x, y) = (i64::from(l.left), i64::from(l.top));
-        let width = i64::from(metrics().box_width(&l.text, layout.scale));
+        let width = match l.face {
+            Face::Mono => i64::from(metrics().box_width(&l.text, layout.scale)),
+            face => ui_width_px(&l.text, face, layout.scale),
+        };
         (x, y, x + width, y + box_h)
     };
     for l in &cross {

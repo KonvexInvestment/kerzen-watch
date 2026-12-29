@@ -137,6 +137,24 @@ fn variants_can_be_added_changed_and_removed_individually() {
 }
 
 #[test]
+fn one_switch_for_several_variants_turns_all_of_them_off() {
+    let mut lib = Library::default();
+    let mut chosen = vec![Sma(50), Volume, Sma(200)];
+    assert_eq!(lib.variants(&chosen, Sma(50)), 2);
+    assert_eq!(
+        lib.act(Hit::Toggle(Sma(50)), &mut chosen, 6),
+        Effect::Indicators
+    );
+    assert_eq!(chosen, [Volume]);
+    // Getippte Zahlen meinen genau diese Variante.
+    chosen = vec![Sma(50), Sma(200)];
+    lib.input("sma 200", &chosen);
+    assert_eq!(lib.variants(&chosen, Sma(200)), 1);
+    lib.act(Hit::Toggle(Sma(200)), &mut chosen, 6);
+    assert_eq!(chosen, [Sma(50)]);
+}
+
+#[test]
 fn invalid_values_never_modify_the_chart_and_decimal_factors_step_by_tenths() {
     let mut lib = Library::default();
     let mut chosen = vec![];

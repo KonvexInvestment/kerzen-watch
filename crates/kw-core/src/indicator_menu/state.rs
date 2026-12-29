@@ -315,6 +315,15 @@ impl Library {
         entries
     }
 
+    /// Aktive Varianten, für die die Zeile von `i` gemeinsam steht. Unter
+    /// „Aktiv“ und nach getippten Zahlen steht jede Zeile für sich.
+    pub(super) fn variants(&self, chosen: &[Indicator], i: Indicator) -> usize {
+        if self.filter == Filter::Active || self.query.chars().any(|c| c.is_ascii_digit()) {
+            return usize::from(chosen.contains(&i));
+        }
+        chosen.iter().filter(|c| c.same_kind(i)).count()
+    }
+
     fn refilter(&mut self, chosen: &[Indicator]) {
         self.first = 0;
         self.note = None;
@@ -425,7 +434,13 @@ impl Library {
                 return Effect::Favorites(self.favorites);
             }
             Hit::Toggle(i) => {
-                if !indicators::toggle(chosen, i) {
+                // Steht die Zeile für mehrere Varianten, schaltet sie alle aus.
+                let changed = if self.variants(chosen, i) > 1 {
+                    indicators::toggle_kind(chosen, i)
+                } else {
+                    indicators::toggle(chosen, i)
+                };
+                if !changed {
                     self.note = Some(LIMIT);
                     return Effect::None;
                 }

@@ -28,6 +28,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, Weekday};
 
 use crate::bar::{Bar, BarSize};
+use crate::chart::plot_text::PlotText;
 use crate::chart::{BarContext, ChartLayout, monday_of};
 use crate::geometry::{Direction, Fill, Ink, Label, Overlay, Scene, Stroke, TextStyle};
 use crate::holdings::{
@@ -990,7 +991,8 @@ fn draw_expiries(
 ) -> Vec<((i64, i64, i64, i64), Label)> {
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
-    let (pad_x, box_h) = (i64::from(layout.pad_x), i64::from(layout.box_h));
+    let box_h = i64::from(layout.box_h);
+    let plot_text = PlotText::new(layout, metrics);
     let scale = layout.scale;
     let ink = Ink::Line(LineKind::ExpectedMove);
     let mut placed: Vec<(i64, i64, i64, i64)> = taken.to_vec();
@@ -1017,7 +1019,7 @@ fn draw_expiries(
         if text.is_empty() {
             continue;
         }
-        let box_w = i64::from(metrics.box_width(text, scale)) + 2 * pad_x;
+        let box_w = plot_text.note_width(text);
         if box_w > pw {
             continue;
         }
@@ -1037,22 +1039,9 @@ fn draw_expiries(
         if top + box_h > ph {
             continue;
         }
-        let (Ok(l), Ok(t)) = (i32::try_from(left + pad_x), i32::try_from(top)) else {
-            continue;
-        };
-        let rect = (left, top, box_w, box_h);
-        placed.push(rect);
-        out.push((
-            rect,
-            Label {
-                face: Default::default(),
-                text: text.clone(),
-                left: p.x0.saturating_add(l),
-                top: p.y0.saturating_add(t),
-                style: TextStyle::Line(LineKind::ExpectedMove),
-                clip: p,
-            },
-        ));
+        placed.push((left, top, box_w, box_h));
+        let style = TextStyle::Line(LineKind::ExpectedMove);
+        out.extend(plot_text.note(text.clone(), left, top, style, p));
     }
     out
 }
@@ -2404,7 +2393,7 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].text, "Verfall 18.12.");
         assert_eq!(marks[0].style, TextStyle::Line(LineKind::ExpectedMove));
-        assert_eq!(marks[0].top, 0);
+        assert_eq!(marks[0].top, 8);
         assert!((marks[0].left as f32) < pw);
         // Ohne Optionen nichts davon.
         let bare = chart_scene(&data, &view, &layout, plain, None);
@@ -2525,7 +2514,7 @@ mod tests {
         };
         let (line, mark) = (find("▲"), find("Verfall"));
         let box_h = layout.box_h as i32;
-        assert_eq!(line.top, 0);
+        assert_eq!(line.top, 8);
         assert!(mark.top >= line.top + box_h, "{} {}", mark.top, line.top);
     }
 }

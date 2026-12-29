@@ -177,7 +177,7 @@ fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
 
 /// Hängt die Trennlinien zwischen den Zellen (`Ink::Axis`, Breite `sep`,
 /// über die ganze Fläche) an `scene` an und, bei mehr als einer Zelle,
-/// einen Rahmen der Dicke `sep` innen am Rand der Zelle `active`
+/// einen halb so dicken Rahmen innen am Rand der Zelle `active`
 /// (`Ink::Accent`). `cells` kommt aus [`cells`] mit derselben Fläche
 /// und demselben `sep`.
 ///
@@ -227,10 +227,11 @@ pub fn raster_scene(
     // zu reichen.
     let (x0, y0) = (i64::from(c.x0), i64::from(c.y0));
     let (x1, y1) = (end(c.x0, c.width), end(c.y0, c.height));
-    let top_end = (y0 + sep).min(y1);
-    let bottom_start = (y1 - sep).max(top_end);
-    let left_end = (x0 + sep).min(x1);
-    let right_start = (x1 - sep).max(left_end);
+    let line = (sep + 1) / 2;
+    let top_end = (y0 + line).min(y1);
+    let bottom_start = (y1 - line).max(top_end);
+    let left_end = (x0 + line).min(x1);
+    let right_start = (x1 - line).max(left_end);
     let mid = bottom_start - top_end;
     for frame in [
         overlay(x0, y0, x1 - x0, top_end - y0, Ink::Accent),
@@ -491,10 +492,10 @@ mod tests {
             assert_eq!(
                 frame,
                 [
-                    (x, y, w, 2),
-                    (x, y + h as i32 - 2, w, 2),
-                    (x, y + 2, 2, h - 4),
-                    (x + w as i32 - 2, y + 2, 2, h - 4),
+                    (x, y, w, 1),
+                    (x, y + h as i32 - 1, w, 1),
+                    (x, y + 1, 1, h - 2),
+                    (x + w as i32 - 1, y + 1, 1, h - 2),
                 ],
                 "Zelle {active}"
             );
@@ -508,8 +509,8 @@ mod tests {
                     }
                 }
             }
-            // Ring der Dicke 2: Fläche der Zelle minus ihr Inneres.
-            assert_eq!(pixels.len() as u32, w * h - (w - 4) * (h - 4));
+            // Ring der Dicke 1: Fläche der Zelle minus ihr Inneres.
+            assert_eq!(pixels.len() as u32, w * h - (w - 2) * (h - 2));
         }
         // Eine Nummer ohne Zelle: Trennlinien ja, Rahmen nein.
         let mut scene = Scene::default();
@@ -520,7 +521,7 @@ mod tests {
 
     #[test]
     fn the_frame_of_a_tiny_cell_stays_inside_it() {
-        // 2×1 auf 8 × 1 mit Rahmen 2: Zellen 3 × 1 ab x = 0 und x = 5. Der
+        // 2×1 auf 8 × 1 mit Rahmen 1: Zellen 3 × 1 ab x = 0 und x = 5. Der
         // Rahmen der zweiten ist nur sein oberes Stück, 3 × 1.
         let a = area(0, 0, 8, 1);
         let cs = cells(a, g(2, 1), 2);
@@ -530,11 +531,11 @@ mod tests {
         assert_eq!(of(&scene, Ink::Accent), [(5, 0, 3, 1)]);
         assert_eq!(of(&scene, Ink::Axis), [(3, 0, 2, 1)]);
         // 5 × 5 mit Rahmen 2: Ring ohne das mittlere Pixel.
-        let a = area(0, 0, 12, 5);
-        let cs = cells(a, g(2, 1), 2);
+        let a = area(0, 0, 14, 5);
+        let cs = cells(a, g(2, 1), 4);
         assert_eq!(cs[0], area(0, 0, 5, 5));
         let mut scene = Scene::default();
-        raster_scene(a, &cs, 0, 2, &mut scene);
+        raster_scene(a, &cs, 0, 4, &mut scene);
         assert_eq!(
             of(&scene, Ink::Accent),
             [(0, 0, 5, 2), (0, 3, 5, 2), (0, 2, 2, 1), (3, 2, 2, 1)]

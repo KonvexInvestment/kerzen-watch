@@ -2,12 +2,21 @@
 //!
 //! Öffnet sich an der Mausposition im Chart oder auf der Preisachse, klemmt
 //! sich ins Fenster ein und schaltet bei niedrigen Fenstern automatisch auf
-//! kompakte Abstände um.
+//! kompakte Abstände um. Das Layout ordnet die Einträge selbst in drei
+//! Gruppen: Aktionen, Schalter, Löschen. Ein Tastenkürzel in Klammern am
+//! Ende einer Beschriftung ([`split_shortcut`]) steht rechtsbündig.
 
-use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
+use crate::alerts::fit_text;
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
+use crate::toolrail::split_shortcut;
 use crate::{Face, Ink, Scene, TextStyle, ui};
+
+/// Die übrigen Schalter heißen wie im Einstellungsmenü.
+pub use crate::settings::{
+    EXTENDED_HOURS_LABEL, GRID_LABEL, KEY_LEVELS_LABEL, POSITIONS_LABEL, SESSION_BREAKS_LABEL,
+};
+pub const LOG_SCALE_LABEL: &str = "Logarithmische Skala";
 
 /// Aktion eines Eintrags im Rechtsklick-Kontextmenü.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,19 +50,51 @@ pub enum ContextAction {
     ClearSymbolAlerts,
 }
 
+impl ContextAction {
+    /// Entfernt etwas und steht deshalb abgesetzt unten im Menü.
+    fn removes(&self) -> bool {
+        matches!(
+            self,
+            ContextAction::RemoveAlert(_)
+                | ContextAction::RemoveDrawing(_)
+                | ContextAction::ClearSymbolAlerts
+        )
+    }
+}
+
 /// Ein Eintrag oder eine Trennlinie im Kontextmenü.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextEntry {
     Item {
         label: String,
-        /// `Some(true)` → `●`, `Some(false)` → `○`, `None` → schlichter Befehl.
+        /// Stand eines Schalters, `None` bei einem schlichten Befehl.
         active: Option<bool>,
         action: ContextAction,
     },
+    /// Ohne Wirkung auf das Bild: Die Gruppen trennt das Layout.
     Separator,
 }
 
+/// Gruppen des Menüs von oben nach unten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Action,
+    Switch,
+    Remove,
+}
+
 impl ContextEntry {
+    fn group(&self) -> Option<Group> {
+        match self {
+            ContextEntry::Item {
+                active: Some(_), ..
+            } => Some(Group::Switch),
+            ContextEntry::Item { action, .. } if action.removes() => Some(Group::Remove),
+            ContextEntry::Item { .. } => Some(Group::Action),
+            ContextEntry::Separator => None,
+        }
+    }
+
     pub fn command(label: impl Into<String>, action: ContextAction) -> ContextEntry {
         ContextEntry::Item {
             label: label.into(),
@@ -76,7 +117,9 @@ struct MenuRow {
     top: i64,
     height: i64,
     text: String,
+    shortcut: Option<String>,
     active: Option<bool>,
+    group: Group,
     entry_index: usize,
 }
 
@@ -88,12 +131,16 @@ pub struct ContextMenuLayout {
     pub width: i64,
     pub height: i64,
     pad_x: i64,
-    pad_y: i64,
     scale: f64,
     metrics: TextMetrics,
     rows: Vec<MenuRow>,
     separators: Vec<i64>,
 }
+
+/// Breite, die ein Schalter samt Abstand zum Text belegt, logisch.
+const SWITCH_LOGICAL: f64 = 28.0 + 24.0;
+/// Abstand zwischen Text und Tastenkürzel, logisch.
+const SHORTCUT_GAP_LOGICAL: f64 = 28.0;
 
 impl ContextMenuLayout {
     pub fn new(
@@ -104,93 +151,89 @@ impl ContextMenuLayout {
         metrics: TextMetrics,
         entries: &[ContextEntry],
     ) -> Option<ContextMenuLayout> {
-        if entries.is_empty() {
-            return None;
-        }
         let scale = normalize_scale(scale);
-        let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
+        let px = |logical: f64| (logical * scale).round() as i64;
+        let pad_x = px(14.0);
         let box_h = i64::from(metrics.box_height(scale));
-        let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
+        let text_w = |t: &str| ui::ui_width_px(t, Face::Body, scale);
+        let key_w = |t: &str| ui::ui_width_px(t, Face::Caption, scale);
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
-        let normal_pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
-        let tight_pad_y = (1.0 * scale).round().max(1.0) as i64;
 
-        let formatted: Vec<_> = entries
+        let mut rows: Vec<MenuRow> = entries
             .iter()
-            .map(|e| match e {
-                ContextEntry::Item { label, active, .. } => Some((label, *active)),
-                ContextEntry::Separator => None,
+            .enumerate()
+            .filter_map(|(entry_index, entry)| {
+                let ContextEntry::Item { label, active, .. } = entry else {
+                    return None;
+                };
+                let (text, key) = split_shortcut(label);
+                Some(MenuRow {
+                    top: 0,
+                    height: 0,
+                    text: text.to_owned(),
+                    shortcut: key.map(str::to_owned),
+                    active: *active,
+                    group: entry.group()?,
+                    entry_index,
+                })
             })
             .collect();
+        rows.sort_by_key(|r| r.group);
 
-        let max_text_w = formatted
-            .iter()
-            .flatten()
-            .map(|(t, on)| {
-                text_w(t)
-                    + if on.is_some() {
-                        (36.0 * scale).round() as i64
-                    } else {
-                        0
-                    }
-            })
-            .max()
-            .unwrap_or(0);
-        let w = max_text_w + 4 * pad_x;
-        if w > ww {
-            return None;
+        // Platz rechts vom Text für Schalter oder Kürzel.
+        let tail = |r: &MenuRow| match (&r.shortcut, r.active) {
+            (_, Some(_)) => px(SWITCH_LOGICAL),
+            (Some(key), None) => px(SHORTCUT_GAP_LOGICAL) + key_w(key),
+            (None, None) => 0,
+        };
+        let content = rows.iter().map(|r| text_w(&r.text) + tail(r)).max()?;
+        let w = (content + 2 * pad_x).max(px(200.0)).min(ww);
+        for r in &mut rows {
+            let room = w - 2 * pad_x - tail(r);
+            r.text = fit_text(&r.text, room, &text_w);
+            if r.text.is_empty() {
+                return None;
+            }
         }
 
         // Normale → kompakte → enge Zeilenhöhe probieren; passt selbst die enge
-        // nicht komplett, entfallen Trennlinien zuerst, danach nur so viele
-        // Zeilen wie ins Fenster passen (mindestens die primären Aktionen oben).
-        for (pad_y, keep_seps) in [
-            ((9.0 * scale).round() as i64, true),
-            (normal_pad_y, true),
-            (compact_pad_y, true),
-            (tight_pad_y, true),
-            (tight_pad_y, false),
+        // nicht komplett, entfallen Trennlinien zuerst, danach Schalter von
+        // unten (sie stehen auch in den Einstellungen), zuletzt Befehle.
+        for (pad_y, sep_h) in [
+            (px(7.0), px(9.0)),
+            (px(4.0), px(7.0)),
+            (px(2.0).max(1), px(5.0).max(3)),
+            (px(1.0).max(1), px(5.0).max(3)),
+            (px(1.0).max(1), 0),
         ] {
             let row_h = box_h + 2 * pad_y;
-            let sep_h = if keep_seps {
-                (5.0 * scale).round().max(3.0) as i64
-            } else {
-                0
-            };
-            let mut rows = Vec::new();
-            let mut separators = Vec::new();
-            let mut top = pad_y;
-            for (idx, item) in formatted.iter().enumerate() {
-                match item {
-                    Some((text, active)) => {
-                        rows.push(MenuRow {
-                            top,
-                            height: row_h,
-                            text: (*text).clone(),
-                            active: *active,
-                            entry_index: idx,
-                        });
-                        top += row_h;
+            let edge = pad_y.min(px(6.0));
+            let mut kept = rows.clone();
+            loop {
+                let mut separators = Vec::new();
+                let mut top = edge;
+                let mut group = kept[0].group;
+                for r in &mut kept {
+                    if r.group != group {
+                        group = r.group;
+                        if sep_h > 0 {
+                            separators.push(top + sep_h / 2);
+                            top += sep_h;
+                        }
                     }
-                    None if keep_seps && !rows.is_empty() => {
-                        separators.push(top + sep_h / 2);
-                        top += sep_h;
+                    (r.top, r.height) = (top, row_h);
+                    top += row_h;
+                }
+                let h = top + edge;
+                if h > wh {
+                    if sep_h > 0 || kept.len() == 1 {
+                        break;
                     }
-                    None => {}
+                    let last_switch = kept.iter().rposition(|r| r.group == Group::Switch);
+                    kept.remove(last_switch.unwrap_or(kept.len() - 1));
+                    continue;
                 }
-            }
-            let mut h = top + pad_y;
-            if h > wh && !keep_seps {
-                // Auf extrem niedrigen Fenstern (z. B. 193 px) nur die obersten
-                // Einträge behalten, die vollständig hineinpassen.
-                while rows.len() > 1 && h > wh {
-                    rows.pop();
-                    h = rows.last().map_or(2 * pad_y, |r| r.top + r.height + pad_y);
-                }
-            }
-            if h <= wh && !rows.is_empty() {
-                let margin = (4.0 * scale).round() as i64;
+                let margin = px(4.0);
                 let mx = margin.min((ww - w).max(0) / 2);
                 let my = margin.min((wh - h).max(0) / 2);
                 let ax = anchor.0.round() as i64;
@@ -211,10 +254,9 @@ impl ContextMenuLayout {
                     width: w,
                     height: h,
                     pad_x,
-                    pad_y,
                     scale,
                     metrics,
-                    rows,
+                    rows: kept,
                     separators,
                 });
             }
@@ -245,6 +287,7 @@ pub fn context_menu_scene(l: &ContextMenuLayout, hover: Option<usize>, scene: &m
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
+    let line_h = i64::from(l.metrics.box_height(l.scale));
     ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
     for &sy in &l.separators {
         scene.overlays.extend(crate::topbar::overlay(
@@ -256,33 +299,25 @@ pub fn context_menu_scene(l: &ContextMenuLayout, hover: Option<usize>, scene: &m
         ));
     }
     for r in &l.rows {
-        let is_hover = hover == Some(r.entry_index);
+        let hover = hover == Some(r.entry_index);
         let rect = (l.x0, l.y0 + r.top, l.width, r.height);
-        if is_hover {
-            ui::surface(
-                scene,
-                ui::inset(rect, l.pad_x, sep),
-                l.scale,
-                7.0,
-                Ink::HoverBack,
-            );
-        }
-        let inner = ui::inset(rect, 2 * l.pad_x, 0);
+        ui::menu_row(scene, rect, l.scale, false, hover);
+        let inner = ui::inset(rect, l.pad_x, 0);
         if let Some(on) = r.active {
             ui::switch(scene, inner, l.scale, on);
         }
-        ui::text(
-            scene,
-            inner,
-            i64::from(l.metrics.box_height(l.scale)),
-            &r.text,
-            Face::Body,
-            if is_hover || r.active == Some(true) {
-                TextStyle::Crosshair
-            } else {
-                TextStyle::Normal
-            },
-        );
+        if let Some(key) = &r.shortcut {
+            let w = ui::ui_width_px(key, Face::Caption, l.scale);
+            // Bis an die Kante offen, falls der Satz etwas breiter ausfällt.
+            let room = (inner.0 + inner.2 - w, rect.1, w + l.pad_x, rect.3);
+            ui::text(scene, room, line_h, key, Face::Caption, TextStyle::Faint);
+        }
+        let style = match r.group {
+            Group::Remove => ui::Control::Danger.style(hover),
+            Group::Switch if r.active == Some(false) && !hover => TextStyle::Normal,
+            Group::Action | Group::Switch => TextStyle::Strong,
+        };
+        ui::text(scene, inner, line_h, &r.text, Face::Body, style);
     }
 }
 
@@ -298,25 +333,24 @@ mod tests {
     #[test]
     fn context_menu_flips_inside_window_and_hits_rows() {
         let entries = vec![
-            ContextEntry::command("Alarm bei 500.00", ContextAction::AddPriceAlert(500.0)),
+            ContextEntry::command(
+                "Alarm bei 500.00 anlegen (Alt+A)",
+                ContextAction::AddPriceAlert(500.0),
+            ),
             ContextEntry::command(
                 "Horizontale Linie bei 500.00",
                 ContextAction::AddHorizontalLine(500.0),
             ),
             ContextEntry::Separator,
-            ContextEntry::toggle("Logarithmische Skala", true, ContextAction::ToggleLogScale),
-            ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
-            ContextEntry::toggle("Sitzungsgrenzen", false, ContextAction::ToggleSessionBreaks),
+            ContextEntry::toggle(LOG_SCALE_LABEL, true, ContextAction::ToggleLogScale),
+            ContextEntry::toggle(GRID_LABEL, true, ContextAction::ToggleGrid),
             ContextEntry::toggle(
-                "Levels: Vortag, Vorbörse, Nacht",
+                SESSION_BREAKS_LABEL,
                 false,
-                ContextAction::ToggleKeyLevels,
+                ContextAction::ToggleSessionBreaks,
             ),
-            ContextEntry::toggle(
-                crate::settings::POSITIONS_LABEL,
-                false,
-                ContextAction::TogglePositions,
-            ),
+            ContextEntry::toggle(KEY_LEVELS_LABEL, false, ContextAction::ToggleKeyLevels),
+            ContextEntry::toggle(POSITIONS_LABEL, false, ContextAction::TogglePositions),
         ];
         // Klick nahe der rechten unteren Ecke klappt sauber ins Fenster hinein.
         let m = ContextMenuLayout::new((1190.0, 690.0), 1200, 700, 1.0, METRICS, &entries).unwrap();
@@ -336,12 +370,13 @@ mod tests {
         assert!(short.height <= 193);
         let mut scene = Scene::default();
         context_menu_scene(&short, Some(0), &mut scene);
-        assert_eq!(scene.all_labels().count(), 7);
+        // Sieben Einträge und das Kürzel.
+        assert_eq!(scene.all_labels().count(), 8);
         // Der Schalter „Positionen“ zeigt seinen Stand wie die Levels und
         // trifft über seine Zeile.
         let label = scene
             .all_labels()
-            .find(|t| t.text == "Positionen")
+            .find(|t| t.text == POSITIONS_LABEL)
             .expect("Eintrag Positionen");
         assert_eq!(label.style, TextStyle::Normal);
         assert_eq!(
@@ -349,7 +384,7 @@ mod tests {
             Some(7)
         );
         let on = [ContextEntry::toggle(
-            crate::settings::POSITIONS_LABEL,
+            POSITIONS_LABEL,
             true,
             ContextAction::TogglePositions,
         )];
@@ -360,6 +395,84 @@ mod tests {
             .all_labels()
             .map(|t| (t.text.as_str(), t.style))
             .collect();
-        assert_eq!(texts, [("Positionen", TextStyle::Crosshair)]);
+        assert_eq!(texts, [(POSITIONS_LABEL, TextStyle::Strong)]);
+    }
+
+    /// Zeilen als (Eintrag, Text) von oben nach unten.
+    fn rows(m: &ContextMenuLayout) -> Vec<(usize, &str)> {
+        m.rows
+            .iter()
+            .map(|r| (r.entry_index, r.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn removing_stays_apart_below_and_survives_low_windows() {
+        let entries = [
+            ContextEntry::command("Zeichnung löschen", ContextAction::RemoveDrawing(3)),
+            ContextEntry::command("Alarm bei 5 (Alt+A)", ContextAction::AddPriceAlert(5.0)),
+            ContextEntry::Separator,
+            ContextEntry::command("Preisskala automatisch", ContextAction::ResetPriceScale),
+            ContextEntry::toggle(LOG_SCALE_LABEL, false, ContextAction::ToggleLogScale),
+            ContextEntry::toggle(GRID_LABEL, true, ContextAction::ToggleGrid),
+        ];
+        for scale in [1.0, 1.5, 2.0] {
+            let side = (600.0 * scale) as u32;
+            let m = ContextMenuLayout::new((9.0, 9.0), side, side, scale, METRICS, &entries);
+            let m = m.unwrap();
+            assert_eq!(
+                rows(&m),
+                [
+                    (1, "Alarm bei 5"),
+                    (3, "Preisskala automatisch"),
+                    (4, LOG_SCALE_LABEL),
+                    (5, GRID_LABEL),
+                    (0, "Zeichnung löschen"),
+                ]
+            );
+            assert_eq!(m.separators.len(), 2);
+            for r in &m.rows {
+                let y = (m.y0 + r.top + r.height / 2) as f64;
+                assert_eq!(m.hit(m.x0 as f64 + 20.0, y), Some(r.entry_index));
+            }
+
+            let mut scene = Scene::default();
+            context_menu_scene(&m, None, &mut scene);
+            let label = |text: &str| scene.all_labels().find(|l| l.text == text).unwrap();
+            assert_eq!(label("Alarm bei 5").style, TextStyle::Strong);
+            assert_eq!(label("Zeichnung löschen").style, TextStyle::Down);
+            let key = label("Alt+A");
+            assert_eq!(key.style, TextStyle::Faint);
+            let key_end = i64::from(key.left) + ui::ui_width_px("Alt+A", Face::Caption, scale);
+            assert_eq!(key_end, m.x0 + m.width - m.pad_x, "rechtsbündig");
+        }
+        // Zu niedrig für alles: Schalter weichen, Befehle bleiben.
+        let low = ContextMenuLayout::new((9.0, 9.0), 600, 60, 1.0, METRICS, &entries).unwrap();
+        assert!(low.height <= 60);
+        assert_eq!(
+            rows(&low),
+            [
+                (1, "Alarm bei 5"),
+                (3, "Preisskala automatisch"),
+                (0, "Zeichnung löschen"),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_labels_shorten_in_narrow_windows() {
+        let entries = [
+            ContextEntry::command(
+                "Alarm an einer sehr langen Beschriftung (Alt+A)",
+                ContextAction::AddPriceAlert(1.0),
+            ),
+            ContextEntry::toggle(KEY_LEVELS_LABEL, true, ContextAction::ToggleKeyLevels),
+        ];
+        let m = ContextMenuLayout::new((9.0, 9.0), 220, 200, 1.0, METRICS, &entries).unwrap();
+        assert!(m.x0 >= 0 && m.x0 + m.width <= 220);
+        assert!(m.rows.iter().all(|r| r.text.ends_with('…')));
+        assert_eq!(m.rows[0].shortcut.as_deref(), Some("Alt+A"));
+        assert!(ContextMenuLayout::new((9.0, 9.0), 40, 200, 1.0, METRICS, &entries).is_none());
+        assert!(ContextMenuLayout::new((9.0, 9.0), 900, 200, 1.0, METRICS, &[]).is_none());
     }
 }

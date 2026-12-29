@@ -13,6 +13,7 @@
 
 use crate::bar::Bar;
 use crate::chart::ChartLayout;
+use crate::chart::plot_text::PlotText;
 use crate::continuous::RollMark;
 use crate::geometry::{Ink, Label, Scene, Stroke, TextStyle};
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL};
@@ -136,13 +137,13 @@ pub(crate) fn place_roll_labels(
 ) -> Vec<((i64, i64, i64, i64), Label)> {
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
-    let (pad_x, box_h) = (i64::from(layout.pad_x), i64::from(layout.box_h));
-    let scale = layout.scale;
-    let gap = (2.0 * scale).round() as i64;
+    let box_h = i64::from(layout.box_h);
+    let plot_text = PlotText::new(layout, metrics);
+    let gap = plot_text.gap(2.0);
     let mut placed: Vec<(i64, i64, i64, i64)> = taken.to_vec();
     let mut out = Vec::new();
     for RollAt { col, text } in shown {
-        let box_w = i64::from(metrics.box_width(&text, scale)) + 2 * pad_x;
+        let box_w = plot_text.note_width(&text);
         if box_w > pw {
             continue;
         }
@@ -161,22 +162,8 @@ pub(crate) fn place_roll_labels(
         if top + box_h > ph {
             continue;
         }
-        let (Ok(l), Ok(t)) = (i32::try_from(left + pad_x), i32::try_from(top)) else {
-            continue;
-        };
-        let rect = (left, top, box_w, box_h);
-        placed.push(rect);
-        out.push((
-            rect,
-            Label {
-                face: Default::default(),
-                text,
-                left: p.x0.saturating_add(l),
-                top: p.y0.saturating_add(t),
-                style: TextStyle::Normal,
-                clip: p,
-            },
-        ));
+        placed.push((left, top, box_w, box_h));
+        out.extend(plot_text.note(text, left, top, TextStyle::Normal, p));
     }
     out
 }
@@ -297,7 +284,7 @@ mod tests {
         assert!(texts.iter().all(|l| l.style == TextStyle::Normal));
         // Rechts der Linie, oben in der Fläche.
         assert!(texts[0].left as f32 > strokes[0].x0);
-        assert_eq!(texts[0].top, 0);
+        assert_eq!(texts[0].top, 8);
         // Ohne Rolls nichts davon.
         let bare = chart_scene(
             &data,

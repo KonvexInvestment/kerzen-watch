@@ -152,8 +152,7 @@ struct ConnectionLabel: View {
                 ? (reader.error == nil ? "Verbinden …" : "Offline")
                 : stale ? (reader.error == nil ? "Gespeichert" : "Offline") : "Mac"
             HStack(spacing: 6) {
-                Image(systemName: stale ? "clock.arrow.circlepath" : "checkmark.circle.fill")
-                    .foregroundStyle(stale ? Ink.warning : Ink.up)
+                Image(systemName: stale ? "clock.arrow.circlepath" : "checkmark")
                 Text(state)
                 if let date {
                     if !Calendar.current.isDate(date, inSameDayAs: time.date) {

@@ -601,18 +601,15 @@ impl ChartWindow {
         let size = window.inner_size();
         let choices = self.entry.choice_texts();
         let (header, is_err) = if self.entry.is_invalid() {
-            ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
+            ("Eingabe nicht erkannt, Esc bricht ab".to_owned(), true)
         } else if self.entry.text().is_empty() {
-            (
-                "Symbol, Zeitraum (5, 1h), Raster (2x2), #Gruppe oder /sma 50 tippen".to_owned(),
-                false,
-            )
+            (kw_core::topbar::SEARCH_HELP.to_owned(), false)
         } else if let Some(note) = self.entry.note() {
             (note.to_owned(), false)
         } else if choices.is_empty() {
-            ("Enter öffnet Eingabe – Esc bricht ab".to_owned(), false)
+            ("Enter öffnet, Esc bricht ab".to_owned(), false)
         } else {
-            ("Treffer (Klick oder ↑/↓ + Enter)".to_owned(), false)
+            (kw_core::topbar::SEARCH_KEYS.to_owned(), false)
         };
         let dd = SearchDropdownLayout::new(
             tb.symbol_box,
@@ -852,7 +849,7 @@ impl ChartWindow {
                     ));
                 } else {
                     entries.push(ContextEntry::command(
-                        "Linien-Alarm hinzufügen",
+                        "Linien-Alarm anlegen",
                         ContextAction::AddDrawingAlert(did),
                     ));
                 }
@@ -878,7 +875,7 @@ impl ChartWindow {
                 }
                 entries.push(ContextEntry::command(
                     format!(
-                        "Alarm bei {} (Alt+A)",
+                        "Alarm bei {} anlegen (Alt+A)",
                         self.panes[pane].price_text_exact(price)
                     ),
                     ContextAction::AddPriceAlert(price),
@@ -904,29 +901,29 @@ impl ChartWindow {
             ));
         }
         entries.push(ContextEntry::toggle(
-            "Logarithmische Skala",
+            kw_core::context_menu::LOG_SCALE_LABEL,
             self.panes[pane].log_scale(),
             ContextAction::ToggleLogScale,
         ));
         if self.can_switch() {
             entries.push(ContextEntry::toggle(
-                "Vor-/Nachbörse (ETH)",
+                kw_core::context_menu::EXTENDED_HOURS_LABEL,
                 settings.extended_hours,
                 ContextAction::ToggleExtendedHours,
             ));
         }
         entries.push(ContextEntry::toggle(
-            "Gitterlinien",
+            kw_core::context_menu::GRID_LABEL,
             settings.grid,
             ContextAction::ToggleGrid,
         ));
         entries.push(ContextEntry::toggle(
-            "Sitzungsgrenzen",
+            kw_core::context_menu::SESSION_BREAKS_LABEL,
             settings.session_breaks,
             ContextAction::ToggleSessionBreaks,
         ));
         entries.push(ContextEntry::toggle(
-            "Levels: Vortag, Vorbörse, Nacht",
+            kw_core::context_menu::KEY_LEVELS_LABEL,
             settings.key_levels,
             ContextAction::ToggleKeyLevels,
         ));

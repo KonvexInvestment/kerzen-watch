@@ -12,101 +12,84 @@ struct PhonePairing: View {
     @State private var scan = false
     @State private var scannerUnavailable = false
     @State private var replace = false
+    /// Der Code kam aus dem QR-Code. Dann bleibt nur die Adresse zu prüfen.
+    @State private var received = false
     @FocusState private var focus: Field?
     private enum Field { case address, code }
 
     private var ready: Bool {
         !busy && !form.host.isEmpty && Pairing.validCode(form.code.filter { !$0.isWhitespace })
     }
+    private var camera: Bool { DataScannerViewController.isSupported }
+    private var fresh: Bool { reader.link == nil }
 
     var body: some View {
         GeometryReader { geo in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: Space.section) {
                     if reader.pairing != nil {
                         Button("Abbrechen") { dismiss() }
-                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
                     }
-                    HStack(spacing: 10) {
-                        Brand().frame(width: 50, height: 50)
-                            .background(Ink.selected, in: .rect(cornerRadius: 15))
-                        Text("kerzen-watch").font(.system(.title2, design: .rounded, weight: .bold))
-                    }
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(reader.link == nil ? "Mit dem Mac verbinden" : "Neu koppeln")
-                            .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                    VStack(alignment: .leading, spacing: Space.medium) {
+                        if fresh {
+                            Brand().frame(width: 44, height: 44).padding(.leading, -Space.small)
+                        }
+                        Text(fresh ? "Mit dem Mac verbinden" : "Neu koppeln")
+                            .font(.title.weight(.semibold))
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("Verbinde beide Geräte mit Tailscale. Öffne kerzen-watch am Mac und wähle unter **⌘⇧K** „Zugriff starten“ oder „Neuer Code“.")
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if received {
+                        Text("Code übernommen. Prüfe die Mac-Adresse und tippe dann auf „\(action)“.")
                             .foregroundStyle(Ink.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        steps
                     }
-                    if DataScannerViewController.isSupported {
+                    if camera {
                         Button {
                             focus = nil
                             Task { await scanIfAllowed() }
                         } label: {
                             Label("QR-Code scannen", systemImage: "qrcode.viewfinder")
-                                .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(PairingButton(main: !ready && !busy))
                         .accessibilityIdentifier("pair.scan")
-                    } else {
-                        Label("QR-Code mit der Kamera öffnen oder Adresse und Code eingeben.", systemImage: "qrcode.viewfinder")
-                            .font(.subheadline).foregroundStyle(Ink.accent)
                     }
-                    VStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text("Mac-Adresse").font(.caption.weight(.medium)).foregroundStyle(Ink.muted)
-                            TextField("mac.beispiel.ts.net", text: $form.host)
-                                .autocorrectionDisabled().textInputAutocapitalization(.never)
-                                .keyboardType(.URL).submitLabel(.next)
-                                .focused($focus, equals: .address)
-                                .onSubmit { focus = .code }
-                                .accessibilityIdentifier("pair.host")
+                    VStack(alignment: .leading, spacing: Space.medium) {
+                        if camera && !received {
+                            Text("Oder von Hand eingeben").font(.subheadline).foregroundStyle(Ink.muted)
                         }
-                        .padding(16)
-                        Divider().padding(.leading, 16)
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text("Einmalcode").font(.caption.weight(.medium)).foregroundStyle(Ink.muted)
-                            SecureField("8 Ziffern", text: $form.code)
-                                .keyboardType(.asciiCapableNumberPad)
-                                .textContentType(.oneTimeCode)
-                                .focused($focus, equals: .code)
-                                .onSubmit { if ready { pair() } }
-                                .accessibilityIdentifier("pair.code")
+                        address
+                        code
+                        if let error = failure ?? (fresh ? reader.error : nil) {
+                            Label(error.localizedDescription, systemImage: "exclamationmark.circle")
+                                .font(.subheadline).foregroundStyle(Ink.warning)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(16)
-                    }
-                    .panel()
-                    if let error = failure ?? (reader.link == nil ? reader.error : nil) {
-                        Label(error.localizedDescription, systemImage: "exclamationmark.circle")
-                            .font(.callout).foregroundStyle(Ink.warning)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    VStack(alignment: .leading, spacing: 14) {
                         Button(action: pair) {
-                            HStack {
+                            HStack(spacing: Space.small) {
                                 if busy { ProgressView().tint(Ink.base) }
-                                Text(busy ? "Wird verbunden …" : reader.link == nil ? "Verbinden" : "Neu koppeln")
-                                if !busy { Image(systemName: "arrow.right") }
+                                Text(busy ? "Wird verbunden …" : action)
                             }
-                            .font(.headline).frame(maxWidth: .infinity, minHeight: 39)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(PairingButton(main: ready || busy))
                         .disabled(!ready)
                         .accessibilityIdentifier("pair.submit")
-                        Label("Nur Lesezugriff auf Kurslisten und Charts", systemImage: "lock.shield")
-                            .font(.footnote).foregroundStyle(Ink.muted)
                     }
+                    Label("kerzen-watch liest nur Kurslisten und Charts.", systemImage: "lock")
+                        .font(.footnote).foregroundStyle(Ink.muted)
                 }
                 .frame(maxWidth: 470)
-                .padding(.horizontal, 24).padding(.vertical, 30)
+                .padding(.horizontal, Space.section).padding(.vertical, Space.section)
                 .frame(maxWidth: .infinity, minHeight: geo.size.height)
                 .disabled(busy)
             }
             .scrollDismissesKeyboard(.interactively)
         }
         .background(PhoneBackground())
+        .onAppear { if ready { received = true } }
         .alert("Bisherige Verbindung ersetzen?", isPresented: $replace) {
             Button("Neu koppeln", role: .destructive, action: submit)
             Button("Abbrechen", role: .cancel) {}
@@ -121,15 +104,76 @@ struct PhonePairing: View {
         .sheet(isPresented: $scan) {
             PairingScanner { invite in
                 scan = false
-                if let invite { form = invite }
-                else { scannerUnavailable = true }
+                if let invite {
+                    form = invite
+                    received = true
+                } else { scannerUnavailable = true }
             }
         }
     }
 
+    private var action: String { fresh ? "Verbinden" : "Neu koppeln" }
+
+    private var steps: some View {
+        VStack(alignment: .leading, spacing: Space.medium) {
+            NumberedStep(1, "Tailscale auf dem Mac und diesem Gerät mit demselben Konto verbinden.")
+            NumberedStep(2, fresh
+                 ? "Am Mac in kerzen\u{2011}watch „Einstellungen“ → „Mobilgeräte verbinden“ öffnen und „Zugriff starten“ oder „Neuer Code“ wählen."
+                 : "Am Mac in kerzen\u{2011}watch „Einstellungen“ → „Mobilgeräte verbinden“ öffnen und „Neuer Code“ wählen.")
+            NumberedStep(3, camera
+                 ? "Den QR-Code vom Mac scannen."
+                 : "Den QR-Code mit der Kamera-App öffnen oder Adresse und Code eingeben.")
+        }
+    }
+
+    private var address: some View {
+        field("Mac-Adresse", .address) {
+            TextField("Mac-Adresse", text: $form.host, prompt: hint("mac.beispiel.ts.net"))
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                .keyboardType(.URL).submitLabel(.next)
+                .onSubmit { focus = .code }
+                .accessibilityIdentifier("pair.host")
+        }
+    }
+
+    /// Der Code gilt fünf Minuten und einmal. Lesbar vergleicht er sich leichter
+    /// mit der Anzeige am Mac.
+    private var code: some View {
+        field("Einmalcode", .code) {
+            TextField("Einmalcode", text: $form.code, prompt: hint("8 Ziffern"))
+                .font(.title2.weight(.semibold).monospacedDigit()).kerning(2)
+                .keyboardType(.asciiCapableNumberPad)
+                .textContentType(.oneTimeCode)
+                .onSubmit { if ready { pair() } }
+                .accessibilityIdentifier("pair.code")
+        }
+    }
+
+    private func hint(_ text: String) -> Text {
+        Text(text).font(.body).kerning(0).foregroundStyle(Ink.faint)
+    }
+
+    private func field(_ title: String, _ target: Field, @ViewBuilder input: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: Space.tight) {
+            Text(title).font(.footnote).foregroundStyle(Ink.muted).accessibilityHidden(true)
+            input()
+                .focused($focus, equals: target)
+                .frame(minHeight: 28)
+                .accessibilityLabel(title)
+        }
+        .padding(.horizontal, Space.edge).padding(.vertical, Space.medium)
+        .panel(radius: Space.controlRadius)
+        .overlay {
+            RoundedRectangle(cornerRadius: Space.controlRadius)
+                .strokeBorder(Ink.accent, lineWidth: 1.5).opacity(focus == target ? 1 : 0)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { focus = target }
+    }
+
     private func pair() {
         focus = nil
-        if reader.link == nil { submit() }
+        if fresh { submit() }
         else { replace = true }
     }
 
@@ -139,6 +183,40 @@ struct PhonePairing: View {
             return
         }
         scan = true
+    }
+}
+
+/// Ein Schritt einer Anleitung, die Ziffern stehen untereinander.
+struct NumberedStep: View {
+    let number: Int
+    let text: String
+    init(_ number: Int, _ text: String) { self.number = number; self.text = text }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.medium) {
+            Text("\(number)").monospacedDigit().fontWeight(.semibold).foregroundStyle(Ink.bright)
+                .frame(minWidth: 14, alignment: .leading)
+            Text(text).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Je Zustand trägt nur eine der beiden Schaltflächen den Akzent.
+private struct PairingButton: ButtonStyle {
+    let main: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(main ? Ink.base : enabled ? Ink.bright : Ink.faint)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(main ? Ink.accent : Ink.panel, in: .rect(cornerRadius: Space.controlRadius))
+            .contentShape(.rect(cornerRadius: Space.controlRadius))
+            .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
