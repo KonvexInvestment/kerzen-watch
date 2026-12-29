@@ -51,7 +51,7 @@ pub struct AlarmQuote {
 
 pub const FILE: &str = "watchlist.txt";
 /// Name der automatischen Gruppe der Positionen.
-pub const DEPOT: &str = "Depot";
+pub const DEPOT: &str = kw_core::sidebar::DEPOT_TITLE;
 /// Höchstens so viele eigene Gruppen.
 pub const MAX_GROUPS: usize = 12;
 /// Höchstens so viele Zeichen im Namen einer Gruppe.
@@ -64,7 +64,7 @@ pub const MAX_ITEMS: usize = 50;
 /// Kopf der Leiste.
 pub const TITLE: &str = "Watchlist";
 /// Hinweis unten in der Leiste.
-pub const HINT: &str = "Tasten    + Aufnehmen      − Entfernen";
+pub const HINT: &str = "Taste − entfernt das Symbol";
 
 const HEADER: &str = "# kerzen-watch Watchlist: ein Symbol je Zeile, etwa VX oder SPY@ARCA.\n\
                       # [Name] beginnt eine Gruppe; dahinter zu (eingeklappt) und aktiv.\n\
@@ -904,7 +904,7 @@ impl Watchlist {
         let q = self.quotes.iter().find(|q| q.key.eq_ignore_ascii_case(key));
         let problem = match q {
             Some(q) if q.stale => "Kurs veraltet",
-            Some(q) if q.delayed => "Nur verzögert",
+            Some(q) if q.delayed => "Nur verzögerter Kurs",
             Some(q) if q.status == QuoteStatus::Live && q.quote.last.is_some() => "",
             Some(QuoteRow {
                 status: QuoteStatus::Failed(reason),

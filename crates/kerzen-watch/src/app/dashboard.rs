@@ -2,7 +2,8 @@
 //! für alle Fenster und die Alarmüberwachung laufen unverändert weiter.
 use super::panel::{Action, Canvas, Hits, Page, contains};
 use super::*;
-use crate::watchlist::market::{Column, View};
+use crate::watchlist::market::{Column, Filter, View};
+use kw_core::sidebar::{sort_mark_scene, ui_width};
 use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 
 #[derive(Default)]
@@ -24,13 +25,26 @@ pub(super) struct Dashboard {
 pub(super) fn dock_height(s: f64) -> i64 {
     (38. * s).round() as i64
 }
+/// Klickfelder über der Watchlist; das rechte ist breiter, weil dort auch
+/// Filter und Sortierung stehen.
 fn dock_boxes(l: &SidebarLayout) -> [UiBox; 2] {
     let h = dock_height(l.scale);
-    let half = l.width / 2;
+    let left = (88. * l.scale).round() as i64;
     [
-        (l.x0, l.y0 - h, half, h),
-        (l.x0 + half, l.y0 - h, l.width - half, h),
+        (l.x0, l.y0 - h, left, h),
+        (l.x0 + left, l.y0 - h, l.width - left, h),
     ]
+}
+/// Name der Marktübersicht. Ordnet sie die Watchlist um, ohne dass deren
+/// Spaltenköpfe es zeigen, steht der Grund dabei.
+fn overview_title(view: &View) -> String {
+    match (view.filter, view.sort) {
+        (Filter::All, Some(col)) if Column::EXTRA.contains(&col) => {
+            format!("Übersicht: {}", col.label())
+        }
+        (Filter::All, _) => "Übersicht".into(),
+        (filter, _) => format!("Übersicht: {}", filter.label()),
+    }
 }
 fn sidebar_actions(l: &SidebarLayout) -> impl Iterator<Item = (UiBox, Action)> {
     dock_boxes(l)
@@ -59,66 +73,42 @@ pub(super) fn dock(
         0.,
         Ink::PanelBack,
     );
-    for (r, action) in sidebar_actions(l) {
+    // Zum Chart dieselbe Haarlinie wie an der Leiste darunter.
+    for rect in [(l.x0, l.y0 - h, 1, h), (l.x0, l.y0 - 1, l.width, 1)] {
+        ui::surface(scene, rect, l.scale, 0., Ink::Axis);
+    }
+    let px = |v: f64| (v * l.scale).round() as i64;
+    for (i, (r, action)) in sidebar_actions(l).skip(2).enumerate() {
         let Action::Sort(col) = action else { continue };
-        let sorted = view.sort == Some(col);
-        let (x, y, w, h) = r;
-        if sorted || contains(r, mouse) {
-            let line = (2. * l.scale).round() as i64;
-            ui::surface(
-                scene,
-                (x + line, y + h - line, w - 2 * line, line),
-                l.scale,
-                0.,
-                if sorted { Ink::Accent } else { Ink::Crosshair },
-            );
+        if contains(r, mouse) {
+            let r = ui::inset(r, px(4.), px(3.));
+            ui::surface(scene, r, l.scale, ui::ROW_RADIUS, Ink::HoverBack);
         }
-        if sorted {
-            let offset = if col == Column::Symbol { 67. } else { -1. };
-            let left = x + (offset * l.scale).round() as i64;
-            ui::text(
-                scene,
-                (left, y, (13. * l.scale).round() as i64, h),
-                l.box_h,
-                if view.descending { "▼" } else { "▲" },
-                Face::Caption,
-                TextStyle::Accent,
-            );
+        if view.sort == Some(col) {
+            sort_mark_scene(l, i, view.descending, scene);
         }
     }
-    let n = store.all().iter().filter(|a| a.enabled).count();
-    let market = if view.is_ordered() {
-        "Übersicht"
-    } else {
-        "Übersicht •"
+    // Dieselbe Zahl wie am Reiter der Alarmzentrale.
+    let alarms = match store.all().len() {
+        0 => "Alarme".to_owned(),
+        n => format!("Alarme {n}"),
     };
-    for (r, title) in dock_boxes(l)
-        .into_iter()
-        .zip([format!("Alarme  {n}"), market.into()])
-    {
-        let inner = ui::inset(
-            r,
-            (5. * l.scale).round() as i64,
-            (5. * l.scale).round() as i64,
-        );
-        ui::surface(
+    let market = overview_title(view);
+    let filtered = market != "Übersicht";
+    // Beide Texte stehen in der Flucht von Titel und „+ Aufnehmen“ darunter.
+    let (left, right) = (l.x0 + l.pad_x, l.x0 + l.width - l.pad_x);
+    for (i, (field, title)) in dock_boxes(l).into_iter().zip([alarms, market]).enumerate() {
+        let pad = px(10.);
+        let w = px(ui_width(&title, Face::Button)) + 2 * pad;
+        let x = if i == 0 { left - pad } else { right + pad - w };
+        ui::button(
             scene,
-            inner,
-            l.scale,
-            6.,
-            if contains(r, mouse) {
-                Ink::HoverBack
-            } else {
-                Ink::ActiveCell
-            },
-        );
-        ui::text(
-            scene,
-            inner,
+            (x, field.1 + px(5.), w, h - 2 * px(5.)),
             l.box_h,
+            l.scale,
             &title,
-            Face::Button,
-            TextStyle::Accent,
+            ui::Control::choice(i == 1 && filtered),
+            contains(field, mouse),
         );
     }
 }
@@ -171,7 +161,7 @@ impl Dashboard {
         } else if page == Page::Market {
             (1040, 750)
         } else {
-            (800, 646)
+            (880, 646)
         };
         let mut c = Canvas::new(scene, &mut self.hits, mouse, metrics, size, max);
         if let Some(editor) = &self.editor {
@@ -609,12 +599,12 @@ mod tests {
                 tick,
             );
             let status = [
-                "IB aktiv",
-                "IB aktiv",
+                "Überwacht",
+                "Überwacht",
                 "Pausiert",
-                "~ Wochenende",
-                "Chart 5m fehlt",
-                "Nur verzögert",
+                "~ Wochenendkurs",
+                "Chart 5m nicht offen",
+                "Nur verzögerter Kurs",
             ][i];
             d.readings.insert(
                 id,
@@ -673,6 +663,7 @@ mod tests {
             });
         }
         list.set_quotes(quotes);
+        list.set_held(vec!["BETA".into(), "ZETA".into()]);
         (d, store, list)
     }
 
@@ -681,20 +672,34 @@ mod tests {
             let size = (w, h, s);
             let (mut d, store, mut list) = example();
             let l = SidebarLayout::with_top(w, h, dock_height(s), s, kw_render::metrics()).unwrap();
-            let mut sidebar = Scene::default();
-            let mut view = View::default();
-            view.sort_by(Column::Day);
-            list.view = view.clone();
-            kw_core::sidebar::sidebar_scene(
-                &l,
-                watchlist::TITLE,
-                &list.entries(None),
-                0,
-                Some(watchlist::HINT),
-                &mut sidebar,
-            );
-            kw_core::sidebar::add_mark_scene(&l, false, &mut sidebar);
-            dock(&l, None, &store, &view, &mut sidebar);
+            // „leiste-filter“: Die Übersicht ordnet die Leiste sichtbar um,
+            // der Zeiger steht auf „+ Aufnehmen“.
+            for (name, filter) in [("leiste", Filter::All), ("leiste-filter", Filter::Down)] {
+                let mut sidebar = Scene::default();
+                let mut view = View::default();
+                view.sort_by(Column::Day);
+                view.filter = filter;
+                list.view = view.clone();
+                let filtered = filter != Filter::All;
+                let current = Item::parse("BETA").filter(|_| filtered);
+                kw_core::sidebar::sidebar_scene(
+                    &l,
+                    watchlist::TITLE,
+                    &list.entries(current.as_ref()),
+                    0,
+                    Some(watchlist::HINT),
+                    &mut sidebar,
+                );
+                kw_core::sidebar::add_mark_scene(&l, filtered, &mut sidebar);
+                dock(&l, None, &store, &view, &mut sidebar);
+                let title = if filtered {
+                    "Übersicht: Verlierer"
+                } else {
+                    "Übersicht"
+                };
+                assert!(sidebar.labels.iter().any(|t| t.text == title));
+                check(name, &sidebar, size);
+            }
             for (r, action) in sidebar_actions(&l) {
                 let center = ((r.0 + r.2 / 2) as f64, (r.1 + r.3 / 2) as f64);
                 assert_eq!(
@@ -703,24 +708,48 @@ mod tests {
                 );
                 assert!(l.row_at(center.0, center.1, 10, 0).is_none());
             }
-            check("leiste", &sidebar, size);
-            list.view = View::default();
             for (name, page) in [
                 ("alarme", Page::Alerts),
                 ("editor", Page::Alerts),
+                ("editor-fehler", Page::Alerts),
                 ("verlauf", Page::History),
                 ("markt", Page::Market),
+                ("markt-sortiert", Page::Market),
+                ("markt-leer", Page::Market),
                 ("spalten", Page::Market),
             ] {
                 d.page = Some(page);
-                d.editor = (name == "editor").then(|| alarms::Editor::edit(&store.all()[0]));
+                d.first = 0;
+                d.editor = name
+                    .starts_with("editor")
+                    .then(|| alarms::Editor::edit(&store.all()[0]));
+                if name == "editor-fehler"
+                    && let Some(e) = &mut d.editor
+                {
+                    let mut store = AlertStore::default();
+                    e.act(Action::Weekend, &mut store);
+                    e.act(Action::Repeat, &mut store);
+                    e.input(&Key::Named(NamedKey::Delete), None);
+                    assert!(!e.act(Action::Save, &mut store));
+                }
                 d.columns = name == "spalten";
+                list.view = View::default();
+                // Der Zeiger steht auf einer Symbolzeile.
+                let mut mouse = None;
+                if name == "markt-sortiert" {
+                    list.view.sort_by(Column::Week);
+                    list.view.filter = Filter::Down;
+                    mouse = Some((f64::from(w) / 2., f64::from(h) / 2. - 40. * s));
+                } else if name == "markt-leer" {
+                    list.view.filter = Filter::Held;
+                    list.set_held(vec![]);
+                }
                 let mut scene = Scene::default();
                 d.draw(
                     &mut scene,
                     size,
                     kw_render::metrics(),
-                    None,
+                    mouse,
                     &store,
                     &list,
                     true,
@@ -739,6 +768,16 @@ mod tests {
                         "{name} {w} {action:?} {rect:?}"
                     );
                 }
+                for t in scene.all_labels().filter(|t| t.face != Face::Mono) {
+                    let used = if t.face == Face::Button {
+                        0
+                    } else {
+                        t.left - t.clip.x0
+                    };
+                    let room = f64::from(t.clip.width) - f64::from(used);
+                    let needed = (ui_width(&t.text, t.face) - 1.) * s;
+                    assert!(needed <= room, "{name} {w}: {} {needed} {room}", t.text);
+                }
                 assert!(d.hits.buttons.iter().any(|(_, act)| *act == Action::Close));
                 if name == "alarme" {
                     assert!(
@@ -747,7 +786,10 @@ mod tests {
                             .iter()
                             .any(|(_, act)| matches!(act, Action::Pause(1)))
                     );
-                    assert!(scene.all_labels().any(|t| t.text.starts_with("IB aktiv")));
+                    // Der Normalfall steht einmal oben, jede Zeile nennt nur
+                    // einen Grund, aus dem ihr Alarm gerade ruht.
+                    assert!(scene.all_labels().any(|t| t.text == "3 überwacht"));
+                    assert!(scene.all_labels().any(|t| t.text.starts_with("Pausiert")));
                     if w == 1100 {
                         let chart = Action::Chart(Item::parse("EPSI").unwrap(), Some(BarSize::M5));
                         assert!(d.hits.buttons.iter().any(|(_, action)| *action == chart));
@@ -755,6 +797,36 @@ mod tests {
                 }
                 check(name, &scene, size);
             }
+        }
+    }
+
+    #[test]
+    fn overview_names_what_reorders_the_watchlist_and_fits_its_field() {
+        let mut view = View::default();
+        assert_eq!(overview_title(&view), "Übersicht");
+        // Den Pfeil zeigt schon der Spaltenkopf der Leiste.
+        view.sort_by(Column::Day);
+        assert_eq!(overview_title(&view), "Übersicht");
+        view.sort_by(Column::Week);
+        assert_eq!(overview_title(&view), "Übersicht: 1 Woche");
+        view.filter = Filter::Held;
+        assert_eq!(overview_title(&view), "Übersicht: Depot");
+        let l = SidebarLayout::with_top(1200, 800, dock_height(1.), 1., kw_render::metrics());
+        let l = l.unwrap();
+        let room = (dock_boxes(&l)[1].2 - l.pad_x) as f64;
+        for view in Filter::ALL
+            .map(|filter| View {
+                filter,
+                ..View::default()
+            })
+            .into_iter()
+            .chain(Column::EXTRA.map(|col| View {
+                sort: Some(col),
+                ..View::default()
+            }))
+        {
+            let title = overview_title(&view);
+            assert!(ui_width(&title, Face::Button) + 10. <= room, "{title}");
         }
     }
 
@@ -769,14 +841,16 @@ mod tests {
         let g = kw_render::Headless::new().expect("Grafikadapter");
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/dashboard");
         std::fs::create_dir_all(&out).unwrap();
-        panels(|name, scene, size| {
-            crate::snapshot::render_ppm(
-                &g,
-                size,
-                Palette::of_theme(Theme::Standard),
-                scene,
-                &out.join(format!("{name}-{}.ppm", size.0)),
-            )
-        });
+        for (theme, tag) in [(Theme::Standard, ""), (Theme::Black, "-schwarz")] {
+            panels(|name, scene, size| {
+                crate::snapshot::render_ppm(
+                    &g,
+                    size,
+                    Palette::of_theme(theme),
+                    scene,
+                    &out.join(format!("{name}-{}{tag}.ppm", size.0)),
+                )
+            });
+        }
     }
 }

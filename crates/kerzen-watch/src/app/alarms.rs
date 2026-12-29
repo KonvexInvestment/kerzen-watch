@@ -1,9 +1,13 @@
 //! Alarmzentrale. Preisquellen und Geometrien aller Fenster werden nur
 //! bei geöffneter Zentrale ausgewertet. Das Editieren arbeitet auf einer Kopie.
-use super::panel::{Action, Canvas, Page};
+use super::panel::{Action, Canvas, Control, PAD, Page, REACH, box_from, box_to, width};
 use super::*;
 use crate::alerts_store::HistoryEntry;
-use kw_core::{Alert, AlertTarget, Face, Ink, crosshair::price_format_exact};
+use kw_core::{Alert, AlertTarget, Direction, Face, Ink, crosshair::price_format_exact};
+use kw_core::{topbar::UiBox, ui};
+
+/// Ab dieser Breite steht jeder Alarm in einer Zeile mit Spalten.
+const WIDE: i64 = 640;
 
 pub(super) struct Reading {
     pub price: Option<f64>,
@@ -31,7 +35,7 @@ impl App {
                 let mut problem = feed.problem;
                 if !self.is_quoted(symbol) {
                     price = None;
-                    problem = "Kein Kursabo";
+                    problem = "Ohne Kursabo";
                 }
                 if price.is_none() {
                     for p in self.windows.iter().flat_map(|w| &w.panes) {
@@ -60,9 +64,9 @@ impl App {
                         AlertTarget::Drawing {
                             bar_size: Some(b), ..
                         } if !geoms.iter().any(|g| g.bar_seconds == b.seconds()) => {
-                            format!("Chart {b} fehlt")
+                            format!("Chart {b} nicht offen")
                         }
-                        _ => "Linie fehlt".into(),
+                        _ => "Zeichnung fehlt".into(),
                     }
                 } else if price.is_none() {
                     problem.into()
@@ -72,9 +76,9 @@ impl App {
                 } else {
                     active = true;
                     if weekend {
-                        "~ Wochenende".into()
+                        "~ Wochenendkurs".into()
                     } else {
-                        "IB aktiv".into()
+                        "Überwacht".into()
                     }
                 };
                 (
@@ -202,16 +206,16 @@ impl Editor {
                 if store.all().iter().any(|a| Some(a) == self.old.as_ref()) {
                     return store.remove(d.id);
                 }
-                self.error = Some("Alarm geändert oder ausgelöst");
+                self.error = Some("Inzwischen geändert oder ausgelöst");
             }
             Action::Save => {
                 if matches!(d.target, AlertTarget::Price(_)) {
                     let Ok(price) = self.price.replace(',', ".").parse::<f64>() else {
-                        self.error = Some("Preis prüfen");
+                        self.error = Some("Bitte einen gültigen Preis eingeben");
                         return false;
                     };
                     if !price.is_finite() {
-                        self.error = Some("Preis prüfen");
+                        self.error = Some("Bitte einen gültigen Preis eingeben");
                         return false;
                     }
                     d.target = AlertTarget::Price(price);
@@ -220,12 +224,12 @@ impl Editor {
                     if store.replace(original, d.clone()) {
                         return true;
                     }
-                    self.error = Some("Alarm geändert oder ausgelöst");
+                    self.error = Some("Inzwischen geändert oder ausgelöst");
                 } else {
                     if store.add_price_draft(d.clone()).is_some() {
                         return true;
                     }
-                    self.error = Some("Alarmlimit erreicht");
+                    self.error = Some("Höchstzahl erreicht, erst einen Alarm löschen");
                 }
             }
             _ => {}
@@ -236,88 +240,64 @@ impl Editor {
     pub fn draw(&self, c: &mut Canvas, weekend_on: bool) {
         let w = c.width;
         let d = &self.draft;
-        c.title(&format!(
-            "{}  ·  {}",
-            if self.old.is_some() {
-                "Alarm bearbeiten"
-            } else {
-                "Neuer Alarm"
-            },
-            d.symbol
-        ));
+        c.title(&if self.old.is_some() {
+            format!("Alarm für {}", d.symbol)
+        } else {
+            format!("Neuer Alarm für {}", d.symbol)
+        });
         let dy = ((c.height - 88) / 5).clamp(29, 48);
-        let x = if w < 480 { 96 } else { 132 };
-        let space = w - x - 16;
-        let row = |i: i64| (x, 44 + i * dy, space, dy - 5);
-        for (i, label) in ["Zielpreis", "Richtung", "Häufigkeit", "Quelle", "Notiz"]
-            .iter()
-            .enumerate()
+        let x = if w < 480 { 108 } else { 132 };
+        let space = w - x - PAD;
+        let row = |i: i64| (x, 46 + i * dy, space, dy - 7);
+        for (i, label) in [
+            "Zielpreis",
+            "Richtung",
+            "Wiederholen",
+            "Wochenende",
+            "Notiz",
+        ]
+        .iter()
+        .enumerate()
         {
+            let (_, y, _, h) = row(i as i64);
+            c.text((PAD, y, x - PAD, h), label, Face::Body, TextStyle::Normal);
+        }
+        if matches!(d.target, AlertTarget::Price(_)) {
+            self.field(c, row(0), &self.price, Action::Price, "Preis eingeben");
+        } else {
             c.text(
-                (16, row(i as i64).1, x - 20, dy - 5),
-                label,
+                row(0),
+                "Folgt der Zeichnung im Chart",
                 Face::Body,
-                TextStyle::Normal,
+                TextStyle::Strong,
             );
         }
-        for (i, value, action) in [(0, &self.price, Action::Price), (4, &d.note, Action::Note)] {
-            if i == 0 && !matches!(d.target, AlertTarget::Price(_)) {
-                c.text(
-                    row(i),
-                    "An Zeichnung gebunden",
-                    Face::Body,
-                    TextStyle::Strong,
-                );
-                continue;
-            }
-            let rect = row(i);
-            let focus = self.focus == action;
-            c.target(rect, action);
-            let edge = if focus { Ink::Accent } else { Ink::Axis };
-            kw_core::ui::outlined(c.scene, c.rect(rect), c.scale, 6., Ink::Background, edge);
-            let text = if value.is_empty() && !focus {
-                "Optional".to_string()
-            } else if focus && !self.replace {
-                format!("{value}_")
-            } else {
-                value.clone()
-            };
-            let n = ((space - 18) as f64 / c.metrics.advance).floor() as usize;
-            let skip = text.chars().count().saturating_sub(n);
-            c.mono(
-                (x + 9, rect.1, space - 18, rect.3),
-                &text.chars().skip(skip).collect::<String>(),
-                if focus && self.replace {
-                    TextStyle::Accent
-                } else {
-                    TextStyle::Strong
-                },
-            );
-        }
+        self.field(c, row(4), &d.note, Action::Note, "Freiwillig");
         let bw = space / 3;
         for (i, (v, name)) in [
-            (AlertCondition::Crossing, "Beide"),
-            (AlertCondition::CrossingUp, "Steigt"),
-            (AlertCondition::CrossingDown, "Fällt"),
+            (AlertCondition::Crossing, "Kreuzt"),
+            (AlertCondition::CrossingUp, "Steigt über"),
+            (AlertCondition::CrossingDown, "Fällt unter"),
         ]
         .into_iter()
         .enumerate()
         {
+            let (x, y, _, h) = row(1);
             c.button(
-                (x + i as i64 * bw, row(1).1, bw - 3, dy - 5),
+                (x + i as i64 * bw, y, bw - 2, h),
                 name,
                 Action::Condition(v),
                 v == d.condition,
             );
         }
-        for (i, on, text, act) in [
+        for (i, on, text, action) in [
             (
                 2,
                 d.repeat,
                 if d.repeat {
-                    "Wiederholt · 60 s Pause"
+                    "Meldet erneut nach 60 Sekunden"
                 } else {
-                    "Einmal"
+                    "Meldet einmal"
                 },
                 Action::Repeat,
             ),
@@ -325,51 +305,77 @@ impl Editor {
                 3,
                 d.weekend,
                 match (d.weekend, weekend_on) {
-                    (false, _) => "Nur IB",
-                    (true, true) => "IB + Wochenende (~)",
-                    _ => "IB + Wochenende (global aus)",
+                    (false, _) => "Nur Kurse von IB",
+                    (true, true) => "Auch berechnete Kurse",
+                    _ => "In den Einstellungen aus",
                 },
                 Action::Weekend,
             ),
         ] {
-            let r = row(i);
-            let hover = c.target(r, act);
-            c.area(
-                r,
-                if hover {
-                    Ink::HoverBack
-                } else {
-                    Ink::Background
-                },
-                6.,
-            );
-            c.text(
-                (x + 9, r.1, space - 52, r.3),
-                text,
-                Face::Body,
-                TextStyle::Strong,
-            );
-            kw_core::ui::switch(c.scene, c.rect((x, r.1, space - 9, r.3)), c.scale, on);
-        }
-        let y = c.height - 40;
-        if let Some(error) = self.error {
-            c.text((12, y, w - 132, 28), error, Face::Caption, TextStyle::Down);
-        } else {
-            if self.old.is_some() {
-                c.button(
-                    (12, y, 116, 29),
-                    if self.delete {
-                        "Bestätigen?"
-                    } else {
-                        "Löschen"
-                    },
-                    Action::Delete,
-                    false,
-                );
+            let (x, y, _, h) = row(i);
+            let back = (x - REACH, y, space + 2 * REACH, h);
+            if c.target(back, action) {
+                c.area(back, Ink::HoverBack, ui::ROW_RADIUS);
             }
-            c.button((w - 232, y, 108, 29), "Abbrechen", Action::Cancel, false);
+            c.fitted((x, y, space - 40, h), text, Face::Body, TextStyle::Strong);
+            ui::switch(c.scene, c.rect(row(i)), c.scale, on);
         }
-        c.button((w - 117, y, 104, 29), "Speichern", Action::Save, true);
+        // Eine Meldung nimmt den Platz von „Löschen“ ein, im schmalen
+        // Fenster auch den von „Abbrechen“.
+        let y = c.height - 42;
+        let save = (w - PAD - 100, y, 100, 30);
+        let cancel = box_to(save.0 - 8 - REACH, y, 30, "Abbrechen");
+        let roomy = w >= 480;
+        if let Some(error) = self.error {
+            let end = if roomy { cancel.0 } else { save.0 };
+            c.fitted(
+                (PAD, y, end - PAD - 8, 30),
+                error,
+                Face::Caption,
+                TextStyle::Down,
+            );
+        } else if self.old.is_some() {
+            let text = if self.delete {
+                "Wirklich löschen"
+            } else {
+                "Löschen"
+            };
+            c.control(
+                box_from(PAD, y, 30, text),
+                text,
+                Action::Delete,
+                Control::Danger,
+            );
+        }
+        if self.error.is_none() || roomy {
+            c.button(cancel, "Abbrechen", Action::Cancel, false);
+        }
+        c.control(save, "Speichern", Action::Save, Control::Primary);
+    }
+
+    /// Eingabefeld. Frisch gewählt ist der ganze Inhalt markiert und wird
+    /// beim Tippen ersetzt; danach steht der Cursor am Ende.
+    fn field(&self, c: &mut Canvas, r: UiBox, value: &str, action: Action, empty: &str) {
+        let (x, y, w, h) = r;
+        let focus = self.focus == action;
+        c.target(r, action);
+        ui::field(c.scene, c.rect(r), c.scale, focus);
+        let text = (x + 10, y, w - 20, h);
+        if value.is_empty() && !focus {
+            c.fitted(text, empty, Face::Body, TextStyle::Faint);
+            return;
+        }
+        // Das Ende des Texts bleibt neben dem Cursor zu sehen.
+        let fits = ((text.2 - 2) as f64 / c.metrics.advance).floor() as usize;
+        let skip = value.chars().count().saturating_sub(fits);
+        let shown: String = value.chars().skip(skip).collect();
+        let end = c.mono_width(&shown);
+        if focus && self.replace && !shown.is_empty() {
+            c.area((x + 8, y + h / 2 - 10, end + 4, 20), Ink::ActiveCell, 3.);
+        } else if focus {
+            c.area((x + 10 + end, y + h / 2 - 8, 2, 16), Ink::Accent, 1.);
+        }
+        c.mono(text, &shown, TextStyle::Strong);
     }
 }
 
@@ -378,119 +384,266 @@ fn price(p: Option<f64>, tick: Option<Tick>) -> String {
         .unwrap_or_else(|| "–".into())
 }
 
+/// Spalten der breiten Tabelle als linker Rand und Breite.
+struct Table {
+    symbol: (i64, i64),
+    event: (i64, i64),
+    note: (i64, i64),
+    price: (i64, i64),
+    last: (i64, i64),
+}
+
+impl Table {
+    /// Alarme: vorn die Farbmarke, rechts der Abstand und „Pause“.
+    fn alerts(w: i64) -> Table {
+        Table::new(PAD + MARK, numbers_end(w), 64)
+    }
+    /// Verlauf: rechts die Zeit.
+    fn history(w: i64) -> Table {
+        Table::new(PAD, w - PAD, 136)
+    }
+    fn new(left: i64, right: i64, last: i64) -> Table {
+        let price = right - last - 16 - 76;
+        let note = left + 92 + 160 + 12;
+        Table {
+            symbol: (left, 88),
+            event: (left + 92, 160),
+            note: (note, price - 16 - note),
+            price: (price, 76),
+            last: (right - last, last),
+        }
+    }
+}
+
+/// Platz der Farbmarke vor dem Symbol.
+const MARK: i64 = 15;
+
+/// Rechter Rand der Zahlen eines Alarms, links von „Pause“.
+fn numbers_end(w: i64) -> i64 {
+    w - PAD - width("Pause", Face::Button) - 2 * REACH - 6
+}
+
+/// Satz aus Wort und Preis, etwa „steigt über 134.75“; das kurze Wort, wenn
+/// der Platz nicht reicht.
+fn sentence(c: &mut Canvas, r: UiBox, words: [&str; 2], price: &str, style: TextStyle) {
+    let (x, y, w, h) = r;
+    let number = if price.is_empty() {
+        0
+    } else {
+        c.mono_width(price) + 4
+    };
+    let word = words
+        .into_iter()
+        .find(|t| width(t, Face::Body) + number <= w)
+        .unwrap_or(words[1]);
+    let used = c.fitted((x, y, w, h), word, Face::Body, TextStyle::Normal);
+    if number > 0 {
+        c.mono((x + used + 4, y, w - used - 4, h), price, style);
+    }
+}
+
 fn history_row(c: &mut Canvas, r: &HistoryEntry, y: i64, h: i64) {
     let a = &r.event;
     let tick = r.min_tick.and_then(Tick::of);
-    let time = Timestamp::from_second(a.triggered_at)
-        .ok()
-        .map(|t| {
-            TimeZone::UTC
-                .to_datetime(t)
-                .strftime("%d.%m.%y %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default();
-    let w = c.width;
-    let direction = if a.crossed_up { "▲" } else { "▼" };
-    let s = if a.crossed_up {
-        TextStyle::Up
-    } else {
-        TextStyle::Down
+    let time = |format: &str| {
+        Timestamp::from_second(a.triggered_at)
+            .ok()
+            .map(|t| TimeZone::UTC.to_datetime(t).strftime(format).to_string())
+            .unwrap_or_default()
     };
-    let text = format!(
-        "{direction} {}   Ziel {}",
-        price(Some(a.price), tick),
-        price(Some(a.target_price), tick)
-    );
-    let source = if r.weekend { "~ Wochenende" } else { "IB" };
-    let row = (9, y, w - 18, h - 2);
+    let w = c.width;
+    let row = (REACH, y + 1, w - 2 * REACH, h - 2);
     if Item::parse(&a.symbol).is_some_and(|it| c.target(row, Action::Chart(it, None))) {
-        c.area(row, Ink::HoverBack, 5.);
+        c.area(row, Ink::HoverBack, ui::ROW_RADIUS);
     }
-    let col = (w / 3).clamp(130, 210);
-    c.mono((18, y, col - 22, 25), &a.symbol, TextStyle::Strong);
-    c.mono((col, y, w - col - 10, 25), &text, s);
-    c.text(
-        (18, y + 22, w - 36, 22),
-        &format!("{time} UTC    ·    {source}    {}", a.note),
+    let words = if a.crossed_up {
+        ["stieg über", "über"]
+    } else {
+        ["fiel unter", "unter"]
+    };
+    let target = price(Some(a.target_price), tick);
+    let at = price(Some(a.price), tick);
+    let mut note = a.note.clone();
+    if r.weekend {
+        note = if note.is_empty() {
+            "Wochenendkurs".into()
+        } else {
+            format!("Wochenendkurs, {note}")
+        };
+    }
+    let (first, second) = lines(w, y, h);
+    if w >= WIDE {
+        let t = Table::history(w);
+        let cell = |(x, w): (i64, i64)| (x, y, w, h);
+        c.fitted(cell(t.symbol), &a.symbol, Face::Body, TextStyle::Strong);
+        sentence(c, cell(t.event), words, &target, TextStyle::Strong);
+        c.fitted(cell(t.note), &note, Face::Caption, TextStyle::Normal);
+        c.right(cell(t.price), &at, Face::Mono, TextStyle::Strong);
+        let time = time("%d.%m.%y %H:%M:%S");
+        c.right(cell(t.last), &time, Face::Mono, TextStyle::Normal);
+        return;
+    }
+    let x = PAD;
+    let numbers = w - PAD - 112;
+    let room = symbol_room(c, numbers - x, words[1], &target);
+    let symbol = (x, first.0, room, first.1);
+    let used = c.fitted(symbol, &a.symbol, Face::Body, TextStyle::Strong);
+    let left = x + used + 8;
+    sentence(
+        c,
+        (left, first.0, numbers - 8 - left, first.1),
+        words,
+        &target,
+        TextStyle::Strong,
+    );
+    c.right(
+        (numbers, first.0, 112, first.1),
+        &at,
+        Face::Mono,
+        TextStyle::Strong,
+    );
+    c.fitted(
+        (x, second.0, numbers - 8 - x, second.1),
+        &note,
         Face::Caption,
+        TextStyle::Normal,
+    );
+    c.right(
+        (numbers, second.0, 112, second.1),
+        &time("%d.%m.%y %H:%M"),
+        Face::Mono,
         TextStyle::Normal,
     );
 }
 
+/// Platz des Symbols im schmalen Fenster: Ein langes wird gekürzt, damit
+/// der Preis des Alarms (kurzes Wort und Zahl) daneben ganz bleibt.
+fn symbol_room(c: &Canvas, room: i64, word: &str, price: &str) -> i64 {
+    let sentence = width(word, Face::Body) + 4 + c.mono_width(price);
+    (room - 16 - sentence).clamp(36, 92)
+}
+
+/// Obere Kante und Höhe der beiden Textzeilen einer Listenzeile. In der
+/// breiten Tabelle gibt es nur eine.
+fn lines(w: i64, y: i64, h: i64) -> ((i64, i64), (i64, i64)) {
+    if w >= WIDE {
+        ((y, h), (y, h))
+    } else {
+        ((y + 3, 23), (y + 25, 21))
+    }
+}
+
+/// Was neben dem Preis zu wissen ist: zuerst, warum der Alarm gerade nicht
+/// auslösen kann, dann Häufigkeit, Wochenende und Notiz.
+fn details(a: &Alert, r: &Reading) -> String {
+    let mut parts = vec![];
+    if !r.active {
+        parts.push(r.status.as_str());
+    }
+    parts.push(match (a.repeat, parts.is_empty()) {
+        (true, true) => "Wiederholt",
+        (true, false) => "wiederholt",
+        (false, true) => "Einmalig",
+        (false, false) => "einmalig",
+    });
+    if a.weekend {
+        parts.push("mit Wochenende");
+    }
+    if !a.note.is_empty() {
+        parts.push(&a.note);
+    }
+    parts.join(", ")
+}
+
 fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
     let w = c.width;
-    let wide = w >= 680;
-    let rect = (9, y, w - 18, h - 2);
-    if c.target(rect, Action::Edit(a.id)) {
-        c.area(rect, Ink::HoverBack, 6.);
+    let row = (REACH, y + 1, w - 2 * REACH, h - 2);
+    if c.target(row, Action::Edit(a.id)) {
+        c.area(row, Ink::HoverBack, ui::ROW_RADIUS);
     }
-    let cell = if wide { w / 5 } else { (w - 88) / 3 };
-    let top = y + 2;
-    let first = (19, top, cell - 21, 23);
+    let (first, second) = lines(w, y, h);
     let state = if r.active {
-        TextStyle::Up
+        Ink::LastPrice(Direction::Up)
     } else if a.enabled {
-        TextStyle::Drawing(DrawingColor::Amber)
+        Ink::Drawing(DrawingColor::Amber)
+    } else {
+        Ink::Edge
+    };
+    c.dot((PAD, first.0, 6, first.1), state);
+    let line = matches!(a.target, AlertTarget::Drawing { .. });
+    let words = match (a.condition, line) {
+        (AlertCondition::Crossing, false) => ["kreuzt"; 2],
+        (AlertCondition::CrossingUp, false) => ["steigt über", "über"],
+        (AlertCondition::CrossingDown, false) => ["fällt unter", "unter"],
+        (AlertCondition::Crossing, true) => ["kreuzt Linie", "Linie"],
+        (AlertCondition::CrossingUp, true) => ["steigt über Linie", "über Linie"],
+        (AlertCondition::CrossingDown, true) => ["fällt unter Linie", "unter Linie"],
+    };
+    let target = r.target.map(|_| price(r.target, r.tick));
+    let target = target.unwrap_or_default();
+    let distance = match (r.target, r.price) {
+        (Some(t), Some(p)) if p != 0. => format!("{:+.2}%", (t - p) / p.abs() * 100.),
+        _ => "–".to_owned(),
+    };
+    // Ein pausierter Alarm tritt als Ganzes zurück.
+    let strong = if a.enabled {
+        TextStyle::Strong
     } else {
         TextStyle::Normal
     };
-    c.mono(first, &a.symbol, TextStyle::Strong);
+    let button = if a.enabled { "Pause" } else { "Start" };
+    let button_box = box_to(w - PAD, y + (h - 30) / 2, 30, button);
+    let now = price(r.price, r.tick);
+    let note = details(a, r);
+    let symbol = if w >= WIDE {
+        let t = Table::alerts(w);
+        let cell = |(x, w): (i64, i64)| (x, y, w, h);
+        sentence(c, cell(t.event), words, &target, strong);
+        c.fitted(cell(t.note), &note, Face::Caption, TextStyle::Normal);
+        c.right(cell(t.price), &now, Face::Mono, strong);
+        c.right(cell(t.last), &distance, Face::Mono, TextStyle::Normal);
+        cell(t.symbol)
+    } else {
+        let x = PAD + MARK;
+        let numbers = numbers_end(w) - 70;
+        let room = symbol_room(c, numbers - x, words[1], &target);
+        let symbol = (x, first.0, width(&a.symbol, Face::Body).min(room), first.1);
+        let left = x + symbol.2 + 8;
+        sentence(
+            c,
+            (left, first.0, numbers - 8 - left, first.1),
+            words,
+            &target,
+            strong,
+        );
+        c.right((numbers, first.0, 70, first.1), &now, Face::Mono, strong);
+        c.fitted(
+            (x, second.0, numbers - 8 - x, second.1),
+            &note,
+            Face::Caption,
+            TextStyle::Normal,
+        );
+        c.right(
+            (numbers, second.0, 70, second.1),
+            &distance,
+            Face::Mono,
+            TextStyle::Normal,
+        );
+        symbol
+    };
     if let Some(item) = Item::parse(&a.symbol) {
         let size = match a.target {
             AlertTarget::Drawing { bar_size, .. } => bar_size,
             AlertTarget::Price(_) => None,
         };
-        c.target(first, Action::Chart(item, size));
+        let (x, y, w, h) = symbol;
+        let back = (x - 4, y + (h - 24) / 2, w + 8, 24);
+        if c.target(back, Action::Chart(item, size)) {
+            c.area(back, Ink::ActiveCell, ui::ROW_RADIUS);
+        }
     }
-    let label = format!("{} {}", a.condition.mark(), price(r.target, r.tick));
-    c.mono((cell, top, cell - 2, 23), &label, TextStyle::Strong);
-    c.mono(
-        (cell * 2, top, cell - 2, 23),
-        &price(r.price, r.tick),
-        TextStyle::Normal,
-    );
-    let distance = match (r.target, r.price) {
-        (Some(t), Some(p)) if p != 0. => format!("{:+.2}%", (t - p) / p.abs() * 100.),
-        _ => "–".to_owned(),
-    };
-    let origin = if a.weekend { "IB + WE" } else { "Nur IB" };
-    let kind = if matches!(a.target, AlertTarget::Price(_)) {
-        "Preis"
-    } else {
-        "Linie"
-    };
-    let frequency = if a.repeat { "wiederholt" } else { "einmal" };
-    if wide {
-        c.mono(
-            (3 * cell, top, w - 3 * cell - 108, 23),
-            &distance,
-            TextStyle::Accent,
-        );
-        c.text((19, y + 25, cell - 22, 22), &r.status, Face::Caption, state);
-        c.text(
-            (cell, y + 25, w - cell - 116, 22),
-            &format!("{kind} · {frequency} · {origin}    {}", a.note),
-            Face::Caption,
-            TextStyle::Normal,
-        );
-    } else {
-        c.text(
-            (18, y + 25, w - 106, 22),
-            &format!(
-                "{}    {distance}   ·   {frequency}   ·   {origin}",
-                r.status
-            ),
-            Face::Caption,
-            state,
-        );
-    }
-    c.button(
-        (w - 88, y + 10, 72, 28),
-        if a.enabled { "Pause" } else { "Start" },
-        Action::Pause(a.id),
-        false,
-    );
+    c.fitted(symbol, &a.symbol, Face::Body, strong);
+    c.button(button_box, button, Action::Pause(a.id), false);
 }
 
 pub(super) fn draw(
@@ -504,61 +657,71 @@ pub(super) fn draw(
     let w = c.width;
     let history = page == Page::History;
     c.title("Alarmzentrale");
-    c.button(
-        (14, 46, 97, 28),
-        &format!("Alarme  {}", store.all().len()),
-        Action::Open(Page::Alerts),
-        !history,
-    );
-    c.button(
-        (116, 46, 100, 28),
-        &format!("Verlauf  {}", store.history().len()),
-        Action::Open(Page::History),
-        history,
-    );
+    let watched = readings.values().filter(|r| r.active).count();
+    if !history && watched > 0 && !store.read_only() {
+        let x = PAD + width("Alarmzentrale", Face::Title) + 14;
+        c.dot((x, 7, 6, 36), Ink::LastPrice(Direction::Up));
+        c.fitted(
+            (x + 12, 7, w - x - 60, 36),
+            &format!("{watched} überwacht"),
+            Face::Caption,
+            TextStyle::Normal,
+        );
+    }
+    let mut x = PAD;
+    for (name, count, page, on) in [
+        ("Alarme", store.all().len(), Page::Alerts, !history),
+        ("Verlauf", store.history().len(), Page::History, history),
+    ] {
+        let text = if count > 0 {
+            format!("{name} {count}")
+        } else {
+            name.to_owned()
+        };
+        let rect = box_from(x, 46, 28, &text);
+        c.button(rect, &text, Action::Open(page), on);
+        x += rect.2 + 2;
+    }
     if allow_new {
-        c.button((w - 125, 46, 110, 28), "+ Preisalarm", Action::New, true);
-    }
-    if !history && w >= 540 && !store.read_only() {
-        let n = readings.values().filter(|r| r.active).count();
-        c.text(
-            (178, 8, w - 250, 32),
-            &format!("{n} überwacht   ·   {} angelegt", store.all().len()),
-            Face::Caption,
-            TextStyle::Normal,
-        );
-    }
-    let cell = if w >= 680 { w / 5 } else { (w - 88) / 3 };
-    if history {
-        c.text(
-            (18, 79, w - 36, 26),
-            "Auslösungen   ·   Neueste zuerst   ·   UTC",
-            Face::Caption,
-            TextStyle::Normal,
-        );
-    } else {
-        for (x, name) in [
-            (18, "Symbol"),
-            (cell, "Ziel"),
-            (2 * cell, "Kurs"),
-            (3 * cell, "Abstand"),
-        ] {
-            if x != 3 * cell || w >= 680 {
-                c.text((x, 79, cell, 26), name, Face::Caption, TextStyle::Normal);
-            }
-        }
+        let rect = box_to(w - PAD, 46, 28, "+ Alarm anlegen");
+        c.button(rect, "+ Alarm anlegen", Action::New, false);
     }
     let count = if history {
         store.history().len()
     } else {
         store.all().len()
     };
-    let h = 50;
-    let visible = ((c.height - 146) / h).max(1) as usize;
+    let wide = w >= WIDE;
+    let (top, h) = if wide { (110, 40) } else { (84, 50) };
+    if wide && count > 0 {
+        let (t, names) = if history {
+            let names = ["Symbol", "Auslösung", "Kurs", "Zeit (UTC)"];
+            (Table::history(w), names)
+        } else {
+            let names = ["Symbol", "Alarm", "Kurs", "Abstand"];
+            (Table::alerts(w), names)
+        };
+        c.area((PAD, top - 1, w - 2 * PAD, 1), Ink::Axis, 0.);
+        for (i, ((x, w), name)) in [t.symbol, t.event, t.price, t.last]
+            .into_iter()
+            .zip(names)
+            .enumerate()
+        {
+            let r = (x, 80, w, 28);
+            if i < 2 {
+                c.text(r, name, Face::Caption, TextStyle::Normal);
+            } else {
+                c.right(r, name, Face::Caption, TextStyle::Normal);
+            }
+        }
+    }
+    let visible = ((c.height - 41 - top) / h).max(1) as usize;
     *first = (*first).min(count.saturating_sub(visible));
     for (i, k) in (*first..count).take(visible).enumerate() {
-        let y = 105 + i as i64 * h;
-        c.area((14, y, w - 28, 1), Ink::Axis, 0.);
+        let y = top + i as i64 * h;
+        if !wide {
+            c.area((PAD, y, w - 2 * PAD, 1), Ink::Axis, 0.);
+        }
         if history {
             history_row(c, &store.history()[k], y, h);
         } else {
@@ -572,9 +735,9 @@ pub(super) fn draw(
         c.text(
             (12, 102, w - 24, c.height - 146),
             if history {
-                "Noch keine Auslösungen"
+                "Ausgelöste Alarme erscheinen hier"
             } else {
-                "Rechtsklick im Chart oder Alt + A setzt einen Alarm"
+                "Noch kein Alarm. Rechtsklick im Chart legt einen an."
             },
             Face::Button,
             TextStyle::Normal,
@@ -585,15 +748,17 @@ pub(super) fn draw(
         visible,
         count,
         if store.read_only() {
-            "Speichern nicht möglich"
-        } else if history && w < 565 {
-            "Klick öffnet Chart"
+            "Alarme lassen sich gerade nicht speichern"
+        } else if count == 0 {
+            "Alt + A legt einen Alarm am Mauszeiger an"
+        } else if history && !wide {
+            "Zeit in UTC, Klick öffnet Chart"
         } else if history {
-            "Klick öffnet den Chart    ·    ~ Berechneter Wochenendkurs"
-        } else if w < 690 {
-            "Zeile bearbeiten · Symbol öffnen"
+            "Klick öffnet den Chart"
+        } else if wide {
+            "Klick auf die Zeile bearbeitet den Alarm, Klick auf das Symbol öffnet den Chart"
         } else {
-            "Zeile bearbeiten   ·   Symbol öffnet Chart   ·   WE = berechneter Wochenendkurs"
+            "Zeile bearbeiten, Symbol öffnen"
         },
     );
 }

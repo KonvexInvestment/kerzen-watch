@@ -1,8 +1,8 @@
 //! Erweiterte Watchlist mit sortierbaren, ein- und ausblendbaren Spalten.
-use super::panel::{Action, Canvas, Page};
+use super::panel::{Action, Canvas, Control, PAD, Page, REACH, box_from, box_to, width};
 use super::*;
-use crate::watchlist::market::{Column, Filter, View};
-use kw_core::{Direction, Face, Ink, Stroke, topbar::UiBox};
+use crate::watchlist::market::{Column, Filter, Row, View};
+use kw_core::{Direction, Face, Ink, Stroke, topbar::UiBox, ui::ROW_RADIUS};
 use kw_ib::prefetch::market::Needs;
 
 impl App {
@@ -95,7 +95,7 @@ impl App {
                 }
             }
         } else if !self.watchlist.view.is_ordered() {
-            w.dashboard.note = Some("Erst Sortierung und Filter lösen");
+            w.dashboard.note = Some("Zum Umordnen erst Sortierung und Filter zurücksetzen");
         } else if self.watchlist.move_slot(from, to) {
             self.watchlist.save();
             self.refresh_quotes();
@@ -105,7 +105,8 @@ impl App {
                 w.want_frame();
             }
         } else if from != to {
-            w.dashboard.note = Some("Depot oder Doppeleintrag");
+            w.dashboard.note =
+                Some("Geht nicht: Das Depot ist fest, und kein Symbol steht doppelt");
         }
     }
 }
@@ -157,6 +158,8 @@ fn spark(c: &mut Canvas, box_: UiBox, values: &[f64]) {
     }
 }
 
+/// Spalten mit linkem Rand und Breite. Zahlen enden am rechten Rand ihrer
+/// Spalte, die letzte in der Flucht der übrigen Texte.
 fn columns(v: &View, w: i64) -> Vec<(Column, i64, i64)> {
     let mut cols = vec![Column::Price, Column::Day];
     const SYMBOL_AND_GUTTERS: i64 = 128;
@@ -180,14 +183,187 @@ fn columns(v: &View, w: i64) -> Vec<(Column, i64, i64)> {
     }
     cols.extend(extras);
     let cell = ((w - SYMBOL_AND_GUTTERS) / cols.len() as i64).clamp(MIN_CELL, 116);
-    let start = w - 14 - cell * cols.len() as i64;
-    let mut result = vec![(Column::Symbol, 14, start - 14)];
+    let start = w - PAD - cell * cols.len() as i64;
+    let mut result = vec![(Column::Symbol, PAD, start - PAD)];
     result.extend(
         cols.into_iter()
             .enumerate()
             .map(|(i, col)| (col, start + i as i64 * cell, cell)),
     );
     result
+}
+
+/// Auswahl der Spalten: Klick auf die Zeile schaltet sie um.
+fn draw_options(c: &mut Canvas, v: &View) {
+    let w = c.width;
+    c.title("Spalten der Marktübersicht");
+    let dy = ((c.height - 88) / 5).clamp(30, 46);
+    for (i, col) in Column::EXTRA.into_iter().enumerate() {
+        let row = (REACH, 45 + i as i64 * dy, w - 2 * REACH, dy - 2);
+        let (_, y, _, h) = row;
+        let on = v.shown(col);
+        if c.target(row, Action::Toggle(col)) {
+            c.area(row, Ink::HoverBack, ROW_RADIUS);
+        }
+        let name = match col {
+            Column::Spark => "Tagesverlauf in 5-Minuten-Schritten",
+            Column::Week => "Änderung in 1 Woche",
+            Column::Month => "Änderung in 1 Monat",
+            Column::Year => "Änderung in 1 Jahr",
+            Column::High => "Abstand zum 52-Wochen-Hoch",
+            _ => col.label(),
+        };
+        let style = if on {
+            TextStyle::Strong
+        } else {
+            TextStyle::Normal
+        };
+        c.fitted((PAD, y, w - 158, h), name, Face::Body, style);
+        let knob = c.rect((PAD, y, w - 2 * PAD, h));
+        kw_core::ui::switch(c.scene, knob, c.scale, on);
+        if on && col != Column::Spark {
+            let sorted = v.sort == Some(col);
+            let text = if sorted { "Sortiert" } else { "Sortieren" };
+            let rect = box_to(w - PAD - 28 - 20, y + 2, h - 4, text);
+            c.control(rect, text, Action::Sort(col), Control::choice(sorted));
+        }
+    }
+    c.control(
+        (w - PAD - 88, c.height - 42, 88, 30),
+        "Fertig",
+        Action::Columns,
+        Control::Primary,
+    );
+}
+
+/// Kopf einer Spalte: Zahlen rechtsbündig wie ihre Werte, der Pfeil steht
+/// auf der freien Seite.
+fn column_head(c: &mut Canvas, v: &View, (col, x, cw): (Column, i64, i64)) {
+    let name = col.label();
+    let rect = (x, 80, cw, 28);
+    let sorted = v.sort == Some(col);
+    let style = if sorted {
+        TextStyle::Strong
+    } else {
+        TextStyle::Normal
+    };
+    if col != Column::Spark && c.target(rect, Action::Sort(col)) {
+        let back = (
+            x + if col == Column::Symbol { -REACH } else { REACH },
+            81,
+            cw,
+            26,
+        );
+        c.area(back, Ink::HoverBack, ROW_RADIUS);
+    }
+    let w = width(name, Face::Caption);
+    let arrow = if col == Column::Symbol {
+        c.text(rect, name, Face::Caption, style);
+        x + w + 9
+    } else {
+        c.right(rect, name, Face::Caption, style);
+        x + cw - w - 9
+    };
+    if sorted {
+        let dir = if v.descending { 1.8 } else { -1.8 };
+        c.chevron((arrow, 94), [(-3.6, -dir), (0., dir), (3.6, -dir)], true);
+    }
+}
+
+/// Überschrift einer Gruppe; `shown` sind ihre gezeigten Zeilen.
+fn group_head(c: &mut Canvas, list: &Watchlist, group: GroupId, shown: usize, (y, h): (i64, i64)) {
+    let (name, collapsed, count) = match group {
+        GroupId::User(g) => {
+            let g = &list.groups()[g];
+            (&*g.name, g.collapsed, g.items.len())
+        }
+        GroupId::Depot => (
+            watchlist::DEPOT,
+            list.depot_collapsed(),
+            list.depot_shown().len(),
+        ),
+    };
+    let count = if collapsed || list.view.filter == Filter::All {
+        count
+    } else {
+        shown
+    };
+    let points = if collapsed {
+        [(-1.8, -3.6), (1.8, 0.), (-1.8, 3.6)]
+    } else {
+        [(-3.6, -1.8), (0., 1.8), (3.6, -1.8)]
+    };
+    c.chevron((PAD + 4, y + h / 2), points, false);
+    let x = PAD + 17;
+    let w = c.fitted(
+        (x, y, c.width / 2, h),
+        name,
+        Face::Caption,
+        TextStyle::Normal,
+    );
+    c.text(
+        (x + w + 5, y, 40, h),
+        &count.to_string(),
+        Face::Caption,
+        TextStyle::Faint,
+    );
+}
+
+/// Eine Zelle einer Symbolzeile. Farbe tragen nur Änderungen; der Abstand
+/// zum Hoch ist nie positiv und bleibt darum grau.
+fn cell(c: &mut Canvas, row: &Row<'_>, col: Column, r: UiBox, depot: bool) {
+    let (x, y, cw, h) = r;
+    match col {
+        Column::Symbol => {
+            let dot = row.label.held && !depot;
+            let room = cw - if dot { 14 } else { 0 };
+            let w = c.fitted(
+                (x, y, room, h),
+                &row.label.symbol,
+                Face::Body,
+                TextStyle::Strong,
+            );
+            if dot {
+                c.dot((x + w + 5, y, 6, h), Ink::Icon);
+            }
+        }
+        Column::Spark if row.spark.len() >= 2 => {
+            spark(c, (x + 24, y + 9, cw - 24, h - 18), row.spark);
+        }
+        Column::Price => {
+            let style = if row.label.stale {
+                TextStyle::Normal
+            } else {
+                TextStyle::Strong
+            };
+            c.right(r, &row.label.price, Face::Mono, style);
+        }
+        _ => {
+            let value = row.value(col);
+            let text = if col == Column::Day && !row.label.change.is_empty() {
+                Some(row.label.change.clone())
+            } else {
+                value.map(|p| format!("{p:+.2}%"))
+            };
+            let direction = if col == Column::Day && !row.label.stale {
+                row.label.direction
+            } else {
+                match value {
+                    Some(p) if p >= 0.005 => Direction::Up,
+                    Some(p) if p <= -0.005 => Direction::Down,
+                    _ => Direction::Flat,
+                }
+            };
+            let style = match direction {
+                _ if text.is_none() => TextStyle::Faint,
+                _ if col == Column::High => TextStyle::Normal,
+                Direction::Up => TextStyle::Up,
+                Direction::Down => TextStyle::Down,
+                Direction::Flat => TextStyle::Normal,
+            };
+            c.right(r, text.as_deref().unwrap_or("–"), Face::Mono, style);
+        }
+    }
 }
 
 pub(super) fn draw(
@@ -198,120 +374,39 @@ pub(super) fn draw(
     drag: Option<Slot>,
     note: Option<&str>,
 ) {
-    let w = c.width;
     let v = &list.view;
-    c.title(if options {
-        "Watchlist · Spalten"
-    } else {
-        "Marktübersicht"
-    });
     if options {
-        let dy = ((c.height - 88) / 5).clamp(30, 46);
-        for (i, col) in Column::EXTRA.into_iter().enumerate() {
-            let y = 45 + i as i64 * dy;
-            let name = match col {
-                Column::Spark => "Intraday · 5-Minuten-Kurse",
-                Column::High => "Abstand zum 52-Wochen-Hoch",
-                _ => col.label(),
-            };
-            c.button(
-                (15, y, w - 144, dy - 5),
-                &format!("{}  {name}", if v.shown(col) { "✓" } else { "–" }),
-                Action::Toggle(col),
-                v.shown(col),
-            );
-            if v.shown(col) && col != Column::Spark {
-                c.button(
-                    (w - 120, y, 104, dy - 5),
-                    "Sortieren",
-                    Action::Sort(col),
-                    v.sort == Some(col),
-                );
-            }
-        }
-        c.button(
-            (w - 120, c.height - 40, 104, 28),
-            "Fertig",
-            Action::Columns,
-            true,
-        );
-        return;
+        return draw_options(c, v);
     }
-    c.button((w - 140, 10, 90, 26), "Spalten", Action::Columns, false);
-    let compact = w < 464;
-    let reset_width = if compact { 78 } else { 110 };
-    let button = ((w - reset_width - 28) / 4).min(100);
-    for (i, (f, label)) in [
-        (Filter::All, "Alle"),
-        (Filter::Up, "Gewinner"),
-        (Filter::Down, "Verlierer"),
-        (Filter::Held, if compact { "Depot" } else { "Positionen" }),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        c.button(
-            (12 + i as i64 * button, 46, button - 3, 28),
-            label,
-            Action::Filter(f),
-            v.filter == f,
-        );
+    let w = c.width;
+    c.title("Marktübersicht");
+    let rect = box_to(w - 46, 10, 28, "Spalten");
+    c.button(rect, "Spalten", Action::Columns, false);
+    let mut x = PAD;
+    for f in Filter::ALL {
+        let rect = box_from(x, 46, 28, f.label());
+        c.button(rect, f.label(), Action::Filter(f), v.filter == f);
+        x += rect.2 + 2;
     }
-    c.button(
-        (w - reset_width - 14, 46, reset_width, 28),
-        if compact { "Reset" } else { "Zurücksetzen" },
-        Action::Reset,
-        false,
-    );
+    if !v.is_ordered() {
+        let rect = box_to(w - PAD, 46, 28, "Zurücksetzen");
+        c.button(rect, "Zurücksetzen", Action::Reset, false);
+    }
     let cols = columns(v, w);
+    for &col in &cols {
+        column_head(c, v, col);
+    }
+    c.area((PAD, 109, w - 2 * PAD, 1), Ink::Axis, 0.);
     let slots = list.slots();
     let h = 36;
     let visible = ((c.height - 151) / h).max(1) as usize;
     *first = (*first).min(slots.len().saturating_sub(visible));
-    for &(col, x, cw) in &cols {
-        let name = col.label();
-        if col == Column::Spark {
-            c.text((x, 79, cw, 29), name, Face::Button, TextStyle::Normal);
-        } else {
-            let on = v.sort == Some(col);
-            let dir = if !on {
-                ""
-            } else if v.descending {
-                " ▼"
-            } else {
-                " ▲"
-            };
-            let rect = (x, 79, cw, 29);
-            let hover = c.target(rect, Action::Sort(col));
-            if hover {
-                c.area(rect, Ink::HoverBack, 5.);
-            }
-            c.text(
-                rect,
-                &format!("{name}{dir}"),
-                Face::Button,
-                if on {
-                    TextStyle::Accent
-                } else {
-                    TextStyle::Normal
-                },
-            );
-        }
-    }
     for (i, &slot) in slots.iter().skip(*first).take(visible).enumerate() {
         let y = 110 + i as i64 * h;
-        let r = (10, y, w - 20, h - 1);
+        let r = (REACH, y + 1, w - 2 * REACH, h - 2);
         let hover = c.target(r, Action::Row(slot));
-        if hover || matches!(slot, Slot::Header(_)) {
-            c.area(
-                r,
-                if hover {
-                    Ink::HoverBack
-                } else {
-                    Ink::Background
-                },
-                5.,
-            );
+        if hover {
+            c.area(r, Ink::HoverBack, ROW_RADIUS);
         }
         if hover
             && let Some(from) = drag
@@ -327,100 +422,42 @@ pub(super) fn draw(
                 _ => false,
             };
             let edge = if after { y + h - 2 } else { y };
-            c.area((11, edge, w - 22, 2), Ink::Accent, 0.);
+            c.area((PAD, edge, w - 2 * PAD, 2), Ink::Accent, 0.);
         }
         if let Slot::Header(group) = slot {
-            let (name, collapsed) = match group {
-                GroupId::User(g) => (&*list.groups()[g].name, list.groups()[g].collapsed),
-                GroupId::Depot => (watchlist::DEPOT, list.depot_collapsed()),
-            };
-            let arrow = if collapsed { "►" } else { "▼" };
-            c.mono((21, y, 20, h), arrow, TextStyle::Accent);
-            c.text((42, y, w - 60, h), name, Face::Body, TextStyle::Strong);
+            if i > 0 {
+                c.area((PAD, y, w - 2 * PAD, 1), Ink::Axis, 0.);
+            }
+            let shown = slots[*first + i + 1..]
+                .iter()
+                .take_while(|s| matches!(s, Slot::Item(..)))
+                .count();
+            group_head(c, list, group, shown, (y, h));
             continue;
         }
         let Some(row) = list.market_row(slot) else {
             continue;
         };
+        let depot = matches!(slot, Slot::Item(GroupId::Depot, _));
         for &(col, x, cw) in &cols {
-            let num = (x + 4, y, cw - 8, h);
-            match col {
-                Column::Symbol => {
-                    let style = if row.label.held {
-                        TextStyle::Drawing(DrawingColor::Amber)
-                    } else {
-                        TextStyle::Strong
-                    };
-                    c.mono(num, &row.label.symbol, style);
-                }
-                Column::Spark => {
-                    if row.spark.len() < 2 {
-                        c.text(num, "–", Face::Button, TextStyle::Normal);
-                    } else {
-                        spark(c, (x + 8, y + 7, cw - 16, h - 14), row.spark);
-                    }
-                }
-                Column::Price => c.mono(
-                    num,
-                    &row.label.price,
-                    if row.label.stale {
-                        TextStyle::Normal
-                    } else {
-                        TextStyle::Strong
-                    },
-                ),
-                _ => {
-                    let value = row.value(col);
-                    let dir = if col == Column::Day && !row.label.stale {
-                        row.label.direction
-                    } else if value.is_some_and(|x| x >= 0.005) {
-                        Direction::Up
-                    } else if value.is_some_and(|x| x <= -0.005) {
-                        Direction::Down
-                    } else {
-                        Direction::Flat
-                    };
-                    let style = match dir {
-                        Direction::Up => TextStyle::Up,
-                        Direction::Down => TextStyle::Down,
-                        _ => TextStyle::Normal,
-                    };
-                    let text = if col == Column::Day && !row.label.change.is_empty() {
-                        row.label.change.clone()
-                    } else {
-                        value
-                            .map(|p| format!("{p:+.2}%"))
-                            .unwrap_or_else(|| "–".into())
-                    };
-                    if col == Column::Day && dir != Direction::Flat {
-                        c.area((x + 4, y + 5, cw - 8, h - 10), Ink::Change(dir), 6.);
-                    }
-                    c.text(num, &text, Face::Button, style);
-                }
-            }
+            cell(c, &row, col, (x, y, cw, h), depot);
         }
     }
     if slots.is_empty() {
         c.text(
             (14, 110, w - 28, c.height - 150),
-            "Keine Treffer",
+            "Kein Symbol passt zum Filter",
             Face::Button,
             TextStyle::Normal,
         );
     }
-    let narrow = w < 780;
-    let hint = if !v.is_ordered() {
-        if compact {
-            "Reset für manuelle Reihenfolge"
-        } else if narrow {
-            "Zurücksetzen für manuelle Reihenfolge"
-        } else {
-            "Sortierung je Gruppe · Zurücksetzen für manuelle Reihenfolge · ~ Wochenende"
+    let hint = match (v.is_ordered(), w < 600) {
+        (true, true) => "Klick öffnet, Ziehen ordnet um",
+        (true, false) => {
+            "Klick öffnet den Chart, Ziehen ordnet um. Kurse mit ~ sind berechnete Wochenendkurse."
         }
-    } else if narrow {
-        "Spaltenkopf sortiert"
-    } else {
-        "Zeilen und Gruppen ziehen   ·   Klick öffnet Chart   ·   Historie lädt im Hintergrund   ·   ~ Wochenende"
+        (false, true) => "Zurücksetzen zeigt wieder alles",
+        (false, false) => "„Zurücksetzen“ zeigt wieder alle Symbole in deiner Reihenfolge.",
     };
     c.footer(*first, visible, slots.len(), note.unwrap_or(hint));
 }
