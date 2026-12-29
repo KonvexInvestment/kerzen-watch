@@ -207,18 +207,3 @@ struct ChangeBadge: View {
             .lineLimit(1).minimumScaleFactor(0.69)
     }
 }
-
-/// Feine Linie des Tagesverlaufs, ohne Fläche darunter.
-struct TrendLine: Shape {
-    let values: [Double]
-
-    func path(in rect: CGRect) -> Path {
-        guard let low = values.min(), let high = values.max(), values.count > 1 else { return Path() }
-        return Path { path in
-            path.addLines(values.enumerated().map { i, value in
-                CGPoint(x: rect.minX + rect.width * CGFloat(i) / CGFloat(values.count - 1),
-                        y: rect.minY + rect.height * (high > low ? (high - value) / (high - low) : 0.5))
-            })
-        }
-    }
-}

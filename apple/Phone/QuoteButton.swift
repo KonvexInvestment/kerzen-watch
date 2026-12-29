@@ -21,11 +21,9 @@ struct QuoteButton: View {
                 symbol
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if sparks, !typeSize.isAccessibilitySize, quote.spark.count > 1 {
-                    TrendLine(values: quote.spark)
-                        .stroke(color, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+                    Sparkline(values: quote.spark, color: color)
                         .opacity(quote.stale ? 0.6 : 1)
                         .frame(width: wide ? 64 : 80, height: 26)
-                        .accessibilityHidden(true)
                 }
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(quote.priceText)

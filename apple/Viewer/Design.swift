@@ -77,6 +77,7 @@ struct Brand: View {
     }
 }
 
+/// Feine Linie des Tagesverlaufs, ohne Fläche darunter.
 struct Sparkline: View {
     let values: [Double]
     let color: Color
@@ -90,12 +91,8 @@ struct Sparkline: View {
                 let point = CGPoint(x: x, y: 1 + y * (size.height - 2))
                 if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
             }
-            context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
-            path.addLine(to: CGPoint(x: size.width, y: size.height))
-            path.addLine(to: CGPoint(x: 0, y: size.height))
-            path.closeSubpath()
-            context.fill(path, with: .linearGradient(Gradient(colors: [color.opacity(0.18), .clear]),
-                                                    startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+            context.stroke(path, with: .color(color),
+                           style: StrokeStyle(lineWidth: 1.25 * PriceChart.unit, lineCap: .round, lineJoin: .round))
         }
         .accessibilityHidden(true)
     }
@@ -150,9 +147,9 @@ struct ConnectionLabel: View {
             let stale = reader.cached || outdated || (!list && reader.showingSavedChart)
             let state = snapshot == nil
                 ? (reader.error == nil ? "Verbinden …" : "Offline")
-                : stale ? (reader.error == nil ? "Gespeichert" : "Offline") : "Mac"
+                : stale ? (reader.error == nil ? "Gespeichert" : "Offline") : "Stand"
             HStack(spacing: 6) {
-                Image(systemName: stale ? "clock.arrow.circlepath" : "checkmark")
+                if stale { Image(systemName: "clock.arrow.circlepath") }
                 Text(state)
                 if let date {
                     if !Calendar.current.isDate(date, inSameDayAs: time.date) {
