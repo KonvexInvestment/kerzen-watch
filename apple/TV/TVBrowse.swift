@@ -6,29 +6,30 @@ struct TVSymbolRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(quote.name).font(.system(size: 30, weight: .semibold))
                     if favorite {
-                        Image(systemName: "star.fill").font(.system(size: 21)).foregroundStyle(.yellow)
+                        Image(systemName: "star.fill").font(.system(size: 20)).foregroundStyle(Ink.star)
                             .accessibilityLabel("Favorit")
                     }
-                    Text(quote.name).font(.system(size: 31, weight: .bold, design: .rounded))
                 }
                 if !quote.open.isEmpty {
-                    Text("Mac  ·  " + quote.open.map(\.title).joined(separator: " "))
-                        .font(.system(size: 21, weight: .medium)).foregroundStyle(Ink.muted)
+                    Text("Am Mac: " + quote.open.map(\.title).joined(separator: ", "))
+                        .font(.system(size: 23)).foregroundStyle(Ink.muted)
                 }
             }
             Spacer(minLength: 5)
-            VStack(alignment: .trailing, spacing: 4) {
+            VStack(alignment: .trailing, spacing: 3) {
                 Text(quote.priceText)
-                    .font(.system(size: 28, weight: .medium, design: .rounded)).monospacedDigit()
-                TVChange(quote: quote, size: 23, pill: false)
+                    .font(.system(size: 30, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(quote.stale ? Ink.muted : Ink.bright)
+                TVChange(quote: quote, size: 24)
             }
         }
-        .lineLimit(1).minimumScaleFactor(0.55)
-        .padding(.horizontal, 22)
-        .frame(height: 89)
+        .lineLimit(1).minimumScaleFactor(0.6)
+        .padding(.horizontal, TVSpace.inset)
+        .frame(height: 88)
     }
 }
 
@@ -42,31 +43,34 @@ struct TVSearch: View {
     private var results: [Quote] { reader.snapshot?.matchingSymbols(query) ?? [] }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 95) {
+        HStack(alignment: .top, spacing: 100) {
             VStack(alignment: .leading, spacing: 28) {
-                Label("Symbol suchen", systemImage: "magnifyingglass")
-                    .font(.system(size: 48, weight: .bold, design: .rounded))
-                TextField("Name oder Symbol", text: $query)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.characters)
-                    .focused($focus, equals: "field")
-                    .accessibilityIdentifier("tv.searchField")
-                    .onSubmit { if let first = results.first { focus = "symbol." + first.id } }
-                Text("Durchsucht alle freigegebenen Gruppen des Macs. Du kannst auch mit der iPhone-Tastatur eingeben.")
-                    .font(.system(size: 29)).foregroundStyle(Ink.muted)
+                Text("Symbol suchen").font(TVFont.title).foregroundStyle(Ink.bright)
+                TVField(prompt: "Name oder Symbol", text: query, focused: focus == "field") {
+                    TextField("Name oder Symbol", text: $query)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                        .focused($focus, equals: "field")
+                        .accessibilityIdentifier("tv.searchField")
+                        .onSubmit { if let first = results.first { focus = "symbol." + first.id } }
+                }
+                Text("Sucht in allen freigegebenen Gruppen des Macs. Die Eingabe geht auch mit der iPhone-Tastatur.")
+                    .font(TVFont.control).foregroundStyle(Ink.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 TVAction(title: "Zurück", icon: "chevron.left", id: "tv.searchBack") { dismiss() }
+                    .padding(.leading, -TVSpace.inset)
             }
-            .frame(width: 615)
+            .frame(width: 680)
             .focusSection()
-            VStack(alignment: .leading, spacing: 18) {
-                Text("\(results.count) Treffer").font(.headline).foregroundStyle(Ink.muted)
-                if results.isEmpty {
-                    Text("Kein passendes Symbol").font(.title3)
-                } else {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(results.isEmpty ? "Kein passendes Symbol" : "\(results.count) Treffer")
+                    .font(TVFont.control).foregroundStyle(Ink.muted)
+                    .frame(height: 48)
+                    .padding(.horizontal, TVSpace.inset)
+                if !results.isEmpty {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(spacing: 11) {
+                            LazyVStack(spacing: 4) {
                                 ForEach(results) { row in
                                     Button {
                                         choose(row)
@@ -74,27 +78,41 @@ struct TVSearch: View {
                                     } label: {
                                         TVSymbolRow(quote: row, favorite: reader.favorites.contains(row.id))
                                     }
-                                    .buttonStyle(TVButtonStyle(card: true))
+                                    .buttonStyle(TVButtonStyle(kind: .row))
                                     .focused($focus, equals: "symbol." + row.id)
                                     .accessibilityIdentifier("tv.result." + row.id)
                                     .id(row.id)
                                 }
                             }
                         }
+                        .scrollIndicators(.hidden)
+                        .modifier(TVFade())
                         .onChange(of: query) { if let first = results.first { proxy.scrollTo(first.id, anchor: .top) } }
                     }
                 }
             }
+            .padding(.trailing, -TVSpace.inset)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .focusSection()
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .padding(.vertical, 40)
-        .padding(.horizontal, 65)
         .background(Ink.base.ignoresSafeArea())
         .privacySensitive()
         .onAppear { focus = "field" }
         .onExitCommand { dismiss() }
+    }
+}
+
+/// Listen laufen am unteren Bildrand aus, statt mitten in einer Zeile zu enden.
+struct TVFade: ViewModifier {
+    func body(content: Content) -> some View {
+        content.mask {
+            VStack(spacing: 0) {
+                Rectangle()
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 60)
+            }
+            .padding(.bottom, -60)
+        }
     }
 }
 
@@ -105,8 +123,9 @@ struct TVFavorite: View {
     var body: some View {
         let active = reader.favorites.contains(row.id)
         TVAction(title: active ? "Aus Favoriten entfernen" : "Zu Favoriten",
-                 icon: active ? "star.fill" : "star", iconOnly: true, selected: active, id: "tv.star") {
+                 icon: active ? "star.fill" : "star", iconOnly: true, tint: active ? Ink.star : nil, id: "tv.star") {
             Task { await reader.toggleFavorite(row.id) }
         }
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }

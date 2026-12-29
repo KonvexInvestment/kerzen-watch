@@ -13,29 +13,29 @@ struct TVInspection: View {
     var body: some View {
         let bar = window.readingTime(in: series.bars)
         Button(action: close) {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(spacing: 20) {
-                    Image(systemName: "scope").foregroundStyle(Ink.accent)
-                    Text(series.title).font(.system(size: 44, weight: .bold, design: .rounded))
-                    Text(series.interval.title).foregroundStyle(Ink.accent)
-                    Spacer(minLength: 10)
-                    ConnectionLabel()
-                    Text("Fertig").font(.headline)
-                        .padding(.horizontal, 22).frame(height: 52)
-                        .foregroundStyle(active ? Ink.base : Ink.bright)
-                        .background(active ? Ink.accent : Ink.selected, in: .capsule)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: TVSpace.group) {
+                    Text(series.title).font(TVFont.title)
+                    if let candle = series.bars.last(where: { $0.time == bar }) {
+                        Text(series.prices.text(candle.close)).font(TVFont.price(64))
+                    }
+                    Text(series.interval.title).font(TVFont.body).foregroundStyle(Ink.muted)
                 }
-                TVReadout(series: series, time: bar)
+                .frame(height: TVSpace.header)
+                HStack(spacing: TVSpace.group) {
+                    TVReadout(series: series, time: bar)
+                    ConnectionLabel(compact: true)
+                }
                 PriceChart(series: series, window: window, type: plot)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                HStack(spacing: 45) {
-                    Label("Kerze wählen", systemImage: "arrow.left.and.right")
-                    Label("Zoomen", systemImage: "arrow.up.and.down")
-                    Label("Zum letzten Kurs", systemImage: "playpause.fill")
+                HStack(spacing: 48) {
+                    hint("Kerze wählen", "arrow.left.and.right")
+                    hint("Zoomen", "arrow.up.and.down")
+                    hint("Zum letzten Kurs", "playpause.fill")
                     Spacer()
-                    Label("Ablesen beenden", systemImage: "button.programmable")
+                    hint("Ablesen beenden", "button.programmable")
                 }
-                .font(.system(size: 25, weight: .medium)).foregroundStyle(Ink.muted)
+                .font(TVFont.caption).foregroundStyle(Ink.muted)
             }
             .foregroundStyle(Ink.bright)
             .lineLimit(1).minimumScaleFactor(0.65)
@@ -71,8 +71,15 @@ struct TVInspection: View {
         .onExitCommand { close() }
     }
 
+    private func hint(_ title: String, _ icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+            Text(title)
+        }
+    }
+
     /// tvOS färbt bei einem Standardbutton die gesamte fokussierte Fläche
-    /// weiß. Nur „Fertig“ markiert den Fokus, der Chart behält seine Farben.
+    /// weiß. Hier zeigt das Fadenkreuz, was die Fernbedienung bewegt.
     private struct InspectionStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.opacity(configuration.isPressed ? 0.8 : 1)
