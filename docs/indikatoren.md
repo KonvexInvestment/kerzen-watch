@@ -8,7 +8,7 @@ Wähle die gewünschte Chartzelle und öffne **Indikatoren** in der Kopfleiste. 
 2. Klicke in der SMA-Zeile auf die Zahl **50**. Gib `200` ein und wähle **Zusätzlich hinzufügen**. Mit **Übernehmen** würdest du die bestehende Linie ändern.
 3. Unter **Aktiv** stehen beide Perioden einzeln. Ein Klick auf die Zeile **SMA 50** entfernt nur diese Linie. Auch das `×` in der Chartlegende entfernt genau einen Eintrag.
 
-**Alle** und die Kategorien zeigen pro Indikatorart die erste aktive Variante oder die Standardwerte. Stehen Zahlen in der Suche, gilt die genaue Eingabe. Über den Stern merkst du dir eine Art für **Favoriten** in allen Fenstern. Die Auswahl der einzelnen Charts bleibt dabei unverändert.
+**Alle** und die Kategorien zeigen pro Indikatorart die erste aktive Variante oder die Standardwerte. Der Schalter am Zeilenende zeigt, ob sie im Chart ist. Laufen mehrere Varianten, steht das dabei, und der Schalter schaltet sie zusammen aus. Stehen Zahlen in der Suche, gilt die genaue Eingabe. Über den Stern merkst du dir eine Art für **Favoriten** in allen Fenstern. Die Auswahl der einzelnen Charts bleibt dabei unverändert.
 
 ### Tastatur
 
