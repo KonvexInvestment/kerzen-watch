@@ -84,7 +84,15 @@ struct PriceChart: View {
                 let box = CGRect(x: plot.width + 3 * Self.unit, y: center - 9 * Self.unit,
                                  width: axis - 3 * Self.unit, height: 18 * Self.unit)
                 canvas.fill(Path(roundedRect: box, cornerRadius: 3 * Self.unit), with: .color(fill))
-                canvas.draw(Text(price.text(value)).font(font.weight(.semibold)).foregroundStyle(text),
+                // Zweiunddreißigstel mit Bruchteil sind breiter als die Achse.
+                let room = box.width - 9 * Self.unit
+                func label(_ points: CGFloat) -> GraphicsContext.ResolvedText {
+                    let font = Font.system(size: points, weight: .semibold).monospacedDigit()
+                    return canvas.resolve(Text(price.text(value)).font(font).foregroundStyle(text))
+                }
+                let points = 11 * Self.unit
+                let width = label(points).measure(in: size).width
+                canvas.draw(label(width > room ? points * room / width : points),
                             at: CGPoint(x: size.width - 6 * Self.unit, y: box.midY), anchor: .trailing)
             }
             if let from = series.weekendFrom, let i = visible.firstIndex(where: { $0.time >= from }) {

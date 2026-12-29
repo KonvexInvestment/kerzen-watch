@@ -252,6 +252,7 @@ impl Indicator {
             Adx(_) => "directional movement index",
             Ichimoku(..) => "ichimoku kinko hyo",
             ParabolicSar(..) => "stop and reverse",
+            Supertrend(..) => "ATR Trendlinie",
             Stochastic(..) => "stochastic oscillator",
             StochRsi(..) => "stochastic RSI",
             Pivots(..) => "pivot high low",

@@ -52,6 +52,7 @@ fn search_finds_names_aliases_descriptions_and_custom_commands() {
         ("trend hull", Hma(20)),
         ("kaNaL donchian", Donchian(20)),
         ("w%r", WilliamsR(14)),
+        ("Trendlinie", Supertrend(10, 30)),
     ] {
         lib.act(Hit::Clear, &mut chosen, cap);
         lib.input(query, &chosen);

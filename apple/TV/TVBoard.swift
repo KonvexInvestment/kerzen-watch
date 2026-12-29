@@ -370,6 +370,12 @@ struct TVBoard: View {
             }
             .padding(.horizontal, TVSpace.inset)
         } else {
+            // Der Kurs oben bleibt stehen, also auch sein Stand.
+            if reader.television.expanded, reader.current != nil {
+                ConnectionLabel(compact: true)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, TVSpace.inset)
+            }
             Unavailable()
         }
     }

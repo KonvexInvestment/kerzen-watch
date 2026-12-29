@@ -90,8 +90,11 @@ struct QuoteButton: View {
             }
             SwiftUI.Group {
                 if quote.stale || quote.delayed {
-                    note(quote.stale ? "Veraltet" : "Verzögert", icon: "clock", color: Ink.warning)
-                        .accessibilityLabel(quote.stale ? "Kurs veraltet" : "Kurs verzögert")
+                    let both = quote.stale && quote.delayed
+                    note(both ? "Veraltet, verzögert" : quote.stale ? "Veraltet" : "Verzögert",
+                         icon: "clock", color: Ink.warning)
+                        .accessibilityLabel(both ? "Kurs veraltet und verzögert"
+                            : quote.stale ? "Kurs veraltet" : "Kurs verzögert")
                 } else if quote.weekend {
                     note("Wochenende", icon: "moon", color: Ink.muted)
                         .accessibilityLabel("Impliziter Wochenendkurs")

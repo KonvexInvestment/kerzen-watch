@@ -110,8 +110,9 @@ struct PhoneChart: View {
         let series = chart
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if let quote = reader.current { QuoteHeader(quote: quote) }
-                if reader.error != nil, series != nil {
+                let offline = reader.error != nil && series != nil
+                if let quote = reader.current { QuoteHeader(quote: quote, showsSource: !offline) }
+                if offline {
                     RetryNotice().padding(.vertical, Space.small)
                 }
                 IntervalStrip().padding(.top, Space.small)
@@ -256,9 +257,10 @@ struct PhoneChart: View {
 /// Der Kurs steht groß und allein, die Änderung daneben. Verbindung und
 /// Hinweise folgen klein darunter.
 private struct QuoteHeader: View {
-    @Environment(Reader.self) private var reader
     @ScaledMetric(relativeTo: .largeTitle) private var size = 44
     let quote: Quote
+    /// Der Hinweis „Offline“ darunter nennt den Stand schon.
+    let showsSource: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -272,8 +274,7 @@ private struct QuoteHeader: View {
             }
             .minimumScaleFactor(0.5)
             HStack(spacing: 10) {
-                // Bei einem Fehler steht der Stand im Hinweis darunter.
-                if reader.error == nil { SourceLabel() }
+                if showsSource { SourceLabel() }
                 if quote.stale || quote.weekend {
                     Label(quote.stale ? "Kurs veraltet" : "Impliziter Wochenendkurs",
                           systemImage: quote.stale ? "clock" : "moon.stars")

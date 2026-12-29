@@ -111,6 +111,12 @@ struct PhoneBoard: View {
             }
             .padding(.horizontal, Space.edge)
             .frame(minHeight: 52)
+            // Zeigt der Chart einen gespeicherten Stand, ist die Liste neuer.
+            if reader.showingSavedChart, reader.error == nil {
+                SourceLabel(list: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Space.edge).padding(.bottom, Space.small)
+            }
             content(page)
         }
         .background(PhoneBackground())

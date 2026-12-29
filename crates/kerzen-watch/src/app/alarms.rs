@@ -396,25 +396,44 @@ struct Table {
     last: (i64, i64),
 }
 
+/// Breite, die Bedingung mit Preis und Kurs in allen Zeilen brauchen.
+#[derive(Clone, Copy, Default)]
+struct Need {
+    event: i64,
+    price: i64,
+}
+
+impl Need {
+    /// Größte Breite aus kürzester Bedingung, Zielpreis und Kurs je Zeile.
+    fn of(c: &Canvas, rows: impl Iterator<Item = ([&'static str; 2], String, String)>) -> Need {
+        rows.fold(Need::default(), |need, (words, target, now)| Need {
+            event: need
+                .event
+                .max(width(words[1], Face::Body) + 4 + c.mono_width(&target)),
+            price: need.price.max(c.mono_width(&now)),
+        })
+    }
+}
+
 impl Table {
     /// Alarme: vorn die Farbmarke, rechts der Abstand und „Pause“.
-    fn alerts(w: i64, prices: i64) -> Table {
-        Table::new(PAD + MARK, numbers_end(w), 64, prices)
+    fn alerts(w: i64, need: Need) -> Table {
+        Table::new(PAD + MARK, numbers_end(w), 64, need)
     }
     /// Verlauf: rechts die Zeit.
-    fn history(w: i64, prices: i64) -> Table {
-        Table::new(PAD, w - PAD, 136, prices)
+    fn history(w: i64, need: Need) -> Table {
+        Table::new(PAD, w - PAD, 136, need)
     }
-    /// `prices` ist die Breite des längsten Kurses. Eher wird die Notiz
-    /// kürzer als eine Zahl.
-    fn new(left: i64, right: i64, last: i64, prices: i64) -> Table {
-        let note = left + 92 + 160 + 12;
-        let room = right - last - 16 - note - 16 - 60;
-        let width = prices.clamp(76, room.max(76));
+    /// Eher wird die Notiz kürzer als eine Zahl.
+    fn new(left: i64, right: i64, last: i64, need: Need) -> Table {
+        let event = need.event.clamp(160, 220);
+        let note = left + 92 + event + 12;
+        let room = right - last - 16 - note - 16 - 40;
+        let width = need.price.clamp(76, room.max(76));
         let price = right - last - 16 - width;
         Table {
             symbol: (left, 88),
-            event: (left + 92, 160),
+            event: (left + 92, event),
             note: (note, price - 16 - note),
             price: (price, width),
             last: (right - last, last),
@@ -449,7 +468,29 @@ fn sentence(c: &mut Canvas, r: UiBox, words: [&str; 2], price: &str, style: Text
     }
 }
 
-fn history_row(c: &mut Canvas, r: &HistoryEntry, prices: i64, y: i64, h: i64) {
+/// Bedingung eines ausgelösten Alarms, lang und kurz.
+fn past_words(crossed_up: bool) -> [&'static str; 2] {
+    if crossed_up {
+        ["stieg über", "über"]
+    } else {
+        ["fiel unter", "unter"]
+    }
+}
+
+/// Bedingung eines Alarms, lang und kurz.
+fn alert_words(a: &Alert) -> [&'static str; 2] {
+    let line = matches!(a.target, AlertTarget::Drawing { .. });
+    match (a.condition, line) {
+        (AlertCondition::Crossing, false) => ["kreuzt"; 2],
+        (AlertCondition::CrossingUp, false) => ["steigt über", "über"],
+        (AlertCondition::CrossingDown, false) => ["fällt unter", "unter"],
+        (AlertCondition::Crossing, true) => ["kreuzt Linie", "Linie"],
+        (AlertCondition::CrossingUp, true) => ["steigt über Linie", "über Linie"],
+        (AlertCondition::CrossingDown, true) => ["fällt unter Linie", "unter Linie"],
+    }
+}
+
+fn history_row(c: &mut Canvas, r: &HistoryEntry, need: Need, y: i64, h: i64) {
     let a = &r.event;
     let tick = r.min_tick.and_then(Tick::of);
     let time = |format: &str| {
@@ -463,11 +504,7 @@ fn history_row(c: &mut Canvas, r: &HistoryEntry, prices: i64, y: i64, h: i64) {
     if Item::parse(&a.symbol).is_some_and(|it| c.target(row, Action::Chart(it, None))) {
         c.area(row, Ink::HoverBack, ui::ROW_RADIUS);
     }
-    let words = if a.crossed_up {
-        ["stieg über", "über"]
-    } else {
-        ["fiel unter", "unter"]
-    };
+    let words = past_words(a.crossed_up);
     let target = price(Some(a.target_price), tick);
     let at = price(Some(a.price), tick);
     let mut note = a.note.clone();
@@ -480,7 +517,7 @@ fn history_row(c: &mut Canvas, r: &HistoryEntry, prices: i64, y: i64, h: i64) {
     }
     let (first, second) = lines(w, y, h);
     if w >= WIDE {
-        let t = Table::history(w, prices);
+        let t = Table::history(w, need);
         let cell = |(x, w): (i64, i64)| (x, y, w, h);
         c.fitted(cell(t.symbol), &a.symbol, Face::Body, TextStyle::Strong);
         sentence(c, cell(t.event), words, &target, TextStyle::Strong);
@@ -565,7 +602,7 @@ fn details(a: &Alert, r: &Reading) -> String {
     parts.join(", ")
 }
 
-fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, prices: i64, y: i64, h: i64) {
+fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, need: Need, y: i64, h: i64) {
     let w = c.width;
     let row = (REACH, y + 1, w - 2 * REACH, h - 2);
     if c.target(row, Action::Edit(a.id)) {
@@ -580,15 +617,7 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, prices: i64, y: i64, h: i64
         Ink::Edge
     };
     c.dot((PAD, first.0, 6, first.1), state);
-    let line = matches!(a.target, AlertTarget::Drawing { .. });
-    let words = match (a.condition, line) {
-        (AlertCondition::Crossing, false) => ["kreuzt"; 2],
-        (AlertCondition::CrossingUp, false) => ["steigt über", "über"],
-        (AlertCondition::CrossingDown, false) => ["fällt unter", "unter"],
-        (AlertCondition::Crossing, true) => ["kreuzt Linie", "Linie"],
-        (AlertCondition::CrossingUp, true) => ["steigt über Linie", "über Linie"],
-        (AlertCondition::CrossingDown, true) => ["fällt unter Linie", "unter Linie"],
-    };
+    let words = alert_words(a);
     let target = r.target.map(|_| price(r.target, r.tick));
     let target = target.unwrap_or_default();
     let distance = match (r.target, r.price) {
@@ -606,7 +635,7 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, prices: i64, y: i64, h: i64
     let now = price(r.price, r.tick);
     let note = details(a, r);
     let symbol = if w >= WIDE {
-        let t = Table::alerts(w, prices);
+        let t = Table::alerts(w, need);
         let cell = |(x, w): (i64, i64)| (x, y, w, h);
         sentence(c, cell(t.event), words, &target, strong);
         c.fitted(cell(t.note), &note, Face::Caption, TextStyle::Normal);
@@ -615,7 +644,7 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, prices: i64, y: i64, h: i64
         cell(t.symbol)
     } else {
         let x = PAD + MARK;
-        let column = prices.clamp(70, 112);
+        let column = need.price.clamp(70, 112);
         let numbers = numbers_end(w) - column;
         let room = symbol_room(c, numbers - x, words[1], &target);
         let symbol = (x, first.0, width(&a.symbol, Face::Body).min(room), first.1);
@@ -709,26 +738,37 @@ pub(super) fn draw(
     };
     let wide = w >= WIDE;
     let (top, h) = if wide { (110, 40) } else { (84, 50) };
-    let widest = |texts: &mut dyn Iterator<Item = String>| {
-        texts.map(|t| c.mono_width(&t)).max().unwrap_or(0)
-    };
-    let prices = if history {
-        widest(
-            &mut store
-                .history()
-                .iter()
-                .map(|r| price(Some(r.event.price), r.min_tick.and_then(Tick::of))),
-        )
+    let need = if history {
+        let rows = store.history().iter().map(|r| {
+            let tick = r.min_tick.and_then(Tick::of);
+            let text = |p| price(Some(p), tick);
+            let e = &r.event;
+            (
+                past_words(e.crossed_up),
+                text(e.target_price),
+                text(e.price),
+            )
+        });
+        Need::of(c, rows)
     } else {
-        widest(&mut readings.values().map(|r| price(r.price, r.tick)))
+        let rows = store.all().iter().filter_map(|a| {
+            let r = readings.get(&a.id)?;
+            let target = r.target.map(|_| price(r.target, r.tick));
+            Some((
+                alert_words(a),
+                target.unwrap_or_default(),
+                price(r.price, r.tick),
+            ))
+        });
+        Need::of(c, rows)
     };
     if wide && count > 0 {
         let (t, names) = if history {
             let names = ["Symbol", "Auslösung", "Kurs", "Zeit (UTC)"];
-            (Table::history(w, prices), names)
+            (Table::history(w, need), names)
         } else {
             let names = ["Symbol", "Alarm", "Kurs", "Abstand"];
-            (Table::alerts(w, prices), names)
+            (Table::alerts(w, need), names)
         };
         c.area((PAD, top - 1, w - 2 * PAD, 1), Ink::Axis, 0.);
         for (i, ((x, w), name)) in [t.symbol, t.event, t.price, t.last]
@@ -752,11 +792,11 @@ pub(super) fn draw(
             c.area((PAD, y, w - 2 * PAD, 1), Ink::Axis, 0.);
         }
         if history {
-            history_row(c, &store.history()[k], prices, y, h);
+            history_row(c, &store.history()[k], need, y, h);
         } else {
             let a = &store.all()[k];
             if let Some(r) = readings.get(&a.id) {
-                alert_row(c, a, r, prices, y, h);
+                alert_row(c, a, r, need, y, h);
             }
         }
     }
@@ -817,22 +857,29 @@ mod tests {
         assert_eq!(details(&alert, &reading), "Wochenendkurs, einmalig");
     }
     /// Eine lange Zahl nimmt sich Platz von der Notiz, statt gekürzt zu
-    /// werden (Codex Gestaltung R2).
+    /// werden (Codex Gestaltung R2 und R3).
     #[test]
-    fn the_price_column_grows_with_the_longest_price() {
+    fn columns_grow_with_the_longest_prices() {
         let exact = 94; // `123.45678901` in Fira Mono
+        let need = Need {
+            event: width("unter Linie", Face::Body) + 4 + exact,
+            price: exact,
+        };
         for w in [WIDE, 680, 900, 1500] {
             for (table, right) in [
-                (Table::alerts(w, exact), numbers_end(w)),
-                (Table::history(w, exact), w - PAD),
+                (Table::alerts(w, need), numbers_end(w)),
+                (Table::history(w, need), w - PAD),
             ] {
-                assert!(table.price.1 >= exact, "{w}");
-                assert!(table.note.1 >= 60, "{w}: {}", table.note.1);
+                assert!(table.event.1 >= need.event, "{w}");
+                assert!(table.price.1 >= exact, "{w}: {}", table.price.1);
+                assert!(table.note.1 >= 40, "{w}: {}", table.note.1);
+                assert!(table.event.0 + table.event.1 < table.note.0);
                 assert!(table.note.0 + table.note.1 < table.price.0);
                 assert!(table.price.0 + table.price.1 < table.last.0);
                 assert_eq!(table.last.0 + table.last.1, right);
             }
-            assert_eq!(Table::alerts(w, 40).price.1, 76);
+            let short = Table::alerts(w, Need::default());
+            assert_eq!((short.event.1, short.price.1), (160, 76));
         }
     }
     #[test]
