@@ -3,10 +3,16 @@ import Foundation
 
 /// Lokale Vorschau auf einem Watch-Simulator ohne gekoppeltes iPhone.
 enum WatchPreview {
-    static let enabled = CommandLine.arguments.contains("-LocalWatchTest")
+    static let enabled = has("-LocalWatchTest")
+
+    static func has(_ argument: String) -> Bool { CommandLine.arguments.contains(argument) }
+
+    /// Lange Namen und fünfstellige Kurse für die kleinste Watch.
+    private static let long = ["ALFA": "SPX 6900P 18.12.27", "GAMMA": "(AAPL+MSFT)/2", "BETA": "ESZ6"]
 
     static func snapshot(for selection: Selection?) -> Snapshot {
-        let now = Int64(Date.now.timeIntervalSince1970)
+        let now = Int64(Date.now.timeIntervalSince1970) - (has("-PreviewSaved") ? 4200 : 0)
+        let base = has("-PreviewLong") ? 12345.75 : 92
         let names = ["ALFA", "GAMMA", "BETA", "DELTA", "EPSILON", "ZETA"]
         let interval = selection?.interval ?? .five
         let seconds: Int64 = switch interval {
@@ -20,11 +26,11 @@ enum WatchPreview {
         case .week: 604800
         }
         let data = names.indices.map { n -> [Candle] in
-            var previous = 92.15 + Double(n) * 28
+            var previous = base + 0.15 + Double(n) * 28
             return (0..<56).map { index in
                 let i = Double(index)
                 let delta = i * 0.11 + 0.85 * sin(i * 0.46) + 0.47 * cos(i * 2.6)
-                let close = 92 + Double(n) * 28 + (n.isMultiple(of: 2) ? delta : -delta)
+                let close = base + Double(n) * 28 + (n.isMultiple(of: 2) ? delta : -delta)
                 let price = (close * 100).rounded() / 100
                 defer { previous = price }
                 return Candle(time: now - Int64(55 - index) * seconds, open: previous,
@@ -33,7 +39,8 @@ enum WatchPreview {
             }
         }
         let rows = names.enumerated().map { n, name in
-            Quote(id: name, name: name, price: PriceFormat(tick: 0.01).text(data[n].last?.close ?? 0),
+            Quote(id: name, name: has("-PreviewLong") ? long[name] ?? name : name,
+                  price: PriceFormat(tick: 0.01).text(data[n].last?.close ?? 0),
                   change: n == 4 ? "verz." : n.isMultiple(of: 2) ? "+1.25%" : "-0.81%",
                   stale: n == 5, spark: [], performance: [], open: n == 0 ? [.five] : [])
         }
