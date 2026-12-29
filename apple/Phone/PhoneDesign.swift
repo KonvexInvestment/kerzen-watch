@@ -1,9 +1,18 @@
 import SwiftUI
 
+/// Der gespeicherte Wert bleibt „Dunkel“, damit eine frühere Wahl gilt.
 enum Appearance: String, CaseIterable {
-    case system = "System"
     case dark = "Dunkel"
     case light = "Hell"
+    case system = "System"
+
+    var title: String {
+        switch self {
+        case .dark: "Schwarz"
+        case .light: "Hell"
+        case .system: "Wie iOS"
+        }
+    }
 
     var scheme: ColorScheme? {
         switch self {
@@ -15,24 +24,14 @@ enum Appearance: String, CaseIterable {
 }
 
 struct PhoneBackground: View {
-    var body: some View {
-        Ink.base.overlay(alignment: .top) {
-            LinearGradient(colors: [Ink.accent.opacity(0.095), .clear],
-                           startPoint: .top, endPoint: .bottom)
-                .frame(height: 235)
-        }
-        .ignoresSafeArea()
-    }
+    var body: some View { Ink.base.ignoresSafeArea() }
 }
 
 extension View {
-    func panel(radius: CGFloat = 20) -> some View {
+    /// Ruhige Fläche für Bedienelemente und die wenigen echten Karten.
+    /// Listen und Kurse liegen direkt auf dem Grund.
+    func panel(radius: CGFloat = Space.cardRadius) -> some View {
         background(Ink.panel, in: .rect(cornerRadius: radius))
-            .overlay {
-                RoundedRectangle(cornerRadius: radius)
-                    .strokeBorder(Ink.line.opacity(0.48), lineWidth: 0.6)
-                    .allowsHitTesting(false)
-            }
     }
 
     /// Glas ist auf die Bedienleiste beschränkt. Kursflächen bleiben deckend.

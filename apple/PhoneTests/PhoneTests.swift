@@ -386,7 +386,7 @@ final class PhoneTests: XCTestCase {
         settings.tap()
         XCTAssertTrue(appearance.waitForExistence(timeout: 5))
         appearance.tap()
-        button("Dunkel").tap()
+        button("Schwarz").tap()
         button("settings.done").tap()
         XCTAssertTrue(settings.waitForExistence(timeout: 4))
     }

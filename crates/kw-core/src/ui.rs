@@ -20,8 +20,91 @@ pub fn outlined(scene: &mut Scene, rect: UiBox, scale: f64, radius: f64, fill: I
     surface(scene, inset(rect, b, b), scale, radius - 1.0, fill);
 }
 
+/// Radius von Schaltflächen, Reitern und Eingabefeldern, logisch.
+pub const CONTROL_RADIUS: f64 = 7.0;
+/// Radius hervorgehobener Zeilen in Listen und Menüs, logisch.
+pub const ROW_RADIUS: f64 = 6.0;
+/// Radius von Menüs, Dialogen und Hinweisen, logisch.
+pub const POPUP_RADIUS: f64 = 12.0;
+
 pub fn popup(scene: &mut Scene, rect: UiBox, scale: f64) {
-    outlined(scene, rect, scale, 11.0, Ink::PanelBack, Ink::LabelBack);
+    outlined(scene, rect, scale, POPUP_RADIUS, Ink::PopupBack, Ink::Edge);
+}
+
+/// Eingabefeld: Grund des Charts mit feiner Kante, bei Fokus im Akzent.
+pub fn field(scene: &mut Scene, rect: UiBox, scale: f64, focused: bool) {
+    let edge = if focused { Ink::Accent } else { Ink::Edge };
+    outlined(scene, rect, scale, CONTROL_RADIUS, Ink::Background, edge);
+}
+
+/// Rolle einer Schaltfläche. Je Ansicht gibt es höchstens eine
+/// [`Control::Primary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Ohne Fläche; erst beim Überfahren hinterlegt.
+    Quiet,
+    /// Gewählter Reiter oder eingeschaltete Ansicht.
+    Selected,
+    /// Die eine Hauptaktion, etwa „Speichern“.
+    Primary,
+    /// Löschen und Entfernen.
+    Danger,
+    /// Zurzeit nicht verfügbar.
+    Disabled,
+}
+
+impl Control {
+    pub fn choice(selected: bool) -> Control {
+        if selected {
+            Control::Selected
+        } else {
+            Control::Quiet
+        }
+    }
+
+    /// Fläche; `None` lässt den Grund durchscheinen.
+    pub fn back(self, hover: bool) -> Option<Ink> {
+        match self {
+            Control::Selected => Some(Ink::ActiveCell),
+            Control::Primary => Some(Ink::Accent),
+            Control::Quiet | Control::Danger if hover => Some(Ink::HoverBack),
+            Control::Quiet | Control::Danger | Control::Disabled => None,
+        }
+    }
+
+    pub fn style(self, hover: bool) -> TextStyle {
+        match self {
+            Control::Selected => TextStyle::Strong,
+            Control::Primary => TextStyle::OnLine,
+            Control::Danger => TextStyle::Down,
+            Control::Disabled => TextStyle::Faint,
+            Control::Quiet if hover => TextStyle::Strong,
+            Control::Quiet => TextStyle::Normal,
+        }
+    }
+}
+
+/// Schaltfläche mit mittigem Text.
+pub fn button(
+    scene: &mut Scene,
+    rect: UiBox,
+    line_h: i64,
+    scale: f64,
+    value: &str,
+    control: Control,
+    hover: bool,
+) {
+    if let Some(ink) = control.back(hover) {
+        surface(scene, rect, scale, CONTROL_RADIUS, ink);
+    }
+    text(
+        scene,
+        rect,
+        line_h,
+        value,
+        Face::Button,
+        control.style(hover),
+    );
 }
 
 /// Eine vertikal zentrierte Zeile. Buttons und Werkzeugnamen werden erst
@@ -55,7 +138,7 @@ pub fn switch(scene: &mut Scene, (x, y, w, h): UiBox, scale: f64, on: bool) {
         (x, y, width, height),
         scale,
         8.0,
-        if on { Ink::Accent } else { Ink::LabelBack },
+        if on { Ink::Accent } else { Ink::Edge },
     );
     let offset = if on { width - height } else { 0 };
     surface(
@@ -98,8 +181,36 @@ pub fn menu_row(scene: &mut Scene, rect: UiBox, scale: f64, chosen: bool, hover:
             scene,
             inset(rect, (4.0 * scale).round() as i64, scale.round() as i64),
             scale,
-            6.0,
+            ROW_RADIUS,
             bg,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_choice_and_main_action_have_a_resting_surface() {
+        assert_eq!(Control::choice(false), Control::Quiet);
+        assert_eq!(Control::choice(true).back(false), Some(Ink::ActiveCell));
+        assert_eq!(Control::Primary.back(false), Some(Ink::Accent));
+        for quiet in [Control::Quiet, Control::Danger] {
+            assert_eq!(quiet.back(false), None);
+            assert_eq!(quiet.back(true), Some(Ink::HoverBack));
+        }
+        assert_eq!(Control::Disabled.back(true), None);
+        assert_eq!(Control::Disabled.style(true), TextStyle::Faint);
+    }
+
+    #[test]
+    fn a_focused_field_has_an_accent_edge() {
+        for (focused, edge) in [(false, Ink::Edge), (true, Ink::Accent)] {
+            let mut scene = Scene::default();
+            field(&mut scene, (0, 0, 80, 30), 2.0, focused);
+            let inks: Vec<Ink> = scene.overlays.iter().map(|o| o.ink).collect();
+            assert_eq!(inks, [edge, Ink::Background]);
+        }
     }
 }

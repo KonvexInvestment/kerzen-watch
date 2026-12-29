@@ -57,7 +57,7 @@ struct PhoneSettings: View {
                 }
                 Section("Darstellung") {
                     Picker("Erscheinungsbild", selection: $appearance) {
-                        ForEach(Appearance.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        ForEach(Appearance.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                     .accessibilityIdentifier("settings.appearance")
                     Toggle("Tagesverläufe", isOn: $sparks)

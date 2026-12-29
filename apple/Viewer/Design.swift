@@ -1,47 +1,61 @@
 import SwiftUI
 
+/// Farben aller Apple-Ansichten, siehe docs/design.md. Dunkel ist echtes
+/// Schwarz; Farbe tragen nur Kurs, Fokus und Warnung. Kerzen, Akzent und
+/// Indikatoren entsprechen den sRGB-Werten von kw-render.
 enum Ink {
-    #if os(iOS)
     private static func adaptive(_ dark: UInt32, _ light: UInt32) -> Color {
+        #if os(iOS)
         Color(uiColor: UIColor { traits in
             let rgb = traits.userInterfaceStyle == .dark ? dark : light
             return UIColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
                            blue: CGFloat(rgb & 255) / 255, alpha: 1)
         })
+        #else
+        Color(.sRGB, red: Double(dark >> 16) / 255, green: Double((dark >> 8) & 255) / 255,
+              blue: Double(dark & 255) / 255)
+        #endif
     }
 
-    static let base = adaptive(0x0A0E16, 0xF2F5FB)
-    static let panel = adaptive(0x141C2B, 0xFFFFFF)
-    static let line = adaptive(0x2A3548, 0xD6DFED)
-    static let selected = adaptive(0x1B3153, 0xD9E7FF)
-    static let accent = adaptive(0x91B9FF, 0x1257C7)
-    static let up = adaptive(0x47E1B1, 0x00775D)
-    static let down = adaptive(0xFF788C, 0xBC2447)
-    static let muted = adaptive(0x9FAEC5, 0x526581)
-    static let bright = adaptive(0xEFF5FF, 0x101E35)
-    static let star = adaptive(0xFFCD71, 0x98590A)
-    static let warning = adaptive(0xFFB968, 0x994B00)
-    static let studies = [adaptive(0xFFBE6A, 0xA85407), adaptive(0x63D6FF, 0x006A9A),
-                          adaptive(0xCA9FFF, 0x823BCA), up, star, accent, down]
-    #else
-    // Entspricht den sRGB-Farben von kw-render.
-    static let base = Color(red: 0.047, green: 0.059, blue: 0.086)
-    static let panel = Color(red: 0.075, green: 0.094, blue: 0.133)
-    static let line = Color(red: 0.157, green: 0.184, blue: 0.251)
-    static let selected = Color(red: 0.137, green: 0.20, blue: 0.337)
-    static let accent = Color(red: 0.545, green: 0.694, blue: 1)
-    static let up = Color(red: 0.20, green: 0.827, blue: 0.667)
-    static let down = Color(red: 1, green: 0.408, blue: 0.498)
-    static let muted = Color(red: 0.627, green: 0.675, blue: 0.757)
-    static let bright = Color(red: 0.929, green: 0.949, blue: 0.988)
-    static let studies: [Color] = [.orange, .cyan, .purple, .mint, .yellow, .indigo, .pink, .gray]
-    #endif
+    /// Grund jeder Ansicht.
+    static let base = adaptive(0x000000, 0xFFFFFF)
+    /// Bedienelemente, Eingabefelder und die wenigen echten Karten.
+    static let panel = adaptive(0x121316, 0xF3F4F6)
+    /// Gewählter Reiter, aktive Zeile.
+    static let selected = adaptive(0x24272C, 0xE6E9EE)
+    /// Haarlinien zwischen Zeilen und Bereichen.
+    static let line = adaptive(0x25272C, 0xDFE2E7)
+    /// Fokus, eingeschaltete Schalter und die eine Hauptaktion.
+    static let accent = adaptive(0x8BB1FF, 0x1F5FD0)
+    static let up = adaptive(0x33D3AA, 0x00755A)
+    static let down = adaptive(0xFF687F, 0xBC2447)
+    static let bright = adaptive(0xF5F6F8, 0x111318)
+    static let muted = adaptive(0x9AA0A9, 0x59616D)
+    /// Hinweise und Gesperrtes, nie für Kurse.
+    static let faint = adaptive(0x6B7079, 0x858C97)
+    static let star = adaptive(0xFFD54F, 0x8A6100)
+    static let warning = adaptive(0xFFB74D, 0x944B00)
+    static let studies = [adaptive(0xFF9800, 0xA85407), adaptive(0x2996F3, 0x0068A8),
+                          adaptive(0xE040FB, 0x8F2BB0), adaptive(0x00BCD4, 0x00717F),
+                          adaptive(0xFFEB3B, 0x7A6500), adaptive(0x8BC34A, 0x4B7A12),
+                          adaptive(0xF06292, 0xB32A5E), adaptive(0xBDBDBD, 0x555B66)]
 
     static func change(_ value: String) -> Color {
         if value.hasPrefix("-") { return down }
         if value.hasPrefix("+") { return up }
         return muted
     }
+}
+
+/// Abstände und Radien aller Apple-Ansichten.
+enum Space {
+    static let tight: CGFloat = 4
+    static let small: CGFloat = 8
+    static let medium: CGFloat = 12
+    static let edge: CGFloat = 16
+    static let section: CGFloat = 24
+    static let controlRadius: CGFloat = 10
+    static let cardRadius: CGFloat = 14
 }
 
 struct Brand: View {
@@ -139,7 +153,7 @@ struct ConnectionLabel: View {
                 : stale ? (reader.error == nil ? "Gespeichert" : "Offline") : "Mac"
             HStack(spacing: 6) {
                 Image(systemName: stale ? "clock.arrow.circlepath" : "checkmark.circle.fill")
-                    .foregroundStyle(stale ? .orange : Ink.up)
+                    .foregroundStyle(stale ? Ink.warning : Ink.up)
                 Text(state)
                 if let date {
                     if !Calendar.current.isDate(date, inSameDayAs: time.date) {
@@ -149,7 +163,7 @@ struct ConnectionLabel: View {
                 }
             }
             .font(compact ? .caption2 : .caption)
-            .foregroundStyle(stale ? Color.orange : Ink.muted)
+            .foregroundStyle(stale ? Ink.warning : Ink.muted)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
             .accessibilityElement(children: .combine)
