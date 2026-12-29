@@ -3,34 +3,38 @@
 //!
 //! ```text
 //! ┌────┐
-//! │ +  │ ← Fadenkreuz / Auswahl
-//! ├────┤
+//! │ +  │ ← Auswahl
+//! │    │
 //! │ ╱  │ ← Trendlinie
 //! │ ↗  │ ← Strahl
 //! │ ─  │ ← Horizontale Linie
 //! │ │  │ ← Vertikale Linie
-//! ├────┤
-//! │ □  │ ← Rechteck / Zone
+//! │    │
+//! │ □  │ ← Rechteck
 //! │ ═  │ ← Parallelkanal
 //! │ F  │ ← Fibonacci-Retracement
 //! │ 📏 │ ← Messen
 //! ├────┤
-//! │ U  │ ← Magnet (OHLC)
-//! │ 🔒 │ ← Zeichenmodus halten
+//! │ U  │ ← Magnet (rastet an Kerzen ein)
+//! │ 🔒 │ ← Werkzeug fixieren
 //! │ 👁 │ ← Zeichnungen ausblenden
 //! │ 🗑 │ ← Löschen
 //! └────┘
 //! ```
 //!
-//! Alle Symbole werden aus Vektor-Linien (`Scene::ui_strokes`) und kleinen
-//! Rechtecken zusammengesetzt, sodass sie bei jeder DPI-Skalierung scharf sind
-//! und keine fehlenden Schrift-Glyphen brauchen.
+//! Werkzeuge trennt nur ein Abstand, die Schalter darunter eine Haarlinie:
+//! Das gewählte Werkzeug liegt auf einer grauen Fläche, ein eingeschalteter
+//! Schalter trägt den Akzent.
+//!
+//! Alle Symbole sind Vektor-Linien ([`IconPen`]) in einer Strichstärke. Sie
+//! rasten auf ganze Pixel ein und bleiben bei jeder Skalierung scharf.
 
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::drawings::DrawTool;
-use crate::geometry::{DrawingColor, Ink, Label, Overlay, Scene, Stroke, TextStyle};
+use crate::geometry::{DrawingColor, Ink, Overlay, Scene, Stroke, TextStyle};
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
+use crate::topbar::UiBox;
 use crate::view::PlotRect;
 use crate::{Face, ui};
 
@@ -40,8 +44,10 @@ pub const RAIL_WIDTH_LOGICAL: f64 = 38.0;
 const BUTTON_LOGICAL: f64 = 30.0;
 /// Abstand zwischen Schaltflächen in logischen Pixeln.
 const GAP_LOGICAL: f64 = 3.0;
-/// Höhe eines Gruppentrenners in logischen Pixeln.
-const DIVIDER_LOGICAL: f64 = 9.0;
+/// Abstand zwischen zwei Gruppen von Werkzeugen in logischen Pixeln.
+const GROUP_LOGICAL: f64 = 8.0;
+/// Abstand vor den Schaltern, mit Haarlinie in der Mitte.
+const DIVIDER_LOGICAL: f64 = 11.0;
 
 /// Eintrag in der Werkzeugleiste links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,7 +91,8 @@ pub struct ToolRailLayout {
     pub max_first: usize,
     /// `(x, y, w, h, hit)` je sichtbarer Schaltfläche.
     buttons: Vec<(i64, i64, i64, i64, RailHit)>,
-    /// y-Koordinaten der horizontalen Gruppentrenner.
+    /// y-Koordinate der Haarlinie vor den Schaltern, wenn beide Seiten
+    /// sichtbar sind.
     dividers: Vec<i64>,
 }
 
@@ -152,6 +159,7 @@ impl ToolRailLayout {
         }
         let btn = (BUTTON_LOGICAL * scale).round().max(16.0) as i64;
         let gap = (GAP_LOGICAL * scale).round().max(1.0) as i64;
+        let group = (GROUP_LOGICAL * scale).round().max(4.0) as i64;
         let div = (DIVIDER_LOGICAL * scale).round().max(5.0) as i64;
         let margin_top = (8.0 * scale).round().max(2.0) as i64;
         let button_width = if captions {
@@ -164,16 +172,19 @@ impl ToolRailLayout {
         #[derive(Clone, Copy)]
         enum Entry {
             Hit(RailHit),
+            /// Nur Abstand.
+            Group,
+            /// Abstand mit Haarlinie.
             Div,
         }
         let plan = [
             Entry::Hit(RailHit::Tool(DrawTool::Crosshair)),
-            Entry::Div,
+            Entry::Group,
             Entry::Hit(RailHit::Tool(DrawTool::Trendline)),
             Entry::Hit(RailHit::Tool(DrawTool::Ray)),
             Entry::Hit(RailHit::Tool(DrawTool::HorizontalLine)),
             Entry::Hit(RailHit::Tool(DrawTool::VerticalLine)),
-            Entry::Div,
+            Entry::Group,
             Entry::Hit(RailHit::Tool(DrawTool::Rectangle)),
             Entry::Hit(RailHit::Tool(DrawTool::Channel)),
             Entry::Hit(RailHit::Tool(DrawTool::FibRetracement)),
@@ -188,7 +199,7 @@ impl ToolRailLayout {
         let total_buttons = plan.iter().filter(|e| matches!(e, Entry::Hit(_))).count();
         // In der breiten Leiste bleiben alle Namen ohne Blättern sichtbar.
         let count = total_buttons as i64;
-        let available = h - 2 * margin_top - 3 * div - (count - 1) * gap;
+        let available = h - 2 * margin_top - 2 * group - div - (count - 1) * gap;
         let btn = if captions {
             (available / count).min((51.0 * scale).round() as i64)
         } else {
@@ -197,7 +208,7 @@ impl ToolRailLayout {
         let layout_from =
             |start_btn: usize, y_start: i64, y_end: i64| -> (Vec<RailButton>, Vec<i64>, usize) {
                 let mut buttons = Vec::with_capacity(total_buttons);
-                let mut dividers = Vec::with_capacity(3);
+                let mut dividers = Vec::with_capacity(1);
                 let mut y = y_start;
                 let mut seen = 0usize;
                 for entry in plan {
@@ -214,15 +225,19 @@ impl ToolRailLayout {
                             y += btn + gap;
                             seen += 1;
                         }
-                        Entry::Div => {
+                        Entry::Group | Entry::Div => {
                             if seen <= start_btn || buttons.is_empty() {
                                 continue;
                             }
-                            if y + div + btn > y_end {
+                            let line = matches!(entry, Entry::Div);
+                            let space = if line { div } else { group };
+                            if y + space + btn > y_end {
                                 break;
                             }
-                            dividers.push(y + (div - gap) / 2);
-                            y += div;
+                            if line {
+                                dividers.push(y + (space - gap) / 2);
+                            }
+                            y += space;
                         }
                     }
                 }
@@ -327,30 +342,17 @@ impl ToolRailLayout {
         })?;
         let text = match hit {
             RailHit::Tool(t) => t.tooltip().to_owned(),
-            RailHit::ToggleMagnet => format!(
-                "Magnet: an Kerzen-OHLC einrasten ({})",
-                if state.magnet { "ein" } else { "aus" }
-            ),
-            RailHit::ToggleStay => format!(
-                "Zeichenmodus halten ({})",
-                if state.stay_in_tool { "ein" } else { "aus" }
-            ),
-            RailHit::ToggleHidden => {
-                if state.hidden {
-                    "Zeichnungen einblenden".into()
-                } else {
-                    "Zeichnungen ausblenden".into()
-                }
+            RailHit::ToggleMagnet if state.magnet => "Magnet ausschalten".into(),
+            RailHit::ToggleMagnet => "Magnet: an Kerzen einrasten".into(),
+            RailHit::ToggleStay if state.stay_in_tool => "Fixierung lösen".into(),
+            RailHit::ToggleStay => "Fixieren: mehrmals nacheinander zeichnen".into(),
+            RailHit::ToggleHidden if state.hidden => "Zeichnungen einblenden".into(),
+            RailHit::ToggleHidden => "Zeichnungen ausblenden".into(),
+            RailHit::Delete if state.has_selection => "Markierte Zeichnung löschen (Entf)".into(),
+            RailHit::Delete if state.has_drawings => {
+                "Alle Zeichnungen dieses Charts löschen".into()
             }
-            RailHit::Delete => {
-                if state.has_selection {
-                    "Markierte Zeichnung löschen (Entf)".into()
-                } else if state.has_drawings {
-                    "Alle Zeichnungen dieses Charts löschen".into()
-                } else {
-                    "Zeichnungen löschen".into()
-                }
-            }
+            RailHit::Delete => "Noch keine Zeichnungen in diesem Chart".into(),
             RailHit::ScrollUp => "Werkzeuge nach oben blättern".into(),
             RailHit::ScrollDown => "Weitere Werkzeuge anzeigen".into(),
         };
@@ -401,7 +403,7 @@ pub fn toolrail_scene(
         Ink::Axis,
     ));
 
-    let div_pad = (7.0 * l.scale).round() as i64;
+    let div_pad = (16.0 * l.scale).round().min(l.width as f64 / 4.0) as i64;
     for &dy in &l.dividers {
         scene.overlays.extend(overlay(
             l.x0 + div_pad,
@@ -413,140 +415,161 @@ pub fn toolrail_scene(
     }
 
     for &(bx, by, bw, bh, hit) in &l.buttons {
-        let active = match hit {
-            RailHit::Tool(t) => state.active == t,
-            RailHit::ToggleMagnet => state.magnet,
-            RailHit::ToggleStay => state.stay_in_tool,
-            RailHit::ToggleHidden => state.hidden,
-            RailHit::Delete | RailHit::ScrollUp | RailHit::ScrollDown => false,
-        };
-        let is_hover = hover == Some(hit);
-        if active || is_hover {
-            ui::surface(
-                scene,
-                (bx, by, bw, bh),
-                l.scale,
-                9.0,
-                if active {
-                    Ink::ActiveCell
-                } else {
-                    Ink::HoverBack
-                },
-            );
+        let look = RailLook::of(hit, state, hover == Some(hit));
+        if let Some(back) = look.back {
+            ui::surface(scene, (bx, by, bw, bh), l.scale, ui::CONTROL_RADIUS, back);
         }
-        let ink = match hit {
-            RailHit::Delete if is_hover && (state.has_selection || state.has_drawings) => {
-                Ink::Drawing(DrawingColor::Red)
-            }
-            RailHit::Delete if !state.has_selection && !state.has_drawings => Ink::Axis,
-            _ if active => Ink::Accent,
-            _ if is_hover => Ink::Drawing(DrawingColor::Gray),
-            _ => Ink::Icon,
-        };
-        let offset = if l.captions {
+        let caption_h = if l.captions {
             (15.0 * l.scale).round() as i64
         } else {
             0
         };
         draw_rail_icon(
             scene,
-            (bx, by, bw, bh - offset),
+            (bx, by, bw, bh - caption_h),
             hit,
-            state,
-            ink,
+            state.hidden,
+            look.icon,
             l.scale,
             clip,
         );
-        if l.captions {
-            let name = match hit {
-                RailHit::Tool(t) => match t {
-                    DrawTool::Crosshair => "Auswahl",
-                    DrawTool::Trendline => "Trendlinie",
-                    DrawTool::Ray => "Strahl",
-                    DrawTool::HorizontalLine => "Horizontal",
-                    DrawTool::VerticalLine => "Vertikal",
-                    DrawTool::Rectangle => "Rechteck",
-                    DrawTool::Channel => "Kanal",
-                    DrawTool::FibRetracement => "Fibonacci",
-                    DrawTool::Measure => "Messen",
-                },
-                RailHit::ToggleMagnet => "Magnet",
-                RailHit::ToggleStay => "Fixieren",
-                RailHit::ToggleHidden => {
-                    if state.hidden {
-                        "Einblenden"
-                    } else {
-                        "Ausblenden"
-                    }
-                }
-                RailHit::Delete => "Löschen",
-                RailHit::ScrollUp | RailHit::ScrollDown => continue,
-            };
-            let style = match ink {
-                Ink::Accent => TextStyle::Accent,
-                Ink::Drawing(DrawingColor::Red) => TextStyle::Down,
-                Ink::Drawing(_) => TextStyle::Strong,
-                _ => TextStyle::Normal,
-            };
+        if l.captions
+            && let Some(name) = caption(hit, state.hidden)
+        {
             let line = (16.0 * l.scale).round() as i64;
+            let bottom = (3.0 * l.scale).round() as i64;
             ui::text(
                 scene,
-                (
-                    bx,
-                    by + bh - line - (3.0 * l.scale).round() as i64,
-                    bw,
-                    line,
-                ),
+                (bx, by + bh - line - bottom, bw, line),
                 line,
                 name,
                 Face::Tool,
-                style,
+                look.caption,
             );
         }
     }
 }
 
-struct IconPen<'a> {
+/// Aussehen eines Eintrags: Fläche, Symbol und Beschriftung.
+struct RailLook {
+    back: Option<Ink>,
+    icon: Ink,
+    caption: TextStyle,
+}
+
+impl RailLook {
+    fn of(hit: RailHit, state: RailState, hover: bool) -> RailLook {
+        let look = |back, icon, caption| RailLook {
+            back,
+            icon,
+            caption,
+        };
+        const STRONG: Ink = Ink::Drawing(DrawingColor::Gray);
+        let on = match hit {
+            RailHit::Tool(t) if t == state.active => {
+                return look(Some(Ink::ActiveCell), STRONG, TextStyle::Strong);
+            }
+            RailHit::Delete if !state.has_selection && !state.has_drawings => {
+                return look(None, Ink::Edge, TextStyle::Faint);
+            }
+            RailHit::Delete if hover => {
+                return look(
+                    Some(Ink::HoverBack),
+                    Ink::Drawing(DrawingColor::Red),
+                    TextStyle::Down,
+                );
+            }
+            RailHit::ToggleMagnet => state.magnet,
+            RailHit::ToggleStay => state.stay_in_tool,
+            RailHit::ToggleHidden => state.hidden,
+            _ => false,
+        };
+        let back = hover.then_some(Ink::HoverBack);
+        if on {
+            look(back, Ink::Accent, TextStyle::Strong)
+        } else if hover {
+            look(back, STRONG, TextStyle::Strong)
+        } else {
+            look(None, Ink::Icon, TextStyle::Normal)
+        }
+    }
+}
+
+/// Beschriftung unter dem Symbol; die Blätterknöpfe haben keine.
+fn caption(hit: RailHit, hidden: bool) -> Option<&'static str> {
+    Some(match hit {
+        RailHit::Tool(t) => match t {
+            DrawTool::Crosshair => "Auswahl",
+            DrawTool::Trendline => "Trendlinie",
+            DrawTool::Ray => "Strahl",
+            DrawTool::HorizontalLine => "Horizontal",
+            DrawTool::VerticalLine => "Vertikal",
+            DrawTool::Rectangle => "Rechteck",
+            DrawTool::Channel => "Kanal",
+            DrawTool::FibRetracement => "Fibonacci",
+            DrawTool::Measure => "Messen",
+        },
+        RailHit::ToggleMagnet => "Magnet",
+        RailHit::ToggleStay => "Fixieren",
+        RailHit::ToggleHidden if hidden => "Einblenden",
+        RailHit::ToggleHidden => "Ausblenden",
+        RailHit::Delete => "Löschen",
+        RailHit::ScrollUp | RailHit::ScrollDown => return None,
+    })
+}
+
+/// Strichstärke aller Symbole in logischen Pixeln.
+const ICON_WEIGHT: f64 = 1.3;
+
+/// Zeichnet Symbole aus Linien mit runden Enden und Ecken. Koordinaten in
+/// logischen Pixeln um die Mitte.
+pub(crate) struct IconPen<'a> {
     strokes: &'a mut Vec<Stroke>,
     cx: f64,
     cy: f64,
-    u: f64,
     scale: f64,
+    weight: f64,
     ink: Ink,
     clip: PlotRect,
-    dot_w: f32,
 }
 
-impl IconPen<'_> {
-    fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, w: f32, dashed: bool) {
-        let (dash, gap) = if dashed {
-            ((2.6 * self.scale) as f32, (2.2 * self.scale) as f32)
-        } else {
-            (0.0, 0.0)
+impl<'a> IconPen<'a> {
+    /// Stift um die Mitte von `rect` (physisch).
+    pub(crate) fn new(
+        scene: &'a mut Scene,
+        (x, y, w, h): UiBox,
+        scale: f64,
+        ink: Ink,
+        clip: PlotRect,
+    ) -> IconPen<'a> {
+        let weight = (ICON_WEIGHT * scale).max(1.0);
+        // Eine Linie ungerader Breite ist scharf, wenn ihre Mitte auf einer
+        // Pixelmitte liegt, eine gerader Breite auf einer Pixelgrenze.
+        let snap = |v: f64| {
+            if weight.round() as i64 % 2 == 1 {
+                v.floor() + 0.5
+            } else {
+                v.round()
+            }
         };
-        self.strokes.push(Stroke {
-            x0: (self.cx + x0 * self.u) as f32,
-            y0: (self.cy + y0 * self.u) as f32,
-            x1: (self.cx + x1 * self.u) as f32,
-            y1: (self.cy + y1 * self.u) as f32,
-            width: w,
-            dash,
-            gap,
-            ink: self.ink,
-            alpha: 255,
-            clip: self.clip,
-        });
+        IconPen {
+            strokes: &mut scene.ui_strokes,
+            cx: snap(x as f64 + w as f64 * 0.5),
+            cy: snap(y as f64 + h as f64 * 0.5),
+            scale,
+            weight,
+            ink,
+            clip,
+        }
     }
 
-    fn dot(&mut self, x: f64, y: f64) {
-        let px = (self.cx + x * self.u) as f32;
-        let py = (self.cy + y * self.u) as f32;
+    fn stroke(&mut self, (x0, y0): (f64, f64), (x1, y1): (f64, f64), width: f64) {
         self.strokes.push(Stroke {
-            x0: px,
-            y0: py,
-            x1: px,
-            y1: py,
-            width: self.dot_w,
+            x0: (self.cx + x0) as f32,
+            y0: (self.cy + y0) as f32,
+            x1: (self.cx + x1) as f32,
+            y1: (self.cy + y1) as f32,
+            width: width as f32,
             dash: 0.0,
             gap: 0.0,
             ink: self.ink,
@@ -554,158 +577,243 @@ impl IconPen<'_> {
             clip: self.clip,
         });
     }
+
+    fn joined(&mut self, points: impl Iterator<Item = (f64, f64)>) {
+        let mut last = None;
+        for p in points {
+            if let Some(q) = last {
+                self.stroke(q, p, self.weight);
+            }
+            self.stroke(p, p, self.weight);
+            last = Some(p);
+        }
+    }
+
+    /// Linienzug für schräge und runde Formen.
+    pub(crate) fn path(&mut self, points: &[(f64, f64)]) {
+        let s = self.scale;
+        self.joined(points.iter().map(|&(x, y)| (x * s, y * s)));
+    }
+
+    /// Linienzug aus waagrechten und senkrechten Strecken, auf ganze Pixel
+    /// eingerastet.
+    pub(crate) fn crisp(&mut self, points: &[(f64, f64)]) {
+        let s = self.scale;
+        self.joined(
+            points
+                .iter()
+                .map(|&(x, y)| ((x * s).round(), (y * s).round())),
+        );
+    }
+
+    pub(crate) fn dot(&mut self, x: f64, y: f64, diameter: f64) {
+        let p = ((x * self.scale).round(), (y * self.scale).round());
+        self.stroke(p, p, (diameter * self.scale).max(2.0));
+    }
 }
 
-/// Zeichnet ein scharfes Vektor-Symbol im Rechteck `(bx, by, bw, bh)`.
-fn draw_rail_icon(
+/// Punkte eines Bogens um `(x, y)` von `from` bis `to` (Grad, im
+/// Uhrzeigersinn ab rechts), für [`IconPen::path`].
+pub(crate) fn arc((x, y): (f64, f64), r: f64, from: f64, to: f64) -> Vec<(f64, f64)> {
+    const STEPS: u32 = 16;
+    (0..=STEPS)
+        .map(|i| {
+            let deg = from + (to - from) * f64::from(i) / f64::from(STEPS);
+            let (sin, cos) = deg.to_radians().sin_cos();
+            (x + r * cos, y + r * sin)
+        })
+        .collect()
+}
+
+/// Zeichnet das Symbol eines Eintrags mittig im Rechteck (physisch).
+pub(crate) fn draw_rail_icon(
     scene: &mut Scene,
-    (bx, by, bw, bh): (i64, i64, i64, i64),
+    rect: UiBox,
     hit: RailHit,
-    state: RailState,
+    hidden: bool,
     ink: Ink,
     scale: f64,
     clip: PlotRect,
 ) {
-    let sw = (1.5 * scale).max(1.0) as f32;
-    let thin = (1.15 * scale).max(1.0) as f32;
-    let mut pen = IconPen {
-        strokes: &mut scene.ui_strokes,
-        cx: bx as f64 + bw as f64 * 0.5,
-        cy: by as f64 + bh as f64 * 0.5,
-        u: scale,
-        scale,
-        ink,
-        clip,
-        dot_w: (3.4 * scale).max(2.5) as f32,
-    };
-
+    /// Ankerpunkte an Linien.
+    const DOT: f64 = 3.6;
+    let mut pen = IconPen::new(scene, rect, scale, ink, clip);
     match hit {
         RailHit::Tool(DrawTool::Crosshair) => {
-            pen.line(-8.0, 0.0, -2.5, 0.0, sw, false);
-            pen.line(2.5, 0.0, 8.0, 0.0, sw, false);
-            pen.line(0.0, -8.0, 0.0, -2.5, sw, false);
-            pen.line(0.0, 2.5, 0.0, 8.0, sw, false);
+            for d in [-1.0, 1.0] {
+                pen.crisp(&[(d * 3.0, 0.0), (d * 7.0, 0.0)]);
+                pen.crisp(&[(0.0, d * 3.0), (0.0, d * 7.0)]);
+            }
         }
         RailHit::Tool(DrawTool::Trendline) => {
-            pen.line(-7.0, 6.5, 7.0, -6.5, sw, false);
-            pen.dot(-7.0, 6.5);
-            pen.dot(7.0, -6.5);
+            pen.path(&[(-6.0, 6.0), (6.0, -6.0)]);
+            pen.dot(-6.0, 6.0, DOT);
+            pen.dot(6.0, -6.0, DOT);
         }
         RailHit::Tool(DrawTool::Ray) => {
-            pen.line(-7.0, 6.5, 7.5, -6.5, sw, false);
-            pen.dot(-7.0, 6.5);
-            // Pfeilspitze rechts oben.
-            pen.line(7.5, -6.5, 3.0, -6.5, sw, false);
-            pen.line(7.5, -6.5, 7.5, -2.0, sw, false);
+            pen.path(&[(-6.0, 6.0), (6.0, -6.0)]);
+            pen.dot(-6.0, 6.0, DOT);
+            pen.path(&[(1.5, -6.0), (6.0, -6.0), (6.0, -1.5)]);
         }
         RailHit::Tool(DrawTool::HorizontalLine) => {
-            pen.line(-8.5, 0.0, 8.5, 0.0, sw, false);
-            pen.dot(0.0, 0.0);
+            pen.crisp(&[(-7.0, 0.0), (7.0, 0.0)]);
+            pen.dot(0.0, 0.0, DOT);
         }
         RailHit::Tool(DrawTool::VerticalLine) => {
-            pen.line(0.0, -8.5, 0.0, 8.5, sw, false);
-            pen.dot(0.0, 0.0);
+            pen.crisp(&[(0.0, -7.0), (0.0, 7.0)]);
+            pen.dot(0.0, 0.0, DOT);
         }
         RailHit::Tool(DrawTool::Rectangle) => {
-            pen.line(-7.5, -5.0, 7.5, -5.0, sw, false);
-            pen.line(7.5, -5.0, 7.5, 5.0, sw, false);
-            pen.line(7.5, 5.0, -7.5, 5.0, sw, false);
-            pen.line(-7.5, 5.0, -7.5, -5.0, sw, false);
-            pen.dot(-7.5, -5.0);
-            pen.dot(7.5, 5.0);
+            pen.crisp(&[
+                (-7.0, -5.0),
+                (7.0, -5.0),
+                (7.0, 5.0),
+                (-7.0, 5.0),
+                (-7.0, -5.0),
+            ]);
+            pen.dot(-7.0, -5.0, DOT);
+            pen.dot(7.0, 5.0, DOT);
         }
         RailHit::Tool(DrawTool::Channel) => {
-            pen.line(-7.5, 2.5, 5.5, -7.5, sw, false);
-            pen.line(-5.5, 7.5, 7.5, -2.5, sw, false);
-            pen.line(-6.5, 5.0, 6.5, -5.0, thin, true);
-            pen.dot(-7.5, 2.5);
-            pen.dot(7.5, -2.5);
+            pen.path(&[(-7.0, 2.0), (4.0, -6.5)]);
+            pen.path(&[(-4.0, 6.5), (7.0, -2.0)]);
+            pen.dot(-7.0, 2.0, DOT);
+            pen.dot(7.0, -2.0, DOT);
         }
         RailHit::Tool(DrawTool::FibRetracement) => {
-            pen.line(-8.0, -6.5, 8.0, -6.5, sw, false);
-            pen.line(-8.0, -2.0, 8.0, -2.0, thin, true);
-            pen.line(-8.0, 2.0, 8.0, 2.0, sw, false);
-            pen.line(-8.0, 6.5, 8.0, 6.5, sw, false);
+            // Abstände wie die Stufen 0, 0,382, 0,618 und 1.
+            for y in [-6.0, -1.5, 1.5, 6.0] {
+                pen.crisp(&[(-7.0, y), (7.0, y)]);
+            }
         }
         RailHit::Tool(DrawTool::Measure) => {
             // Lineal mit Teilstrichen.
-            pen.line(-7.5, 4.5, 4.5, -7.5, sw, false);
-            pen.line(-4.0, 8.0, 8.0, -4.0, sw, false);
-            pen.line(-7.5, 4.5, -4.0, 8.0, sw, false);
-            pen.line(4.5, -7.5, 8.0, -4.0, sw, false);
-            pen.line(-3.5, 0.5, -1.5, 2.5, thin, false);
-            pen.line(-0.5, -2.5, 1.5, -0.5, thin, false);
-            pen.line(2.5, -5.5, 4.5, -3.5, thin, false);
+            pen.path(&[
+                (-7.0, 3.0),
+                (3.0, -7.0),
+                (7.0, -3.0),
+                (-3.0, 7.0),
+                (-7.0, 3.0),
+            ]);
+            for (at, len) in [(0.25, 1.6), (0.5, 2.4), (0.75, 1.6)] {
+                let (x, y) = (-7.0 + 10.0 * at, 3.0 - 10.0 * at);
+                pen.path(&[(x, y), (x + len, y + len)]);
+            }
         }
         RailHit::ToggleMagnet => {
-            // Hufeisen mit zwei farblich getrennten Polenden.
-            for dir in [-1.0, 1.0] {
-                for r in [3.0, 7.0] {
-                    pen.line(dir * r, -1.0, dir * r, 6.0, sw, false);
-                    for i in 0..8 {
-                        let angle = |k: i32| std::f64::consts::FRAC_PI_2 * f64::from(k) / 8.0;
-                        let (a, b) = (angle(i), angle(i + 1));
-                        pen.line(
-                            dir * r * a.cos(),
-                            -1.0 - r * a.sin(),
-                            dir * r * b.cos(),
-                            -1.0 - r * b.sin(),
-                            sw,
-                            false,
-                        );
-                    }
-                }
-                for dy in [2.0, 6.0] {
-                    pen.line(dir * 3.0, dy, dir * 7.0, dy, sw, false);
-                }
+            // Hufeisen, die Pole durch einen Strich abgesetzt.
+            let mut points = vec![(-6.5, 6.0)];
+            points.extend(arc((0.0, 0.0), 6.5, 180.0, 360.0));
+            points.extend([(6.5, 6.0), (2.5, 6.0)]);
+            points.extend(arc((0.0, 0.0), 2.5, 360.0, 180.0));
+            points.extend([(-2.5, 6.0), (-6.5, 6.0)]);
+            pen.path(&points);
+            for d in [-1.0, 1.0] {
+                pen.path(&[(d * 6.5, 2.5), (d * 2.5, 2.5)]);
             }
         }
         RailHit::ToggleStay => {
-            // Schloss / Zeichenmodus-Fixierung.
-            pen.line(-5.5, -1.0, 5.5, -1.0, sw, false);
-            pen.line(5.5, -1.0, 5.5, 7.0, sw, false);
-            pen.line(5.5, 7.0, -5.5, 7.0, sw, false);
-            pen.line(-5.5, 7.0, -5.5, -1.0, sw, false);
-            pen.line(-3.2, -1.0, -3.2, -4.5, sw, false);
-            pen.line(-3.2, -4.5, -1.5, -6.5, sw, false);
-            pen.line(-1.5, -6.5, 1.5, -6.5, sw, false);
-            pen.line(1.5, -6.5, 3.2, -4.5, sw, false);
-            pen.line(3.2, -4.5, 3.2, -1.0, sw, false);
-            pen.dot(0.0, 3.0);
+            // Schloss.
+            pen.crisp(&[
+                (-5.0, -1.0),
+                (5.0, -1.0),
+                (5.0, 6.5),
+                (-5.0, 6.5),
+                (-5.0, -1.0),
+            ]);
+            let mut shackle = vec![(-3.0, -1.0)];
+            shackle.extend(arc((0.0, -4.0), 3.0, 180.0, 360.0));
+            shackle.push((3.0, -1.0));
+            pen.path(&shackle);
+            pen.dot(0.0, 2.75, 2.4);
         }
         RailHit::ToggleHidden => {
             for sign in [-1.0, 1.0] {
-                let arc = |x: f64| sign * 5.5 * (1.0 - (x / 8.0).powi(2));
-                for k in -8..8 {
-                    let x = f64::from(k);
-                    pen.line(x, arc(x), x + 1.0, arc(x + 1.0), sw, false);
-                }
+                let lid: Vec<_> = (-7..=7)
+                    .map(|k| {
+                        let x = f64::from(k);
+                        (x, sign * 4.75 * (1.0 - (x / 7.0).powi(2)))
+                    })
+                    .collect();
+                pen.path(&lid);
             }
-            pen.dot(0.0, 0.0);
-            if state.hidden {
-                pen.line(-7.0, 6.5, 7.0, -6.5, sw, false);
+            pen.dot(0.0, 0.0, 4.0);
+            if hidden {
+                pen.path(&[(-6.0, 6.0), (6.0, -6.0)]);
             }
         }
         RailHit::Delete => {
             // Papierkorb.
-            pen.line(-6.5, -4.5, 6.5, -4.5, sw, false);
-            pen.line(-2.5, -4.5, -2.5, -7.0, sw, false);
-            pen.line(-2.5, -7.0, 2.5, -7.0, sw, false);
-            pen.line(2.5, -7.0, 2.5, -4.5, sw, false);
-            pen.line(-5.0, -4.5, -4.0, 7.0, sw, false);
-            pen.line(-4.0, 7.0, 4.0, 7.0, sw, false);
-            pen.line(4.0, 7.0, 5.0, -4.5, sw, false);
-            pen.line(-1.8, -1.5, -1.5, 4.5, thin, false);
-            pen.line(1.8, -1.5, 1.5, 4.5, thin, false);
+            pen.crisp(&[(-6.0, -4.0), (6.0, -4.0)]);
+            pen.crisp(&[(-2.0, -4.0), (-2.0, -6.5), (2.0, -6.5), (2.0, -4.0)]);
+            pen.path(&[(-4.75, -4.0), (-4.0, 6.5), (4.0, 6.5), (4.75, -4.0)]);
+            for x in [-1.5, 1.5] {
+                pen.path(&[(x, -1.0), (x, 3.75)]);
+            }
         }
-        RailHit::ScrollUp => {
-            pen.line(-4.5, 2.0, 0.0, -2.5, sw, false);
-            pen.line(0.0, -2.5, 4.5, 2.0, sw, false);
-        }
-        RailHit::ScrollDown => {
-            pen.line(-4.5, -2.0, 0.0, 2.5, sw, false);
-            pen.line(0.0, 2.5, 4.5, -2.0, sw, false);
-        }
+        RailHit::ScrollUp => pen.path(&[(-4.0, 2.0), (0.0, -2.0), (4.0, 2.0)]),
+        RailHit::ScrollDown => pen.path(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]),
+    }
+}
+
+/// Vorschub der ASCII-Zeichen ab dem Leerzeichen in Inter SemiBold,
+/// Tausendstel der Schriftgröße.
+const INTER_ADVANCE: [u16; 95] = [
+    252, 321, 500, 644, 660, 1004, 663, 326, 373, 373, 540, 673, 319, 465, 319, 379, 660, 423, 623,
+    636, 666, 612, 640, 595, 640, 640, 319, 329, 673, 673, 673, 543, 1000, 742, 659, 737, 722, 605,
+    588, 749, 746, 277, 580, 703, 565, 922, 759, 769, 645, 773, 652, 650, 660, 736, 742, 1042, 720,
+    713, 652, 373, 379, 373, 500, 500, 350, 574, 624, 583, 624, 591, 348, 625, 612, 262, 262, 569,
+    262, 900, 612, 609, 624, 624, 407, 549, 346, 612, 587, 839, 569, 588, 566, 400, 350, 400, 673,
+];
+
+/// Breite eines Texts der Bedienoberfläche in physischen Pixeln, damit
+/// Kürzel rechtsbündig stehen und Menüs so breit wie ihr Inhalt sind. Die
+/// Tabelle weicht wenige Prozent vom Satz ab
+/// (`kw-render/tests/ui_text_width.rs`); [`TextMetrics`] zählt dagegen
+/// gleich breite Zeichen und gilt nur für [`Face::Mono`].
+pub fn ui_text_width(text: &str, face: Face, scale: f64) -> i64 {
+    let size = match face {
+        Face::Title => 15.0 * 1.02,
+        Face::Mono | Face::Body | Face::Button => 13.0,
+        Face::Caption => 11.5,
+        Face::Tool => 10.5,
+    };
+    let units: u32 = text
+        .chars()
+        .map(|c| {
+            let base = match c {
+                'ä' => 'a',
+                'ö' => 'o',
+                'ü' => 'u',
+                'Ä' => 'A',
+                'Ö' => 'O',
+                'Ü' => 'U',
+                '·' => '.',
+                c => c,
+            };
+            let index = u32::from(base).wrapping_sub(32) as usize;
+            u32::from(match base {
+                '…' | '▲' | '▼' => 1050,
+                _ => *INTER_ADVANCE.get(index).unwrap_or(&680),
+            })
+        })
+        .sum();
+    (f64::from(units) / 1000.0 * size * scale).ceil() as i64
+}
+
+/// Trennt ein Tastenkürzel vom Text: „Trendlinie (Alt+T)“ ergibt
+/// „Trendlinie“ und „Alt+T“. Andere Klammern bleiben stehen.
+pub fn split_shortcut(text: &str) -> (&str, Option<&str>) {
+    const KEYS: [&str; 5] = ["Esc", "Entf", "Ende", "Enter", "+"];
+    const MODIFIERS: [&str; 5] = ["Alt", "Strg", "Befehl", "Umschalt", "Shift"];
+    let is_key = |key: &str| {
+        KEYS.contains(&key)
+            || key.contains('+')
+                && MODIFIERS.contains(&key.split(['+', '/', ' ']).next().unwrap_or_default())
+    };
+    match text.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) {
+        Some((name, key)) if is_key(key) => (name, Some(key)),
+        _ => (text, None),
     }
 }
 
@@ -721,7 +829,8 @@ pub enum TooltipSide {
 }
 
 /// Zeichnet einen schwebenden Tooltip zu `anchor` (`(x, y, w, h)` physisch)
-/// innerhalb von `win_w × win_h` und verdeckt darunterliegenden Text.
+/// innerhalb von `win_w × win_h` und verdeckt darunterliegenden Text. Ein
+/// Tastenkürzel am Ende ([`split_shortcut`]) steht zurückgenommen daneben.
 #[allow(clippy::too_many_arguments)]
 pub fn tooltip_scene(
     anchor: (i64, i64, i64, i64),
@@ -740,7 +849,11 @@ pub fn tooltip_scene(
     let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
     let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
     let box_h = i64::from(metrics.box_height(scale));
-    let w = i64::from(metrics.box_width(text, scale)) + 2 * pad_x;
+    let (name, key) = split_shortcut(text);
+    let name_w = ui_text_width(name, Face::Caption, scale);
+    let key_gap = (10.0 * scale).round() as i64;
+    let key_w = key.map_or(0, |k| ui_text_width(k, Face::Caption, scale));
+    let w = 2 * pad_x + name_w + if key.is_some() { key_gap + key_w } else { 0 };
     let h = box_h + 2 * pad_y;
     let gap = (6.0 * scale).round().max(2.0) as i64;
     let (ww, wh) = (i64::from(win_w), i64::from(win_h));
@@ -765,25 +878,25 @@ pub fn tooltip_scene(
         scene,
         (x0, y0, w, h),
         scale,
-        7.0,
-        Ink::HoverBack,
-        Ink::LabelBack,
+        ui::CONTROL_RADIUS,
+        Ink::PopupBack,
+        Ink::Edge,
     );
-    if let (Ok(left), Ok(top)) = (i32::try_from(x0 + pad_x), i32::try_from(y0 + pad_y)) {
-        scene.labels.push(Label {
-            face: Face::Button,
-            text: text.to_owned(),
-            left,
-            top,
-            style: TextStyle::Strong,
-            clip: area(x0, y0, w, h),
-        });
+    // Bis zum rechten Rand offen, falls der Satz etwas breiter ausfällt.
+    let mut put = |x: i64, value: &str, style| {
+        let room = (x, y0, x0 + w - x, h);
+        ui::text(scene, room, box_h, value, Face::Caption, style);
+    };
+    put(x0 + pad_x, name, TextStyle::Strong);
+    if let Some(key) = key {
+        put(x0 + w - pad_x - key_w, key, TextStyle::Faint);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Label;
 
     const METRICS: TextMetrics = TextMetrics {
         advance: 7.8,
@@ -834,8 +947,18 @@ mod tests {
             scene
                 .labels
                 .iter()
-                .any(|l| l.text == "Trendlinie" && l.style == TextStyle::Accent)
+                .any(|l| l.text == "Trendlinie" && l.style == TextStyle::Strong)
         );
+        // Der eingeschaltete Magnet trägt den Akzent, aber keine Fläche:
+        // Nur das gewählte Werkzeug ist hinterlegt.
+        let style = |name: &str| scene.labels.iter().find(|l| l.text == name).unwrap().style;
+        assert_eq!(style("Magnet"), TextStyle::Strong);
+        assert!(scene.ui_strokes.iter().any(|s| s.ink == Ink::Accent));
+        assert_eq!(style("Fixieren"), TextStyle::Normal);
+        // Ohne Zeichnungen ist nichts zu löschen.
+        assert_eq!(style("Löschen"), TextStyle::Faint);
+        let backs = |ink| scene.overlays.iter().filter(|o| o.ink == ink).count();
+        assert_eq!((backs(Ink::ActiveCell), backs(Ink::HoverBack)), (1, 1));
     }
 
     #[test]
@@ -913,8 +1036,18 @@ mod tests {
         // Die alte Zeile bleibt in der Grundebene, der Tooltip liegt als
         // eigene Ebene darüber.
         assert_eq!(scene.labels.len(), 1);
-        assert_eq!(scene.layers[0].labels.len(), 1);
-        assert_eq!(scene.layers[0].labels[0].text, "Trendlinie (Alt+T)");
+        let tip: Vec<_> = scene.layers[0]
+            .labels
+            .iter()
+            .map(|l| (l.text.as_str(), l.style))
+            .collect();
+        assert_eq!(
+            tip,
+            [
+                ("Trendlinie", TextStyle::Strong),
+                ("Alt+T", TextStyle::Faint)
+            ]
+        );
 
         // Tooltip über einer Schaltfläche unten rechts bleibt im Fenster.
         let mut above = Scene::default();
@@ -931,6 +1064,55 @@ mod tests {
         let tip = &above.layers[0].labels;
         assert_eq!(tip.len(), 1);
         assert!(tip[0].top < 575);
-        assert!(tip[0].left + METRICS.box_width(&tip[0].text, 1.0) as i32 <= 800);
+        assert!(i64::from(tip[0].left) + ui_text_width(&tip[0].text, Face::Caption, 1.0) <= 800);
+    }
+
+    #[test]
+    fn only_real_shortcuts_are_split_off() {
+        for (text, name, key) in [
+            ("Strahl (Alt+R)", "Strahl", "Alt+R"),
+            ("Zeichnung löschen (Entf)", "Zeichnung löschen", "Entf"),
+            ("Symbol aufnehmen (+)", "Symbol aufnehmen", "+"),
+            (
+                "Einstellungen (Befehl/Strg+,)",
+                "Einstellungen",
+                "Befehl/Strg+,",
+            ),
+            ("Indikatoren (Befehl + I)", "Indikatoren", "Befehl + I"),
+        ] {
+            assert_eq!(split_shortcut(text), (name, Some(key)));
+        }
+        for text in [
+            "Alle Alarme löschen (3)",
+            "Preisskala (ein)",
+            "Raster (z. B. 2×2)",
+            "Formel (A+B)",
+            "ohne Klammer",
+        ] {
+            assert_eq!(split_shortcut(text), (text, None));
+        }
+    }
+
+    #[test]
+    fn straight_icon_lines_are_sharp_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            for top in [53, 54, 107] {
+                let rail = ToolRailLayout::new(3000, 2400, top, scale).unwrap();
+                let mut scene = Scene::default();
+                toolrail_scene(&rail, RailState::default(), None, &mut scene);
+                let weight = (ICON_WEIGHT * scale).max(1.0).round();
+                let sharp = |v: f32| (f64::from(v) - weight / 2.0).rem_euclid(1.0) < 1e-6;
+                for s in &scene.ui_strokes {
+                    let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+                    // Lange Geraden; Bögen und Schrägen dürfen dazwischen liegen.
+                    if dy == 0.0 && f64::from(dx.abs()) > 12.0 * scale {
+                        assert!(sharp(s.y0), "{scale}: {s:?}");
+                    }
+                    if dx == 0.0 && f64::from(dy.abs()) > 12.0 * scale {
+                        assert!(sharp(s.x0), "{scale}: {s:?}");
+                    }
+                }
+            }
+        }
     }
 }

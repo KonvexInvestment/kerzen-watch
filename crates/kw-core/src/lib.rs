@@ -113,8 +113,8 @@ pub use text::TextMetrics;
 pub use time_axis::TimeIndex;
 pub use toolbar::{RasterField, ToolbarHit, ToolbarLayout, toolbar_scene};
 pub use toolrail::{
-    RailHit, RailState, ToolRailLayout, TooltipSide, toolrail_scene, toolrail_width_logical,
-    tooltip_scene,
+    RailHit, RailState, ToolRailLayout, TooltipSide, split_shortcut, toolrail_scene,
+    toolrail_width_logical, tooltip_scene, ui_text_width,
 };
 pub use topbar::{
     ETH_LABEL, GridSync, LAYOUT_PRESETS, LayoutPopoverHit, LayoutPopoverLayout,
