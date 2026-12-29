@@ -1638,7 +1638,7 @@ pub fn draw_layer(
                         let p_lvl = b.price + (a.price - b.price) * lvl;
                         let ly = view.price_to_y(p_lvl);
                         if let Some(py) = prev_y {
-                            let band_alpha = if idx % 2 == 1 { 9 } else { 5 };
+                            let band_alpha = if idx % 2 == 1 { 6 } else { 3 };
                             let clipped = clip_polygon(
                                 vec![(x_lo, py), (x_hi, py), (x_hi, ly), (x_lo, ly)],
                                 p,

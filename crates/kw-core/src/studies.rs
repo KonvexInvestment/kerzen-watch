@@ -77,7 +77,7 @@ pub const VOLUME_SHARE: f64 = 0.15;
 /// Volumenprofil ([`PROFILE_ALPHA`]).
 pub const VOLUME_ALPHA: u8 = 0x14;
 /// Deckkraft der Fläche zwischen den Bändern eines Kanals.
-pub const BAND_ALPHA: u8 = 0x07;
+pub const BAND_ALPHA: u8 = 0x04;
 /// Kleinste halbe Höhe der Fläche des MACD in Ticks.
 pub const MACD_FLOOR_TICKS: f64 = 0.01;
 /// Linienstärke der Indikatoren in logischen Pixeln.
