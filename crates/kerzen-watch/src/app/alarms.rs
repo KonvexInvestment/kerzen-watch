@@ -15,6 +15,8 @@ pub(super) struct Reading {
     pub status: String,
     pub tick: Option<Tick>,
     pub active: bool,
+    /// `price` ist ein abgeleiteter Wochenendkurs, kein Kurs von IB.
+    pub weekend: bool,
 }
 
 impl App {
@@ -89,6 +91,7 @@ impl App {
                         tick,
                         status,
                         active,
+                        weekend: active && weekend,
                     },
                 )
             })
@@ -534,11 +537,14 @@ fn lines(w: i64, y: i64, h: i64) -> ((i64, i64), (i64, i64)) {
 }
 
 /// Was neben dem Preis zu wissen ist: zuerst, warum der Alarm gerade nicht
-/// auslösen kann, dann Häufigkeit, Wochenende und Notiz.
+/// auslösen kann oder dass er gerade einen Wochenendkurs prüft, dann
+/// Häufigkeit, Wochenende und Notiz.
 fn details(a: &Alert, r: &Reading) -> String {
     let mut parts = vec![];
     if !r.active {
         parts.push(r.status.as_str());
+    } else if r.weekend {
+        parts.push("Wochenendkurs");
     }
     parts.push(match (a.repeat, parts.is_empty()) {
         (true, true) => "Wiederholt",
@@ -546,7 +552,7 @@ fn details(a: &Alert, r: &Reading) -> String {
         (false, true) => "Einmalig",
         (false, false) => "einmalig",
     });
-    if a.weekend {
+    if a.weekend && !r.weekend {
         parts.push("mit Wochenende");
     }
     if !a.note.is_empty() {
@@ -766,6 +772,27 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Ein Alarm auf einen abgeleiteten Wochenendkurs sieht anders aus als
+    /// derselbe Alarm auf einen Kurs von IB (Codex Gestaltung R1).
+    #[test]
+    fn a_weekend_price_is_named_in_the_row() {
+        let mut store = AlertStore::default();
+        let mut e = Editor::new("ABC".into(), Some(88.9));
+        assert!(e.act(Action::Save, &mut store));
+        let mut alert = store.all()[0].clone();
+        alert.weekend = true;
+        let mut reading = Reading {
+            price: Some(1.),
+            target: Some(2.),
+            status: String::new(),
+            tick: None,
+            active: true,
+            weekend: false,
+        };
+        assert_eq!(details(&alert, &reading), "Einmalig, mit Wochenende");
+        reading.weekend = true;
+        assert_eq!(details(&alert, &reading), "Wochenendkurs, einmalig");
+    }
     #[test]
     fn new_alert_needs_an_explicit_price_if_chart_is_empty() {
         let mut store = AlertStore::default();

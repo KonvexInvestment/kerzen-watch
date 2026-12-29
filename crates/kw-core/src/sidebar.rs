@@ -668,21 +668,45 @@ pub(crate) fn shortened<W: PartialOrd>(text: &str, room: W, width: impl Fn(&str)
     if width(text) <= room {
         return text.to_owned();
     }
+    // Halbierung statt Zeichen für Zeichen: Notizen aus `alarme.json` können
+    // beliebig lang sein und werden bei jedem Bild gekürzt.
     let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 1 {
-        n -= 1;
-        let short: String = chars[..n].iter().collect::<String>() + "…";
-        if width(&short) <= room {
-            return short;
+    let cut = |n: usize| chars[..n].iter().collect::<String>() + "…";
+    let (mut fits, mut over) = (1, chars.len());
+    while fits + 1 < over {
+        let mid = usize::midpoint(fits, over);
+        if width(&cut(mid)) <= room {
+            fits = mid;
+        } else {
+            over = mid;
         }
     }
-    chars.first().map_or_else(String::new, |c| format!("{c}…"))
+    if chars.is_empty() {
+        String::new()
+    } else {
+        cut(fits)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gleiches Ergebnis wie Zeichen für Zeichen, mit wenigen Messungen.
+    #[test]
+    fn a_very_long_text_is_shortened_with_few_measurements() {
+        let measured = std::cell::Cell::new(0);
+        let width = |t: &str| {
+            measured.set(measured.get() + 1);
+            t.chars().count()
+        };
+        let long = "Notiz ".repeat(20_000);
+        assert_eq!(shortened(&long, 9, width), "Notiz No…");
+        assert!(measured.get() < 25, "{}", measured.get());
+        assert_eq!(shortened("ABCD", 0, |t| t.chars().count()), "A…");
+        assert_eq!(shortened("A", 0, |t| t.chars().count()), "A…");
+        assert_eq!(shortened("", 0, |t| t.chars().count()), "");
+    }
 
     #[test]
     fn the_menu_mark_sits_right_in_the_head() {

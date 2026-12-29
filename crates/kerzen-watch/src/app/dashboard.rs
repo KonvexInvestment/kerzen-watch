@@ -614,6 +614,7 @@ mod tests {
                     status: status.into(),
                     tick,
                     active: i < 2 || weekend,
+                    weekend,
                 },
             );
             quotes.push(QuoteRow {

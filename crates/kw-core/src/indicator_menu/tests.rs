@@ -344,6 +344,23 @@ fn notices_explain_unavailable_values_without_changing_the_selection() {
     assert_eq!(menu.chosen, chosen);
 }
 
+/// Der Schalter entfernt alle Varianten. Auch die flachste Zeile sagt
+/// deshalb, wie viele es sind (Codex Gestaltung R1).
+#[test]
+fn small_rows_still_show_how_many_variants_a_switch_removes() {
+    let chosen = [Sma(50), Sma(200)];
+    let mut lib = Library::default();
+    lib.input("sma", &chosen);
+    for (w, h) in [(340, 228), (600, 300), (741, 360), (1200, 800)] {
+        let menu = IndicatorMenuLayout::new(w, h, 1., METRICS, &chosen, &lib).unwrap();
+        let mut scene = Scene::default();
+        indicator_menu_scene(&menu, None, &mut scene);
+        let count = scene.all_labels().find(|l| l.text.contains("2 Varianten"));
+        let shown: Vec<_> = scene.all_labels().map(|l| &l.text).collect();
+        assert!(count.is_some(), "{w}×{h}: {shown:?}");
+    }
+}
+
 #[test]
 fn the_library_covers_the_chart_in_its_own_layer() {
     let chosen = [Sma(50), Sma(200)];

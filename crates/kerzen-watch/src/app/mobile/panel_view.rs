@@ -320,14 +320,21 @@ impl Panel {
         let beside = c.width >= 600;
         let advance = c.metrics.advance;
         let wrap = |width: i64| ((width as f64 / advance) as usize).max(1);
-        let below = 140 + 20 * self.host.len().div_ceil(wrap(full)) as i64;
-        let space = end - y - if beside { 0 } else { below };
-        let qr = self
-            .qr
-            .as_ref()
-            .filter(|_| space >= if beside { 180 } else { 150 });
-        if let Some(qr) = qr {
-            let size = space.min(if beside { 296 } else { 260 });
+        let rows = |width: i64| 20 * self.host.len().div_ceil(wrap(width)) as i64;
+        // Die Adresse muss ganz lesbar bleiben, der Apple TV braucht sie von
+        // Hand. Neben ihr wird der QR-Code kleiner oder entfällt.
+        let size = if beside {
+            let head = 62 + 46 + if start.is_none() { 28 } else { 0 };
+            let space = end - y;
+            (180..=space.min(296))
+                .rev()
+                .find(|size| head + rows(full - size - 24) <= space)
+        } else {
+            let space = end - y - 140 - rows(full);
+            (space >= 150).then(|| space.min(260))
+        };
+        let qr = self.qr.as_ref().zip(size);
+        if let Some((qr, size)) = qr {
             if beside {
                 text_w -= size + 24;
             }
@@ -700,6 +707,32 @@ mod tests {
                 panel.device_page = Some(next);
             }
             assert_eq!(numbers, (1..=16).collect::<Vec<_>>());
+        }
+    }
+
+    /// Der Apple TV braucht die Adresse von Hand, sie steht deshalb auch in
+    /// flachen Fenstern ganz da (Codex Gestaltung R1).
+    #[test]
+    fn a_long_address_stays_complete_beside_the_qr_code() {
+        let host = format!("{}.beispiel.ts.net", "langer-name-".repeat(7));
+        let panel = Panel {
+            host: host.clone(),
+            ..example()
+        };
+        for size in [
+            (660, 300, 1.),
+            (660, 360, 1.),
+            (760, 420, 1.),
+            (380, 560, 1.),
+        ] {
+            let (scene, _) = view(&panel, size);
+            let shown: String = scene.layers[0]
+                .labels
+                .iter()
+                .filter(|l| l.face == Face::Mono && l.text.chars().count() > 1)
+                .map(|l| l.text.as_str())
+                .collect();
+            assert!(shown.contains(&host), "{size:?} {shown}");
         }
     }
 

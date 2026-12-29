@@ -441,7 +441,8 @@ impl Painter<'_> {
         }
         let info = entry.info();
         let variants = l.state.variants(&l.chosen, entry);
-        let place = if active && variants > 1 {
+        let varied = active && variants > 1;
+        let place = if varied {
             format!("{variants} Varianten")
         } else if entry.place() == Place::Pane {
             "eigene Fläche".into()
@@ -501,8 +502,11 @@ impl Painter<'_> {
                     Face::Body,
                     TextStyle::Strong,
                 );
-                let text =
-                    notice.map_or_else(|| format!("{} · {place}", info.short), str::to_owned);
+                let text = match notice {
+                    Some(notice) if varied => format!("{place} · {notice}"),
+                    Some(notice) => notice.to_owned(),
+                    None => format!("{} · {place}", info.short),
+                };
                 self.fitted((tx, top + 19, room, 17), &text, Face::Caption, caption);
             } else {
                 // Eine Zeile: Das Kürzel hält ähnliche Namen auseinander.
@@ -511,7 +515,27 @@ impl Painter<'_> {
                 } else {
                     format!("{}  {}", info.short, info.title)
                 };
-                self.fitted((tx, y, room, h), &text, Face::Body, TextStyle::Strong);
+                // Der Schalter entfernt alle Varianten, ihre Zahl bleibt
+                // deshalb auch hier stehen.
+                let count = if varied {
+                    ui::ui_width(&place, Face::Caption).ceil() as i64 + 8
+                } else {
+                    0
+                };
+                self.fitted(
+                    (tx, y, room - count, h),
+                    &text,
+                    Face::Body,
+                    TextStyle::Strong,
+                );
+                if varied {
+                    self.text(
+                        (end - count + 4, y, count, h),
+                        &place,
+                        Face::Caption,
+                        caption,
+                    );
+                }
             }
         }
         let switch = l.rect((x + w - 40, y, 30, h));

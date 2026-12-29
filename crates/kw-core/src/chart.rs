@@ -1266,13 +1266,20 @@ fn draw_lines(
         if top < 0 || top + box_h > ph {
             continue;
         }
-        let shown = drop_parts(&shown, pw - 2 * pad_x, |t| {
-            text.row_width(&line_pieces(t, face, style))
-        });
+        // Eine lange Notiz ohne Trennzeichen wird gekürzt. Ihre Fläche bleibt
+        // in der Kerzenfläche, sonst deckte sie das Schild des Kurses ab.
+        let room = pw - 2 * pad_x;
+        let measure = |t: &str| text.row_width(&line_pieces(t, face, style));
+        let shown = crate::sidebar::shortened(&drop_parts(&shown, room, measure), room, measure);
         let pieces = line_pieces(&shown, face, style);
         let width = text.row_width(&pieces);
-        let left = (pw - pad_x - width).max(0);
-        let rect = (left - text.clear, top, width + 2 * text.clear, box_h);
+        if width > room {
+            continue;
+        }
+        let left = pw - pad_x - width;
+        let back = (left - text.clear).max(0);
+        let end = (left + width + text.clear).min(pw);
+        let rect = (back, top, end - back, box_h);
         let labels = text.labels(pieces, left, top, p);
         out.plot
             .push((rect, labels.into_iter().map(|(_, l)| l).collect()));
@@ -2142,7 +2149,11 @@ pub fn chart_scene_cached(
     if let Some(notice) = notice.filter(|_| !bars.is_empty()) {
         let face = notice.face();
         let width_of = |t: &str| text.width(t, face);
-        let rows: Vec<&str> = notice.text.lines().collect();
+        // Ein Zustand bricht im schmalen Chart um, statt zu fehlen: Ohne ihn
+        // sähen verzögerte Kerzen aus wie aktuelle.
+        let wrapped =
+            (!notice.typed).then(|| wrap_rows(&notice.text, pw - 2 * text.left, width_of));
+        let rows: Vec<&str> = wrapped.as_deref().unwrap_or(&notice.text).lines().collect();
         // Rand des Menüs um die Eingabe; ein Zustand hat keinen.
         let pad = if notice.typed { pad_x } else { 0 };
         let pad_v = if notice.typed { pad_y } else { 0 };
@@ -3610,15 +3621,51 @@ mod tests {
             moved.top > legend.top + layout.box_h as i32,
             "unter den Werten"
         );
-        // Eine Fläche, in die er gar nicht passt: kein Zustand.
-        let narrow = ChartLayout::new(box_w - 10 + axis, 1050, 1.0, METRICS, pc);
-        let view = Navigator::new(0.25).layout(&data, narrow.plot, 1.0);
-        let none = chart_scene(&data, &view, &narrow, decor, None);
-        assert!(
-            none.labels
-                .iter()
-                .all(|l| l.style != TextStyle::Drawing(crate::DrawingColor::Amber))
-        );
+        // Eine schmalere Fläche: Der Zustand bricht um, statt zu fehlen
+        // (Codex Gestaltung R1). Nur wo kein Wort passt, entfällt er.
+        let warnings = |width: u32| -> Vec<String> {
+            let narrow = ChartLayout::new(width + axis, 1050, 1.0, METRICS, pc);
+            let view = Navigator::new(0.25).layout(&data, narrow.plot, 1.0);
+            let scene = chart_scene(&data, &view, &narrow, decor, None);
+            let warn = TextStyle::Drawing(crate::DrawingColor::Amber);
+            let rows = scene.labels.iter().filter(|l| l.style == warn);
+            rows.map(|l| l.text.clone()).collect()
+        };
+        let rows = warnings(box_w - 10);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert_eq!(rows.join(" "), shown);
+        assert!(warnings(20).is_empty());
+    }
+
+    /// Eine lange Notiz ohne Trennzeichen bleibt in der Kerzenfläche und
+    /// deckt das Schild des Kurses nicht ab (Codex Gestaltung R1).
+    #[test]
+    fn a_long_line_note_never_covers_the_price_axis() {
+        use crate::price_lines::{LineKind, PriceLine};
+        let data = bars(40);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let lines = [PriceLine {
+            price: data.last().unwrap().close,
+            kind: LineKind::Alert,
+            text: "Notiz ".repeat(80).trim().to_owned(),
+            dashed: false,
+        }];
+        let mut decor = Decor::minimal(&index, Tick::of(0.25), METRICS);
+        decor.lines = &lines;
+        let layout = ChartLayout::new(600, 400, 1.0, METRICS, price_chars(&data, decor.tick));
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let scene = chart_scene(&data, &view, &layout, decor, None);
+        let note = scene.labels.iter().find(|l| l.text.starts_with("Notiz"));
+        let note = note.unwrap();
+        assert!(note.text.ends_with('…'), "{}", note.text);
+        let pw = i64::from(layout.plot.width);
+        let row = i64::from(note.top) + i64::from(layout.box_h) / 2;
+        for o in scene.overlays.iter().filter(|o| o.ink == Ink::Background) {
+            let (x, y) = (i64::from(o.x), i64::from(o.y));
+            if x < pw && y <= row && row < y + i64::from(o.h) {
+                assert!(x >= 0 && x + i64::from(o.w) <= pw, "{o:?}");
+            }
+        }
     }
 
     #[test]
@@ -3633,7 +3680,7 @@ mod tests {
         let lines = [PriceLine {
             price: 9000.0,
             kind: LineKind::ShortCall,
-            text: long.clone(),
+            text: long,
             dashed: false,
         }];
         let decor = Decor {
@@ -3662,15 +3709,16 @@ mod tests {
         };
         let layout = ChartLayout::new(1200, 700, 1.0, METRICS, price_chars(&data, tick));
         let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
-        let pinned = format!("▲ {long}");
+        // Gekürzt auf die Fläche, links beginnend mit dem Pfeil.
+        let pinned = |s: &Scene| s.labels.iter().any(|l| l.text.starts_with("▲ xxx"));
         let without = chart_scene(&data, &view, &layout, decor, None);
-        assert!(without.labels.iter().any(|l| l.text == pinned));
+        assert!(pinned(&without));
         // Auf der letzten Kerze, damit es ein Fadenkreuz gibt.
         let last_x = view.local_column(data.len() - 1) as f64 + 0.5;
         let cursor = Some((last_x, 300.0));
         let with = chart_scene(&data, &view, &layout, decor, cursor);
         assert!(with.labels.iter().any(|l| l.style == TextStyle::Crosshair));
-        assert!(!with.labels.iter().any(|l| l.text == pinned));
+        assert!(!pinned(&with));
         // Mit dem Text fällt auch sein Hintergrund weg.
         let backs = |s: &Scene| {
             s.overlays
