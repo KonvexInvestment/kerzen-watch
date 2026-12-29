@@ -44,49 +44,64 @@ extension View {
     }
 }
 
+/// Suche und Einstellungen, auf iPhone und iPad an derselben Stelle.
+struct BoardActions: View {
+    @Binding var sheet: BoardSheet?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button { sheet = .search } label: {
+                Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Symbol suchen")
+            .accessibilityIdentifier("board.search")
+            .keyboardShortcut("f", modifiers: .command)
+            Button { sheet = .settings } label: {
+                Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Einstellungen")
+            .accessibilityIdentifier("board.settings")
+            .keyboardShortcut(",", modifiers: .command)
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 19, weight: .medium))
+        .foregroundStyle(Ink.bright)
+        // Das Symbol sitzt mittig in 44 pt. So endet das Zahnrad bündig mit den Kursen.
+        .padding(.trailing, -Space.medium)
+    }
+}
+
 struct BoardHeader: View {
+    @Environment(Reader.self) private var reader
+    @Environment(\.dynamicTypeSize) private var typeSize
     let title: String
     @Binding var sheet: BoardSheet?
 
     var body: some View {
-        HStack(spacing: 10) {
-            Brand()
-                .frame(width: 43, height: 48)
-                .background(Ink.selected, in: .rect(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.accent.opacity(0.16)))
-            VStack(alignment: .leading, spacing: 2) {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
+        HStack(spacing: Space.small) {
+            layout {
                 Text(title)
-                    .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                    .tracking(-0.7)
-                    .lineLimit(1).minimumScaleFactor(0.68)
+                    .font(.title.weight(.semibold))
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .layoutPriority(1)
                     .accessibilityAddTraits(.isHeader)
-                SourceLabel(list: true)
+                // Bei einem Fehler steht der Stand schon im Hinweis darunter.
+                if reader.error == nil { SourceLabel(list: true) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 0) {
-                Button { sheet = .search } label: {
-                    Image(systemName: "magnifyingglass").frame(width: 46, height: 46)
-                }
-                .accessibilityLabel("Symbol suchen")
-                .accessibilityIdentifier("board.search")
-                .keyboardShortcut("f", modifiers: .command)
-                Button { sheet = .settings } label: {
-                    Image(systemName: "gearshape").frame(width: 46, height: 46)
-                }
-                .accessibilityLabel("Einstellungen")
-                .accessibilityIdentifier("board.settings")
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            .buttonStyle(.plain)
-            .font(.system(.body, weight: .semibold))
-            .floatingControls()
+            BoardActions(sheet: $sheet)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 11)
+        .padding(.horizontal, Space.edge)
+        .padding(.bottom, typeSize.isAccessibilitySize ? Space.small : 0)
+        .frame(minHeight: 48)
     }
 }
 
 /// Die Uhrzeit bezeichnet den Abruf, nicht die letzte Kursänderung.
+/// Farbe und Symbol erscheinen nur, wenn der Stand nicht aktuell ist.
 struct SourceLabel: View {
     @Environment(Reader.self) private var reader
     var list = false
@@ -96,11 +111,11 @@ struct SourceLabel: View {
             let date = list ? reader.snapshot?.date : reader.displayDate
             let old = date.map { abs(time.date.timeIntervalSince($0)) > 30 } ?? false
             let stored = old || reader.cached || (!list && reader.showingSavedChart)
-            let state = reader.error != nil ? "Offline" : date == nil ? "Verbinden …" : stored ? "Gespeichert" : "Mac"
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(stored || reader.error != nil ? Ink.warning : Ink.up)
-                    .frame(width: 7, height: 7)
+            let offline = reader.error != nil
+            let state = offline ? "Offline" : date == nil ? "Verbinden …" : stored ? "Gespeichert" : "Stand"
+            let warns = offline || (stored && date != nil)
+            HStack(spacing: Space.tight) {
+                if warns { Image(systemName: offline ? "wifi.exclamationmark" : "clock") }
                 Text(state)
                 if let date {
                     if !Calendar.current.isDate(date, inSameDayAs: time.date) {
@@ -109,8 +124,8 @@ struct SourceLabel: View {
                     Text(date, format: .dateTime.hour().minute().second()).monospacedDigit()
                 }
             }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(stored && date != nil ? Ink.warning : Ink.muted)
+            .font(.caption)
+            .foregroundStyle(warns ? Ink.warning : Ink.muted)
             .lineLimit(1).minimumScaleFactor(0.72)
             .accessibilityElement(children: .combine)
         }
@@ -123,29 +138,41 @@ struct RetryNotice: View {
 
     var body: some View {
         if let message = reader.error?.localizedDescription {
-            HStack(spacing: 4) {
+            HStack(spacing: 0) {
                 Button { details = true } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "wifi.exclamationmark")
-                        Text("Gespeicherter Stand").font(.footnote.weight(.medium))
-                        Image(systemName: "info.circle").font(.footnote)
+                    HStack(spacing: Space.small) {
+                        Image(systemName: "wifi.exclamationmark").foregroundStyle(Ink.warning)
+                        Text(text).lineLimit(2).minimumScaleFactor(0.8)
+                        Image(systemName: "info.circle").foregroundStyle(Ink.muted)
                     }
+                    .font(.footnote.weight(.medium))
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Offline, Verbindungsdetails")
                 Button { reader.retry() } label: {
-                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                    Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Erneut versuchen")
             }
-            .foregroundStyle(Ink.warning)
-            .padding(.leading, 14)
-            .background(Ink.warning.opacity(0.08), in: .rect(cornerRadius: 16))
+            .buttonStyle(.plain)
+            .foregroundStyle(Ink.bright)
+            .padding(.leading, Space.medium)
+            .panel(radius: Space.controlRadius)
             .alert("Keine Verbindung zum Mac", isPresented: $details) {
                 Button("Erneut versuchen") { reader.retry() }
                 Button("Schließen", role: .cancel) {}
             } message: { Text(message) }
         }
+    }
+
+    private var text: String {
+        guard let date = reader.displayDate else { return "Offline" }
+        let time = date.formatted(.dateTime.hour().minute())
+        return Calendar.current.isDateInToday(date)
+            ? "Offline, Stand \(time)"
+            : "Offline, Stand \(date.formatted(.dateTime.day().month(.twoDigits))) \(time)"
     }
 }
 
@@ -166,18 +193,32 @@ struct FavoriteAction: View {
     }
 }
 
+/// Änderung als Text in Kursfarbe. Verzögerte Kurse haben keine Änderung;
+/// das Wort steht dann an ihrer Stelle.
 struct ChangeBadge: View {
     let quote: Quote
     var large = false
-    var color: Color { quote.delayed ? Ink.warning : quote.stale ? Ink.muted : Ink.change(quote.change) }
+
     var body: some View {
-        Text(quote.delayed ? "verzögert" : quote.change.isEmpty ? "–" : quote.change)
-            .font(large ? .headline : .subheadline.weight(.semibold))
+        Text(quote.delayed ? "Verzögert" : quote.change.isEmpty ? "–" : quote.change)
+            .font(large ? .headline : .subheadline.weight(.medium))
             .monospacedDigit()
-            .foregroundStyle(color)
+            .foregroundStyle(quote.delayed ? Ink.warning : quote.stale ? Ink.muted : Ink.change(quote.change))
             .lineLimit(1).minimumScaleFactor(0.69)
-            .padding(.vertical, large ? 6 : 3)
-            .padding(.horizontal, large ? 11 : 7)
-            .background(color.opacity(0.12), in: .rect(cornerRadius: large ? 11 : 7))
+    }
+}
+
+/// Feine Linie des Tagesverlaufs, ohne Fläche darunter.
+struct TrendLine: Shape {
+    let values: [Double]
+
+    func path(in rect: CGRect) -> Path {
+        guard let low = values.min(), let high = values.max(), values.count > 1 else { return Path() }
+        return Path { path in
+            path.addLines(values.enumerated().map { i, value in
+                CGPoint(x: rect.minX + rect.width * CGFloat(i) / CGFloat(values.count - 1),
+                        y: rect.minY + rect.height * (high > low ? (high - value) / (high - low) : 0.5))
+            })
+        }
     }
 }

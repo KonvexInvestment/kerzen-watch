@@ -13,7 +13,7 @@ private enum Page: String, CaseIterable {
     var icon: String {
         switch self {
         case .list: "list.bullet"
-        case .market: "square.grid.2x2.fill"
+        case .market: "chart.bar.fill"
         case .charts: "chart.xyaxis.line"
         }
     }
@@ -42,7 +42,7 @@ struct PhoneBoard: View {
             if wide {
                 NavigationSplitView(columnVisibility: $columns) {
                     sidebar
-                        .navigationSplitViewColumnWidth(min: 308, ideal: 364, max: 480)
+                        .navigationSplitViewColumnWidth(min: 320, ideal: 364, max: 480)
                         .toolbar(.hidden, for: .navigationBar)
                 } detail: {
                     NavigationStack {
@@ -64,12 +64,15 @@ struct PhoneBoard: View {
                     TabView(selection: $page) {
                         ForEach(Page.allCases, id: \.self) { tab in
                             panel(tab)
+                                .tint(Ink.accent)
                                 .tabItem { Label(tab.rawValue, systemImage: tab.icon) }
                                 .tag(tab)
                         }
                     }
+                    // Der gewählte Reiter ist hell auf Grau, nicht im Akzent.
+                    .tint(Ink.bright)
                     .toolbar(.hidden, for: .navigationBar)
-                    .navigationDestination(for: String.self) { _ in PhoneChart(wide: false) }
+                    .navigationDestination(for: String.self) { _ in PhoneChart(wide: false).tint(Ink.accent) }
                 }
             }
         }
@@ -95,14 +98,19 @@ struct PhoneBoard: View {
         }
     }
 
+    /// Auf dem iPad benennt schon die Bereichswahl die Seite, und die Uhrzeit
+    /// steht neben dem Kurs. Beides wiederholt die Spalte nicht.
     private var sidebar: some View {
         VStack(spacing: 0) {
-            BoardHeader(title: page.rawValue, sheet: $sheet)
-            Picker("Bereich", selection: $page) {
-                ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            HStack(spacing: Space.small) {
+                Picker("Bereich", selection: $page) {
+                    ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                BoardActions(sheet: $sheet)
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16).padding(.bottom, 8)
+            .padding(.horizontal, Space.edge)
+            .frame(minHeight: 52)
             content(page)
         }
         .background(PhoneBackground())
@@ -118,7 +126,7 @@ struct PhoneBoard: View {
 
     @ViewBuilder private func content(_ tab: Page) -> some View {
         if let snapshot = reader.snapshot, !snapshot.rows.isEmpty {
-            RetryNotice().padding(.horizontal, 14)
+            RetryNotice().padding(.horizontal, Space.edge).padding(.bottom, Space.tight)
             switch tab {
             case .list:
                 WatchlistPanel(snapshot: snapshot, wide: wide, scope: $scope) { showingGrid = true }
@@ -144,7 +152,7 @@ struct ScopePicker: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 7) {
+                HStack(spacing: 0) {
                     ForEach(scopes, id: \.self) { item in
                         let selected = item == scope
                         Button {
@@ -153,15 +161,13 @@ struct ScopePicker: View {
                                 proxy.scrollTo(item, anchor: .center)
                             }
                         } label: {
-                            HStack(spacing: 5) {
-                                if item == .favorites { Image(systemName: "star.fill").font(.caption) }
-                                Text(item.title)
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? Ink.base : Ink.bright)
-                            .padding(.horizontal, 13).padding(.vertical, 8)
-                            .background(selected ? Ink.accent : Ink.panel, in: Capsule())
-                            .frame(minHeight: 44).contentShape(Rectangle())
+                            Text(item.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(selected ? Ink.bright : Ink.muted)
+                                .padding(.horizontal, Space.medium).padding(.vertical, 7)
+                                .background(selected ? Ink.selected : .clear,
+                                            in: .rect(cornerRadius: Space.controlRadius))
+                                .frame(minHeight: 44).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -169,7 +175,7 @@ struct ScopePicker: View {
                         .id(item)
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Space.edge)
             }
             .scrollIndicators(.hidden)
             .onChange(of: scopes) {
@@ -192,36 +198,15 @@ struct WatchlistPanel: View {
         ScopePicker(groups: snapshot.groups, scope: $scope)
         List {
             ForEach(sections) { section in
-                HStack(spacing: 7) {
-                    let title = section.title.isEmpty ? scope == .all ? "Symbole" : scope.title : section.title
-                    if title == "Depot" {
-                        Image(systemName: "briefcase.fill").font(.subheadline)
-                    }
-                    Text(title).font(.headline)
-                    Text("\(section.rows.count)")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(Ink.muted)
-                    Spacer(minLength: 0)
-                    if section.id == sections.first?.id {
+                let first = section.id == sections.first?.id
+                SectionLine(title: section.title.isEmpty ? "Symbole" : section.title, count: section.rows.count) {
+                    if first {
                         OrderMenu(order: $order)
-                        Button(action: openGrid) {
-                            Label("Raster", systemImage: "square.grid.2x2")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(minWidth: 44, minHeight: 44)
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Mehrere Charts im Raster")
-                        .accessibilityIdentifier("watchlist.grid")
-                        .keyboardShortcut("g", modifiers: .command)
+                        GridButton(action: openGrid)
                     }
                 }
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .textCase(nil)
-                .foregroundStyle(section.title == "Depot" ? Ink.accent : Ink.bright)
-                .frame(minHeight: 42)
-                .listRowInsets(EdgeInsets(top: section.id == sections.first?.id ? 0 : 6,
-                                          leading: 18, bottom: 0, trailing: 18))
+                .listRowInsets(EdgeInsets(top: first ? 0 : Space.medium, leading: Space.edge,
+                                          bottom: 0, trailing: Space.edge))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 let route = SymbolRoute(title: section.title.isEmpty ? scope.title : section.title, rows: section.rows)
@@ -231,18 +216,81 @@ struct WatchlistPanel: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 36)
         .scrollContentBackground(.hidden)
         .refreshable { await reader.refresh() }
         .id(scope)
+        // Beim Gruppenwechsel nicht zwei Listen übereinander blenden.
+        .transition(.identity)
         .overlay {
-            if sections.isEmpty { EmptyFavorites() }
+            if sections.isEmpty { EmptyScope(scope: scope) }
         }
+    }
+}
+
+/// Überschrift einer Gruppe, rechts daneben ihre Werkzeuge. Reicht die Breite
+/// nicht (große Schrift, lange Namen), rücken die Werkzeuge in eine eigene Zeile.
+struct SectionLine<Tools: View>: View {
+    let title: String
+    var count: Int?
+    @ViewBuilder var tools: Tools
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Space.edge) {
+                heading
+                Spacer(minLength: 0)
+                tools
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                heading
+                HStack(spacing: Space.edge) {
+                    tools
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .frame(minHeight: 36)
+    }
+
+    private var heading: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Ink.bright)
+                .accessibilityAddTraits(.isHeader)
+            if let count {
+                Text("\(count)").font(.subheadline.monospacedDigit()).foregroundStyle(Ink.muted)
+                    .accessibilityLabel("\(count) Symbole")
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
+struct GridButton: View {
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.grid.2x2")
+                Text("Raster")
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Ink.bright)
+            .lineLimit(1)
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Mehrere Charts im Raster")
+        .accessibilityIdentifier("watchlist.grid")
+        .keyboardShortcut("g", modifiers: .command)
     }
 }
 
 struct OrderMenu: View {
     @Binding var order: WatchOrder
-    var orderLabel = "Kurs / Tag"
+    var standard = WatchOrder.original
+
     var body: some View {
         Menu {
             Picker("Sortierung", selection: $order) {
@@ -250,11 +298,13 @@ struct OrderMenu: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Text(order == .original ? orderLabel : order.title)
-                Image(systemName: "arrow.up.arrow.down")
+                Image(systemName: "arrow.up.arrow.down").imageScale(.small)
+                Text(order.title)
             }
-            .foregroundStyle(order == .original ? Ink.muted : Ink.accent)
-            .font(.caption.weight(.medium)).frame(minHeight: 42)
+            .font(.subheadline)
+            .foregroundStyle(order == standard ? Ink.muted : Ink.bright)
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .frame(minHeight: 44).contentShape(Rectangle())
         }
         .accessibilityLabel("Sortieren")
         .accessibilityValue(order.title)
@@ -262,12 +312,22 @@ struct OrderMenu: View {
     }
 }
 
-struct EmptyFavorites: View {
+struct EmptyScope: View {
+    let scope: WatchScope
+
     var body: some View {
-        ContentUnavailableView {
-            Label("Keine Favoriten", systemImage: "star")
-        } description: {
-            Text("Öffne einen Wert und tippe auf den Stern. Du kannst auch in der Watchlist eine Zeile nach rechts wischen.")
+        if scope == .favorites {
+            ContentUnavailableView {
+                Label("Keine Favoriten", systemImage: "star")
+            } description: {
+                Text("Wische in der Watchlist eine Zeile nach rechts oder tippe im Chart auf den Stern.")
+            }
+        } else {
+            ContentUnavailableView {
+                Label("Gruppe ist leer", systemImage: "list.bullet")
+            } description: {
+                Text("Nimm am Mac Symbole in diese Gruppe auf. Sie erscheinen dann auch hier.")
+            }
         }
     }
 }

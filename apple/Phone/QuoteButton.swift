@@ -17,41 +17,49 @@ struct QuoteButton: View {
             reader.selection = reader.choice(for: quote)
             didOpen?()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: Space.medium) {
                 symbol
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if sparks, !typeSize.isAccessibilitySize, quote.spark.count > 1 {
-                    Sparkline(values: quote.spark, color: quote.stale ? Ink.muted : Ink.change(quote.change))
-                        .frame(minWidth: 42, idealWidth: wide ? 72 : 94, maxWidth: wide ? 72 : 94,
-                               minHeight: 34, maxHeight: 34)
+                    TrendLine(values: quote.spark)
+                        .stroke(color, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+                        .opacity(quote.stale ? 0.6 : 1)
+                        .frame(width: wide ? 64 : 80, height: 26)
+                        .accessibilityHidden(true)
                 }
-                VStack(alignment: .trailing, spacing: 4) {
+                VStack(alignment: .trailing, spacing: 2) {
                     Text(quote.priceText)
-                        .font(.system(.body, design: .rounded, weight: .semibold))
-                        .monospacedDigit()
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(quote.stale ? Ink.muted : Ink.bright)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.65)
-                    ChangeBadge(quote: quote)
+                    // „Verzögert“ steht wie „Veraltet“ unter dem Namen.
+                    Text(quote.delayed || quote.change.isEmpty ? "–" : quote.change)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(color)
                 }
-                .frame(minWidth: wide ? 76 : 88, alignment: .trailing)
+                .monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.65)
+                .frame(minWidth: wide ? 72 : 80, alignment: .trailing)
                 .layoutPriority(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .frame(minHeight: 64)
-            .background(selected ? Ink.selected : Color.clear, in: .rect(cornerRadius: 16))
+            .padding(.horizontal, Space.small)
+            .padding(.vertical, Space.small)
+            .frame(minHeight: 60)
+            .background(selected ? Ink.selected : Color.clear, in: .rect(cornerRadius: Space.controlRadius))
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 0, leading: Space.small, bottom: 0, trailing: Space.small))
         .listRowBackground(Color.clear)
-        .listRowSeparatorTint(Ink.line.opacity(0.7))
+        .listRowSeparatorTint(Ink.line)
+        .listRowSeparator(.hidden, edges: .top)
+        .listRowSeparator(selected ? .hidden : .visible, edges: .bottom)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in Space.small }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0.width - Space.small }
         .accessibilityIdentifier(didOpen == nil ? "watchlist.\(quote.id)" : "search.result.\(quote.id)")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .swipeActions(edge: .leading) {
-            FavoriteAction(row: quote).tint(.orange)
+            FavoriteAction(row: quote).tint(Ink.faint)
         }
         .contextMenu {
             FavoriteAction(row: quote)
@@ -67,38 +75,44 @@ struct QuoteButton: View {
         }
     }
 
+    private var color: Color {
+        quote.stale || quote.delayed ? Ink.muted : Ink.change(quote.change)
+    }
+
     private var symbol: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(quote.name).font(.body.weight(.semibold))
+                    .foregroundStyle(Ink.bright)
+                    .lineLimit(2).minimumScaleFactor(0.72)
                 if reader.favorites.contains(quote.id) {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(Ink.star)
                         .accessibilityLabel("Favorit")
                 }
-                Text(quote.name).font(.system(.headline, design: .rounded))
-                    .foregroundStyle(Ink.bright)
-                    .lineLimit(2).minimumScaleFactor(0.72)
             }
             SwiftUI.Group {
-                if quote.stale {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                        Text("Veraltet")
-                    }
-                    .foregroundStyle(Ink.warning)
+                if quote.stale || quote.delayed {
+                    note(quote.stale ? "Veraltet" : "Verzögert", icon: "clock", color: Ink.warning)
+                        .accessibilityLabel(quote.stale ? "Kurs veraltet" : "Kurs verzögert")
                 } else if quote.weekend {
-                    Text("Wochenende").foregroundStyle(Ink.muted)
+                    note("Wochenende", icon: "moon", color: Ink.muted)
+                        .accessibilityLabel("Impliziter Wochenendkurs")
                 } else if !quote.open.isEmpty {
-                    HStack(spacing: 5) {
-                        Image(systemName: "desktopcomputer")
-                        Text(quote.open.map(\.title).joined(separator: " · "))
-                    }
-                    .foregroundStyle(Ink.accent)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Am Mac geöffnet, " + quote.open.map(\.title).joined(separator: ", "))
+                    note(quote.open.map(\.title).joined(separator: ", "), icon: "desktopcomputer", color: Ink.muted)
+                        .accessibilityLabel("Am Mac geöffnet, " + quote.open.map(\.title).joined(separator: ", "))
                 }
             }
-            .font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
+            .font(.footnote).lineLimit(1).minimumScaleFactor(0.75)
         }
+    }
+
+    private func note(_ text: String, icon: String, color: Color) -> some View {
+        HStack(spacing: Space.tight) {
+            Image(systemName: icon).imageScale(.small)
+            Text(text)
+        }
+        .foregroundStyle(color)
+        .accessibilityElement(children: .ignore)
     }
 }
 
@@ -110,8 +124,8 @@ struct SymbolSearch: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
+            VStack(spacing: Space.small) {
+                HStack(spacing: Space.small) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Ink.muted)
                     TextField("Symbol suchen", text: $query)
                         .focused($focused)
@@ -127,14 +141,19 @@ struct SymbolSearch: View {
                         }
                         .accessibilityIdentifier("search.field")
                     if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                            .accessibilityLabel("Suche löschen")
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Ink.muted)
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, -Space.medium)
+                        .accessibilityLabel("Suche löschen")
                     }
                 }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 48)
-                .panel(radius: 16)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Space.medium)
+                .frame(minHeight: 44)
+                .panel(radius: Space.controlRadius)
+                .padding(.horizontal, Space.edge)
 
                 List(results) { quote in
                     QuoteButton(quote: quote) { dismiss() }
@@ -145,7 +164,7 @@ struct SymbolSearch: View {
                 .overlay {
                     if results.isEmpty {
                         ContentUnavailableView("Kein Treffer", systemImage: "magnifyingglass",
-                                               description: Text("Durchsucht werden die freigegebenen Symbole vom Mac."))
+                                               description: Text("Die Suche umfasst die Symbole, die dein Mac für dieses Gerät freigibt."))
                     }
                 }
             }
@@ -155,6 +174,7 @@ struct SymbolSearch: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Schließen", systemImage: "xmark") { dismiss() }
+                        .tint(Ink.bright)
                         .accessibilityIdentifier("search.close")
                 }
             }

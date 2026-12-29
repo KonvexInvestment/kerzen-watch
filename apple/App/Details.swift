@@ -3,20 +3,17 @@ import SwiftUI
 struct QuoteHeading: View {
     let quote: Quote
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(quote.priceText)
-                .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+        HStack(alignment: .firstTextBaseline, spacing: Space.medium) {
+            Text(quote.priceText).font(.largeTitle.weight(.semibold))
             if !quote.change.isEmpty {
-                let color = quote.delayed ? Color.orange : Ink.change(quote.change)
-                Text(quote.delayed ? "verzögert" : quote.change)
-                    .font(.headline).foregroundStyle(color)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(color.opacity(0.12), in: Capsule())
+                Text(quote.delayed ? "Verzögert" : quote.change)
+                    .font(.headline)
+                    .foregroundStyle(quote.delayed ? Ink.warning : Ink.change(quote.change))
             }
             if quote.stale {
-                Label("Veraltet", systemImage: "clock").font(.caption).foregroundStyle(.orange)
+                Label("Veraltet", systemImage: "clock").font(.caption).foregroundStyle(Ink.warning)
             } else if quote.weekend {
-                Text("Wochenende").font(.caption).foregroundStyle(Ink.accent)
+                Text("Wochenende").font(.caption).foregroundStyle(Ink.muted)
             }
         }
         .lineLimit(1)
@@ -39,7 +36,7 @@ struct Readings: View {
                     Text(series.timestamp(bar))
                     Text(series.clock.abbreviation(for: bar.date) ?? series.zone)
                     if series.status != "live" {
-                        Text("· \(series.status)").foregroundStyle(.orange)
+                        Text(series.status).foregroundStyle(Ink.warning)
                     }
                     Spacer(minLength: 0)
                 }
@@ -125,24 +122,43 @@ struct StudyReadings: View {
 }
 
 struct Unavailable: View {
+    #if os(tvOS)
+    private static let textWidth: CGFloat = 1100
+    #else
+    private static let textWidth: CGFloat = 480
+    #endif
     @Environment(Reader.self) private var reader
 
     var body: some View {
-        VStack(spacing: 16) {
-            if let message = reader.error?.localizedDescription ?? reader.snapshot?.note {
-                Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
-                    .font(.largeTitle)
-                    .foregroundStyle(.orange)
-                Text(message).multilineTextAlignment(.center).foregroundStyle(Ink.muted)
-                Button("Erneut versuchen") { reader.retry() }.buttonStyle(.bordered)
+        VStack(spacing: Space.edge) {
+            if let error = reader.error {
+                message("Keine Verbindung zum Mac", error.localizedDescription)
+                retry
+            } else if let note = reader.snapshot?.note {
+                message("Keine Daten", note)
+                retry
             } else if reader.snapshot?.rows.isEmpty == true {
-                Text("Watchlist am Mac ist leer").foregroundStyle(Ink.muted)
+                message("Watchlist ist leer", "Nimm am Mac Symbole in die Watchlist auf. Sie erscheinen dann auch hier.")
             } else {
                 ProgressView()
-                Text("Vom Mac laden …").foregroundStyle(Ink.muted)
+                Text("Kurse vom Mac laden …").foregroundStyle(Ink.muted)
             }
         }
-        .padding(24)
+        .multilineTextAlignment(.center)
+        .padding(Space.section)
+        .frame(maxWidth: Self.textWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var retry: some View {
+        Button("Erneut versuchen") { reader.retry() }.buttonStyle(.bordered)
+    }
+
+    private func message(_ title: String, _ text: String) -> some View {
+        VStack(spacing: Space.small) {
+            Text(title).font(.headline)
+            Text(text).font(.subheadline).foregroundStyle(Ink.muted)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
