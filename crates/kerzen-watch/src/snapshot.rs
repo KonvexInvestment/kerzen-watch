@@ -1702,18 +1702,57 @@ fn snapshot_bibliothek() {
             let layout = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
             indicator_menu_scene(&layout, None, &mut scene);
         }
-        let theme = if matches!(name, "trend" | "volumen") {
-            Theme::Black
-        } else {
-            Theme::Standard
-        };
-        render_ppm(
-            &g,
-            (w, h, scale),
-            Palette::of_theme(theme),
-            &scene,
-            &out.join(format!("{name}.ppm")),
-        );
+        for theme in Theme::ALL {
+            render_ppm(
+                &g,
+                (w, h, scale),
+                Palette::of_theme(theme),
+                &scene,
+                &out.join(format!("{name}-{}.ppm", theme.word())),
+            );
+        }
+    }
+}
+
+/// Das Menü der Einstellungen in seinen Fassungen von geräumig bis knapp,
+/// jeweils in beiden Farben, am Mac mit dem Eintrag „Mobilgeräte“.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/einstellungen/ ab"]
+fn snapshot_einstellungen() {
+    use kw_core::settings::settings_scene_hover;
+    use kw_core::{Settings, SettingsHit, SettingsLayout, Theme};
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/einstellungen");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().unwrap();
+    let metrics = kw_render::metrics();
+    for (name, width, height, scale) in [
+        ("geraeumig", 900., 760., 2.0),
+        ("mittel", 700., 620., 1.5),
+        ("knapp", 560., 440., 1.0),
+        ("zwei-spalten", 760., 260., 1.5),
+        ("klein", 360., 240., 2.0),
+    ] {
+        let (w, h) = ((width * scale) as u32, (height * scale) as u32);
+        for theme in Theme::ALL {
+            let settings = Settings {
+                theme,
+                key_levels: true,
+                ..Settings::default()
+            };
+            let mut menu = SettingsLayout::new(w, h, scale, metrics, &settings).unwrap();
+            #[cfg(target_os = "macos")]
+            menu.enable_mobile();
+            let mut scene = kw_core::Scene::default();
+            let hover = (name == "geraeumig").then_some(SettingsHit::ExtendedHours(true));
+            settings_scene_hover(&menu, hover, &mut scene);
+            render_ppm(
+                &g,
+                (w, h, scale),
+                Palette::of_theme(theme),
+                &scene,
+                &out.join(format!("{name}-{}.ppm", theme.word())),
+            );
+        }
     }
 }
 

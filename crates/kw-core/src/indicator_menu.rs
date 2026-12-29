@@ -14,6 +14,8 @@ use crate::{Scene, TextMetrics};
 pub use state::{Editor, Effect, Favorites, Filter, Hit, Library};
 
 pub const INDICATORS_LABEL: &str = "Indikatoren";
+/// Platz rechts in jeder Zeile für ihren Schalter samt Abständen, logisch.
+const SWITCH_AREA: i64 = 48;
 
 /// Rechtecke innerhalb des Dialogs sind logisch. Nur an der Grenze zur
 /// Szene und zur Maus werden die gemeinsamen Kanten auf Pixel gerundet.
@@ -105,7 +107,8 @@ impl IndicatorMenuLayout {
             .into_iter()
             .skip(panes as usize)
         {
-            self.notices.push((i, "Nur Legende · Chart höher ziehen"));
+            self.notices
+                .push((i, "Nur in der Legende, Chart höher ziehen"));
         }
         if size.is_dated() {
             self.notices
@@ -158,8 +161,9 @@ impl IndicatorMenuLayout {
         for (index, filter) in Filter::all().enumerate() {
             let k = index as i64;
             let rect = if self.side > 0 {
-                let top = header + 14 + k * 38 + if k >= 3 { 42 } else { 0 };
-                (10, top, self.side - 20, 36)
+                // Ein Abstand trennt die eigene Auswahl von den Kategorien.
+                let top = header + 12 + k * 36 + if k >= 3 { 16 } else { 0 };
+                (10, top, self.side - 20, 34)
             } else {
                 let x = |n| 8 + n * (w - 16) / cols;
                 let col = k % cols;
@@ -205,7 +209,7 @@ impl IndicatorMenuLayout {
             if !entry.parameters().is_empty() {
                 let pw = self.parameter_width();
                 self.targets.push((
-                    (x + width - 42 - pw, y + pad, pw, 30),
+                    (x + width - SWITCH_AREA - pw, y + pad, pw, 30),
                     Hit::Configure(entry),
                 ));
             }
@@ -223,7 +227,7 @@ impl IndicatorMenuLayout {
     fn parameter_width(&self) -> i64 {
         match self.w - self.side {
             ..410 => 78,
-            410..570 => 96,
+            410..680 => 96,
             _ => 118,
         }
     }
@@ -253,9 +257,10 @@ impl IndicatorMenuLayout {
         let y = h - (self.footer + 32) / 2;
         let pad = if w >= 440 { 18 } else { 8 };
         let save_w = if w >= 440 { 126 } else { 100 };
-        self.targets.push(((pad, y, 78, 32), Hit::Reset));
+        let reset_w = if w >= 440 { 112 } else { 78 };
+        self.targets.push(((pad, y, reset_w, 32), Hit::Reset));
         if self.chosen.contains(&editor.original) {
-            let extra_w = (w - 2 * pad - 78 - save_w - 12).min(162);
+            let extra_w = (w - 2 * pad - reset_w - save_w - 12).min(162);
             self.targets.push((
                 (w - pad - save_w - extra_w - 6, y, extra_w, 32),
                 Hit::AddAnother,

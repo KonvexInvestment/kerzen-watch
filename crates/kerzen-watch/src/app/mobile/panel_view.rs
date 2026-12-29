@@ -1,7 +1,17 @@
 //! Kopplung ohne Terminal. Der QR-Code bleibt in der lokalen Szene.
 use super::super::panel::Canvas;
 use super::*;
+use kw_core::topbar::UiBox;
+use kw_core::ui::{self, Control};
 use kw_core::{Face, Ink};
+
+/// Seitenrand des Inhalts, logisch.
+const PAD: i64 = 16;
+/// Schaltflächen ohne Fläche beginnen weiter links, damit ihr Text am
+/// Seitenrand steht.
+const LEFT: i64 = PAD - 10;
+/// Reichlich geschätzter Vorschub je Zeichen in [`Face::Body`], logisch.
+const BODY_ADVANCE: f64 = 7.1;
 
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -48,306 +58,510 @@ impl Mobile {
     }
 }
 
+/// Schaltfläche unten im Fenster. Je Ansicht trägt höchstens eine
+/// [`Control::Primary`].
+fn button(c: &mut Canvas, rect: UiBox, text: &str, command: Command, control: Control) {
+    let hover = c.target(rect, Action::Mobile(command));
+    let (r, line) = (c.rect(rect), i64::from(c.metrics.box_height(c.scale)));
+    ui::button(c.scene, r, line, c.scale, text, control, hover);
+}
+
+/// Rechte Seite einer Zeile.
+enum Side {
+    Switch(bool),
+    /// Führt weiter, davor ein kurzer Stand.
+    More(String),
+}
+
+/// Zeile über die ganze Breite: Aufschrift, wenn Platz ist mit Erklärung,
+/// rechts Schalter oder Stand.
+fn row(c: &mut Canvas, (y, h): (i64, i64), label: &str, note: &str, side: &Side, command: Command) {
+    let w = c.width;
+    let rect = (PAD - 8, y, w - 2 * PAD + 16, h);
+    if c.target(rect, Action::Mobile(command)) {
+        c.area(rect, Ink::HoverBack, ui::ROW_RADIUS);
+    }
+    let end = w - PAD;
+    let taken = match side {
+        Side::Switch(on) => {
+            let r = c.rect((end - 32, y, 32, h));
+            ui::switch(c.scene, r, c.scale, *on);
+            40
+        }
+        Side::More(state) => {
+            c.text((end - 86, y, 70, h), state, Face::Button, TextStyle::Normal);
+            chevron(c, (end - 14, y, 14, h));
+            94
+        }
+    };
+    let room = end - PAD - taken;
+    if h >= 42 {
+        let top = y + (h - 36) / 2;
+        c.text((PAD, top, room, 19), label, Face::Body, TextStyle::Strong);
+        c.text(
+            (PAD, top + 19, room, 17),
+            note,
+            Face::Caption,
+            TextStyle::Normal,
+        );
+    } else {
+        c.text((PAD, y, room, h), label, Face::Body, TextStyle::Strong);
+    }
+}
+
+fn chevron(c: &mut Canvas, rect: UiBox) {
+    let (x, y, w, h) = c.rect(rect);
+    let (cx, cy, s) = (
+        (x + w) as f64 - 5.0 * c.scale,
+        y as f64 + h as f64 / 2.0,
+        c.scale,
+    );
+    for (from, to) in [((-2., -4.), (2., 0.)), ((2., 0.), (-2., 4.))] {
+        c.scene.ui_strokes.push(kw_core::Stroke {
+            x0: (cx + from.0 * s) as f32,
+            y0: (cy + from.1 * s) as f32,
+            x1: (cx + to.0 * s) as f32,
+            y1: (cy + to.1 * s) as f32,
+            width: (1.6 * s).max(1.0) as f32,
+            dash: 0.0,
+            gap: 0.0,
+            ink: Ink::Icon,
+            alpha: 255,
+            clip: kw_core::PlotRect {
+                x0: x as i32,
+                y0: y as i32,
+                width: w as u32,
+                height: h as u32,
+            },
+        });
+    }
+}
+
+/// Bricht eine Meldung an Wortgrenzen auf `width` logische Pixel um.
+fn wrapped(text: &str, width: i64) -> Vec<String> {
+    let limit = (width as f64 / BODY_ADVANCE) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + word.chars().count() <= limit => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
 impl Panel {
     pub fn draw(&self, c: &mut Canvas) {
         c.title("Mobilgeräte");
         let (w, h) = (c.width, c.height);
-        let full = w - 40;
+        let full = w - 2 * PAD;
         if h < 224 || w < 350 {
             c.text(
-                (18, 50, full, 30),
+                (PAD, 50, full, 30),
                 "Bitte das Fenster vergrößern.",
                 Face::Body,
                 TextStyle::Normal,
             );
             return;
         }
-        let button = |command| Action::Mobile(command);
         let bottom = h - 49;
         if self.confirm {
-            c.text(
-                (20, 62, full, 30),
-                "Alle Geräte trennen?",
-                Face::Title,
-                TextStyle::Strong,
-            );
-            c.text(
-                (20, 94, full, 30),
-                "Der Zugriff endet sofort.",
-                Face::Body,
-                TextStyle::Normal,
-            );
-            c.text(
-                (20, 121, full, 30),
-                "Für jedes Gerät ist ein neuer Code nötig.",
-                Face::Body,
-                TextStyle::Normal,
-            );
-            c.button(
-                (18, bottom, 130, 32),
-                "Abbrechen",
-                button(Command::Cancel),
-                false,
-            );
-            c.button(
-                (w - 179, bottom, 161, 32),
-                "Alle trennen",
-                button(Command::Confirm),
-                true,
-            );
+            self.draw_confirm(c, bottom);
             return;
         }
         if let Some(page) = self.device_page {
             self.draw_devices(c, page, bottom);
             return;
         }
-        let state = if self.starting {
-            "Tailscale wird geprüft …".into()
-        } else if self.host.is_empty() {
-            "Kein Zugriff".into()
-        } else {
-            format!("Tailscale verbunden   ·   Geräte  {}", self.devices)
-        };
-        c.text(
-            (20, 46, full, 28),
-            &state,
-            Face::Body,
-            if self.host.is_empty() {
-                TextStyle::Normal
-            } else {
-                TextStyle::Up
-            },
-        );
-        if let Some(code) = &self.code {
-            let space = bottom - 94;
-            let qr_size = if w >= 530 && space >= 186 {
-                space.min(225)
-            } else {
-                0
-            };
-            if let Some(qr) = &self.qr
-                && qr_size > 0
-            {
-                draw_qr(c, qr, w - qr_size - 20, 84, qr_size);
+        // Eine Meldung steht über den Schaltflächen, in niedrigen Fenstern
+        // anstelle der Überschrift.
+        let low = bottom < 260;
+        let lines = self.notice.map(|n| wrapped(n, full)).unwrap_or_default();
+        let height = 18 * lines.len() as i64;
+        let mut end = bottom - 8;
+        let mut start = None;
+        if height > 0 {
+            let y = if low { 46 } else { end - height };
+            for (i, line) in lines.iter().enumerate() {
+                let rect = (PAD, y + 18 * i as i64, full, 18);
+                c.text(rect, line, Face::Body, TextStyle::Down);
             }
-            let text_w = full - qr_size - 6;
+            if low {
+                start = Some(y + height + 4);
+            } else {
+                end = y - 8;
+            }
+        }
+        if self.code.is_some() {
+            self.draw_code(c, start, end);
+        } else if self.devices > 0 {
+            self.draw_access(c, start, end);
+        } else {
+            self.draw_steps(c, start, end);
+        }
+        if self.starting {
             c.text(
-                (20, 76, text_w, 26),
-                "Einmalcode · 5 Minuten gültig",
-                Face::Caption,
+                (PAD, bottom, full, 32),
+                "Tailscale wird geprüft …",
+                Face::Body,
                 TextStyle::Normal,
             );
+            return;
+        }
+        button(
+            c,
+            (w - PAD - 160, bottom, 160, 32),
+            self.main_action(),
+            Command::Pair,
+            Control::Primary,
+        );
+        if self.remembered || !self.host.is_empty() {
+            button(
+                c,
+                (LEFT, bottom, 96, 32),
+                "Alle trennen",
+                Command::Revoke,
+                Control::Danger,
+            );
+        }
+    }
+
+    fn main_action(&self) -> &'static str {
+        if self.host.is_empty() {
+            "Zugriff starten"
+        } else {
+            "Neuer Code"
+        }
+    }
+
+    /// Noch kein Gerät: der Weg dorthin in drei Schritten. `start` ersetzt
+    /// hier und unten die Überschrift, wenn dort eine Meldung steht.
+    fn draw_steps(&self, c: &mut Canvas, start: Option<i64>, end: i64) {
+        let full = c.width - 2 * PAD;
+        let wide = c.width >= 530;
+        let mut top = start.unwrap_or(48);
+        if start.is_none() && end >= 250 {
             c.text(
-                (20, 102, text_w, 36),
-                &format!("{}  {}", &code[..4], &code[4..]),
-                Face::Title,
+                (PAD, top, full, 24),
+                if wide {
+                    "Watchlist und Charts dieses Macs auf iPhone, iPad, Watch und Apple TV."
+                } else {
+                    "Deine Charts auf iPhone, iPad und Apple TV."
+                },
+                Face::Body,
+                TextStyle::Normal,
+            );
+            top += 38;
+        }
+        let step = ((end - top) / 3).min(50);
+        for (i, (title, text)) in [
+            ("Tailscale verbinden", "Dasselbe Konto auf Mac und Gerät."),
+            (self.main_action(), "Zeigt einen QR-Code und acht Ziffern."),
+            ("Gerät verbinden", "In der App scannen oder eingeben."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = top + i as i64 * step;
+            let mark = (PAD, y + (step - 26) / 2, 26, 26);
+            c.area(mark, Ink::ActiveCell, 13.);
+            c.text(mark, &(i + 1).to_string(), Face::Button, TextStyle::Strong);
+            let (x, room) = (PAD + 40, full - 40);
+            if step >= 38 {
+                let y = y + (step - 36) / 2;
+                c.text((x, y, room, 19), title, Face::Body, TextStyle::Strong);
+                c.text(
+                    (x, y + 19, room, 17),
+                    text,
+                    Face::Caption,
+                    TextStyle::Normal,
+                );
+            } else {
+                c.text((x, y, room, step), title, Face::Body, TextStyle::Strong);
+            }
+        }
+        self.draw_notes(c, top + 3 * step + 14, end);
+    }
+
+    /// Was sonst noch zu wissen ist, soweit Platz bleibt.
+    fn draw_notes(&self, c: &mut Canvas, top: i64, end: i64) {
+        let full = c.width - 2 * PAD;
+        let notes: &[&str] = if c.width >= 530 {
+            &[
+                "Die Watch nutzt das gekoppelte iPhone. Für aktuelle Kurse müssen Mac und TWS laufen.",
+                "Privater Zugang über HTTPS auf Port 8443. Er endet mit dem Programm.",
+            ]
+        } else {
+            &[
+                "Die Watch nutzt das gekoppelte iPhone.",
+                "Mac und TWS müssen laufen.",
+                "Privater Zugang über HTTPS, Port 8443.",
+            ]
+        };
+        for (i, note) in notes.iter().enumerate() {
+            let y = top + i as i64 * 20;
+            if y + 20 > end {
+                break;
+            }
+            c.text((PAD, y, full, 20), note, Face::Caption, TextStyle::Faint);
+        }
+    }
+
+    /// Kopplung läuft: links der Weg von Hand, rechts der QR-Code.
+    fn draw_code(&self, c: &mut Canvas, start: Option<i64>, end: i64) {
+        let Some(code) = &self.code else { return };
+        let full = c.width - 2 * PAD;
+        let mut y = start.unwrap_or(50);
+        let mut text_w = full;
+        // Breit steht der QR-Code rechts, schmal und hoch über den Ziffern.
+        let beside = c.width >= 600;
+        let advance = c.metrics.advance;
+        let wrap = |width: i64| ((width as f64 / advance) as usize).max(1);
+        let below = 140 + 20 * self.host.len().div_ceil(wrap(full)) as i64;
+        let space = end - y - if beside { 0 } else { below };
+        let qr = self
+            .qr
+            .as_ref()
+            .filter(|_| space >= if beside { 180 } else { 150 });
+        if let Some(qr) = qr {
+            let size = space.min(if beside { 296 } else { 260 });
+            if beside {
+                text_w -= size + 24;
+            }
+            c.text(
+                (PAD, y, text_w, 20),
+                "QR-Code scannen",
+                Face::Body,
                 TextStyle::Strong,
             );
-            let wrap = ((text_w as f64 / c.metrics.advance) as usize).max(1);
-            for (i, chunk) in self.host.as_bytes().chunks(wrap).enumerate() {
-                let top = 140 + i as i64 * 20;
-                if top + 20 > bottom {
-                    break;
-                }
-                c.mono(
-                    (20, top, text_w, 20),
-                    std::str::from_utf8(chunk).unwrap_or_default(),
-                    TextStyle::Accent,
-                );
-            }
-            if bottom > 262 && self.host.len() <= 2 * wrap && qr_size > 0 {
-                c.text(
-                    (20, 202, text_w, 24),
-                    "QR-Code mit der Kamera scannen",
-                    Face::Body,
-                    TextStyle::Strong,
-                );
-                c.text(
-                    (20, 226, text_w, 24),
-                    "oder Adresse und Code eingeben.",
-                    Face::Body,
-                    TextStyle::Normal,
-                );
-            }
-            if bottom > 341 {
-                c.text(
-                    (20, 322, full, 24),
-                    "Die Watch übernimmt die Verbindung vom iPhone.",
-                    Face::Body,
-                    TextStyle::Normal,
-                );
-            }
-        } else {
-            let mut end = bottom - if self.notice.is_some() { 48 } else { 6 };
-            if self.devices > 0 {
-                end -= 45;
-                let title = if self.keep_awake {
-                    "Im Netzbetrieb wach halten · Ein"
-                } else {
-                    "Im Netzbetrieb wach halten · Aus"
-                };
-                c.button(
-                    (18, end, 266, 32),
-                    title,
-                    button(Command::Power),
-                    self.keep_awake,
-                );
-                if w >= 570 {
-                    c.text(
-                        (300, end, w - 315, 32),
-                        "Der Bildschirm darf sich ausschalten.",
-                        Face::Caption,
-                        TextStyle::Normal,
-                    );
-                }
-                if end >= 124 {
-                    end -= 42;
-                    c.button(
-                        (18, end, 266, 32),
-                        if self.devices > 1 {
-                            "Depot teilen · Geräte …"
-                        } else if self.depot {
-                            "Depot teilen · Ein"
-                        } else {
-                            "Depot teilen · Aus"
-                        },
-                        button(Command::Depot),
-                        self.depot,
-                    );
-                    if w >= 560 {
-                        c.text(
-                            (300, end, w - 315, 32),
-                            if self.devices > 1 {
-                                "Freigabe pro Gerät auswählen."
-                            } else {
-                                "Nur Symbole und Kurse."
-                            },
-                            Face::Caption,
-                            TextStyle::Normal,
-                        );
-                    }
-                }
-            }
-            let info = if w >= 530 {
-                [
-                    "iPhone, iPad und Apple TV greifen über Tailscale auf diesen Mac zu.",
-                    "Die Watch nutzt das gekoppelte iPhone.",
-                    "Depot zeigt nur die Kursliste wie am Mac.",
-                    "Mac und TWS müssen für aktuelle Kurse laufen.",
-                    "Der private HTTPS-Zugang auf Port 8443 endet beim Beenden der App.",
-                ]
-            } else {
-                [
-                    "Auf beiden Geräten Tailscale verbinden.",
-                    "Die Watch nutzt dein iPhone.",
-                    if self.depot {
-                        "Depot für ausgewählte Geräte."
-                    } else {
-                        "Nur Watchlist und Charts."
-                    },
-                    "Mac und TWS laufen lassen.",
-                    "Die App stellt HTTPS auf Port 8443 bereit.",
-                ]
-            };
-            for (i, line) in info.iter().enumerate() {
-                let y = 81 + i as i64 * 29;
-                if y + 26 >= end - 4 {
-                    break;
-                }
-                c.text((20, y, full, 26), line, Face::Body, TextStyle::Normal);
-            }
-            if !self.host.is_empty() && end >= 268 {
-                c.mono((20, 236, full, 24), &self.host, TextStyle::Accent);
-            }
-        }
-        if let Some(note) = self.notice {
             c.text(
-                (20, bottom - 41, full, 32),
-                note,
+                (PAD, y + 20, text_w, 20),
+                "In der App oder mit der Kamera.",
                 Face::Body,
-                TextStyle::Down,
+                TextStyle::Normal,
             );
-        }
-        if !self.starting {
-            let title = if self.host.is_empty() {
-                "Zugriff starten"
+            if beside {
+                draw_qr(c, qr, c.width - PAD - size, y, size);
+                y += 62;
             } else {
-                "Neuer Code"
-            };
-            c.button(
-                (w - 179, bottom, 161, 32),
-                title,
-                button(Command::Pair),
-                true,
-            );
-            if self.remembered || !self.host.is_empty() {
-                c.button(
-                    (18, bottom, 145, 32),
-                    "Alle trennen",
-                    button(Command::Revoke),
-                    false,
-                );
+                draw_qr(c, qr, (c.width - size) / 2, y + 50, size);
+                y += size + 64;
             }
         }
+        if start.is_none() {
+            c.text(
+                (PAD, y, text_w, 20),
+                if qr.is_some() {
+                    "Oder in der App eingeben"
+                } else {
+                    "In der App eingeben"
+                },
+                Face::Body,
+                TextStyle::Strong,
+            );
+            y += 28;
+        }
+        // Jede Ziffer in ihrem Feld, in zwei Vierergruppen.
+        let cell = ((text_w - 6 * 4 - 14) / 8).min(34);
+        for (i, digit) in code.chars().enumerate() {
+            let i = i as i64;
+            let x = PAD + i * (cell + 4) + if i >= 4 { 10 } else { 0 };
+            let rect = (x, y, cell, 38);
+            c.area(rect, Ink::ActiveCell, ui::ROW_RADIUS);
+            digit_in(c, rect, digit);
+        }
+        y += 46;
+        let wrap = wrap(text_w);
+        for chunk in self.host.as_bytes().chunks(wrap) {
+            if y + 20 > end {
+                return;
+            }
+            c.mono(
+                (PAD, y, text_w, 20),
+                std::str::from_utf8(chunk).unwrap_or_default(),
+                TextStyle::Strong,
+            );
+            y += 20;
+        }
+        y += 10;
+        for note in [
+            "Gilt 5 Minuten und für ein Gerät.",
+            "Dieses Fenster so lange offen lassen.",
+            "Die Watch nutzt den Zugang des iPhones.",
+        ] {
+            if y + 20 > end {
+                return;
+            }
+            c.text((PAD, y, text_w, 20), note, Face::Caption, TextStyle::Normal);
+            y += 20;
+        }
+    }
+
+    /// Verbundene Geräte und was sie dürfen.
+    fn draw_access(&self, c: &mut Canvas, start: Option<i64>, end: i64) {
+        let full = c.width - 2 * PAD;
+        let mut y = start.unwrap_or(74);
+        if start.is_none() {
+            let title = match self.devices {
+                1 => "1 Gerät verbunden".to_owned(),
+                n => format!("{n} Geräte verbunden"),
+            };
+            c.text((PAD, 48, full, 24), &title, Face::Body, TextStyle::Strong);
+        }
+        if end >= 250 {
+            if self.host.is_empty() {
+                c.text(
+                    (PAD, y - 2, full, 20),
+                    "Zurzeit kein Zugriff",
+                    Face::Body,
+                    TextStyle::Normal,
+                );
+            } else {
+                c.mono((PAD, y - 2, full, 20), &self.host, TextStyle::Normal);
+            }
+            y += 32;
+            c.area((1, y, c.width - 2, 1), Ink::Axis, 0.);
+            y += 8;
+        }
+        let h = ((end - y) / 2).min(50);
+        let count = self.grants.iter().filter(|(_, shared)| *shared).count();
+        let side = if self.devices > 1 {
+            Side::More(format!("{count} von {}", self.devices))
+        } else {
+            Side::Switch(self.depot)
+        };
+        row(
+            c,
+            (y, h),
+            "Depot teilen",
+            "Nur Kurse, keine Stückzahlen.",
+            &side,
+            Command::Depot,
+        );
+        y += h;
+        row(
+            c,
+            (y, h),
+            "Mac wach halten",
+            "Nur am Netzteil, Bildschirm darf aus sein.",
+            &Side::Switch(self.keep_awake),
+            Command::Power,
+        );
+        y += h;
+        if y + 36 <= end {
+            c.area((1, y + 8, c.width - 2, 1), Ink::Axis, 0.);
+            self.draw_notes(c, y + 20, end);
+        }
+    }
+
+    fn draw_confirm(&self, c: &mut Canvas, bottom: i64) {
+        let (w, full) = (c.width, c.width - 2 * PAD);
+        c.text(
+            (PAD, 60, full, 26),
+            "Alle Geräte trennen?",
+            Face::Title,
+            TextStyle::Strong,
+        );
+        for (i, text) in [
+            "Der Zugriff endet sofort.",
+            "Danach braucht jedes Gerät einen neuen Code.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.text(
+                (PAD, 92 + i as i64 * 22, full, 22),
+                text,
+                Face::Body,
+                TextStyle::Normal,
+            );
+        }
+        button(
+            c,
+            (LEFT, bottom, 88, 32),
+            "Abbrechen",
+            Command::Cancel,
+            Control::Quiet,
+        );
+        button(
+            c,
+            (w - PAD - 86, bottom, 96, 32),
+            "Alle trennen",
+            Command::Confirm,
+            Control::Danger,
+        );
     }
 
     fn draw_devices(&self, c: &mut Canvas, page: usize, bottom: i64) {
         let w = c.width;
-        let action = |command| Action::Mobile(command);
+        let full = w - 2 * PAD;
         let roomy = w >= 570 && bottom >= 240;
-        let top = if roomy { 135 } else { 83 };
+        let top = if roomy { 124 } else { 78 };
         let rows = ((bottom - top - 4) / 42).max(1) as usize;
         let pages = self.grants.len().div_ceil(rows).max(1);
         let page = page.min(pages - 1);
-        let count = self.grants.iter().filter(|(_, shared)| *shared).count();
-        let title = format!("Depot teilen · {count} von {}", self.grants.len());
-        c.text((20, 46, w - 40, 30), &title, Face::Body, TextStyle::Strong);
+        c.text(
+            (PAD, 48, full, 24),
+            "Depot teilen",
+            Face::Body,
+            TextStyle::Strong,
+        );
         if roomy {
-            c.text(
-                (20, 76, w - 40, 24),
-                "Die Gerätenummer steht in der App unter Mac-Verbindung.",
-                Face::Caption,
-                TextStyle::Normal,
-            );
-            c.text(
-                (20, 101, w - 40, 24),
-                "Nur Symbole und Kurse. Die Watch gehört zum iPhone.",
-                Face::Caption,
-                TextStyle::Normal,
-            );
+            for (i, text) in [
+                "Nur Symbole und Kurse, keine Stückzahlen. Die Watch gehört zum iPhone.",
+                "Die Gerätenummer steht in der App unter „Mac-Verbindung“.",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                c.text(
+                    (PAD, 72 + i as i64 * 20, full, 20),
+                    text,
+                    Face::Caption,
+                    TextStyle::Normal,
+                );
+            }
         }
         for (i, (name, enabled)) in self.grants.iter().enumerate().skip(page * rows).take(rows) {
             let number = i + 1;
-            let name = name.map(|value| format!(" · {value}")).unwrap_or_default();
-            let state = if *enabled { "Ein" } else { "Aus" };
-            let label = format!("Gerät {number}{name} · {state}");
-            c.button(
-                (18, top + (i % rows) as i64 * 42, w - 36, 34),
+            let label = match name {
+                Some(name) => format!("{name} · Gerät {number}"),
+                None => format!("Gerät {number}"),
+            };
+            row(
+                c,
+                (top + (i % rows) as i64 * 42, 40),
                 &label,
-                action(Command::Share(number)),
-                *enabled,
+                "",
+                &Side::Switch(*enabled),
+                Command::Share(number),
             );
         }
         if pages > 1 {
             if page > 0 {
-                c.button(
-                    (18, bottom, 72, 32),
+                button(
+                    c,
+                    (LEFT, bottom, 64, 32),
                     "Zurück",
-                    action(Command::Devices(page - 1)),
-                    false,
+                    Command::Devices(page - 1),
+                    Control::Quiet,
                 );
             }
             if page + 1 < pages {
-                c.button(
-                    (98, bottom, 72, 32),
+                button(
+                    c,
+                    (LEFT + 72, bottom, 64, 32),
                     "Weiter",
-                    action(Command::Devices(page + 1)),
-                    false,
+                    Command::Devices(page + 1),
+                    Control::Quiet,
                 );
             }
         }
         if let Some(note) = self.notice {
-            let start = if pages > 1 { 179 } else { 18 };
+            let start = if pages > 1 { 176 } else { PAD };
             if w >= start + 210 {
                 c.text(
                     (start, bottom, w - start - 122, 32),
@@ -357,15 +571,30 @@ impl Panel {
                 );
             }
         }
-        c.button(
-            (w - 112, bottom, 94, 32),
+        button(
+            c,
+            (w - PAD - 94, bottom, 94, 32),
             "Fertig",
-            action(Command::Done),
-            true,
+            Command::Done,
+            Control::Primary,
         );
     }
 }
 
+/// Ziffer mittig in ihrem Feld, in der größten Schrift der Bedienung.
+fn digit_in(c: &mut Canvas, (x, y, w, h): UiBox, digit: char) {
+    // Ziffern in Inter sind bei 15 px im Fettschnitt etwa 10 px breit.
+    let left = x + (w - 10) / 2;
+    c.text(
+        (left, y, x + w - left, h),
+        &digit.to_string(),
+        Face::Title,
+        TextStyle::Strong,
+    );
+}
+
+/// Heller Grund mit vier Modulen Rand, wie ihn Lesegeräte verlangen, in
+/// beiden Farben des Programms mit vollem Kontrast.
 fn draw_qr(c: &mut Canvas, qr: &qrcodegen::QrCode, x: i64, y: i64, width: i64) {
     let n = i64::from(qr.size());
     let (left, top, side, _) = c.rect((x, y, width, width));
@@ -375,11 +604,11 @@ fn draw_qr(c: &mut Canvas, qr: &qrcodegen::QrCode, x: i64, y: i64, width: i64) {
     }
     let left = left + (side - n * px) / 2;
     let top = top + (side - n * px) / 2;
-    c.area((x, y, width, width), Ink::Drawing(DrawingColor::Gray), 0.);
+    c.area((x, y, width, width), Ink::Drawing(DrawingColor::Gray), 10.);
     for row in 0..n {
         for col in 0..n {
             if qr.get_module(col as i32, row as i32) {
-                kw_core::ui::surface(
+                ui::surface(
                     c.scene,
                     (left + col * px, top + row * px, px, px),
                     c.scale,
@@ -424,6 +653,15 @@ mod tests {
         (scene, hits)
     }
 
+    /// Einzelne Ziffern in Lesereihenfolge.
+    fn digits(labels: &[kw_core::Label]) -> String {
+        labels
+            .iter()
+            .filter(|l| l.text.len() == 1 && l.text.as_bytes()[0].is_ascii_digit())
+            .map(|l| l.text.as_str())
+            .collect()
+    }
+
     #[test]
     fn device_selector_keeps_every_grant_separate_and_reachable() {
         for size in [(380, 260, 1.), (710, 540, 1.25), (1480, 1000, 2.)] {
@@ -465,6 +703,121 @@ mod tests {
         }
     }
 
+    /// Kein Text läuft in seinen Nachbarn oder aus dem Fenster, und je
+    /// Ansicht gibt es höchstens eine Hauptaktion.
+    #[test]
+    fn every_view_fits_from_the_smallest_window_on() {
+        const LONG_HOST: &str = "ein-recht-langer-mac-name-im-netz.tail12ab34.ts.net";
+        let connected = |devices: usize| Panel {
+            host: "simulator.test.ts.net".into(),
+            devices,
+            grants: vec![(Some("Apple TV"), true); devices],
+            ..Panel::default()
+        };
+        let panels = [
+            Panel::default(),
+            Panel {
+                starting: true,
+                ..Panel::default()
+            },
+            example(),
+            Panel {
+                host: LONG_HOST.into(),
+                ..example()
+            },
+            connected(1),
+            connected(16),
+            Panel {
+                notice: Some(POWER_ERROR),
+                ..connected(1)
+            },
+            // Die längste Meldung aus `tailscale`.
+            Panel {
+                notice: Some("Tailscale mit einem persönlichen Konto ohne Geräte-Tag verwenden."),
+                ..Panel::default()
+            },
+            Panel {
+                notice: Some(POWER_ERROR),
+                ..example()
+            },
+            Panel {
+                confirm: true,
+                ..connected(2)
+            },
+            Panel {
+                device_page: Some(1),
+                ..connected(16)
+            },
+        ];
+        for size in [
+            (362, 236, 1.),
+            (543, 354, 1.5),
+            (380, 560, 1.),
+            (590, 480, 1.),
+            (660, 420, 1.),
+            (1480, 1000, 2.),
+        ] {
+            for panel in &panels {
+                let (scene, hits) = view(panel, size);
+                let layer = &scene.layers[0];
+                let (left, top, width, height) = hits.bounds;
+                for l in &layer.labels {
+                    // Geschätzt wie in der Indikatorenbibliothek; dort prüft
+                    // kw-render die Vorschübe an der Schrift.
+                    let advance = match l.face {
+                        Face::Mono => kw_render::metrics().advance,
+                        Face::Title => 8.65,
+                        Face::Caption => 6.3,
+                        _ => BODY_ADVANCE,
+                    };
+                    let needed = l.text.chars().count() as f64 * advance * size.2;
+                    assert!(
+                        needed <= f64::from(l.clip.width) + 1.0,
+                        "{size:?} {}: {needed} > {}",
+                        l.text,
+                        l.clip.width
+                    );
+                    let (x, y) = (i64::from(l.clip.x0), i64::from(l.clip.y0));
+                    assert!(
+                        x >= left
+                            && y >= top
+                            && x + i64::from(l.clip.width) <= left + width
+                            && y + i64::from(l.clip.height) <= top + height,
+                        "{size:?} {}",
+                        l.text
+                    );
+                }
+                for (i, (a, _)) in hits.buttons.iter().enumerate() {
+                    for (b, _) in &hits.buttons[i + 1..] {
+                        assert!(
+                            a.0 + a.2 <= b.0
+                                || b.0 + b.2 <= a.0
+                                || a.1 + a.3 <= b.1
+                                || b.1 + b.3 <= a.1,
+                            "{size:?}: {a:?} über {b:?}"
+                        );
+                    }
+                }
+                // Auch eine lange Adresse steht vollständig da, zum Abtippen.
+                if panel.host == LONG_HOST {
+                    let shown: String = layer
+                        .labels
+                        .iter()
+                        .filter(|l| l.face == Face::Mono)
+                        .map(|l| l.text.as_str())
+                        .collect();
+                    assert_eq!(shown, LONG_HOST, "{size:?}");
+                }
+                let main = layer
+                    .labels
+                    .iter()
+                    .filter(|l| l.style == TextStyle::OnLine)
+                    .count();
+                assert!(main <= 1);
+            }
+        }
+    }
+
     #[test]
     fn staying_awake_is_only_offered_after_pairing() {
         let size = (1480, 1000, 2.);
@@ -489,7 +842,7 @@ mod tests {
             let mut panel = example();
             let (scene, hits) = view(&panel, size);
             let labels = &scene.layers[0].labels;
-            assert!(labels.iter().any(|l| l.text == "0123  4567"));
+            assert_eq!(digits(labels), "01234567");
             assert!(labels.iter().any(|l| l.text == panel.host));
             assert!(
                 hits.buttons
@@ -504,12 +857,7 @@ mod tests {
             );
             panel.confirm = true;
             let (scene, hits) = view(&panel, size);
-            assert!(
-                !scene.layers[0]
-                    .labels
-                    .iter()
-                    .any(|l| l.text.contains("0123"))
-            );
+            assert_eq!(digits(&scene.layers[0].labels), "");
             assert!(
                 hits.buttons
                     .iter()
@@ -533,42 +881,68 @@ mod tests {
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mobile-qa");
         std::fs::create_dir_all(&out).unwrap();
         let gpu = kw_render::Headless::new().expect("Grafikadapter");
+        let connected = |devices: usize| Panel {
+            host: "simulator.test.ts.net".into(),
+            devices,
+            keep_awake: true,
+            grants: [
+                (Some("iPhone"), true),
+                (Some("Apple TV"), true),
+                (Some("iPad"), false),
+            ][..devices]
+                .to_vec(),
+            depot: true,
+            ..Panel::default()
+        };
+        let normal = (740, 500, 1.);
         for (name, panel, size) in [
-            ("mac-bereit", Panel::default(), (740, 500, 1.)),
-            (
-                "mac-verbunden",
-                Panel {
-                    host: "simulator.test.ts.net".into(),
-                    devices: 3,
-                    ..Panel::default()
-                },
-                (740, 500, 1.),
-            ),
+            ("mac-bereit", Panel::default(), (1480, 1000, 2.)),
+            ("mac-verbunden", connected(3), normal),
+            ("mac-ein-geraet", connected(1), (1480, 1000, 2.)),
             (
                 "mac-geraete",
                 Panel {
-                    devices: 3,
-                    grants: vec![
-                        (Some("iPhone"), true),
-                        (Some("Apple TV"), true),
-                        (Some("iPad"), false),
-                    ],
                     device_page: Some(0),
+                    ..connected(3)
+                },
+                normal,
+            ),
+            (
+                "mac-trennen",
+                Panel {
+                    confirm: true,
+                    ..connected(3)
+                },
+                normal,
+            ),
+            (
+                "mac-meldung",
+                Panel {
+                    notice: Some(POWER_ERROR),
+                    ..connected(1)
+                },
+                normal,
+            ),
+            (
+                "mac-schmal-meldung",
+                Panel {
+                    notice: Some(POWER_ERROR),
                     ..Panel::default()
                 },
-                (740, 500, 1.),
+                (380, 260, 1.),
             ),
             ("mac-koppeln", example(), (1480, 1000, 2.)),
             ("mac-schmal", example(), (380, 260, 1.)),
+            ("mac-schmal-bereit", Panel::default(), (380, 260, 1.)),
+            ("mac-schmal-geraet", connected(1), (380, 260, 1.)),
+            ("mac-hoch", example(), (380, 560, 1.)),
         ] {
             let (scene, _) = view(&panel, size);
-            crate::snapshot::render_ppm(
-                &gpu,
-                size,
-                kw_render::Palette::default(),
-                &scene,
-                &out.join(format!("{name}.ppm")),
-            );
+            for theme in kw_core::Theme::ALL {
+                let palette = kw_render::Palette::of_theme(theme);
+                let path = out.join(format!("{name}-{}.ppm", theme.word()));
+                crate::snapshot::render_ppm(&gpu, size, palette, &scene, &path);
+            }
         }
     }
 }
