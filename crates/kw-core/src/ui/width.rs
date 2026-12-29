@@ -4,55 +4,78 @@
 //! vergleicht sie mit der geformten Zeile.
 use crate::Face;
 
-/// Vorschub der Zeichen `' '..='~'` in Tausendstel der Schriftgröße
-/// (Inter, halbfett).
+/// Vorschübe von Inter in Tausendsteln der Schriftgröße, Zeichen 32 bis 126.
 #[rustfmt::skip]
-const ADVANCE: [u16; 95] = [
-    252, 321, 523, 644, 650, 1004, 663, 326, 373, 373, 540, 673, 319, 465, 319, 379,
-    660, 423, 623, 636, 666, 612, 640, 595, 640, 640, 319, 329, 673, 673, 673, 543,
-    999, 741, 659, 737, 722, 605, 588, 749, 746, 277, 580, 703, 565, 922, 759, 769,
-    645, 773, 652, 650, 660, 736, 741, 1041, 720, 713, 652, 373, 379, 373, 481, 469,
-    351, 574, 624, 583, 624, 591, 350, 625, 612, 262, 262, 569, 262, 900, 612, 609,
-    624, 624, 406, 549, 347, 612, 587, 839, 569, 588, 566, 455, 359, 455, 673,
+const MEDIUM: [u16; 95] = [
+    267, 304, 494, 639, 646, 993, 653, 313, 369, 369, 521, 667, 303, 462, 303, 370,
+    646, 415, 616, 627, 656, 603, 630, 571, 629, 630, 303, 315, 667, 667, 667, 527,
+    982, 709, 657, 733, 722, 603, 589, 748, 745, 272, 575, 688, 565, 913, 756, 767,
+    642, 769, 648, 646, 653, 740, 709, 1003, 701, 696, 641, 369, 370, 369, 477, 463,
+    337, 568, 618, 577, 618, 587, 379, 620, 602, 252, 252, 559, 252, 888, 602, 604,
+    618, 618, 387, 539, 340, 602, 575, 829, 557, 575, 559, 440, 346, 440, 667,
+];
+#[rustfmt::skip]
+const BOLD: [u16; 95] = [
+    237, 338, 552, 649, 655, 1016, 672, 339, 377, 377, 559, 679, 334, 468, 334, 388,
+    674, 431, 630, 646, 676, 622, 649, 582, 651, 649, 334, 343, 679, 679, 679, 560,
+    1016, 747, 662, 740, 722, 607, 587, 750, 747, 281, 584, 719, 565, 932, 762, 771,
+    648, 777, 657, 655, 667, 732, 747, 1038, 738, 731, 664, 377, 388, 377, 487, 476,
+    365, 581, 630, 588, 630, 596, 398, 632, 623, 271, 271, 580, 271, 913, 623, 613,
+    630, 630, 407, 560, 366, 623, 600, 850, 580, 602, 573, 469, 372, 469, 679,
 ];
 
-fn advance(c: char) -> u16 {
-    if let Some(&w) = u32::from(c)
+/// Vorschub eines Zeichens als Anteil der Schriftgröße. Unbekannte Zeichen
+/// zählen breit, damit ein Text eher zu früh gekürzt als abgeschnitten wird.
+fn advance(c: char, bold: bool) -> f64 {
+    let base = match c {
+        'Ä' => 'A',
+        'Ö' => 'O',
+        'Ü' => 'U',
+        'ä' => 'a',
+        'ö' => 'o',
+        'ü' => 'u',
+        'ß' => '8',
+        '·' => '.',
+        '−' | '×' | '±' => '+',
+        '–' => '-',
+        c => c,
+    };
+    let table = if bold { &BOLD } else { &MEDIUM };
+    let known = (base as usize)
         .checked_sub(32)
-        .and_then(|i| ADVANCE.get(i as usize))
-    {
-        return w;
-    }
-    match c {
-        'ä' => 574,
-        'ö' => 609,
-        'ü' => 612,
-        'Ä' => 741,
-        'Ö' => 769,
-        'Ü' => 736,
-        'ß' => 644,
-        '·' => 319,
-        '–' => 500,
-        '…' => 956,
-        '×' | '−' => 673,
+        .and_then(|i| table.get(i))
+        .copied();
+    f64::from(known.unwrap_or(match c {
+        '…' => 1002,
+        'Δ' => 743,
+        'σ' => 658,
+        '»' => 660,
         '↑' | '↓' => 880,
-        // Unbekanntes eher zu breit als zu schmal.
-        _ => 1048,
-    }
+        _ => 1046,
+    })) / 1000.0
 }
 
-/// Breite von `text` in logischen Pixeln; Größen wie in `kw-render`.
-/// [`Face::Mono`] misst [`crate::TextMetrics`].
+/// Breite von `text` in logischen Pixeln; Gewichte wie in `kw-render`
+/// (`text.rs`). [`Face::Mono`] misst [`crate::TextMetrics`].
 pub fn ui_width(text: &str, face: Face) -> f64 {
-    let size = match face {
-        // Der Titel ist fett und läuft etwas breiter.
-        Face::Title => 15.0 * 1.02,
+    let sum = |bold| text.chars().map(|c| advance(c, bold)).sum::<f64>();
+    let em = match face {
+        Face::Title => sum(true),
+        // Halbfett liegt zwischen den beiden Tabellen.
+        Face::Caption | Face::Button => (sum(true) + sum(false)) / 2.0,
+        Face::Body | Face::Tool | Face::Mono => sum(false),
+    };
+    em * font_size(face)
+}
+
+/// Schriftgröße in logischen Pixeln wie in `kw-render` (`text.rs`).
+pub(crate) fn font_size(face: Face) -> f64 {
+    match face {
+        Face::Title => 15.0,
+        Face::Mono | Face::Body | Face::Button => 13.0,
         Face::Caption => 11.5,
         Face::Tool => 10.5,
-        Face::Body | Face::Button | Face::Mono => 13.0,
-    };
-    let sum: u32 = text.chars().map(|c| u32::from(advance(c))).sum();
-    f64::from(sum) * size / 1000.0
+    }
 }
 
 /// Kürzt `text` mit `…` auf `room` logische Pixel.

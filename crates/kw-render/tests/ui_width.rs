@@ -40,6 +40,12 @@ fn the_estimated_width_follows_the_shipped_font() {
             "GRÖSSE ÄÖÜ äöüß … · % & /",
             "↑ ↓ wählen, Enter öffnet",
             "0123456789",
+            "ESZ6 fortl.",
+            "TWS getrennt, neuer Versuch in 15 s",
+            "Vortag Hoch/Schluss",
+            "Δ -0.23",
+            "1.3σ",
+            "Verfall 18.12.",
         ] {
             let (estimate, real) = (ui_width(text, face), shaped(&mut fs, text, size, weight));
             // Höchstens einen halben Pixel zu schmal, sonst liefe ein Text

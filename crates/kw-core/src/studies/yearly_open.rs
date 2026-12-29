@@ -13,9 +13,10 @@
 
 use jiff::tz::TimeZone;
 
-use super::{PixelBox, boxes_meet, label, overlay};
+use super::{PixelBox, boxes_meet, overlay};
 use crate::bar::Bar;
 use crate::chart::ChartLayout;
+use crate::chart::plot_text::PlotText;
 use crate::geometry::{Ink, Label, Scene, TextStyle};
 use crate::indicators::yearly_open::{YearOpen, year_span};
 use crate::price_lines::LineKind;
@@ -39,7 +40,7 @@ pub(crate) fn draw_year_pieces(
     let p = layout.plot;
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
     let (pad_x, box_h) = (i64::from(layout.pad_x), i64::from(layout.box_h));
-    let scale = layout.scale;
+    let plot_text = PlotText::new(layout, metrics);
     let half = (view.spacing_px() / 2.0).round() as i128;
     let ink = Ink::Line(LineKind::KeyLevel);
     let mut out: Vec<(PixelBox, Label)> = Vec::new();
@@ -66,7 +67,7 @@ pub(crate) fn draw_year_pieces(
             .overlays
             .extend(overlay(left, row, right - left, 1, ink));
         let text = o.text();
-        let box_w = i64::from(metrics.box_width(&text, scale)) + 2 * pad_x;
+        let box_w = plot_text.note_width(&text);
         let box_left = left + pad_x;
         let top = row - (box_h - 1) / 2;
         let rect = (box_left, top, box_w, box_h);
@@ -80,16 +81,8 @@ pub(crate) fn draw_year_pieces(
         if !fits {
             continue;
         }
-        out.extend(
-            label(
-                text,
-                box_left + pad_x,
-                top,
-                TextStyle::Line(LineKind::KeyLevel),
-                p,
-            )
-            .map(|l| (rect, l)),
-        );
+        let style = TextStyle::Line(LineKind::KeyLevel);
+        out.extend(plot_text.note(text, box_left, top, style, p));
     }
     out
 }
