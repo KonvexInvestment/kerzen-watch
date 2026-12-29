@@ -47,10 +47,16 @@ struct TVBoard: View {
                 hovered = row.id
             }
         }
+        // Das Blatt der Kopplung ist schwarz und kleiner als der Bildschirm.
+        // Ohne leeren Grund dahinter hätte es keine erkennbare Kante.
+        .overlay { if reader.pairing != nil { Ink.base.ignoresSafeArea() } }
+        // Dialoge des Systems färben die fokussierte Zeile weiß; der helle
+        // Akzent wäre darauf nicht lesbar.
+        .tint(nil)
     }
 
     private var board: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             if let snapshot = reader.snapshot, !snapshot.rows.isEmpty {
                 if reader.television.expanded {
                     singleChart
@@ -60,10 +66,11 @@ struct TVBoard: View {
                     overview
                 }
             } else {
-                topBar
+                HStack { Spacer(); status }.focusSection()
                 Unavailable()
             }
         }
+        .padding(.horizontal, -TVSpace.inset)
         .onChange(of: reader.defaultSelection, initial: true) {
             if let choice = reader.defaultSelection {
                 // Beim Start ist die freigegebene Depotgruppe direkt im Blick.
@@ -177,17 +184,9 @@ struct TVBoard: View {
 
     // MARK: - Watchlist
 
-    private var topBar: some View {
-        HStack(spacing: 14) {
-            Brand().frame(width: 50, height: 54)
-            Text("kerzen-watch")
-                .font(.system(size: 38, weight: .bold, design: .rounded))
-                .foregroundStyle(Ink.bright)
-            Spacer()
-            Label("Vollbild", systemImage: "playpause.fill")
-                .font(.system(size: 23, weight: .medium)).foregroundStyle(Ink.muted)
-            ConnectionLabel(list: true)
-                .padding(.trailing, 10)
+    private var status: some View {
+        HStack(spacing: 4) {
+            ConnectionLabel(compact: true, list: true).padding(.trailing, 12)
             TVAction(title: "Aktualisieren", icon: "arrow.clockwise", iconOnly: true, id: "tv.refresh") {
                 reader.retry()
             }
@@ -195,73 +194,81 @@ struct TVBoard: View {
                 reader.pairing = Pairing()
             }
         }
-        .focusSection()
     }
 
     private var overview: some View {
-        VStack(spacing: 22) {
-            topBar
-            HStack(alignment: .top, spacing: 40) {
-                sidebar
-                VStack(alignment: .leading, spacing: 17) {
-                    if let quote = reader.current {
-                        HStack(spacing: 24) {
-                            title(quote, size: 53)
-                            Spacer(minLength: 10)
-                            TVQuote(quote: quote, size: 49)
-                        }
-                        intervals
-                        detail
-                        if reader.chart?.bars.isEmpty == false { MarketStats(quote: quote) }
-                        HStack(spacing: 14) {
-                            zoom
+        HStack(alignment: .top, spacing: 24) {
+            sidebar
+            VStack(alignment: .leading, spacing: 14) {
+                if let quote = reader.current {
+                    hero(quote)
+                    intervals
+                    detail
+                    HStack(spacing: TVSpace.group) {
+                        zoom
+                        HStack(spacing: 4) {
                             styleButton
                             inspectButton
-                            TVFavorite(row: quote)
-                            Spacer(minLength: 10)
-                            sizes
-                            TVAction(title: "Vollbild", icon: "arrow.up.left.and.arrow.down.right", id: "tv.full") {
-                                reader.television.expanded = true
-                            }
                         }
-                    } else { Unavailable() }
+                        Spacer(minLength: 0)
+                        sizes
+                        // Das Zeichen nennt zugleich die Taste der Fernbedienung.
+                        TVAction(title: "Vollbild", icon: "playpause.fill", id: "tv.full") {
+                            reader.television.expanded = true
+                        }
+                    }
+                    .focusSection()
+                } else {
+                    HStack { Spacer(); status }.focusSection()
+                    Unavailable()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .focusSection()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .focusSection()
+        }
+    }
+
+    private func hero(_ quote: Quote) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                title(quote).padding(.leading, TVSpace.inset)
+                TVFavorite(row: quote)
+                Spacer(minLength: 10)
+                status
+            }
+            .focusSection()
+            HStack(alignment: .bottom, spacing: 40) {
+                TVQuote(quote: quote, size: 84, change: 40)
+                Spacer(minLength: 0)
+                if reader.chart?.bars.isEmpty == false {
+                    MarketStats(quote: quote).frame(width: 640)
+                }
+            }
+            .padding(.horizontal, TVSpace.inset)
         }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Button { chooseGroup = true } label: {
-                    HStack {
-                        Text(groupTitle)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                    }
-                }
-                .buttonStyle(TVButtonStyle())
-                .accessibilityIdentifier("tv.group")
-                TVAction(title: "Symbol suchen", icon: "magnifyingglass", iconOnly: true, compact: false,
-                         id: "tv.search") { search = true }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 4) {
+                TVAction(title: groupTitle, menu: true, id: "tv.group") { chooseGroup = true }
+                Spacer(minLength: 0)
+                TVAction(title: "Symbol suchen", icon: "magnifyingglass", iconOnly: true, id: "tv.search") { search = true }
             }
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 4) {
                         ForEach(sections) { section in
                             if !section.title.isEmpty {
                                 HStack(spacing: 10) {
-                                    if section.title == "Depot" { Image(systemName: "briefcase.fill") }
                                     Text(section.title)
-                                    Text("\(section.rows.count)").monospacedDigit().foregroundStyle(Ink.muted)
+                                    Text("\(section.rows.count)").monospacedDigit().foregroundStyle(Ink.faint)
                                     Spacer()
                                 }
-                                .font(.system(size: 26, weight: .semibold))
-                                .foregroundStyle(section.title == "Depot" ? Ink.accent : Ink.bright)
-                                .padding(.horizontal, 10)
-                                .padding(.top, 8)
+                                .font(TVFont.caption)
+                                .foregroundStyle(Ink.muted)
+                                .padding(.horizontal, TVSpace.inset)
+                                .padding(.top, 14)
                                 .accessibilityElement(children: .combine)
                                 .accessibilityAddTraits(.isHeader)
                                 .accessibilityIdentifier("tv.section." + section.title)
@@ -271,7 +278,7 @@ struct TVBoard: View {
                                 Button { reader.selection = reader.choice(for: quote) } label: {
                                     TVSymbolRow(quote: quote, favorite: reader.favorites.contains(quote.id))
                                 }
-                                .buttonStyle(TVButtonStyle(selected: chosen, card: true))
+                                .buttonStyle(TVButtonStyle(kind: .row, selected: chosen))
                                 .focused($hovered, equals: quote.id)
                                 .accessibilityAddTraits(chosen ? .isSelected : [])
                                 .accessibilityIdentifier("watchlist.\(quote.id)")
@@ -281,72 +288,87 @@ struct TVBoard: View {
                     }
                 }
                 .scrollIndicators(.hidden)
+                .modifier(TVFade())
                 .onChange(of: reader.selection?.symbol) {
                     if let id = reader.selection?.symbol { proxy.scrollTo(id) }
                 }
             }
         }
-        .frame(width: 430)
+        .frame(width: 440)
         .defaultFocus($hovered, reader.selection?.symbol)
         .focusSection()
     }
 
     private var intervals: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             ForEach(Interval.allCases, id: \.self) { interval in
                 let selected = reader.interval == interval
                 Button { reader.interval = interval } label: {
-                    Text(interval.title).frame(maxWidth: .infinity)
+                    Text(interval.title)
                 }
-                .buttonStyle(TVButtonStyle(selected: selected, compact: true))
+                .buttonStyle(TVButtonStyle(selected: selected))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("interval.\(interval.rawValue)")
             }
+            Spacer(minLength: 0)
         }
+        .focusSection()
     }
 
     // MARK: - Einzelchart
 
-    private func title(_ quote: Quote, size: CGFloat) -> some View {
+    private func title(_ quote: Quote) -> some View {
         Text(reader.chart?.title ?? quote.name)
-            .font(.system(size: size, weight: .bold, design: .rounded))
+            .font(TVFont.title)
             .foregroundStyle(Ink.bright)
-            .lineLimit(1).minimumScaleFactor(0.52)
+            .lineLimit(1).minimumScaleFactor(0.6)
     }
 
     private var singleChart: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 13) {
-                TVAction(title: reader.television.size == nil ? "Watchlist" : "Zum Raster", icon: "chevron.left",
-                         iconOnly: true, id: "tv.back") { back() }
-                if let quote = reader.current {
-                    title(quote, size: 43)
-                    TVQuote(quote: quote, size: 37)
+        VStack(spacing: 12) {
+            HStack(spacing: TVSpace.group) {
+                HStack(spacing: 16) {
+                    TVAction(title: reader.television.size == nil ? "Watchlist" : "Zum Raster", icon: "chevron.left",
+                             iconOnly: true, id: "tv.back") { back() }
+                    if let quote = reader.current {
+                        HStack(alignment: .firstTextBaseline, spacing: 24) {
+                            title(quote)
+                            TVQuote(quote: quote, size: 64, change: 34)
+                        }
+                    }
                 }
-                Spacer(minLength: 8)
-                ConnectionLabel(compact: true).padding(.trailing, 8)
+                Spacer(minLength: 0)
                 intervalMenu
                 zoom
-                styleButton
-                inspectButton
+                HStack(spacing: 4) {
+                    styleButton
+                    inspectButton
+                }
                 sizes
             }
+            .frame(height: TVSpace.header)
             detail
         }
     }
 
     @ViewBuilder private var detail: some View {
         if let chart = reader.chart {
-            TVReadout(series: chart)
-            if !chart.bars.isEmpty {
-                PriceChart(series: chart, window: window, type: plot)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("tv.plot")
-            } else if chart.status == "lädt" {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Spacer()
+            SwiftUI.Group {
+                HStack(spacing: TVSpace.group) {
+                    TVReadout(series: chart)
+                    if reader.television.expanded { ConnectionLabel(compact: true) }
+                }
+                if !chart.bars.isEmpty {
+                    PriceChart(series: chart, window: window, type: plot)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("tv.plot")
+                } else if chart.status == "lädt" {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Spacer()
+                }
             }
+            .padding(.horizontal, TVSpace.inset)
         } else {
             Unavailable()
         }
@@ -358,7 +380,7 @@ struct TVBoard: View {
     }
 
     private var zoom: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             TVAction(title: "Hineinzoomen", icon: "plus.magnifyingglass", iconOnly: true, id: "tv.zoomIn") {
                 window.zoom(to: window.count / 2)
             }
@@ -375,7 +397,7 @@ struct TVBoard: View {
     }
 
     private var sizes: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 4) {
             ForEach(ChartGridSize.television, id: \.self) { option in
                 TVAction(title: option.title, selected: !reader.television.expanded && option == reader.television.size,
                          id: "tv.grid.\(option.rawValue)") { showGrid(option) }
@@ -384,61 +406,69 @@ struct TVBoard: View {
     }
 
     private var intervalMenu: some View {
-        TVAction(title: reader.interval.title, icon: "clock", id: "grid.interval") { chooseInterval = true }
+        TVAction(title: reader.interval.title, menu: true, id: "grid.interval") { chooseInterval = true }
     }
 
     // MARK: - Vollbildraster
 
     private func wall(_ page: ChartPage, _ snapshot: Snapshot) -> some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             if !clean {
-                HStack(spacing: 12) {
-                    TVAction(title: "Watchlist", icon: "list.bullet", iconOnly: true, id: "grid.list") { showList() }
-                    TVAction(title: groupTitle, icon: "chevron.down", id: "grid.group") { chooseGroup = true }
-                        .frame(maxWidth: 320, alignment: .leading)
-                    Spacer(minLength: 0)
-                    if snapshot.grid != nil {
-                        intervalMenu
-                        styleButton
+                HStack(spacing: TVSpace.group) {
+                    HStack(spacing: 4) {
+                        TVAction(title: "Watchlist", icon: "list.bullet", iconOnly: true, id: "grid.list") { showList() }
+                        TVAction(title: groupTitle, menu: true, id: "grid.group") { chooseGroup = true }
+                        if snapshot.grid != nil {
+                            intervalMenu
+                            styleButton
+                        }
                     }
                     sizes
                     if page.total > 1 {
-                        TVAction(title: "Vorige Seite", icon: "chevron.left", iconOnly: true, id: "grid.previous") {
-                            changePage((page.index + page.total - 1) % page.total)
-                        }
-                        Text("\(page.index + 1) / \(page.total)")
-                            .font(.system(size: 23, weight: .medium)).monospacedDigit()
-                            .accessibilityIdentifier("grid.page")
-                        TVAction(title: "Nächste Seite", icon: "chevron.right", iconOnly: true, id: "grid.next") {
-                            changePage((page.index + 1) % page.total)
+                        HStack(spacing: 4) {
+                            TVAction(title: "Vorige Seite", icon: "chevron.left", iconOnly: true, id: "grid.previous") {
+                                changePage((page.index + page.total - 1) % page.total)
+                            }
+                            Text("\(page.index + 1) / \(page.total)")
+                                .font(TVFont.caption).monospacedDigit().foregroundStyle(Ink.muted)
+                                .accessibilityLabel("Seite \(page.index + 1) von \(page.total)")
+                                .accessibilityIdentifier("grid.page")
+                            TVAction(title: "Nächste Seite", icon: "chevron.right", iconOnly: true, id: "grid.next") {
+                                changePage((page.index + 1) % page.total)
+                            }
                         }
                     }
                     Spacer(minLength: 0)
-                    if snapshot.grid?.first?.status == "Testdaten" {
-                        Text("Testdaten").foregroundStyle(.orange).font(.caption2)
-                    }
-                    if reader.error == nil, !reader.cached, let progress = GridProgress(reader.grid, snapshot: snapshot), progress.ready < progress.requested {
-                        Text("\(progress.ready)/\(progress.requested) Charts")
-                            .font(.system(size: 23, weight: .semibold)).foregroundStyle(Ink.muted)
-                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                            .accessibilityIdentifier("grid.progress")
-                    } else {
-                        ConnectionLabel(compact: true, list: true)
-                    }
-                    TVAction(title: "Raster aktualisieren", icon: "arrow.clockwise", iconOnly: true, id: "grid.refresh") {
-                        reader.retry()
-                    }
-                    TVAction(title: "Leiste ausblenden", icon: "arrow.up.left.and.arrow.down.right",
-                             iconOnly: true, id: "grid.clean") {
-                        focusTile(selectedTile)
-                        clean = true
+                    HStack(spacing: 4) {
+                        SwiftUI.Group {
+                            if snapshot.grid?.first?.status == "Testdaten" {
+                                Text("Testdaten").foregroundStyle(Ink.warning).padding(.trailing, 12)
+                            }
+                            if reader.error == nil, !reader.cached, let progress = GridProgress(reader.grid, snapshot: snapshot), progress.ready < progress.requested {
+                                Text("\(progress.ready) von \(progress.requested) Charts")
+                                    .foregroundStyle(Ink.muted).monospacedDigit()
+                                    .accessibilityIdentifier("grid.progress")
+                            } else {
+                                ConnectionLabel(compact: true, list: true)
+                            }
+                        }
+                        .font(TVFont.caption).lineLimit(1).minimumScaleFactor(0.9)
+                        TVAction(title: "Raster aktualisieren", icon: "arrow.clockwise", iconOnly: true, id: "grid.refresh") {
+                            reader.retry()
+                        }
+                        .padding(.leading, 8)
+                        TVAction(title: "Vollbild", icon: "playpause.fill", id: "grid.clean") {
+                            focusTile(selectedTile)
+                            clean = true
+                        }
+                        .accessibilityHint("Blendet die Leiste aus")
                     }
                 }
                 .focusSection()
             }
             if snapshot.grid == nil {
-                Text("Tagesverläufe · Für Kerzen im Raster die Mac-App aktualisieren.")
-                    .foregroundStyle(.orange).font(.caption)
+                Text("Nur Tagesverläufe. Für Kerzen im Raster die Mac-App aktualisieren.")
+                    .foregroundStyle(Ink.warning).font(TVFont.caption)
             } else if clean && (reader.cached || reader.error != nil) {
                 ConnectionLabel(compact: true, list: true)
             }
