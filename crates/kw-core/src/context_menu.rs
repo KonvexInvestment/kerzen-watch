@@ -12,13 +12,11 @@ use crate::text::TextMetrics;
 use crate::toolrail::{split_shortcut, ui_text_width};
 use crate::{Face, Ink, Scene, TextStyle, ui};
 
-/// Beschriftungen der Schalter, gleichlautend im Einstellungsmenü.
-/// „Positionen“ steht in [`crate::settings::POSITIONS_LABEL`].
+/// Die übrigen Schalter heißen wie im Einstellungsmenü.
+pub use crate::settings::{
+    EXTENDED_HOURS_LABEL, GRID_LABEL, KEY_LEVELS_LABEL, POSITIONS_LABEL, SESSION_BREAKS_LABEL,
+};
 pub const LOG_SCALE_LABEL: &str = "Logarithmische Skala";
-pub const EXTENDED_HOURS_LABEL: &str = "Vor- und Nachbörse";
-pub const GRID_LABEL: &str = "Gitterlinien";
-pub const SESSION_BREAKS_LABEL: &str = "Handelstage trennen";
-pub const KEY_LEVELS_LABEL: &str = "Hoch und Tief von Vortag und Nacht";
 
 /// Aktion eines Eintrags im Rechtsklick-Kontextmenü.
 #[derive(Debug, Clone, PartialEq)]
@@ -352,11 +350,7 @@ mod tests {
                 ContextAction::ToggleSessionBreaks,
             ),
             ContextEntry::toggle(KEY_LEVELS_LABEL, false, ContextAction::ToggleKeyLevels),
-            ContextEntry::toggle(
-                crate::settings::POSITIONS_LABEL,
-                false,
-                ContextAction::TogglePositions,
-            ),
+            ContextEntry::toggle(POSITIONS_LABEL, false, ContextAction::TogglePositions),
         ];
         // Klick nahe der rechten unteren Ecke klappt sauber ins Fenster hinein.
         let m = ContextMenuLayout::new((1190.0, 690.0), 1200, 700, 1.0, METRICS, &entries).unwrap();
@@ -382,7 +376,7 @@ mod tests {
         // trifft über seine Zeile.
         let label = scene
             .all_labels()
-            .find(|t| t.text == crate::settings::POSITIONS_LABEL)
+            .find(|t| t.text == POSITIONS_LABEL)
             .expect("Eintrag Positionen");
         assert_eq!(label.style, TextStyle::Normal);
         assert_eq!(
@@ -390,7 +384,7 @@ mod tests {
             Some(7)
         );
         let on = [ContextEntry::toggle(
-            crate::settings::POSITIONS_LABEL,
+            POSITIONS_LABEL,
             true,
             ContextAction::TogglePositions,
         )];
@@ -401,10 +395,7 @@ mod tests {
             .all_labels()
             .map(|t| (t.text.as_str(), t.style))
             .collect();
-        assert_eq!(
-            texts,
-            [(crate::settings::POSITIONS_LABEL, TextStyle::Strong)]
-        );
+        assert_eq!(texts, [(POSITIONS_LABEL, TextStyle::Strong)]);
     }
 
     /// Zeilen als (Eintrag, Text) von oben nach unten.

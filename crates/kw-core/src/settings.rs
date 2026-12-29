@@ -16,16 +16,15 @@ const THEME_TITLE: &str = "Farben";
 const CHART_TITLE: &str = "Chart";
 const HOURS_TITLE: &str = "Handelszeiten";
 const ALERTS_TITLE: &str = "Depot und Alarme";
+// Diese Aufschriften gelten auch im Kontextmenü des Charts.
 pub const GRID_LABEL: &str = "Gitterlinien";
 pub const SESSION_BREAKS_LABEL: &str = "Handelstage trennen";
 pub const KEY_LEVELS_LABEL: &str = "Hoch und Tief von Vortag und Nacht";
-const ETH_LABEL: &str = "Vor- und Nachbörse";
+pub const EXTENDED_HOURS_LABEL: &str = "Vor- und Nachbörse";
 const ETH_NOTE: &str = "US-Aktien, Kerzen von 1 Minute bis 4 Stunden";
 const WEEKEND_LABEL: &str = "Wochenendkurse";
 const WEEKEND_NOTE: &str = "Von Hyperliquid bei geschlossener Börse";
-/// Aufschrift des Schalters für Positionen im Kontextmenü des Charts.
-pub const POSITIONS_LABEL: &str = "Positionen";
-const POSITIONS_ROW: &str = "Positionen im Chart";
+pub const POSITIONS_LABEL: &str = "Positionen im Chart";
 const ALERT_SOUND_LABEL: &str = "Ton und Mitteilung bei Alarm";
 #[cfg(target_os = "macos")]
 const MOBILE_LABEL: &str = "Mobilgeräte verbinden …";
@@ -80,7 +79,7 @@ impl Theme {
     /// Kurze Erklärung unter der Aufschrift.
     fn note(self) -> &'static str {
         match self {
-            Theme::Standard => "Dunkles Blaugrau",
+            Theme::Standard => "Dunkles Grau",
             Theme::Black => "Für OLED-Bildschirme",
         }
     }
@@ -427,7 +426,7 @@ impl SettingsLayout {
         ];
         let hours = [
             (
-                ETH_LABEL,
+                EXTENDED_HOURS_LABEL,
                 Some(ETH_NOTE),
                 s.extended_hours,
                 SettingsHit::ExtendedHours(!s.extended_hours),
@@ -441,7 +440,7 @@ impl SettingsLayout {
         ];
         let alerts = [
             (
-                POSITIONS_ROW,
+                POSITIONS_LABEL,
                 None,
                 s.positions,
                 SettingsHit::Positions(!s.positions),
@@ -1025,10 +1024,7 @@ mod tests {
             ("Einstellungen", None),
             ("Farben", None),
             ("Standard", Some(SettingsHit::Theme(Theme::Standard))),
-            (
-                "Dunkles Blaugrau",
-                Some(SettingsHit::Theme(Theme::Standard)),
-            ),
+            ("Dunkles Grau", Some(SettingsHit::Theme(Theme::Standard))),
             ("Schwarz", Some(SettingsHit::Theme(Theme::Black))),
             (
                 "Für OLED-Bildschirme",
@@ -1119,9 +1115,13 @@ mod tests {
                         SettingsHit::SessionBreaks(false)
                     ),
                     (KEY_LEVELS_LABEL, true, SettingsHit::KeyLevels(false)),
-                    (ETH_LABEL, true, SettingsHit::ExtendedHours(false)),
+                    (
+                        EXTENDED_HOURS_LABEL,
+                        true,
+                        SettingsHit::ExtendedHours(false)
+                    ),
                     (WEEKEND_LABEL, false, SettingsHit::Weekend(true)),
-                    (POSITIONS_ROW, false, SettingsHit::Positions(true)),
+                    (POSITIONS_LABEL, false, SettingsHit::Positions(true)),
                     (ALERT_SOUND_LABEL, false, SettingsHit::AlertSound(true)),
                 ]
             );

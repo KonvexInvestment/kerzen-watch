@@ -440,8 +440,8 @@ impl Painter<'_> {
             self.surface(ui::inset(r, 0, 1), Ink::HoverBack, ui::ROW_RADIUS);
         }
         let info = entry.info();
-        let variants = l.chosen.iter().filter(|i| i.same_kind(entry)).count();
-        let place = if active && l.state.filter != Filter::Active && variants > 1 {
+        let variants = l.state.variants(&l.chosen, entry);
+        let place = if active && variants > 1 {
             format!("{variants} Varianten")
         } else if entry.place() == Place::Pane {
             "eigene Fläche".into()
