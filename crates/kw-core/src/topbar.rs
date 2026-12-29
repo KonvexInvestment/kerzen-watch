@@ -1,13 +1,17 @@
-//! Einheitliche Kopfleiste oben über das ganze Fenster:
-//! Symbol-Auswahl/Suche, Kerzengrößen, Darstellung der Reihe (Kerzen,
-//! Balken, …), Indikatoren, Layout-Wahl (`1×1` … `4×4`),
-//! Zeitraum-Synchronisation (`alle`), Watchlist-Schalter und Einstellungen.
+//! Einheitliche Kopfleiste oben über das ganze Fenster. Links steht, was der
+//! Chart zeigt: Symbol, Kerzengröße (im Raster mit „Für alle Charts“) und
+//! Vor- und Nachbörse. Rechts steht, wie er es zeigt: Darstellung,
+//! Indikatoren und Raster, dann Watchlist und Einstellungen.
 //!
 //! ```text
-//! ┌────────────────────────────────────────────────────────────────────────────────┐
-//! │ [🔍 SPY ] │ 1m 5m … 1W │  ETH [Kerzen] [Indikatoren] [⊞ 2×2] [alle] │ [▤] [≡] │
-//! └────────────────────────────────────────────────────────────────────────────────┘
+//! ┌────────────────────────────────────────────────────────────────────────────┐
+//! │ [⌕ SPY]  1m 5m … 1W │ Vor- und Nachbörse    Kerzen ⌄  Indikatoren  2×2 ⌄ │ ▤ ≡ │
+//! └────────────────────────────────────────────────────────────────────────────┘
 //! ```
+//!
+//! Nur das Suchfeld hat im Ruhezustand einen Rahmen. Gewähltes und Offenes
+//! trägt überall dieselbe graue Fläche ([`Control::Selected`]). Wird das
+//! Fenster schmaler, weichen erst Beschriftungen, dann Felder ([`STAGES`]).
 //!
 //! Ergänzend enthält dieses Modul zwei aufklappbare Menüs direkt unter der
 //! Kopfleiste:
@@ -16,23 +20,32 @@
 //! - [`SearchDropdownLayout`]: Suchergebnisse direkt unter dem Symbolfeld,
 //!   klickbar mit Maus und wählbar per ↑/↓ + Enter.
 
+use std::borrow::Cow;
+
 use crate::bar::BarSize;
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::chart_style::ChartStyle;
-use crate::geometry::{DrawingColor, Ink, Label, Overlay, Scene, Stroke, TextStyle};
+use crate::geometry::{DrawingColor, Face, Ink, Label, Overlay, Scene, Stroke, TextStyle};
 use crate::indicator_menu::INDICATORS_LABEL;
 use crate::nav::normalize_scale;
 use crate::raster::Grid;
 use crate::text::TextMetrics;
 use crate::toolbar::SYNC_LABEL;
+use crate::ui::{self, Control};
 use crate::view::PlotRect;
-use crate::{Face, ui};
 
-/// Vertikaler Innenabstand der Kopfleiste in logischen Pixeln (ergibt ca. 52 px
-/// Gesamthöhe bei 16 px Zeilenhöhe).
-const BAR_PAD_Y_LOGICAL: f64 = 18.0;
-/// Mindestbreite des Symbolfelds in Zeichen (inkl. Suchsymbol).
-const SYMBOL_MIN_CHARS: usize = 10;
+/// Vertikaler Innenabstand der Kopfleiste in logischen Pixeln (44 px bei 16 px
+/// Zeilenhöhe, dazu die Haarlinie).
+const BAR_PAD_Y_LOGICAL: f64 = 14.0;
+/// Abstand der Schaltflächen vom Rand der Leiste, logisch.
+const BUTTON_MARGIN_LOGICAL: f64 = 6.0;
+/// Abstand eines Menüs von seiner Schaltfläche, logisch: knapp unter der
+/// Haarlinie der Leiste.
+pub(crate) const POPOVER_GAP_LOGICAL: f64 = 10.0;
+/// Mindestbreite des Symbolfelds in Zeichen; „Symbol suchen“ passt hinein.
+const SYMBOL_MIN_CHARS: usize = 12;
+/// Dasselbe in engen Leisten: Der Platz gehört dort den Kerzengrößen.
+const SYMBOL_TIGHT_CHARS: usize = 8;
 /// Höchstbreite des Symbolfelds in Zeichen: Ein längerer Name (etwa eine
 /// Formel) endet mit `…`. Die Breite folgt nur dem Namen des Charts, nicht
 /// dem getippten Text, damit die Kerzengrößen daneben beim Klick ins Feld
@@ -57,9 +70,21 @@ pub const LAYOUT_PRESETS: [Grid; 8] = [
 /// Rechteck `(x, y, w, h)` in physischen Pixeln für Verankerungen und Tooltips.
 pub type UiBox = (i64, i64, i64, i64);
 
-/// Aufschrift für den Vor-/Nachbörse-Schalter in der Kopfleiste.
+/// Bedienhinweis unter den Treffern der Suche.
+pub const SEARCH_KEYS: &str = "↑ ↓ wählen, Enter öffnet, Esc schließt";
+/// Hilfe im leeren Suchfeld: je Zeile ein Beispiel und, nach zwei
+/// Leerzeichen, was es bewirkt.
+pub const SEARCH_HELP: &str = "SPY  Symbol oder Firmenname\n\
+     5 oder 1h  Kerzengröße\n\
+     2x2  Raster\n\
+     SPY/QQQ  Formel\n\
+     /sma 50  Indikator\n\
+     #Ideen  Gruppe der Watchlist";
+
+/// Kurze Aufschrift des Schalters für Vor- und Nachbörse in schmalen
+/// Fenstern.
 pub const ETH_LABEL: &str = "ETH";
-/// Aufschrift für den Schalter der fortlaufenden Futures-Reihe; an der
+/// Kurze Aufschrift des Schalters der fortlaufenden Futures-Reihe; an der
 /// Stelle von [`ETH_LABEL`].
 pub const CONTINUOUS_LABEL: &str = "fortl.";
 
@@ -125,6 +150,192 @@ pub struct TopBarState<'a> {
     pub chart_style_open: bool,
 }
 
+/// Wie viel ein Feld der Leiste zeigt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    /// Volle Beschriftung, wo vorhanden mit Symbol davor.
+    Text,
+    /// Nur das Symbol oder die kurze Aufschrift.
+    Short,
+    Off,
+}
+
+/// Eine Stufe der Leiste von voll bis knapp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stage {
+    /// Engere Abstände; das Symbolfeld darf auf [`SYMBOL_SHORT_CHARS`]
+    /// schrumpfen.
+    compact: bool,
+    /// Alle Kerzengrößen passen; sonst mindestens die aktive.
+    all_sizes: bool,
+    sync: Show,
+    /// Vor- und Nachbörse oder die fortlaufende Reihe.
+    session: Show,
+    style: Show,
+    indicators: Show,
+    grid: Show,
+    list: Show,
+}
+
+/// Es gilt die erste Stufe, die ins Fenster passt. Erst weichen
+/// Beschriftungen, dann Kerzengrößen, dann ganze Felder: Vor- und Nachbörse,
+/// die Darstellung und zuletzt „Für alle Charts“ (steht auch im
+/// Raster-Menü).
+const STAGES: [Stage; 12] = {
+    use Show::{Off, Short, Text};
+    const fn stage(compact: bool, all_sizes: bool, show: [Show; 6]) -> Stage {
+        let [sync, session, style, indicators, grid, list] = show;
+        Stage {
+            compact,
+            all_sizes,
+            sync,
+            session,
+            style,
+            indicators,
+            grid,
+            list,
+        }
+    }
+    [
+        stage(false, true, [Text, Text, Text, Text, Text, Text]),
+        stage(false, true, [Text, Text, Text, Text, Text, Short]),
+        stage(false, true, [Short, Text, Text, Text, Text, Short]),
+        stage(false, true, [Short, Short, Text, Text, Text, Short]),
+        stage(false, true, [Short, Short, Short, Text, Text, Short]),
+        stage(true, true, [Short, Short, Short, Text, Text, Short]),
+        stage(true, true, [Short, Short, Short, Short, Text, Short]),
+        stage(true, false, [Short, Short, Short, Short, Text, Short]),
+        stage(true, false, [Short, Short, Short, Short, Short, Short]),
+        stage(true, false, [Short, Off, Short, Short, Short, Short]),
+        stage(true, false, [Short, Off, Off, Short, Short, Short]),
+        stage(true, false, [Off, Off, Off, Short, Short, Short]),
+    ]
+};
+
+/// Inhalt eines Felds: Symbol, Text und Pfeil in fester Folge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Content {
+    icon: bool,
+    text: Cow<'static, str>,
+    /// Pfeil eines Menüs, das unter dem Feld aufklappt.
+    arrow: bool,
+}
+
+const ICON_LOGICAL: f64 = 16.0;
+const ICON_GAP_LOGICAL: f64 = 7.0;
+const ARROW_LOGICAL: f64 = 8.0;
+const ARROW_GAP_LOGICAL: f64 = 6.0;
+
+impl Content {
+    fn text_only(text: &'static str) -> Content {
+        Content {
+            icon: false,
+            text: text.into(),
+            arrow: false,
+        }
+    }
+
+    /// Breite in physischen Pixeln ohne Innenabstand.
+    fn width(&self, metrics: TextMetrics, scale: f64) -> i64 {
+        let px = |n: f64| (n * scale).round() as i64;
+        let mut w = 0;
+        if self.icon {
+            w += px(ICON_LOGICAL);
+        }
+        if !self.text.is_empty() {
+            w += if self.icon { px(ICON_GAP_LOGICAL) } else { 0 };
+            w += ui_width(&self.text, Face::Button, metrics, scale);
+        }
+        if self.arrow {
+            w += px(ARROW_GAP_LOGICAL) + px(ARROW_LOGICAL);
+        }
+        w
+    }
+}
+
+impl Stage {
+    fn content(&self, hit: TopBarHit, state: &TopBarState<'_>) -> Content {
+        let pick = |show: Show, long: &'static str, short: &'static str| {
+            if show == Show::Text { long } else { short }
+        };
+        let menu = |show: Show, text: Cow<'static, str>, arrow: bool| Content {
+            icon: true,
+            text: if show == Show::Text { text } else { "".into() },
+            arrow: arrow && show == Show::Text,
+        };
+        match hit {
+            TopBarHit::SymbolSearch => Content::text_only(""),
+            TopBarHit::BarSize(size) => Content::text_only(size.label()),
+            TopBarHit::SyncToggle => {
+                Content::text_only(pick(self.sync, "Für alle Charts", SYNC_LABEL))
+            }
+            TopBarHit::ExtendedHours => {
+                Content::text_only(pick(self.session, "Vor- und Nachbörse", ETH_LABEL))
+            }
+            TopBarHit::Continuous => {
+                Content::text_only(pick(self.session, "Fortlaufend", CONTINUOUS_LABEL))
+            }
+            TopBarHit::ChartStyle => menu(self.style, state.chart_style.label().into(), true),
+            // Öffnet die Bibliothek mitten im Fenster, daher ohne Pfeil.
+            TopBarHit::Indicators => menu(self.indicators, INDICATORS_LABEL.into(), false),
+            TopBarHit::LayoutToggle => menu(self.grid, state.grid.label().into(), true),
+            TopBarHit::ToggleList => menu(self.list, "Watchlist".into(), false),
+            TopBarHit::Settings => menu(Show::Short, "".into(), false),
+        }
+    }
+}
+
+/// Breite eines Texts in der Schrift der Oberfläche, in physischen Pixeln.
+///
+/// Inter ist proportional; damit Symbol, Text und Pfeil gleiche Abstände
+/// haben und Spalten zu ihrem Inhalt passen, rechnet der Kern mit den
+/// Vorschüben der mitgelieferten Schrift (Hundertstel Geviert, halbfett).
+/// Unterschneidung bleibt außen vor; das Ergebnis liegt dadurch höchstens
+/// wenige Prozent über der geformten Breite.
+pub(crate) fn ui_width(text: &str, face: Face, metrics: TextMetrics, scale: f64) -> i64 {
+    let size = match face {
+        Face::Mono => return i64::from(metrics.box_width(text, scale)),
+        // Fett läuft etwas breiter.
+        Face::Title => 15.0 * 1.02,
+        Face::Body | Face::Button => 13.0,
+        Face::Caption => 11.5,
+        Face::Tool => 10.5,
+    };
+    let hundredths: u32 = text.chars().map(advance).sum();
+    (f64::from(hundredths) / 100.0 * size * scale).ceil() as i64
+}
+
+fn advance(c: char) -> u32 {
+    match c {
+        ' ' => 25,
+        'i' | 'j' | 'l' => 26,
+        'I' => 28,
+        '!' | '\'' | ',' | '.' | ':' | ';' | '·' => 33,
+        'f' | 't' | '|' => 36,
+        '(' | ')' | '/' | '[' | ']' => 38,
+        'r' | '1' => 42,
+        '-' | '_' | '–' => 50,
+        '"' | '*' | '?' | 's' => 55,
+        'a' | 'c' | 'k' | 'x' | 'z' | 'ä' | 'L' | 'J' => 58,
+        'e' | 'v' | 'y' | 'é' | 'F' | '7' => 59,
+        'h' | 'n' | 'o' | 'u' | 'ö' | 'ü' | 'E' | '5' => 61,
+        'b' | 'd' | 'g' | 'p' | 'q' | '2' => 63,
+        'ß' | '#' | '3' | '6' | '8' | '9' => 64,
+        '$' | 'B' | 'P' | 'R' | 'S' | 'T' | 'Z' | '&' | '0' => 66,
+        '4' | '+' | '=' | '<' | '>' | '×' | '±' => 67,
+        'D' | 'K' | 'X' | 'Y' => 72,
+        'A' | 'C' | 'G' | 'H' | 'U' | 'V' | 'Ä' | 'Ü' => 75,
+        'N' | 'O' | 'Q' | 'Ö' => 77,
+        'w' => 84,
+        '↑' | '↓' => 88,
+        'm' => 90,
+        'M' => 92,
+        '%' | '@' | '…' | '⌘' => 100,
+        'W' => 104,
+        _ => 70,
+    }
+}
+
 /// Lage der Kopfleiste in physischen Pixeln.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopBarLayout {
@@ -133,22 +344,17 @@ pub struct TopBarLayout {
     pub scale: f64,
     metrics: TextMetrics,
     pad_x: i64,
-    roomy: bool,
-    wide: bool,
+    stage: Stage,
     /// Rechteck des Symbol-/Suchfelds `(x, y, w, h)` für die Verankerung der
     /// Suchliste darunter.
     pub symbol_box: (i64, i64, i64, i64),
     /// Rechteck des Layout-Schalters `(x, y, w, h)` für das Layout-Popover.
     pub layout_box: Option<(i64, i64, i64, i64)>,
-    /// Der Layout-Schalter zeigt neben dem Icon das Raster (`2×2`); in
-    /// knappen Leisten nur das Icon.
-    layout_text: bool,
     /// Rechteck des Felds „Indikatoren“ für dessen Menü.
     pub indicators_box: Option<UiBox>,
     /// Rechteck des Felds der Darstellung für dessen Menü.
     pub chart_style_box: Option<UiBox>,
-    /// Das Feld der Darstellung ist schmal und zeigt das Kürzel
-    /// ([`ChartStyle::short_label`]).
+    /// Das Feld der Darstellung ist schmal und zeigt nur ihr Symbol.
     pub chart_style_short: bool,
     /// Alle klickbaren Felder `(x, y, w, h, hit)`.
     fields: Vec<(i64, i64, i64, i64, TopBarHit)>,
@@ -159,6 +365,123 @@ pub struct TopBarLayout {
 /// Höhe der Kopfleiste in logischen Pixeln.
 pub fn topbar_height_logical(metrics: TextMetrics) -> f64 {
     metrics.line_height + 2.0 * BAR_PAD_Y_LOGICAL + 1.0
+}
+
+/// Breiten und Abstände einer Stufe in physischen Pixeln.
+struct Measure<'a> {
+    stage: Stage,
+    state: &'a TopBarState<'a>,
+    metrics: TextMetrics,
+    scale: f64,
+}
+
+impl Measure<'_> {
+    fn px(&self, n: f64) -> i64 {
+        (n * self.scale).round() as i64
+    }
+
+    /// Abstand zwischen Feldern einer Gruppe.
+    fn gap(&self) -> i64 {
+        self.px(2.0).max(1)
+    }
+
+    /// Abstand zwischen Gruppen; ein Trennstrich steht in der Mitte.
+    fn group_gap(&self) -> i64 {
+        self.px(if self.stage.compact { 8.0 } else { 16.0 }).max(4)
+    }
+
+    fn field(&self, hit: TopBarHit) -> i64 {
+        let content = self.stage.content(hit, self.state);
+        if content.icon && content.text.is_empty() {
+            return self
+                .px(if self.stage.compact { 30.0 } else { 34.0 })
+                .max(20);
+        }
+        let pad = match (hit, self.stage.compact) {
+            (_, true) => 6.0,
+            (TopBarHit::BarSize(_), false) => 9.0,
+            _ => 10.0,
+        };
+        content.width(self.metrics, self.scale) + 2 * self.px(pad)
+    }
+
+    /// Breite der Darstellung mit dem längsten Namen: Danach richtet sich
+    /// die Stufe, damit die Leiste beim Wechsel der Darstellung nicht springt.
+    fn widest_style(&self) -> i64 {
+        ChartStyle::ALL
+            .into_iter()
+            .map(|chart_style| {
+                Measure {
+                    state: &TopBarState {
+                        chart_style,
+                        ..self.state.clone()
+                    },
+                    ..*self
+                }
+                .field(TopBarHit::ChartStyle)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn sizes(&self) -> i64 {
+        let all = BarSize::ALL
+            .iter()
+            .map(|&s| self.field(TopBarHit::BarSize(s)) + self.gap())
+            .sum::<i64>()
+            - self.gap();
+        match self.state.bar_size {
+            Some(size) if !self.stage.all_sizes || !self.state.can_switch => {
+                self.field(TopBarHit::BarSize(size))
+            }
+            None if !self.stage.all_sizes || !self.state.can_switch => 0,
+            _ => all,
+        }
+    }
+
+    fn session_hit(&self) -> TopBarHit {
+        match self.state.continuous {
+            Some(_) => TopBarHit::Continuous,
+            None => TopBarHit::ExtendedHours,
+        }
+    }
+
+    fn has_sync(&self) -> bool {
+        self.state.can_switch && self.state.grid.count() > 1 && self.stage.sync != Show::Off
+    }
+
+    fn has_session(&self) -> bool {
+        self.state.can_switch && self.stage.session != Show::Off
+    }
+
+    /// Platz für „Für alle Charts“ und Vor- und Nachbörse hinter den
+    /// Kerzengrößen, mit den Abständen davor.
+    fn extras(&self) -> i64 {
+        let mut w = 0;
+        if self.has_sync() {
+            w += self.gap() + self.field(TopBarHit::SyncToggle);
+        }
+        if self.has_session() {
+            w += self.group_gap() + self.field(self.session_hit());
+        }
+        w
+    }
+
+    /// Breite der rechten Gruppe samt Abstand zur linken.
+    fn right(&self) -> i64 {
+        let mut w = self.field(TopBarHit::Settings);
+        if self.state.can_switch {
+            w += self.gap() + self.field(TopBarHit::ToggleList);
+            w += self.group_gap() + self.field(TopBarHit::LayoutToggle) + self.gap();
+        } else {
+            w += self.group_gap();
+        }
+        w += self.field(TopBarHit::Indicators);
+        if self.stage.style != Show::Off {
+            w += self.gap() + self.widest_style();
+        }
+        w + self.group_gap()
+    }
 }
 
 impl TopBarLayout {
@@ -180,278 +503,154 @@ impl TopBarLayout {
         if ww <= 0 || wh < bar_h * 2 {
             return None;
         }
-        let inner_h = bar_h - sep;
-        let px = |n: f64| (n * scale).round() as i64;
-        // Im Raster braucht „Zeit koppeln“ zusätzlichen Platz. Die
-        // Beschriftungen weichen vor den acht Zeitintervallen.
-        let has_sync = state.can_switch && state.grid.count() > 1;
-        let roomy = ww >= px(if has_sync { 1040.0 } else { 990.0 });
-        let wide = ww >= px(if has_sync { 1310.0 } else { 1200.0 });
-        let start = if roomy { px(60.0) } else { pad_x };
-        let btn_pad_y = (9.0 * scale).round().max(2.0) as i64;
-        let btn_y = btn_pad_y;
-        let btn_h = (inner_h - 2 * btn_pad_y).max(1);
-        let gap = (4.0 * scale).round().max(2.0) as i64;
-        let div_gap = px(if roomy { 16.0 } else { 8.0 }).max(4);
-        let icon_btn_w = px(if roomy { 36.0 } else { 30.0 }).max(20);
-        let settings_w = if ww >= px(1440.0) {
-            px(140.0)
-        } else {
-            icon_btn_w
-        };
-        let list_w = if wide { px(104.0) } else { icon_btn_w };
-        let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
+        let btn_y = (BUTTON_MARGIN_LOGICAL * scale).round().max(2.0) as i64;
+        let btn_h = (bar_h - sep - 2 * btn_y).max(1);
 
-        let mut fields = Vec::with_capacity(14);
-        let mut dividers = Vec::with_capacity(4);
+        // Breite des Symbolfelds bei `n` Zeichen.
+        let symbol_w = |stage: &Stage, n: usize| {
+            let chars = (n as f64 * metrics.advance * scale).ceil() as i64;
+            2 * pad_x + search_icon_w(stage, scale) + chars
+        };
+        let measure = |stage: Stage| Measure {
+            stage,
+            state,
+            metrics,
+            scale,
+        };
+        // Die Wahl hängt weder vom getippten Text noch vom Namen des Charts
+        // ab, damit die Leiste beim Tippen und beim Wechsel nicht springt.
+        let fits = |stage: &Stage| {
+            let m = measure(*stage);
+            let chars = if stage.compact {
+                SYMBOL_SHORT_CHARS
+            } else {
+                SYMBOL_MIN_CHARS
+            };
+            let left = pad_x + symbol_w(stage, chars) + m.group_gap() + m.sizes() + m.extras();
+            left + m.right() + pad_x <= ww
+        };
+        let stage = STAGES
+            .into_iter()
+            .find(fits)
+            .unwrap_or(STAGES[STAGES.len() - 1]);
+        let m = measure(stage);
+        let (gap, group_gap) = (m.gap(), m.group_gap());
 
-        // Platz der linken Gruppe: Symbolfeld und aktive Kerzengröße gehen
-        // den verzichtbaren Feldern rechts vor. `need(sym)` ist das rechte
-        // Ende der linken Gruppe bei einem Symbolfeld der Breite `sym`.
-        let size_w = |size: BarSize| text_w(size.label()) + px(if wide { 18.0 } else { 12.0 });
-        let search_icon_w = px(if roomy { 24.0 } else { 18.0 });
-        let chars_w = |n: usize| (n as f64 * metrics.advance * scale).ceil() as i64;
-        let sym_base = pad_x + search_icon_w + chars_w(SYMBOL_MIN_CHARS) + pad_x;
-        let sym_short = pad_x + search_icon_w + chars_w(SYMBOL_SHORT_CHARS) + pad_x;
-        let tail = state.bar_size.map_or(0, |s| div_gap + size_w(s));
-        let need = |sym: i64| start + sym + tail;
-
-        // Breiten der Felder rechts.
-        let icon_space = px(if roomy { 37.0 } else { 18.0 });
-        let grid_label = state.grid.label();
-        let layout_full = pad_x + icon_space + text_w(&grid_label) + pad_x;
-        let layout_icon = pad_x + icon_space + pad_x;
-        let sync_w = if wide {
-            px(98.0)
-        } else {
-            text_w(SYNC_LABEL) + 2 * pad_x
-        };
-        let iw = if roomy {
-            px(128.0)
-        } else {
-            text_w(INDICATORS_LABEL) + 2 * pad_x
-        };
-        // Das Feld der Darstellung ist so breit wie der längste Name, damit
-        // die Leiste beim Wechsel nicht springt, oder zeigt nur das Kürzel.
-        let widest = |f: fn(ChartStyle) -> &'static str| {
-            ChartStyle::ALL
-                .iter()
-                .map(|&s| text_w(f(s)))
-                .max()
-                .unwrap_or(0)
-                + 2 * pad_x
-        };
-        let (full_w, short_w) = (
-            widest(ChartStyle::label) + if roomy { px(22.0) } else { 0 },
-            widest(ChartStyle::short_label),
-        );
-        // ETH oder „fortl.“ an derselben Stelle; beide schließen sich aus.
-        let (eth_hit, eth_text) = match state.continuous {
-            Some(_) => (TopBarHit::Continuous, CONTINUOUS_LABEL),
-            None => (TopBarHit::ExtendedHours, ETH_LABEL),
-        };
-        let ew = if wide {
-            px(121.0)
-        } else {
-            text_w(eth_text) + px(12.0)
-        };
-
-        // Stufen der rechten Gruppe von voll bis knapp: die Darstellung als
-        // Kürzel, ohne ETH, ohne Darstellung, der Layout-Schalter ohne Text,
-        // ohne „alle“ (das steht auch im Layout-Menü). Es gilt die erste
-        // Stufe, bei der Symbolfeld und aktive Kerzengröße daneben passen;
-        // der volle Name der Darstellung nur mit Symbolfeld voller Breite.
-        // Die Wahl hängt nicht vom getippten Text ab, damit die Leiste beim
-        // Tippen nicht springt.
-        #[derive(Clone, Copy)]
-        struct Plan {
-            /// Darstellung: `Some(kurz)` oder keine.
-            style: Option<bool>,
-            eth: bool,
-            layout_text: bool,
-            sync: bool,
-            /// Symbolfeld, das daneben passen muss.
-            sym: i64,
-        }
-        let plan = |style, eth, layout_text, sync, sym| Plan {
-            style,
-            eth,
-            layout_text,
-            sync,
-            sym,
-        };
-        let plans = [
-            plan(Some(false), true, true, true, sym_base),
-            plan(Some(true), true, true, true, sym_short),
-            plan(Some(true), false, true, true, sym_short),
-            plan(None, false, true, true, sym_short),
-            plan(None, false, false, true, sym_short),
-            plan(None, false, false, false, sym_short),
-        ];
-        // Rechtes Ende der linken Gruppe bei einer Stufe, wie unten gelegt.
-        let left_end = |p: &Plan| {
-            let mut x = ww - pad_x - settings_w - gap;
-            if state.can_switch {
-                x -= list_w + div_gap;
-                if has_sync && p.sync {
-                    x -= sync_w + gap;
-                }
-                x -= if p.layout_text {
-                    layout_full
-                } else {
-                    layout_icon
-                } + div_gap;
-            }
-            x -= iw + gap;
-            if let Some(short) = p.style {
-                x -= if short { short_w } else { full_w } + gap;
-            }
-            if !state.can_switch {
-                x -= div_gap.saturating_sub(gap);
-            } else if p.eth {
-                x -= ew + div_gap;
-            }
-            x
-        };
-        let plan = plans
-            .iter()
-            .copied()
-            .find(|p| left_end(p) >= need(p.sym))
-            .unwrap_or(plans[plans.len() - 1]);
+        let mut fields = Vec::with_capacity(16);
+        let mut dividers = Vec::with_capacity(2);
 
         // --- Rechte Gruppe (von rechts nach links verankert) ---
         let mut right_edge = ww - pad_x;
+        let mut place = |hit: TopBarHit, right: &mut i64| -> Option<UiBox> {
+            let w = m.field(hit);
+            let x = *right - w;
+            (x > pad_x).then(|| {
+                fields.push((x, btn_y, w, btn_h, hit));
+                *right = x - gap;
+                (x, btn_y, w, btn_h)
+            })
+        };
         // Einstellungen (immer da).
-        let settings_x = right_edge - settings_w;
-        fields.push((settings_x, btn_y, settings_w, btn_h, TopBarHit::Settings));
-        right_edge = settings_x - gap;
-
+        place(TopBarHit::Settings, &mut right_edge);
         let mut layout_box = None;
-        let mut layout_text = false;
         if state.can_switch {
-            // Watchlist-Schalter.
-            let list_x = right_edge - list_w;
-            if list_x > pad_x {
-                fields.push((list_x, btn_y, list_w, btn_h, TopBarHit::ToggleList));
-                right_edge = list_x - div_gap;
-                dividers.push(right_edge + div_gap / 2);
+            if place(TopBarHit::ToggleList, &mut right_edge).is_some() {
+                right_edge += gap - group_gap;
+                dividers.push(right_edge + group_gap / 2);
             }
-            // „alle“-Schalter bei mehr als einer Zelle.
-            if has_sync && plan.sync {
-                let sx = right_edge - sync_w;
-                if sx > pad_x {
-                    fields.push((sx, btn_y, sync_w, btn_h, TopBarHit::SyncToggle));
-                    right_edge = sx - gap;
-                }
-            }
-            // Layout-Schalter (Icon + z. B. „2×2“, knapp nur das Icon).
-            let lw = if plan.layout_text {
-                layout_full
-            } else {
-                layout_icon
-            };
-            let lx = right_edge - lw;
-            if lx > pad_x {
-                layout_box = Some((lx, btn_y, lw, btn_h));
-                layout_text = plan.layout_text;
-                fields.push((lx, btn_y, lw, btn_h, TopBarHit::LayoutToggle));
-                right_edge = lx - div_gap;
-            }
+            layout_box = place(TopBarHit::LayoutToggle, &mut right_edge);
+        } else {
+            right_edge += gap - group_gap;
         }
-
-        // Indikatoren (auch bei Testdatei und künstlicher Reihe).
-        let mut indicators_box = None;
-        let ix = right_edge - iw;
-        if ix > pad_x {
-            indicators_box = Some((ix, btn_y, iw, btn_h));
-            fields.push((ix, btn_y, iw, btn_h, TopBarHit::Indicators));
-            right_edge = ix - gap;
-        }
-        // Darstellung links daneben, nur mit „Indikatoren“.
+        // Indikatoren (auch bei Testdatei und künstlicher Reihe), links
+        // daneben die Darstellung.
+        let indicators_box = place(TopBarHit::Indicators, &mut right_edge);
         let mut chart_style_box = None;
-        let mut chart_style_short = false;
-        if let Some(short) = plan.style
-            && indicators_box.is_some()
-        {
-            let cw = if short { short_w } else { full_w };
-            let cx = right_edge - cw;
-            if cx > pad_x {
-                chart_style_box = Some((cx, btn_y, cw, btn_h));
-                chart_style_short = short;
-                fields.push((cx, btn_y, cw, btn_h, TopBarHit::ChartStyle));
-                right_edge = cx - gap;
+        if stage.style != Show::Off && indicators_box.is_some() {
+            let slot = right_edge - m.widest_style();
+            chart_style_box = place(TopBarHit::ChartStyle, &mut right_edge);
+            if chart_style_box.is_some() {
+                right_edge = slot - gap;
             }
         }
-        // ETH-Schalter (Vor-/Nachbörse für Aktien/ETFs, nur Live mit
-        // Wechsel).
-        if !state.can_switch {
-            right_edge -= div_gap.saturating_sub(gap);
-        } else if plan.eth {
-            let ex = right_edge - ew;
-            if ex > pad_x {
-                fields.push((ex, btn_y, ew, btn_h, eth_hit));
-                right_edge = ex - div_gap;
-            }
-        }
+        right_edge += gap - group_gap;
 
         // --- Linke Gruppe (Symbolfeld, dann Kerzengrößen) ---
-        let mut left = start;
-        let min_chars = if wide { 13 } else { SYMBOL_MIN_CHARS };
-        let sym_text_w = chars_w(
-            state
-                .symbol
-                .chars()
-                .count()
-                .clamp(min_chars, SYMBOL_MAX_CHARS),
-        );
-        // Das Feld schrumpft bis auf `sym_short`, damit die aktive
+        // Das Feld schrumpft bis auf `SYMBOL_SHORT_CHARS`, damit die aktive
         // Kerzengröße daneben passt; längere Texte werden gekürzt.
-        let sym_room = (right_edge - left).max(0);
-        let sym_w = (pad_x + search_icon_w + sym_text_w + pad_x)
-            .min((sym_room - tail).max(sym_short))
-            .min(sym_room);
-        let symbol_box = (left, btn_y, sym_w.max(0), btn_h);
+        let mut left = pad_x;
+        let room = (right_edge - left).max(0);
+        let min_chars = if stage.compact {
+            SYMBOL_TIGHT_CHARS
+        } else {
+            SYMBOL_MIN_CHARS
+        };
+        let chars = state
+            .symbol
+            .chars()
+            .count()
+            .clamp(min_chars, SYMBOL_MAX_CHARS);
+        let extras = m.extras();
+        let sym_w = symbol_w(&stage, chars)
+            .min((room - group_gap - m.sizes() - extras).max(symbol_w(&stage, SYMBOL_SHORT_CHARS)))
+            .min(room);
+        let symbol_box = (left, btn_y, sym_w, btn_h);
         if sym_w > 0 && state.can_switch {
             fields.push((left, btn_y, sym_w, btn_h, TopBarHit::SymbolSearch));
         }
-        left += sym_w;
+        left += sym_w + group_gap;
 
-        if state.can_switch && left + div_gap < right_edge {
-            dividers.push(left + div_gap / 2);
-            left += div_gap;
+        if state.can_switch {
             // Passen nicht alle Größen, bleibt die aktive immer sichtbar:
             // Für sie wird Platz freigehalten, bis sie steht; Größen davor,
             // die nur ohne diesen Platz passten, fallen weg.
-            let field_w = size_w;
-            let step = (2.0 * scale).round().max(1.0) as i64;
             let active = state.bar_size;
+            let field_w = |size: BarSize| m.field(TopBarHit::BarSize(size));
+            // Ohne Platz für die Schalter dahinter fehlen sie.
+            let extras = if left + active.map_or(0, field_w) + extras <= right_edge {
+                extras
+            } else {
+                0
+            };
+            let limit = right_edge - extras;
+            let mut placed = false;
             let mut active_placed = false;
             for &size in &BarSize::ALL {
                 let fw = field_w(size);
                 let is_active = Some(size) == active;
                 let reserve = match active {
-                    Some(a) if !active_placed && !is_active => field_w(a) + step,
+                    Some(a) if !active_placed && !is_active => field_w(a) + gap,
                     _ => 0,
                 };
-                if left + fw + reserve > right_edge {
+                if left + fw + reserve > limit {
                     if is_active || active_placed || active.is_none() {
                         break;
                     }
                     continue;
                 }
                 fields.push((left, btn_y, fw, btn_h, TopBarHit::BarSize(size)));
-                left += fw + step;
+                left += fw + gap;
+                placed = true;
                 active_placed |= is_active;
             }
-        } else if !state.can_switch
-            && let Some(size) = state.bar_size
-            && left + div_gap < right_edge
-        {
-            dividers.push(left + div_gap / 2);
-            left += div_gap;
-            let fw = size_w(size);
+            if placed && extras > 0 {
+                if m.has_sync() {
+                    let w = m.field(TopBarHit::SyncToggle);
+                    fields.push((left, btn_y, w, btn_h, TopBarHit::SyncToggle));
+                    left += w + gap;
+                }
+                if m.has_session() {
+                    left += group_gap - gap;
+                    dividers.push(left - group_gap / 2);
+                    let hit = m.session_hit();
+                    fields.push((left, btn_y, m.field(hit), btn_h, hit));
+                }
+            }
+        } else if let Some(size) = state.bar_size {
+            let hit = TopBarHit::BarSize(size);
+            let fw = m.field(hit);
             if left + fw <= right_edge {
-                fields.push((left, btn_y, fw, btn_h, TopBarHit::BarSize(size)));
+                fields.push((left, btn_y, fw, btn_h, hit));
             }
         }
 
@@ -461,14 +660,12 @@ impl TopBarLayout {
             scale,
             metrics,
             pad_x,
-            roomy,
-            wide,
+            stage,
             symbol_box,
             layout_box,
-            layout_text,
             indicators_box,
             chart_style_box,
-            chart_style_short,
+            chart_style_short: chart_style_box.is_some() && stage.style == Show::Short,
             fields,
             dividers,
         })
@@ -498,6 +695,7 @@ impl TopBarLayout {
         let &(fx, fy, fw, fh, hit) = self.fields.iter().find(|&&(fx, fy, fw, fh, _)| {
             (fx as f64..(fx + fw) as f64).contains(&x) && (fy as f64..(fy + fh) as f64).contains(&y)
         })?;
+        let mac = cfg!(target_os = "macos");
         let text = match hit {
             TopBarHit::SymbolSearch => "Symbol suchen oder einfach tippen",
             TopBarHit::BarSize(size) if state.can_switch => match size {
@@ -513,42 +711,43 @@ impl TopBarLayout {
             TopBarHit::BarSize(_) => return None,
             TopBarHit::ExtendedHours => {
                 if state.extended_hours {
-                    "Vor-/Nachbörse Aktien (ETH ein – Klick für RTH)"
+                    "Vor- und Nachbörse (ETH) bei US-Aktien ausblenden"
                 } else {
-                    "Vor-/Nachbörse Aktien (RTH – Klick für ETH)"
+                    "Vor- und Nachbörse (ETH) bei US-Aktien zeigen"
                 }
             }
             TopBarHit::Continuous => {
                 if state.continuous == Some(true) {
-                    "Fortlaufende Reihe über die Rolls (ein – Klick für den Kontrakt)"
+                    "Fortlaufende Reihe: Klick zeigt nur den aktuellen Kontrakt"
                 } else {
-                    "Nur der aktuelle Kontrakt (Klick für die fortlaufende Reihe)"
+                    "Nur der aktuelle Kontrakt: Klick zeigt die fortlaufende Reihe"
                 }
             }
-            TopBarHit::LayoutToggle => "Chart-Raster wählen (z. B. 2×2)",
+            TopBarHit::LayoutToggle => "Raster: mehrere Charts im Fenster",
             TopBarHit::SyncToggle => {
                 if state.same_size {
-                    "Zeitraum synchron für alle Charts (ein)"
+                    "Kerzengröße gilt für alle Charts im Fenster"
                 } else {
-                    "Zeitraum für alle Charts synchronisieren"
+                    "Kerzengröße nur für den aktiven Chart: Klick gilt für alle"
                 }
             }
-            TopBarHit::ToggleList => {
-                if state.list_open {
-                    "Watchlist ausblenden (Befehl/Strg+L)"
-                } else {
-                    "Watchlist einblenden (Befehl/Strg+L)"
-                }
-            }
-            TopBarHit::Settings => "Einstellungen (Befehl/Strg+,)",
-            TopBarHit::Indicators => {
-                if cfg!(target_os = "macos") {
-                    "Indikatorenbibliothek (Befehl + I)"
-                } else {
-                    "Indikatorenbibliothek (Strg + I)"
-                }
-            }
-            TopBarHit::ChartStyle => "Darstellung: Kerzen, Balken, Linie, Fläche, Heikin-Ashi",
+            TopBarHit::ToggleList => match (state.list_open, mac) {
+                (true, true) => "Watchlist ausblenden (Befehl + L)",
+                (true, false) => "Watchlist ausblenden (Strg + L)",
+                (false, true) => "Watchlist einblenden (Befehl + L)",
+                (false, false) => "Watchlist einblenden (Strg + L)",
+            },
+            TopBarHit::Settings if mac => "Einstellungen (Befehl + Komma)",
+            TopBarHit::Settings => "Einstellungen (Strg + Komma)",
+            TopBarHit::Indicators if mac => "Indikatorenbibliothek (Befehl + I)",
+            TopBarHit::Indicators => "Indikatorenbibliothek (Strg + I)",
+            TopBarHit::ChartStyle => match state.chart_style {
+                ChartStyle::Candles => "Darstellung: Kerzen",
+                ChartStyle::Bars => "Darstellung: Balken",
+                ChartStyle::Line => "Darstellung: Linie",
+                ChartStyle::Area => "Darstellung: Fläche",
+                ChartStyle::HeikinAshi => "Darstellung: Heikin-Ashi",
+            },
         };
         Some(((fx, fy, fw, fh), text))
     }
@@ -639,6 +838,11 @@ pub(crate) fn push_ui_line(
     });
 }
 
+/// Platz der Lupe im Symbolfeld, physisch.
+fn search_icon_w(stage: &Stage, scale: f64) -> i64 {
+    (if stage.compact { 20.0 } else { 22.0 } * scale).round() as i64
+}
+
 /// Zeichnet die Kopfleiste in dieselben Felder, gegen die auch die Maus prüft.
 pub fn topbar_scene(
     l: &TopBarLayout,
@@ -657,283 +861,274 @@ pub fn topbar_scene(
         .overlays
         .extend(overlay(0, l.height - sep, l.width, sep, Ink::Axis));
     for &dx in &l.dividers {
-        scene.overlays.extend(overlay(
-            dx,
-            px(15.0),
-            sep,
-            l.height - sep - 2 * px(15.0),
-            Ink::Axis,
-        ));
+        let h = px(16.0);
+        scene
+            .overlays
+            .extend(overlay(dx, (l.height - sep - h) / 2, sep, h, Ink::Edge));
     }
+    symbol_field(l, state, hover, scene);
 
-    let (x, y, w, h) = l.symbol_box;
-    if l.roomy {
-        // Drei aufsteigende Kerzen markieren den Anfang der Leiste.
-        let cx = x / 2;
-        let cy = y + h / 2;
-        for (i, offset) in [4.0, -3.0, 0.0].into_iter().enumerate() {
-            let xx = cx + px((i as f64 - 1.0) * 7.0);
-            let yy = cy + px(offset);
-            let ink = if i == 1 {
-                Ink::Drawing(DrawingColor::Gray)
-            } else {
-                Ink::Accent
-            };
-            ui::surface(
-                scene,
-                (xx - sep, yy - px(10.0), 2 * sep, px(20.0)),
-                s,
-                1.0,
-                ink,
-            );
-            ui::surface(
-                scene,
-                (xx - px(2.5), yy - px(5.5), px(5.0), px(11.0)),
-                s,
-                1.5,
-                ink,
-            );
-        }
-    }
-    if w > 0 {
-        let focused = state.search_text.is_some();
-        let hovering = state.can_switch && hover == Some(TopBarHit::SymbolSearch);
-        let edge = match (focused, state.search_invalid, hovering) {
-            (true, true, _) => Ink::Drawing(DrawingColor::Red),
-            (true, ..) => Ink::Accent,
-            (_, _, true) => Ink::Crosshair,
-            _ => Ink::Axis,
-        };
-        let mut tx = x + l.pad_x;
-        if state.can_switch {
-            ui::outlined(scene, l.symbol_box, s, 9.0, Ink::Background, edge);
-            let clip = area(x, y, w, h);
-            let cx = (tx + px(6.0)) as f64;
-            let cy = (y + h / 2) as f64 - 1.5 * s;
-            let ink = if focused { Ink::Accent } else { Ink::Icon };
-            ui::ring(scene, (cx, cy), 5.0 * s, 1.6 * s, ink, clip);
-            push_ui_line(
-                scene,
-                cx + 3.6 * s,
-                cy + 3.6 * s,
-                cx + 8.0 * s,
-                cy + 8.0 * s,
-                (1.7 * s) as f32,
-                ink,
-                clip,
-            );
-            tx += px(if l.roomy { 24.0 } else { 18.0 });
-        }
-        let room = x + w - l.pad_x / 2 - tx;
-        let (display, face, style) = match state.search_text {
-            Some("") => (
-                if room >= px(94.0) {
-                    "Symbol suchen"
-                } else {
-                    "Suche"
-                }
-                .to_owned(),
-                Face::Body,
-                TextStyle::Normal,
-            ),
-            Some(t) => (
-                tail_fit(&format!("{t}_"), room, l.metrics, s),
-                Face::Mono,
-                if state.search_invalid {
-                    TextStyle::Down
-                } else {
-                    TextStyle::Crosshair
-                },
-            ),
-            None => (
-                crate::sidebar::shortened(state.symbol, room, |t| {
-                    i64::from(l.metrics.box_width(t, s))
-                }),
-                if l.roomy && state.symbol.chars().count() <= 7 {
-                    Face::Title
-                } else {
-                    Face::Mono
-                },
-                TextStyle::Strong,
-            ),
-        };
-        ui::text(scene, (tx, y, room, h), line, &display, face, style);
-    }
-
-    let grid = state.grid.label();
     for &(x, y, w, h, hit) in &l.fields {
-        let rect = (x, y, w, h);
-        let hovered = hover == Some(hit);
-        let (name, selected) = match hit {
+        let selected = match hit {
             TopBarHit::SymbolSearch => continue,
-            TopBarHit::BarSize(size) => (size.label(), state.bar_size == Some(size)),
-            TopBarHit::Continuous => (
-                if l.wide {
-                    "Fortlaufend"
-                } else {
-                    CONTINUOUS_LABEL
-                },
-                state.continuous == Some(true),
-            ),
-            TopBarHit::ExtendedHours => (
-                if l.wide { "Vor-/Nachbörse" } else { ETH_LABEL },
-                state.extended_hours,
-            ),
-            TopBarHit::SyncToggle => (
-                if l.wide { "Zeit koppeln" } else { SYNC_LABEL },
-                state.same_size,
-            ),
-            TopBarHit::Indicators => (INDICATORS_LABEL, state.indicators_open),
-            TopBarHit::ChartStyle => (
-                if l.chart_style_short {
-                    state.chart_style.short_label()
-                } else {
-                    state.chart_style.label()
-                },
-                state.chart_style_open,
-            ),
-            TopBarHit::LayoutToggle => (
-                if l.layout_text { grid.as_str() } else { "" },
-                state.layout_open,
-            ),
-            TopBarHit::ToggleList => (if l.wide { "Watchlist" } else { "" }, state.list_open),
-            TopBarHit::Settings => (
-                if w >= px(140.0) { "Einstellungen" } else { "" },
-                state.settings_open,
-            ),
+            TopBarHit::BarSize(size) => state.bar_size == Some(size),
+            TopBarHit::Continuous => state.continuous == Some(true),
+            TopBarHit::ExtendedHours => state.extended_hours,
+            TopBarHit::SyncToggle => state.same_size,
+            TopBarHit::Indicators => state.indicators_open,
+            TopBarHit::ChartStyle => state.chart_style_open,
+            TopBarHit::LayoutToggle => state.layout_open,
+            TopBarHit::ToggleList => state.list_open,
+            TopBarHit::Settings => state.settings_open,
         };
-        let interval = matches!(hit, TopBarHit::BarSize(_));
-        let menu = matches!(
-            hit,
-            TopBarHit::ChartStyle | TopBarHit::Indicators | TopBarHit::LayoutToggle
-        );
-        if selected && interval {
-            ui::surface(scene, rect, s, 8.0, Ink::Accent);
-        } else if selected && menu {
-            ui::outlined(scene, rect, s, 8.0, Ink::ActiveCell, Ink::Accent);
-        } else if selected || hovered {
-            ui::surface(
-                scene,
-                rect,
-                s,
-                8.0,
-                if selected {
-                    Ink::ActiveCell
-                } else {
-                    Ink::HoverBack
-                },
-            );
+        let hovered = hover == Some(hit);
+        let control = Control::choice(selected);
+        if let Some(back) = control.back(hovered) {
+            ui::surface(scene, (x, y, w, h), s, ui::CONTROL_RADIUS, back);
         }
-        let style = if selected && interval {
-            TextStyle::OnLine
-        } else if selected {
-            TextStyle::Crosshair
-        } else if hovered || menu {
-            TextStyle::Strong
-        } else {
-            TextStyle::Normal
-        };
-        let icon = if selected {
-            Ink::Accent
-        } else if hovered {
-            Ink::Drawing(DrawingColor::Gray)
+        let ink = if selected || hovered {
+            ICON_STRONG
         } else {
             Ink::Icon
         };
         let clip = area(x, y, w, h);
-        let mut label_box = rect;
-        let show_icon = matches!(
-            hit,
-            TopBarHit::LayoutToggle | TopBarHit::ToggleList | TopBarHit::Settings
-        ) || l.roomy
-            && matches!(hit, TopBarHit::ChartStyle | TopBarHit::Indicators);
-        if show_icon {
-            let cx = if name.is_empty() {
-                x + w / 2
-            } else {
-                x + px(16.0)
-            };
-            let cy = y + h / 2;
-            let mut stroke = |a: f64, b: f64, c: f64, d: f64, weight: f64| {
-                push_ui_line(
-                    scene,
-                    cx as f64 + a * s,
-                    cy as f64 + b * s,
-                    cx as f64 + c * s,
-                    cy as f64 + d * s,
-                    (weight * s).max(1.0) as f32,
-                    icon,
-                    clip,
-                )
-            };
-            match hit {
-                TopBarHit::Settings => {
-                    for (dy, knob) in [(-6.0, -3.0), (0.0, 3.0), (6.0, -2.0)] {
-                        stroke(-8.0, dy, 8.0, dy, 1.6);
-                        stroke(knob, dy, knob, dy, 5.0);
-                    }
-                }
-                TopBarHit::ToggleList => {
-                    for dy in [-5.5, 0.0, 5.5] {
-                        stroke(-7.0, dy, -7.0, dy, 2.7);
-                        stroke(-2.5, dy, 7.0, dy, 1.7);
-                    }
-                }
-                TopBarHit::LayoutToggle => draw_mini_grid(
-                    scene,
-                    cx as f64 - 7.5 * s,
-                    cy as f64 - 6.0 * s,
-                    15.0 * s,
-                    12.0 * s,
-                    state.grid,
-                    icon,
-                    s,
-                    clip,
-                ),
-                TopBarHit::ChartStyle => {
-                    if matches!(state.chart_style, ChartStyle::Line | ChartStyle::Area) {
-                        stroke(-8.0, 5.0, -3.0, -2.0, 1.6);
-                        stroke(-3.0, -2.0, 1.0, 1.0, 1.6);
-                        stroke(1.0, 1.0, 7.0, -6.0, 1.6);
-                    } else {
-                        for (dx, dy) in [(-5.5, 2.0), (0.0, -2.0), (5.5, 0.0)] {
-                            stroke(dx, dy - 6.5, dx, dy + 6.5, 1.3);
-                            stroke(dx, dy - 2.0, dx, dy + 2.0, 3.5);
-                        }
-                    }
-                }
-                TopBarHit::Indicators => {
-                    for (dx, dy) in [(-7.0, 3.0), (-2.5, -1.0), (2.0, 2.0), (6.5, -5.0)] {
-                        stroke(dx, dy, dx, 7.0, 1.8);
-                    }
-                    stroke(-8.5, -2.0, -3.0, -6.5, 1.5);
-                    stroke(-3.0, -6.5, 1.5, -4.0, 1.5);
-                    stroke(1.5, -4.0, 7.0, -9.0, 1.5);
-                }
-                _ => {}
-            }
-            label_box.0 += px(22.0);
-            label_box.2 -= px(22.0);
+        let content = l.stage.content(hit, state);
+        let mut cx = x + (w - content.width(l.metrics, s)) / 2;
+        let cy = (y + h / 2) as f64;
+        if content.icon {
+            let at = (cx as f64 + ICON_LOGICAL * 0.5 * s, cy);
+            field_icon(scene, hit, state, at, s, ink, clip);
+            cx += px(ICON_LOGICAL + ICON_GAP_LOGICAL);
         }
-        if l.roomy && menu {
-            let cx = (x + w - px(11.0)) as f64;
-            let cy = (y + h / 2) as f64;
+        if !content.text.is_empty() {
+            let text_w = ui_width(&content.text, Face::Button, l.metrics, s);
+            // Ein Pixel Luft je Seite: Der Text steht mittig darin.
+            ui::text(
+                scene,
+                (cx - 1, y, text_w + 2, h),
+                line,
+                &content.text,
+                Face::Button,
+                control.style(hovered),
+            );
+            cx += text_w;
+        }
+        if content.arrow {
+            let mid = (cx + px(ARROW_GAP_LOGICAL)) as f64 + ARROW_LOGICAL * 0.5 * s;
             let sign = if selected { -1.0 } else { 1.0 };
             for dx in [-3.0, 3.0] {
                 push_ui_line(
                     scene,
-                    cx + dx * s,
-                    cy - sign * s,
-                    cx,
+                    mid + dx * s,
+                    cy - sign * 1.0 * s,
+                    mid,
                     cy + sign * 2.0 * s,
-                    (1.5 * s) as f32,
-                    icon,
+                    (1.4 * s) as f32,
+                    ink,
                     clip,
                 );
             }
-            label_box.2 -= px(17.0);
         }
-        ui::text(scene, label_box, line, name, Face::Button, style);
+    }
+}
+
+/// Helle Symbole: gewählt oder überfahren.
+const ICON_STRONG: Ink = Ink::Drawing(DrawingColor::Gray);
+
+/// Symbolfeld: im Ruhezustand der Name des Charts, sonst der getippte Text.
+fn symbol_field(
+    l: &TopBarLayout,
+    state: &TopBarState<'_>,
+    hover: Option<TopBarHit>,
+    scene: &mut Scene,
+) {
+    let s = l.scale;
+    let px = |n: f64| (n * s).round() as i64;
+    let line = i64::from(l.metrics.box_height(s));
+    let (x, y, w, h) = l.symbol_box;
+    if w <= 0 {
+        return;
+    }
+    let focused = state.search_text.is_some();
+    let mut tx = x + l.pad_x;
+    if state.can_switch {
+        let edge = match (focused, state.search_invalid, hover) {
+            (true, true, _) => Ink::Drawing(DrawingColor::Red),
+            (true, ..) => Ink::Accent,
+            (_, _, Some(TopBarHit::SymbolSearch)) => Ink::Crosshair,
+            _ => Ink::Edge,
+        };
+        ui::outlined(
+            scene,
+            l.symbol_box,
+            s,
+            ui::CONTROL_RADIUS,
+            Ink::Background,
+            edge,
+        );
+        let clip = area(x, y, w, h);
+        let cx = (tx + px(6.0)) as f64;
+        let cy = (y + h / 2) as f64 - 1.0 * s;
+        ui::ring(scene, (cx, cy), 4.5 * s, 1.4 * s, Ink::Icon, clip);
+        push_ui_line(
+            scene,
+            cx + 3.4 * s,
+            cy + 3.4 * s,
+            cx + 6.8 * s,
+            cy + 6.8 * s,
+            (1.5 * s) as f32,
+            Ink::Icon,
+            clip,
+        );
+        tx += search_icon_w(&l.stage, s);
+    }
+    let room = x + w - l.pad_x / 2 - tx;
+    let fits = |text: &str, face: Face| ui_width(text, face, l.metrics, s) <= room;
+    let (display, face, style) = match state.search_text {
+        Some("") => {
+            let long = "Symbol suchen";
+            let text = if fits(long, Face::Body) {
+                long
+            } else {
+                "Suche"
+            };
+            (text.to_owned(), Face::Body, TextStyle::Faint)
+        }
+        Some(t) => (
+            tail_fit(&format!("{t}_"), room, l.metrics, s),
+            Face::Mono,
+            if state.search_invalid {
+                TextStyle::Down
+            } else {
+                TextStyle::Crosshair
+            },
+        ),
+        None if fits(state.symbol, Face::Title) => {
+            (state.symbol.to_owned(), Face::Title, TextStyle::Strong)
+        }
+        None => (
+            crate::sidebar::shortened(state.symbol, room, |t| i64::from(l.metrics.box_width(t, s))),
+            Face::Mono,
+            TextStyle::Strong,
+        ),
+    };
+    ui::text(scene, (tx, y, room, h), line, &display, face, style);
+}
+
+/// Symbol eines Felds, 16 logische Pixel breit um `at`.
+fn field_icon(
+    scene: &mut Scene,
+    hit: TopBarHit,
+    state: &TopBarState<'_>,
+    at: (f64, f64),
+    s: f64,
+    ink: Ink,
+    clip: PlotRect,
+) {
+    let mut stroke = |a: f64, b: f64, c: f64, d: f64, weight: f64| {
+        push_ui_line(
+            scene,
+            at.0 + a * s,
+            at.1 + b * s,
+            at.0 + c * s,
+            at.1 + d * s,
+            (weight * s).max(1.0) as f32,
+            ink,
+            clip,
+        )
+    };
+    match hit {
+        TopBarHit::Settings => {
+            for (dy, knob) in [(-5.0, -3.0), (0.0, 3.0), (5.0, -2.0)] {
+                stroke(-7.0, dy, 7.0, dy, 1.4);
+                stroke(knob, dy, knob, dy, 4.6);
+            }
+        }
+        TopBarHit::ToggleList => {
+            for dy in [-5.0, 0.0, 5.0] {
+                stroke(-6.5, dy, -6.5, dy, 2.4);
+                stroke(-2.5, dy, 7.0, dy, 1.4);
+            }
+        }
+        TopBarHit::LayoutToggle => draw_mini_grid(
+            scene,
+            at.0 - 7.5 * s,
+            at.1 - 6.0 * s,
+            15.0 * s,
+            12.0 * s,
+            state.grid,
+            ink,
+            s,
+            clip,
+        ),
+        TopBarHit::ChartStyle => style_icon(scene, state.chart_style, at, s, ink, clip),
+        TopBarHit::Indicators => {
+            for (dx, dy) in [(-6.0, 3.5), (-2.0, 0.5), (2.0, 2.5), (6.0, -2.5)] {
+                stroke(dx, dy, dx, 6.5, 1.6);
+            }
+            stroke(-7.0, -1.5, -2.5, -5.0, 1.4);
+            stroke(-2.5, -5.0, 1.5, -3.0, 1.4);
+            stroke(1.5, -3.0, 7.0, -7.0, 1.4);
+        }
+        _ => {}
+    }
+}
+
+/// Symbol einer Darstellung, 16 logische Pixel breit um `at`; auch in ihrem
+/// Menü ([`crate::chart_style_menu`]).
+pub(crate) fn style_icon(
+    scene: &mut Scene,
+    style: ChartStyle,
+    at: (f64, f64),
+    s: f64,
+    ink: Ink,
+    clip: PlotRect,
+) {
+    let mut stroke = |a: f64, b: f64, c: f64, d: f64, weight: f64| {
+        push_ui_line(
+            scene,
+            at.0 + a * s,
+            at.1 + b * s,
+            at.0 + c * s,
+            at.1 + d * s,
+            (weight * s).max(1.0) as f32,
+            ink,
+            clip,
+        )
+    };
+    match style {
+        ChartStyle::Candles => {
+            for (dx, top, bottom) in [(-4.2, -1.0, 3.5), (4.2, -3.5, 1.0)] {
+                stroke(dx, top - 4.0, dx, bottom + 4.0, 1.4);
+                stroke(dx, top, dx, bottom, 5.0);
+            }
+        }
+        ChartStyle::Bars => {
+            for (dx, open, close) in [(-3.8, 3.5, -2.0), (3.8, -3.5, 2.0)] {
+                stroke(dx, -6.5, dx, 6.5, 1.5);
+                stroke(dx - 3.2, open, dx, open, 1.5);
+                stroke(dx, close, dx + 3.2, close, 1.5);
+            }
+        }
+        ChartStyle::Line | ChartStyle::Area => {
+            let area = style == ChartStyle::Area;
+            let up = if area { -1.5 } else { 0.0 };
+            for p in [(-7.0, 4.0), (-2.5, -1.5), (1.5, 1.0), (7.0, -5.0)].windows(2) {
+                stroke(p[0].0, p[0].1 + up, p[1].0, p[1].1 + up, 1.5);
+            }
+            if area {
+                stroke(-7.0, 2.5, -7.0, 6.5, 1.1);
+                stroke(-7.0, 6.5, 7.0, 6.5, 1.1);
+                stroke(7.0, 6.5, 7.0, -6.5, 1.1);
+            }
+        }
+        // Treppe aus Kerzen mit Docht nur in Laufrichtung.
+        ChartStyle::HeikinAshi => {
+            for (dx, top, bottom) in [(-5.4, 1.5, 4.5), (0.0, -1.0, 2.5), (5.4, -3.5, 0.0)] {
+                stroke(dx, top - 3.5, dx, top, 1.2);
+                stroke(dx, top, dx, bottom, 3.6);
+            }
+        }
     }
 }
 
@@ -974,6 +1169,9 @@ pub enum LayoutPopoverHit {
     SyncCrosshair,
 }
 
+/// Abstand einer Zeile vom Rand des Raster-Menüs, logisch.
+const ROW_INSET_LOGICAL: f64 = 4.0;
+
 /// Aufklappbares Layout-Menü unter dem Layout-Schalter der Kopfleiste.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutPopoverLayout {
@@ -982,8 +1180,9 @@ pub struct LayoutPopoverLayout {
     pub width: i64,
     pub height: i64,
     pad: i64,
-    pad_y: i64,
     header_h: i64,
+    /// Haarlinie zwischen Vorwahlen und Schaltern.
+    divider: Option<i64>,
     scale: f64,
     metrics: TextMetrics,
     /// `(x, y, w, h, hit)` in Fensterkoordinaten.
@@ -999,90 +1198,95 @@ impl LayoutPopoverLayout {
         metrics: TextMetrics,
         show_sync: bool,
     ) -> Option<LayoutPopoverLayout> {
+        /// Maße einer Variante, logisch; Höhen ohne Text.
+        struct Variant {
+            pad: f64,
+            gap: f64,
+            pad_y: f64,
+            cols: i64,
+            card_w: f64,
+            card_h: f64,
+        }
         let scale = normalize_scale(scale);
+        let px = |n: f64| (n * scale).round() as i64;
         let box_h = i64::from(metrics.box_height(scale));
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
-        let normal_pad = (10.0 * scale).round() as i64;
-        let normal_gap = (6.0 * scale).round() as i64;
-        let normal_pad_y = (9.0 * scale).round() as i64;
-        let compact_pad = (6.0 * scale).round().max(1.0) as i64;
-        let compact_gap = (4.0 * scale).round().max(1.0) as i64;
-        let compact_pad_y = (2.0 * scale).round().max(1.0) as i64;
-        let card_w_norm = (60.0 * scale).round() as i64;
-        let card_h_norm = (56.0 * scale).round() as i64;
-        let card_h_compact = box_h + (20.0 * scale).round() as i64;
-        let card_w_flat = (48.0 * scale).round() as i64;
-        let card_h_flat = box_h + (18.0 * scale).round() as i64;
-
+        let sep = scale.round().max(1.0) as i64;
+        let presets = LAYOUT_PRESETS.len() as i64;
         // Reguläres 4×2-Popover; in sehr niedrigen einzeiligen Rastern (z. B.
         // 2×1 bei 193 px Höhe) schaltet das Popover auf kompakte Abstände bzw.
         // einzeilige Kartenreihe um, damit alle Presets und Sync-Schalter
         // erreichbar bleiben.
-        let presets = LAYOUT_PRESETS.len() as i64;
-        let candidates = [
-            (
-                normal_pad,
-                normal_gap,
-                normal_pad_y,
-                4i64,
-                card_w_norm,
-                card_h_norm,
-            ),
-            (
-                compact_pad,
-                compact_gap,
-                compact_pad_y,
-                4i64,
-                card_w_norm,
-                card_h_compact,
-            ),
-            (
-                compact_pad,
-                compact_gap,
-                compact_pad_y,
-                presets,
-                card_w_flat,
-                card_h_flat,
-            ),
+        let variants = [
+            Variant {
+                pad: 12.0,
+                gap: 4.0,
+                pad_y: 8.0,
+                cols: 4,
+                card_w: 62.0,
+                card_h: 42.0,
+            },
+            Variant {
+                pad: 6.0,
+                gap: 4.0,
+                pad_y: 2.0,
+                cols: 4,
+                card_w: 62.0,
+                card_h: 20.0,
+            },
+            Variant {
+                pad: 6.0,
+                gap: 4.0,
+                pad_y: 2.0,
+                cols: presets,
+                card_w: 48.0,
+                card_h: 18.0,
+            },
         ];
-        let mut chosen = None;
-        for (pad, gap, pad_y, cols, card_w, card_h) in candidates {
-            let header_h = box_h + 2 * pad_y;
-            let rows = (presets + cols - 1) / cols;
-            let grid_w = cols * card_w + (cols - 1) * gap;
-            let grid_h = rows * card_h + (rows - 1) * gap;
-            let sync_row_h = box_h + 2 * pad_y;
-            let sync_h = if show_sync { 3 * sync_row_h + gap } else { 0 };
-            let w = grid_w + 2 * pad;
-            let h = header_h + pad + grid_h + sync_h + pad;
-            if w <= ww && h <= wh {
-                chosen = Some((
-                    pad, gap, pad_y, header_h, cols, card_w, card_h, grid_w, grid_h, sync_row_h, w,
-                    h,
-                ));
-                break;
-            }
-        }
-        let (pad, gap, pad_y, header_h, cols, card_w, card_h, grid_w, grid_h, sync_row_h, w, h) =
-            chosen?;
+        let size = |v: &Variant| {
+            let rows = (presets + v.cols - 1) / v.cols;
+            let grid_w = v.cols * px(v.card_w) + (v.cols - 1) * px(v.gap);
+            let grid_h = rows * (box_h + px(v.card_h)) + (rows - 1) * px(v.gap);
+            let head = box_h + 2 * px(v.pad_y);
+            let sync_h = if show_sync {
+                2 * px(v.gap) + sep + 3 * (box_h + 2 * px(v.pad_y))
+            } else {
+                0
+            };
+            (
+                grid_h,
+                grid_w + 2 * px(v.pad),
+                head + grid_h + sync_h + px(v.pad),
+            )
+        };
+        let v = variants.iter().find(|v| {
+            let (_, w, h) = size(v);
+            w <= ww && h <= wh
+        })?;
+        let (grid_h, w, h) = size(v);
+        let (pad, gap, header_h) = (px(v.pad), px(v.gap), box_h + 2 * px(v.pad_y));
+        let (card_w, card_h) = (px(v.card_w), box_h + px(v.card_h));
         let (ax, ay, aw, ah) = anchor;
-        let margin = (4.0 * scale).round() as i64;
+        let margin = px(4.0);
         let mx = margin.min((ww - w).max(0) / 2);
         let my = margin.min((wh - h).max(0) / 2);
         let x0 = (ax + aw - w).clamp(mx, ww - w - mx);
-        let y0 = (ay + ah + (4.0 * scale).round() as i64).clamp(my, wh - h - my);
+        let y0 = (ay + ah + px(POPOVER_GAP_LOGICAL)).clamp(my, wh - h - my);
 
-        let mut items = Vec::with_capacity(LAYOUT_PRESETS.len() + if show_sync { 3 } else { 0 });
-        let grid_top = y0 + header_h + pad;
+        let mut items = Vec::with_capacity(LAYOUT_PRESETS.len() + 3);
+        let grid_top = y0 + header_h;
         for (i, &g) in LAYOUT_PRESETS.iter().enumerate() {
-            let col = i as i64 % cols;
-            let row = i as i64 / cols;
+            let col = i as i64 % v.cols;
+            let row = i as i64 / v.cols;
             let cx = x0 + pad + col * (card_w + gap);
             let cy = grid_top + row * (card_h + gap);
             items.push((cx, cy, card_w, card_h, LayoutPopoverHit::Grid(g)));
         }
-        if show_sync {
-            let sy = grid_top + grid_h + gap;
+        let divider = show_sync.then_some(grid_top + grid_h + gap);
+        if let Some(line) = divider {
+            // Bis nahe an den Rand des Menüs, wie die Zeilen anderer Menüs.
+            let inner = px(ROW_INSET_LOGICAL);
+            let top = line + sep + gap;
             for (k, hit) in [
                 LayoutPopoverHit::SyncToggle,
                 LayoutPopoverHit::SyncSymbol,
@@ -1091,13 +1295,8 @@ impl LayoutPopoverLayout {
             .into_iter()
             .enumerate()
             {
-                items.push((
-                    x0 + pad,
-                    sy + k as i64 * sync_row_h,
-                    grid_w,
-                    sync_row_h,
-                    hit,
-                ));
+                let y = top + k as i64 * header_h;
+                items.push((x0 + inner, y, w - 2 * inner, header_h, hit));
             }
         }
 
@@ -1107,8 +1306,8 @@ impl LayoutPopoverLayout {
             width: w,
             height: h,
             pad,
-            pad_y,
             header_h,
+            divider,
             scale,
             metrics,
             items,
@@ -1142,108 +1341,94 @@ pub fn layout_popover_scene(
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
-    let pad = l.pad;
+    let px = |n: f64| (n * l.scale).round() as i64;
     let box_h = i64::from(l.metrics.box_height(l.scale));
-    let header_h = l.header_h;
-    let clip = area(l.x0, l.y0, l.width, l.height);
 
     ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
-    scene
-        .overlays
-        .extend(overlay(l.x0, l.y0 + header_h, l.width, sep, Ink::Axis));
+    if let Some(y) = l.divider {
+        scene.overlays.extend(overlay(
+            l.x0 + l.pad,
+            y,
+            l.width - 2 * l.pad,
+            sep,
+            Ink::Axis,
+        ));
+    }
     ui::text(
         scene,
-        (l.x0 + pad, l.y0, l.width - 2 * pad, header_h),
+        (l.x0 + l.pad, l.y0, l.width - 2 * l.pad, l.header_h),
         box_h,
-        "Chart-Raster",
-        Face::Title,
-        TextStyle::Strong,
+        "Raster",
+        Face::Caption,
+        TextStyle::Normal,
     );
 
     for &(ix, iy, iw, ih, hit) in &l.items {
+        let rect = (ix, iy, iw, ih);
         let is_hover = hover == Some(hit);
-        match hit {
+        let (on, caption) = match hit {
             LayoutPopoverHit::Grid(g) => {
-                let chosen = g == current;
-                let bg = if chosen {
-                    Ink::ActiveCell
-                } else if is_hover {
-                    Ink::HoverBack
+                let control = Control::choice(g == current);
+                if let Some(back) = control.back(is_hover) {
+                    ui::surface(scene, rect, l.scale, ui::CONTROL_RADIUS, back);
+                }
+                // Symbol und Name als Block in der Mitte der Karte.
+                let icon_h = ((ih - box_h) as f64 - 4.0 * l.scale).clamp(0.0, 16.0 * l.scale);
+                let icon_w = icon_h * 1.5;
+                let gap = (((ih - box_h) as f64 - icon_h) / 3.0).min(6.0 * l.scale);
+                let top = iy as f64 + ((ih - box_h) as f64 - icon_h - gap) * 0.5;
+                let ink = if g == current || is_hover {
+                    ICON_STRONG
                 } else {
-                    Ink::Background
+                    Ink::Icon
                 };
-                ui::outlined(
+                draw_mini_grid(
                     scene,
-                    (ix, iy, iw, ih),
+                    ix as f64 + (iw as f64 - icon_w) * 0.5,
+                    top,
+                    icon_w,
+                    icon_h,
+                    g,
+                    ink,
                     l.scale,
-                    8.0,
-                    bg,
-                    if chosen { Ink::Accent } else { Ink::Axis },
-                );
-                let pad_b = if ih >= (42.0 * l.scale).round() as i64 {
-                    (3.0 * l.scale).round() as i64
-                } else {
-                    (2.0 * l.scale).round().max(1.0) as i64
-                };
-                let label_y = iy + ih - box_h - pad_b;
-                let avail_icon = (label_y - iy - (4.0 * l.scale).round() as i64).max(0) as f64;
-                let icon_h = avail_icon.min(16.0 * l.scale);
-                let icon_w = (icon_h * 1.5).min(24.0 * l.scale);
-                let gx = ix as f64 + (iw as f64 - icon_w) * 0.5;
-                let gy = iy as f64 + ((label_y - iy) as f64 - icon_h) * 0.5;
-                let icon_ink = if chosen {
-                    Ink::Accent
-                } else if is_hover {
-                    Ink::Drawing(DrawingColor::Gray)
-                } else {
-                    Ink::Crosshair
-                };
-                draw_mini_grid(scene, gx, gy, icon_w, icon_h, g, icon_ink, l.scale, clip);
-                let text = g.label();
-                let tw = i64::from(l.metrics.box_width(&text, l.scale));
-                scene.labels.extend(label(
-                    &text,
-                    ix + (iw - tw) / 2,
-                    label_y,
-                    if chosen {
-                        TextStyle::Crosshair
-                    } else {
-                        TextStyle::Normal
-                    },
                     area(ix, iy, iw, ih),
-                ));
-            }
-            LayoutPopoverHit::SyncToggle
-            | LayoutPopoverHit::SyncSymbol
-            | LayoutPopoverHit::SyncCrosshair => {
-                let rect = (ix, iy, iw, ih);
-                ui::menu_row(scene, rect, l.scale, false, is_hover);
-                let (on, caption) = match hit {
-                    LayoutPopoverHit::SyncToggle => (sync.size, "Zeitraum synchron (alle)"),
-                    LayoutPopoverHit::SyncSymbol => (sync.symbol, "Symbol synchron"),
-                    LayoutPopoverHit::SyncCrosshair => (sync.crosshair, "Fadenkreuz synchron"),
-                    LayoutPopoverHit::Grid(_) => unreachable!(),
-                };
-                let inner = ui::inset(rect, (8.0 * l.scale).round() as i64, 0);
-                ui::switch(scene, inner, l.scale, on);
+                );
+                let label_y = (top + icon_h + gap).round() as i64;
                 ui::text(
                     scene,
-                    inner,
+                    (ix, label_y, iw, box_h),
                     box_h,
-                    caption,
-                    Face::Body,
-                    if on {
-                        TextStyle::Crosshair
-                    } else {
-                        TextStyle::Normal
-                    },
+                    &g.label(),
+                    Face::Button,
+                    control.style(is_hover),
                 );
+                continue;
             }
+            LayoutPopoverHit::SyncToggle => (sync.size, "Gleiche Kerzengröße"),
+            LayoutPopoverHit::SyncSymbol => (sync.symbol, "Gleiches Symbol"),
+            LayoutPopoverHit::SyncCrosshair => (sync.crosshair, "Gemeinsames Fadenkreuz"),
+        };
+        if is_hover {
+            ui::surface(scene, rect, l.scale, ui::ROW_RADIUS, Ink::HoverBack);
         }
+        let inner = ui::inset(rect, l.pad - px(ROW_INSET_LOGICAL), 0);
+        ui::switch(scene, inner, l.scale, on);
+        ui::text(scene, inner, box_h, caption, Face::Body, TextStyle::Strong);
     }
 }
 
-/// Aufklappbare Suchliste direkt unter dem Symbolfeld der Kopfleiste.
+/// Spalten einer Trefferzeile, getrennt durch zwei oder mehr Leerzeichen:
+/// Symbol, Art mit Börse und Name.
+fn choice_columns(text: &str) -> (&str, &str, String) {
+    let mut parts = text.split("  ").map(str::trim).filter(|p| !p.is_empty());
+    let symbol = parts.next().unwrap_or_default();
+    let kind = parts.next().unwrap_or_default();
+    (symbol, kind, parts.collect::<Vec<_>>().join(" "))
+}
+
+/// Aufklappbare Suchliste direkt unter dem Symbolfeld der Kopfleiste. Mit
+/// Treffern steht der Hinweis als Fußzeile darunter, sonst allein, je Zeile
+/// (`\n`) eine Zeile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchDropdownLayout {
     pub x0: i64,
@@ -1252,7 +1437,16 @@ pub struct SearchDropdownLayout {
     pub height: i64,
     row_h: i64,
     pad_x: i64,
-    pad_y: i64,
+    /// Beginn der zweiten Spalte ab `x0`: Name bzw. Erklärung.
+    second_x: i64,
+    /// Breite der Spalte mit Art und Börse am rechten Rand.
+    kind_w: i64,
+    /// Oberkante der Fußzeile.
+    foot: Option<i64>,
+    /// Höhe der Fußzeile und einer Hinweiszeile.
+    note_h: i64,
+    /// Anzahl der Hinweiszeilen ohne Treffer.
+    notes: usize,
     scale: f64,
     metrics: TextMetrics,
     /// Klickbare Trefferzeilen `(y_top, choice_index)`.
@@ -1260,9 +1454,9 @@ pub struct SearchDropdownLayout {
 }
 
 impl SearchDropdownLayout {
-    /// Baut die Suchliste unter `symbol_box`. `rows_count` ist die Zahl der
-    /// klickbaren Trefferzeilen; ohne Treffer zeigt das Feld eine kurze
-    /// Hilfe- oder Hinweiszeile.
+    /// Baut die Suchliste unter `symbol_box`. `choice_texts` sind die
+    /// klickbaren Treffer mit Spalten wie `AAPL  Aktie · NASDAQ  APPLE INC`,
+    /// getrennt durch zwei Leerzeichen; ohne Treffer steht nur `header_text`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         symbol_box: (i64, i64, i64, i64),
@@ -1275,47 +1469,78 @@ impl SearchDropdownLayout {
         choice_texts: &[&str],
     ) -> Option<SearchDropdownLayout> {
         let scale = normalize_scale(scale);
-        let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
-        let pad_y = (if f64::from(win_h) >= 450.0 * scale {
-            9.0
-        } else {
-            PAD_Y_LOGICAL
-        } * scale)
-            .round() as i64;
+        let px = |n: f64| (n * scale).round() as i64;
+        let roomy = f64::from(win_h) >= 450.0 * scale;
         let box_h = i64::from(metrics.box_height(scale));
-        let row_h = box_h + 2 * pad_y;
-        let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
+        let row_h = box_h + 2 * px(if roomy { 8.0 } else { PAD_Y_LOGICAL });
+        let note_h = box_h + 2 * px(if roomy { 6.0 } else { PAD_Y_LOGICAL });
+        // Rand des Menüs 4 px, darin 8 px bis zum Text.
+        let (inner, pad_x) = (px(4.0), px(12.0));
+        let text_w = |t: &str, face: Face| ui_width(t, face, metrics, scale);
+        let widest = |w: &mut dyn Iterator<Item = i64>| w.max().unwrap_or(0);
 
-        let mut max_w = symbol_box.2.max(text_w(header_text) + 2 * pad_x);
-        for &c in choice_texts {
-            max_w = max_w.max(text_w(c) + 3 * pad_x);
-        }
+        let (first, rest, kind_w) = if choice_texts.is_empty() {
+            let split = || header_text.lines().map(help_columns);
+            let first = split().filter_map(|(a, _)| a);
+            (
+                widest(&mut first.map(|t| text_w(t, Face::Body))),
+                widest(&mut split().map(|(_, b)| text_w(b, Face::Body))),
+                0,
+            )
+        } else {
+            let all = || choice_texts.iter().map(|&t| choice_columns(t));
+            let kind = widest(&mut all().map(|c| text_w(c.1, Face::Caption)));
+            let name = widest(&mut all().map(|c| text_w(&c.2, Face::Body)));
+            let name = if name > 0 { name + px(24.0) } else { 0 };
+            (
+                widest(&mut all().map(|c| text_w(c.0, Face::Title))),
+                name + kind,
+                kind,
+            )
+        };
+        let second_x = pad_x + if first > 0 { first + px(16.0) } else { 0 };
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
-        let margin = (4.0 * scale).round() as i64;
-        let w = max_w.min((ww - 2 * margin).max(0));
-        if w <= 2 * pad_x || bar_bottom >= wh {
+        let margin = px(4.0);
+        let foot_w = match choice_texts {
+            [] => 0,
+            _ => text_w(header_text, Face::Caption) + 2 * pad_x,
+        };
+        let w = symbol_box
+            .2
+            .max(second_x + rest + pad_x)
+            .max(foot_w)
+            .min((ww - 2 * margin).max(0));
+        let y0 = bar_bottom + margin;
+        if w <= 2 * pad_x || y0 >= wh {
             return None;
         }
         let mx = margin.min((ww - w).max(0) / 2);
         let x0 = symbol_box.0.clamp(mx, ww - w - mx);
-        let y0 = bar_bottom;
-        let avail_h = (wh - y0 - margin).max(0);
         let sep = scale.round().max(1.0) as i64;
-        let head_h = if header_text.is_empty() {
-            0
+        let avail = wh - y0 - margin - 2 * inner;
+
+        let mut rows = Vec::new();
+        let (mut notes, mut foot) = (0, None);
+        let body = if choice_texts.is_empty() {
+            notes = header_text
+                .lines()
+                .count()
+                .min((avail / note_h).max(0) as usize);
+            notes as i64 * note_h
         } else {
-            row_h + sep
+            let shown = choice_texts.len().min((avail / row_h).max(0) as usize);
+            rows.extend((0..shown).map(|i| (y0 + inner + i as i64 * row_h, i)));
+            shown as i64 * row_h
         };
-        if avail_h < head_h.max(row_h) {
+        if body <= 0 {
             return None;
         }
-        let max_rows = ((avail_h - head_h) / row_h).max(0) as usize;
-        let shown = choice_texts.len().min(max_rows);
-        let mut rows = Vec::with_capacity(shown);
-        for idx in 0..shown {
-            rows.push((y0 + head_h + idx as i64 * row_h, idx));
+        let mut h = body + 2 * inner;
+        // Die Fußzeile nimmt keinem Treffer den Platz.
+        if !rows.is_empty() && !header_text.is_empty() && body + sep + note_h <= avail {
+            foot = Some(y0 + inner + body + inner);
+            h += sep + note_h;
         }
-        let h = (head_h + shown as i64 * row_h + sep).min(avail_h);
         Some(SearchDropdownLayout {
             x0,
             y0,
@@ -1323,7 +1548,11 @@ impl SearchDropdownLayout {
             height: h,
             row_h,
             pad_x,
-            pad_y,
+            second_x,
+            kind_w,
+            foot,
+            note_h,
+            notes,
             scale,
             metrics,
             rows,
@@ -1347,6 +1576,14 @@ impl SearchDropdownLayout {
     }
 }
 
+/// Eine Hinweiszeile: Beispiel und Erklärung oder nur ein Satz.
+fn help_columns(line: &str) -> (Option<&str>, &str) {
+    match line.split_once("  ") {
+        Some((example, meaning)) => (Some(example.trim()), meaning.trim()),
+        None => (None, line.trim()),
+    }
+}
+
 /// Zeichnet die Suchliste unter dem Symbolfeld.
 #[allow(clippy::too_many_arguments)]
 pub fn search_dropdown_scene(
@@ -1361,54 +1598,85 @@ pub fn search_dropdown_scene(
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let sep = l.scale.round().max(1.0) as i64;
+    let px = |n: f64| (n * l.scale).round() as i64;
+    let box_h = i64::from(l.metrics.box_height(l.scale));
+    let text_w = |t: &str, face: Face| ui_width(t, face, l.metrics, l.scale);
+    let right = l.x0 + l.width - l.pad_x;
+    let text = |scene: &mut Scene, (x, y, w, h): UiBox, value: &str, face, style| {
+        let value = crate::sidebar::shortened(value, w, |t| text_w(t, face));
+        ui::text(scene, (x, y, w, h), box_h, &value, face, style);
+    };
     ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
 
-    if !header_text.is_empty() {
-        let style = if header_error {
-            TextStyle::Down
-        } else {
-            TextStyle::Normal
-        };
-        scene.labels.extend(label(
-            header_text,
-            l.x0 + l.pad_x,
-            l.y0 + l.pad_y,
-            style,
-            area(l.x0, l.y0, l.width - l.pad_x, l.row_h),
-        ));
-        if !l.rows.is_empty() {
-            scene
-                .overlays
-                .extend(overlay(l.x0, l.y0 + l.row_h, l.width, sep, Ink::Axis));
+    let tone = |calm| if header_error { TextStyle::Down } else { calm };
+    for (i, line) in header_text.lines().take(l.notes).enumerate() {
+        let y = l.y0 + px(4.0) + i as i64 * l.note_h;
+        let (example, meaning) = help_columns(line);
+        let mut x = l.x0 + l.pad_x;
+        if let Some(example) = example {
+            let rect = (x, y, l.second_x - l.pad_x, l.note_h);
+            text(scene, rect, example, Face::Body, TextStyle::Strong);
+            x = l.x0 + l.second_x;
         }
+        let rect = (x, y, right - x, l.note_h);
+        text(scene, rect, meaning, Face::Body, tone(TextStyle::Normal));
+    }
+    if let Some(y) = l.foot {
+        scene
+            .overlays
+            .extend(overlay(l.x0 + sep, y, l.width - 2 * sep, sep, Ink::Axis));
+        let rect = (l.x0 + l.pad_x, y + sep, l.width - 2 * l.pad_x, l.note_h);
+        text(
+            scene,
+            rect,
+            header_text,
+            Face::Caption,
+            tone(TextStyle::Faint),
+        );
     }
 
-    let accent_w = (2.0 * l.scale).round().max(1.0) as i64;
     for &(ry, idx) in &l.rows {
-        let Some(&text) = choice_texts.get(idx) else {
+        let Some(&choice) = choice_texts.get(idx) else {
             continue;
         };
         let is_sel = selected == Some(idx);
-        let is_hover = hover == Some(idx);
         ui::menu_row(
             scene,
             (l.x0, ry, l.width, l.row_h),
             l.scale,
             is_sel,
-            is_hover,
+            hover == Some(idx),
         );
-        let style = if is_sel || is_hover {
-            TextStyle::Crosshair
-        } else {
-            TextStyle::Strong
-        };
-        scene.labels.extend(label(
-            text,
-            l.x0 + l.pad_x + accent_w,
-            ry + l.pad_y,
-            style,
-            area(l.x0, ry, l.width - l.pad_x, l.row_h),
-        ));
+        let (symbol, kind, name) = choice_columns(choice);
+        let left = l.x0 + l.pad_x;
+        let symbol_w = (l.second_x - l.pad_x).min(right - left);
+        text(
+            scene,
+            (left, ry, symbol_w, l.row_h),
+            symbol,
+            Face::Title,
+            TextStyle::Strong,
+        );
+        let name_x = l.x0 + l.second_x;
+        // Art und Börse behalten ihre Spalte; der Name weicht ihnen.
+        let kind_w = l.kind_w.min((right - name_x).max(0));
+        text(
+            scene,
+            (right - kind_w, ry, kind_w, l.row_h),
+            kind,
+            Face::Caption,
+            // Auf der grauen Auswahl ist zurückgenommener Text zu schwach.
+            if is_sel {
+                TextStyle::Normal
+            } else {
+                TextStyle::Faint
+            },
+        );
+        let name_w = right - kind_w - px(16.0) - name_x;
+        if name_w >= px(24.0) {
+            let rect = (name_x, ry, name_w, l.row_h);
+            text(scene, rect, &name, Face::Body, TextStyle::Normal);
+        }
     }
 }
 
@@ -1597,10 +1865,10 @@ mod tests {
     }
 
     #[test]
-    fn the_smallest_stacked_window_keeps_the_size_and_drops_extras() {
+    fn the_smallest_stacked_window_keeps_every_field_and_drops_labels() {
         // Gestapeltes 1×2-Live-Raster in der kleinsten Fensterbreite
-        // (398 logische px), 5m aktiv: ETH, Darstellung und der Text des
-        // Layout-Schalters weichen, Kerzengröße und Indikatoren bleiben.
+        // (398 logische px), 5m aktiv: Die Beschriftungen weichen, aber jedes
+        // Feld bleibt erreichbar. Noch schmaler geht zuerst ETH.
         let st = TopBarState {
             bar_size: Some(BarSize::M5),
             ..state(Grid::new(1, 2).unwrap())
@@ -1609,19 +1877,33 @@ mod tests {
             let w = (398.0 * scale) as u32;
             let l = TopBarLayout::new(w, 1400, scale, METRICS, &st).unwrap();
             let hits: Vec<TopBarHit> = l.fields.iter().map(|f| f.4).collect();
-            assert!(hits.contains(&TopBarHit::BarSize(BarSize::M5)), "{hits:?}");
-            assert!(hits.contains(&TopBarHit::Indicators));
-            assert!(hits.contains(&TopBarHit::LayoutToggle));
-            assert!(!hits.contains(&TopBarHit::ExtendedHours));
-            assert!(l.chart_style_box.is_none());
-            assert!(!l.layout_text);
+            for hit in [
+                TopBarHit::SymbolSearch,
+                TopBarHit::BarSize(BarSize::M5),
+                TopBarHit::SyncToggle,
+                TopBarHit::ExtendedHours,
+                TopBarHit::ChartStyle,
+                TopBarHit::Indicators,
+                TopBarHit::LayoutToggle,
+                TopBarHit::ToggleList,
+                TopBarHit::Settings,
+            ] {
+                assert!(hits.contains(&hit), "{hit:?} fehlt in {hits:?}");
+            }
+            let less = TopBarLayout::new((370.0 * scale) as u32, 1400, scale, METRICS, &st);
+            let hits: Vec<TopBarHit> = less.unwrap().fields.iter().map(|f| f.4).collect();
+            assert!(!hits.contains(&TopBarHit::ExtendedHours), "{hits:?}");
+            assert!(hits.contains(&TopBarHit::BarSize(BarSize::M5)));
+            assert!(hits.contains(&TopBarHit::ChartStyle));
+            assert!(l.chart_style_short);
+            assert_eq!(l.stage.grid, Show::Short);
             let mut scene = Scene::default();
             topbar_scene(&l, &st, None, &mut scene);
             assert!(!scene.labels.iter().any(|t| t.text == "1×2"));
             // Breit: alles mit Text.
             let wide =
                 TopBarLayout::new((1200.0 * scale) as u32, 1400, scale, METRICS, &st).unwrap();
-            assert!(wide.layout_text);
+            assert_eq!(wide.stage.grid, Show::Text);
             let mut scene = Scene::default();
             topbar_scene(&wide, &st, None, &mut scene);
             assert!(scene.labels.iter().any(|t| t.text == "1×2"));
@@ -1631,8 +1913,8 @@ mod tests {
     #[test]
     fn the_continuous_switch_takes_the_place_of_eth_and_yields_like_it() {
         // Futures-Wurzel: „fortl.“ statt ETH, an derselben Stelle vor der
-        // Darstellung; aktiv mit Akzent, im knappen Fenster weicht es wie
-        // ETH vor der aktiven Kerzengröße.
+        // Darstellung; aktiv mit grauer Fläche, im knappen Fenster weicht es
+        // wie ETH vor der aktiven Kerzengröße.
         let eth = TopBarState {
             bar_size: Some(BarSize::M5),
             ..state(Grid::ONE)
@@ -1678,7 +1960,7 @@ mod tests {
             assert_eq!(
                 text.style,
                 if on {
-                    TextStyle::Crosshair
+                    TextStyle::Strong
                 } else {
                     TextStyle::Normal
                 }
@@ -1687,7 +1969,7 @@ mod tests {
                 !scene
                     .labels
                     .iter()
-                    .any(|t| matches!(t.text.as_str(), ETH_LABEL | "Vor-/Nachbörse"))
+                    .any(|t| matches!(t.text.as_str(), ETH_LABEL | "Vor- und Nachbörse"))
             );
             let medium =
                 TopBarLayout::new((1000.0 * scale) as u32, 1400, scale, METRICS, &fut).unwrap();
@@ -1695,7 +1977,7 @@ mod tests {
             topbar_scene(&medium, &fut, None, &mut compact);
             assert!(compact.labels.iter().any(|l| l.text == CONTINUOUS_LABEL));
             // Knapp: wie ETH weg, die aktive Kerzengröße bleibt.
-            let narrow = (398.0 * scale) as u32;
+            let narrow = (330.0 * scale) as u32;
             let l = TopBarLayout::new(narrow, 1400, scale, METRICS, &fut).unwrap();
             let hits: Vec<TopBarHit> = l.fields.iter().map(|f| f.4).collect();
             assert!(!hits.contains(&TopBarHit::Continuous), "{hits:?}");
@@ -1769,20 +2051,24 @@ mod tests {
         // Bildprüfung Formeln: Das Feld wuchs mit dem Namen, verdrängte die
         // Kerzengrößen bis auf `1m` und `5m` und sprang beim Klick ins Feld
         // (leere Eingabe) und beim Tippen. Jetzt höchstens
-        // `SYMBOL_MAX_CHARS` Zeichen, in Ruhe und beim Tippen gleich breit.
+        // `SYMBOL_MAX_CHARS` Zeichen, in Ruhe und beim Tippen gleich breit;
+        // wird es enger, weicht das Feld bis `SYMBOL_MIN_CHARS`.
         let formula = "(AAPL+MSFT+GOOGL+AMZN+META+NVDA)/6*0.1234+1000.5";
-        for scale in [1.0, 2.0] {
-            let w = (900.0 * scale) as u32;
+        for (lw, scale) in [(900.0, 1.0), (900.0, 2.0), (1300.0, 1.0), (1300.0, 2.0)] {
+            let w = (lw * scale) as u32;
             let rest = TopBarState {
                 symbol: formula,
                 ..state(Grid::ONE)
             };
             let l = TopBarLayout::new(w, 1400, scale, METRICS, &rest).unwrap();
             let chars_w = |n: usize| (n as f64 * METRICS.advance * scale).ceil() as i64;
-            let field = 2 * l.pad_x
-                + (if l.roomy { 24.0 } else { 18.0 } * scale).round() as i64
-                + chars_w(SYMBOL_MAX_CHARS);
-            assert_eq!(l.symbol_box.2, field, "{scale}");
+            let field = |n| 2 * l.pad_x + search_icon_w(&l.stage, scale) + chars_w(n);
+            if lw > 1000.0 {
+                assert_eq!(l.symbol_box.2, field(SYMBOL_MAX_CHARS), "{scale}");
+            } else {
+                let range = field(SYMBOL_MIN_CHARS)..=field(SYMBOL_MAX_CHARS);
+                assert!(range.contains(&l.symbol_box.2), "{scale}");
+            }
             let sizes = size_fields(&l);
             let shown: Vec<BarSize> = sizes.iter().map(|s| s.1).collect();
             assert_eq!(shown, BarSize::ALL, "{scale}");
@@ -1806,8 +2092,8 @@ mod tests {
 
     #[test]
     fn a_normal_symbol_keeps_its_field_while_typing() {
-        // Bis `SYMBOL_MIN_CHARS` Zeichen wie bisher: das Feld für 10
-        // Zeichen; auch ein langer getippter Text verschiebt nichts.
+        // Bis `SYMBOL_MIN_CHARS` Zeichen ist das Feld gleich breit; auch ein
+        // langer getippter Text verschiebt nichts.
         for scale in [1.0, 2.0] {
             let w = (1200.0 * scale) as u32;
             for symbol in ["SPY", "BRK B", "ESZ6@CME", "ABCDEFGHIJ"] {
@@ -1817,9 +2103,8 @@ mod tests {
                 };
                 let l = TopBarLayout::new(w, 1400, scale, METRICS, &rest).unwrap();
                 let chars_w = |n: usize| (n as f64 * METRICS.advance * scale).ceil() as i64;
-                let field = 2 * l.pad_x
-                    + (if l.roomy { 24.0 } else { 18.0 } * scale).round() as i64
-                    + chars_w(if l.wide { 13 } else { 10 });
+                let field =
+                    2 * l.pad_x + search_icon_w(&l.stage, scale) + chars_w(SYMBOL_MIN_CHARS);
                 assert_eq!(l.symbol_box.2, field, "{scale} {symbol}");
                 let mut scene = Scene::default();
                 topbar_scene(&l, &rest, None, &mut scene);
@@ -1870,30 +2155,47 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_bar_shows_the_style_as_a_short_label() {
-        let mut st = state(Grid::ONE);
-        st.chart_style = ChartStyle::HeikinAshi;
+    fn a_narrow_bar_shows_the_style_as_its_own_icon() {
         for scale in [1.0, 2.0] {
-            let wide =
-                TopBarLayout::new((1200.0 * scale) as u32, 1400, scale, METRICS, &st).unwrap();
-            assert!(!wide.chart_style_short);
-            let narrow =
-                TopBarLayout::new((500.0 * scale) as u32, 1400, scale, METRICS, &st).unwrap();
-            assert!(narrow.chart_style_short);
-            let (_, _, nw, _) = narrow.chart_style_box.unwrap();
-            assert!(nw < wide.chart_style_box.unwrap().2);
-            let mut scene = Scene::default();
-            topbar_scene(&narrow, &st, None, &mut scene);
-            assert!(scene.labels.iter().any(|t| t.text == "HA"));
-            assert!(!scene.labels.iter().any(|t| t.text == "Heikin-Ashi"));
-            // Tippen verschiebt das Feld nicht.
-            let typing = TopBarState {
-                search_text: Some("SEHR LANGER SUCHTEXT"),
-                ..st.clone()
-            };
-            let t =
-                TopBarLayout::new((500.0 * scale) as u32, 1400, scale, METRICS, &typing).unwrap();
-            assert_eq!(t.chart_style_box, narrow.chart_style_box);
+            let mut icons: Vec<Vec<Stroke>> = Vec::new();
+            for style in ChartStyle::ALL {
+                let mut st = state(Grid::ONE);
+                st.chart_style = style;
+                let wide =
+                    TopBarLayout::new((1200.0 * scale) as u32, 1400, scale, METRICS, &st).unwrap();
+                assert!(!wide.chart_style_short);
+                let w = (500.0 * scale) as u32;
+                let narrow = TopBarLayout::new(w, 1400, scale, METRICS, &st).unwrap();
+                assert!(narrow.chart_style_short);
+                let (nx, _, nw, _) = narrow.chart_style_box.unwrap();
+                assert!(nw < wide.chart_style_box.unwrap().2);
+                let mut scene = Scene::default();
+                topbar_scene(&narrow, &st, None, &mut scene);
+                // Kein Kürzel; das Symbol liegt im Feld und ist je Art ein
+                // eigenes, der Tooltip nennt den Namen.
+                assert!(!scene.labels.iter().any(|t| t.text == style.label()));
+                assert!(!scene.labels.iter().any(|t| t.text == style.short_label()));
+                let icon: Vec<Stroke> = scene
+                    .ui_strokes
+                    .into_iter()
+                    .filter(|k| i64::from(k.clip.x0) == nx)
+                    .collect();
+                assert!(!icon.is_empty() && !icons.contains(&icon), "{style:?}");
+                assert!(
+                    icon.iter()
+                        .all(|k| k.x0 >= nx as f32 && k.x1.max(k.x0) <= (nx + nw) as f32)
+                );
+                icons.push(icon);
+                let tip = narrow.tooltip_at((nx + 2) as f64, 20.0 * scale, &st);
+                assert!(tip.unwrap().1.ends_with(style.label()));
+                // Tippen verschiebt das Feld nicht.
+                let typing = TopBarState {
+                    search_text: Some("SEHR LANGER SUCHTEXT"),
+                    ..st.clone()
+                };
+                let t = TopBarLayout::new(w, 1400, scale, METRICS, &typing).unwrap();
+                assert_eq!(t.chart_style_box, narrow.chart_style_box);
+            }
         }
     }
 
@@ -1908,34 +2210,83 @@ mod tests {
             l.hit((cx + cw / 2) as f64, (cy + ch / 2) as f64),
             Some(TopBarHit::ChartStyle)
         );
-        // So breit wie der längste Name: gleich für jede Darstellung.
-        assert_eq!(
-            cw,
-            i64::from(METRICS.box_width("Heikin-Ashi", 1.0)) + 16 + 22
-        );
         for style in ChartStyle::ALL {
             st.chart_style = style;
             let other = TopBarLayout::new(1200, 700, 1.0, METRICS, &st).unwrap();
-            assert_eq!(other.chart_style_box, l.chart_style_box);
+            // Das Feld ist so breit wie sein Name; alle anderen Felder
+            // bleiben beim Wechsel stehen.
+            let (ox, _, ow, _) = other.chart_style_box.unwrap();
+            assert_eq!(ox + ow, cx + cw);
+            assert_eq!(
+                ow,
+                20 + 16 + 7 + ui_width(style.label(), Face::Button, METRICS, 1.0) + 6 + 8
+            );
+            let rest = |l: &TopBarLayout| -> Vec<_> {
+                let mut f = l.fields.clone();
+                f.retain(|f| f.4 != TopBarHit::ChartStyle);
+                f
+            };
+            assert_eq!(rest(&other), rest(&l));
             let mut scene = Scene::default();
             topbar_scene(&other, &st, None, &mut scene);
             assert!(scene.labels.iter().any(|t| t.text == style.label()));
         }
-        // Offen: Rahmen in Akzentfarbe.
-        st.chart_style_open = true;
-        let mut scene = Scene::default();
-        topbar_scene(&l, &st, None, &mut scene);
-        assert!(
-            scene
-                .overlays
-                .iter()
-                .any(|o| o.ink == Ink::Accent && i64::from(o.x) == cx)
-        );
         let tip = l.tooltip_at((cx + 2) as f64, (cy + 2) as f64, &st);
         assert!(tip.is_some_and(|(_, t)| t.contains("Heikin-Ashi")));
         // Ohne Platz für „Indikatoren“ fehlt auch die Darstellung.
         let tiny = TopBarLayout::new(120, 240, 1.0, METRICS, &st).unwrap();
         assert!(tiny.chart_style_box.is_none());
+    }
+
+    #[test]
+    fn everything_active_shares_one_grey_surface() {
+        // Auswahl, eingeschaltete Ansicht und offenes Menü sehen gleich aus;
+        // der Akzent bleibt dem Fokus im Suchfeld.
+        let on = TopBarState {
+            layout_open: true,
+            same_size: true,
+            settings_open: true,
+            indicators_open: true,
+            extended_hours: true,
+            chart_style_open: true,
+            ..state(Grid::new(2, 2).unwrap())
+        };
+        for lw in [1600, 1200, 900, 700] {
+            let l = TopBarLayout::new(lw, 700, 1.0, METRICS, &on).unwrap();
+            let mut scene = Scene::default();
+            topbar_scene(&l, &on, Some(TopBarHit::Settings), &mut scene);
+            assert!(!scene.overlays.iter().any(|o| o.ink == Ink::Accent));
+            for &(x, y, w, h, hit) in &l.fields {
+                let want = match hit {
+                    TopBarHit::SymbolSearch => continue,
+                    TopBarHit::BarSize(size) => size == BarSize::M5,
+                    _ => true,
+                };
+                let backs: Vec<Ink> = scene
+                    .overlays
+                    .iter()
+                    .filter(|o| {
+                        (
+                            i64::from(o.x),
+                            i64::from(o.y),
+                            i64::from(o.w),
+                            i64::from(o.h),
+                        ) == (x, y, w, h)
+                    })
+                    .map(|o| o.ink)
+                    .collect();
+                let expected = if want { vec![Ink::ActiveCell] } else { vec![] };
+                assert_eq!(backs, expected, "{lw} {hit:?}");
+            }
+            let typing = TopBarState {
+                search_text: Some(""),
+                ..on.clone()
+            };
+            let mut scene = Scene::default();
+            topbar_scene(&l, &typing, None, &mut scene);
+            let accents = scene.overlays.iter().filter(|o| o.ink == Ink::Accent);
+            assert_eq!(accents.count(), 1, "nur der Fokus im Suchfeld");
+        }
     }
 
     #[test]
@@ -1972,20 +2323,12 @@ mod tests {
             Some(LayoutPopoverHit::SyncToggle),
             &mut scene,
         );
+        assert!(scene.all_labels().any(|t| t.text == "Gleiche Kerzengröße"));
+        assert!(scene.all_labels().any(|t| t.text == "Gleiches Symbol"));
         assert!(
             scene
                 .all_labels()
-                .any(|t| t.text.contains("Zeitraum synchron"))
-        );
-        assert!(
-            scene
-                .all_labels()
-                .any(|t| t.text.contains("Symbol synchron"))
-        );
-        assert!(
-            scene
-                .all_labels()
-                .any(|t| t.text.contains("Fadenkreuz synchron"))
+                .any(|t| t.text == "Gemeinsames Fadenkreuz")
         );
 
         // Auch in einem niedrigen einzeiligen 2×1-Fenster (193 px Höhe) bleiben
@@ -2016,39 +2359,77 @@ mod tests {
         let st = state(Grid::ONE);
         let top = TopBarLayout::new(1200, 700, 1.0, METRICS, &st).unwrap();
         let choices = [
-            "AAPL      STK NASDAQ   APPLE INC",
-            "AAP       STK NYSE     ADVANCE",
+            "AAPL  Aktie · NASDAQ  APPLE INC",
+            "AAP  Aktie · NYSE  ADVANCE AUTO PARTS INC",
+            "AAPX  Index",
         ];
-        let dd = SearchDropdownLayout::new(
-            top.symbol_box,
-            top.height,
-            1200,
-            700,
-            1.0,
-            METRICS,
-            "Suche: AAP",
-            &choices,
-        )
-        .unwrap();
-        assert_eq!(
-            dd.choice_at(dd.x0 as f64 + 10.0, dd.rows[0].0 as f64 + 4.0),
-            Some(0)
-        );
-        assert_eq!(
-            dd.choice_at(dd.x0 as f64 + 10.0, dd.rows[1].0 as f64 + 4.0),
-            Some(1)
-        );
+        let build = |w, h| {
+            let (bar, m) = (top.height, METRICS);
+            SearchDropdownLayout::new(top.symbol_box, bar, w, h, 1.0, m, SEARCH_KEYS, &choices)
+        };
+        let dd = build(1200, 700).unwrap();
+        for (k, &(y, _)) in dd.rows.iter().enumerate() {
+            assert_eq!(dd.choice_at(dd.x0 as f64 + 10.0, y as f64 + 4.0), Some(k));
+        }
         assert_eq!(dd.choice_at(dd.x0 as f64 + 10.0, dd.y0 as f64 + 2.0), None);
-        let mut scene = Scene::default();
-        search_dropdown_scene(
-            &dd,
-            "Suche: AAP",
-            false,
-            &choices,
-            Some(0),
-            Some(1),
-            &mut scene,
+        let foot = dd.foot.expect("Hinweis unter den Treffern");
+        assert_eq!(dd.choice_at(dd.x0 as f64 + 10.0, foot as f64 + 4.0), None);
+        let draw = |l: &SearchDropdownLayout, header: &str, error, choices: &[&str]| {
+            let mut scene = Scene::default();
+            search_dropdown_scene(l, header, error, choices, Some(0), Some(1), &mut scene);
+            scene.layers[0].labels.clone()
+        };
+        let labels = draw(&dd, SEARCH_KEYS, false, &choices);
+        // Fußzeile, zwei Zeilen mit drei Spalten und eine ohne Name.
+        assert_eq!(labels.len(), 1 + 2 * 3 + 2);
+        let find = |text: &str| labels.iter().find(|t| t.text == text).expect("Spalte");
+        let right = |t: &Label| i64::from(t.clip.x0) + i64::from(t.clip.width);
+        let (symbol, kind) = (find("AAPL"), find("Aktie · NASDAQ"));
+        assert_eq!(
+            (symbol.face, symbol.style),
+            (Face::Title, TextStyle::Strong)
         );
-        assert_eq!(scene.all_labels().count(), 3);
+        assert_eq!(kind.left, find("Aktie · NYSE").left, "gleiche Spalte");
+        assert_eq!(find("Aktie · NYSE").style, TextStyle::Faint);
+        assert_eq!(find(SEARCH_KEYS).style, TextStyle::Faint);
+        let name = find("ADVANCE AUTO PARTS INC");
+        assert!(right(name) < i64::from(find("Aktie · NYSE").clip.x0));
+
+        // Schmal: Der Name weicht mit `…`, Art und Börse bleiben ganz.
+        let narrow = build(330, 700).unwrap();
+        assert!(narrow.x0 >= 0 && narrow.x0 + narrow.width <= 330);
+        let labels = draw(&narrow, SEARCH_KEYS, false, &choices);
+        assert!(labels.iter().any(|t| t.text == "Aktie · NYSE"));
+        assert!(
+            labels
+                .iter()
+                .any(|t| t.text.starts_with("ADV") && t.text.ends_with('…'))
+        );
+        // Niedrig: erst fehlt die Fußzeile, dann fehlen Treffer.
+        let low = (100..400)
+            .filter_map(|h| build(1200, h))
+            .find(|l| l.rows.len() == choices.len())
+            .unwrap();
+        assert_eq!(low.foot, None);
+
+        // Ohne Treffer steht der Hinweis allein, die Hilfe zeilenweise.
+        for (header, error, lines) in [("Ungültige Eingabe", true, 1), (SEARCH_HELP, false, 6 * 2)]
+        {
+            let l = SearchDropdownLayout::new(
+                top.symbol_box,
+                top.height,
+                1200,
+                700,
+                1.0,
+                METRICS,
+                header,
+                &[],
+            )
+            .unwrap();
+            assert!(l.rows.is_empty() && l.foot.is_none());
+            let labels = draw(&l, header, error, &[]);
+            assert_eq!(labels.len(), lines);
+            assert_eq!(labels[0].style == TextStyle::Down, error);
+        }
     }
 }
