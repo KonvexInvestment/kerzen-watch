@@ -2725,6 +2725,9 @@ fn snapshot_p1() {
 #[test]
 #[ignore]
 fn snapshot_p2a() {
+    use kw_core::context_menu::{
+        EXTENDED_HOURS_LABEL, GRID_LABEL, KEY_LEVELS_LABEL, LOG_SCALE_LABEL, SESSION_BREAKS_LABEL,
+    };
     use kw_core::raster::Grid;
     use kw_core::{
         Alert, AlertCondition, AlertTarget, AlertToastLayout, Bar, BarSize, ContextAction,
@@ -2853,7 +2856,7 @@ fn snapshot_p2a() {
         topbar_scene(&topbar, &top_state, None, &mut scene);
         let entries = vec![
             ContextEntry::command(
-                "Alarm bei 505.50 (Alt+A)",
+                "Alarm bei 505.50 anlegen (Alt+A)",
                 ContextAction::AddPriceAlert(505.5),
             ),
             ContextEntry::command(
@@ -2861,19 +2864,19 @@ fn snapshot_p2a() {
                 ContextAction::AddHorizontalLine(505.5),
             ),
             ContextEntry::Separator,
-            ContextEntry::toggle("Logarithmische Skala", false, ContextAction::ToggleLogScale),
+            ContextEntry::toggle(LOG_SCALE_LABEL, false, ContextAction::ToggleLogScale),
             ContextEntry::toggle(
-                "Vor-/Nachbörse (ETH)",
+                EXTENDED_HOURS_LABEL,
                 true,
                 ContextAction::ToggleExtendedHours,
             ),
-            ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
-            ContextEntry::toggle("Sitzungsgrenzen", true, ContextAction::ToggleSessionBreaks),
+            ContextEntry::toggle(GRID_LABEL, true, ContextAction::ToggleGrid),
             ContextEntry::toggle(
-                "Levels: Vortag, Vorbörse, Nacht",
+                SESSION_BREAKS_LABEL,
                 true,
-                ContextAction::ToggleKeyLevels,
+                ContextAction::ToggleSessionBreaks,
             ),
+            ContextEntry::toggle(KEY_LEVELS_LABEL, true, ContextAction::ToggleKeyLevels),
             ContextEntry::Separator,
             ContextEntry::command("Alle Alarme löschen (1)", ContextAction::ClearSymbolAlerts),
         ];
@@ -3267,25 +3270,26 @@ fn snapshot_optionen() {
                     settings_scene(&m, &mut scene);
                 }
                 Some(true) => {
+                    use kw_core::context_menu as menu;
                     let entries = [
                         ContextEntry::command(
-                            "Alarm bei 600.00 (Alt+A)",
+                            "Alarm bei 600.00 anlegen (Alt+A)",
                             ContextAction::AddPriceAlert(600.0),
                         ),
                         ContextEntry::Separator,
                         ContextEntry::toggle(
-                            "Logarithmische Skala",
+                            menu::LOG_SCALE_LABEL,
                             false,
                             ContextAction::ToggleLogScale,
                         ),
-                        ContextEntry::toggle("Gitterlinien", true, ContextAction::ToggleGrid),
+                        ContextEntry::toggle(menu::GRID_LABEL, true, ContextAction::ToggleGrid),
                         ContextEntry::toggle(
-                            "Sitzungsgrenzen",
+                            menu::SESSION_BREAKS_LABEL,
                             false,
                             ContextAction::ToggleSessionBreaks,
                         ),
                         ContextEntry::toggle(
-                            "Levels: Vortag, Vorbörse, Nacht",
+                            menu::KEY_LEVELS_LABEL,
                             settings.key_levels,
                             ContextAction::ToggleKeyLevels,
                         ),
@@ -4696,6 +4700,216 @@ fn formula_shot(
             } else {
                 ""
             },
+        );
+    }
+}
+
+/// Werkzeugleiste, Kontextmenü, Kontextleiste, Tooltips und Alarm-Hinweise
+/// in allen Zuständen, bei Skalierung 1, 1,5 und 2 in beiden Farben:
+/// `cargo test -p kerzen-watch -- --ignored snapshot_werkzeuge`
+/// legt die Bilder unter `captures/werkzeuge/` ab (nur künstliche Daten).
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/werkzeuge/ ab"]
+fn snapshot_werkzeuge() {
+    use kw_core::context_menu::{
+        EXTENDED_HOURS_LABEL, GRID_LABEL, KEY_LEVELS_LABEL, LOG_SCALE_LABEL, SESSION_BREAKS_LABEL,
+    };
+    use kw_core::settings::POSITIONS_LABEL;
+    use kw_core::{
+        AlertToastLayout, ContextAction, ContextEntry, ContextMenuLayout, DrawAnchor, DrawTool,
+        Drawing, DrawingBarHit, DrawingBarLayout, DrawingColor, DrawingShape, LineStyle,
+        MeasureOverlay, PlotRect, RailHit, RailState, StrokeWidth, Theme, ToolRailLayout,
+        TooltipSide, alert_toast_scene, context_menu_scene, drawing_bar_scene, toolrail_scene,
+        tooltip_scene,
+    };
+
+    use crate::pane::{self, Extras, Pane, PaneDrawings};
+
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/werkzeuge");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().expect("Grafikadapter");
+    let metrics = kw_render::metrics();
+    let base = Chart::synthetic();
+    let bar = |back: usize| base.bars[base.bars.len() - back];
+    let at = |back: usize, price: f64| DrawAnchor {
+        time: bar(back).time,
+        price,
+    };
+    let drawing = |id, shape, color, style, width| Drawing {
+        id,
+        shape,
+        color,
+        style,
+        width,
+    };
+    let drawings = vec![
+        drawing(
+            1,
+            DrawingShape::Trendline {
+                a: at(120, bar(120).low),
+                b: at(70, bar(70).high),
+            },
+            DrawingColor::Blue,
+            LineStyle::Solid,
+            StrokeWidth::Medium,
+        ),
+        drawing(
+            2,
+            DrawingShape::HorizontalLine {
+                price: bar(30).close,
+            },
+            DrawingColor::Violet,
+            LineStyle::Dashed,
+            StrokeWidth::Thin,
+        ),
+    ];
+
+    for (tag, theme, lw, lh, scale) in [
+        ("standard-1x", Theme::Standard, 1200.0, 720.0, 1.0),
+        ("schwarz-1.5x", Theme::Black, 1200.0, 720.0, 1.5),
+        ("schwarz-2x", Theme::Black, 1200.0, 800.0, 2.0),
+        ("niedrig-schwarz-2x", Theme::Black, 900.0, 300.0, 2.0),
+        ("leer-schwarz-2x", Theme::Black, 1200.0, 720.0, 2.0),
+    ] {
+        let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);
+        let (low, empty) = (tag.starts_with("niedrig"), tag.starts_with("leer"));
+        let first = if low { 4 } else { 0 };
+        let rail = ToolRailLayout::with_scroll(w, h, 0, scale, first).unwrap();
+        let area = PlotRect {
+            x0: rail.width as i32,
+            y0: 0,
+            width: w - rail.width as u32,
+            height: h,
+        };
+        let extras = Extras {
+            show_grid: true,
+            show_last_price: true,
+            drawings: (!empty).then(|| PaneDrawings {
+                bar_seconds: base.bar_size.seconds(),
+                drawings: drawings.clone(),
+                draft: None,
+                selected: Some(1),
+                hovered: None,
+                measure: Some(MeasureOverlay {
+                    a: at(60, bar(60).close),
+                    b: at(36, bar(60).close + 14.0),
+                }),
+                magnet_snap: Some(at(20, bar(20).high)),
+                hidden: false,
+            }),
+            ..Extras::default()
+        };
+        let mut panes = [Pane::new(1, base.clone(), None, metrics)];
+        let (mut scene, _) = pane::compose(&mut panes, &[area], area, 0, scale, &[extras]);
+        let state = if empty {
+            RailState::default()
+        } else {
+            RailState {
+                active: DrawTool::Trendline,
+                magnet: true,
+                stay_in_tool: true,
+                hidden: theme == Theme::Standard,
+                has_selection: true,
+                has_drawings: true,
+            }
+        };
+        let hover = if low {
+            RailHit::Tool(DrawTool::FibRetracement)
+        } else {
+            RailHit::Delete
+        };
+        toolrail_scene(&rail, state, Some(hover), &mut scene);
+        let y = (0..h).find(|&y| rail.hit(f64::from(w.min(20)), f64::from(y)) == Some(hover));
+        let tip = y.and_then(|y| rail.tooltip_at(20.0, f64::from(y), state));
+
+        let bar_l = DrawingBarLayout::new(area, scale, metrics).unwrap();
+        let mut shown = drawings[0].clone();
+        let mut bar_hover = DrawingBarHit::Color(DrawingColor::Red);
+        if theme == Theme::Standard {
+            (shown.style, shown.width) = (LineStyle::Dashed, StrokeWidth::Thin);
+            bar_hover = DrawingBarHit::Delete;
+        }
+        if !empty {
+            drawing_bar_scene(&bar_l, &shown, Some(bar_hover), &mut scene);
+        }
+
+        let mut entries = vec![
+            ContextEntry::command("Linien-Alarm anlegen", ContextAction::AddDrawingAlert(1)),
+            ContextEntry::command("Zeichnung löschen", ContextAction::RemoveDrawing(1)),
+            ContextEntry::command(
+                "Alarm bei 2,785.25 anlegen (Alt+A)",
+                ContextAction::AddPriceAlert(2785.25),
+            ),
+            ContextEntry::command(
+                "Horizontale Linie bei 2,785.25",
+                ContextAction::AddHorizontalLine(2785.25),
+            ),
+            ContextEntry::Separator,
+            ContextEntry::command("Preisskala automatisch", ContextAction::ResetPriceScale),
+        ];
+        for (label, on, action) in [
+            (LOG_SCALE_LABEL, false, ContextAction::ToggleLogScale),
+            (
+                EXTENDED_HOURS_LABEL,
+                true,
+                ContextAction::ToggleExtendedHours,
+            ),
+            (GRID_LABEL, true, ContextAction::ToggleGrid),
+            (
+                SESSION_BREAKS_LABEL,
+                false,
+                ContextAction::ToggleSessionBreaks,
+            ),
+            (KEY_LEVELS_LABEL, true, ContextAction::ToggleKeyLevels),
+            (POSITIONS_LABEL, true, ContextAction::TogglePositions),
+        ] {
+            entries.push(ContextEntry::toggle(label, on, action));
+        }
+        entries.push(ContextEntry::command(
+            "Alle Alarme löschen (3)",
+            ContextAction::ClearSymbolAlerts,
+        ));
+        let anchor = (f64::from(w) * 0.3, f64::from(h) * 0.3);
+        let menu = ContextMenuLayout::new(anchor, w, h, scale, metrics, &entries).unwrap();
+        context_menu_scene(&menu, Some(if low { 0 } else { 1 }), &mut scene);
+
+        // Vier Hinweise untereinander: Alarm, weitere, Notiz, Erklärung.
+        let right = pane::toast_right_edge(&panes, &[area], scale).unwrap_or(i64::from(w));
+        let mut top = 0;
+        for (text, more) in [
+            ("IB · Alarm SPY ▲ 506.30 (Ziel 506.25)", 0),
+            ("IB · Alarm QQQ ▼ 498.10 (Ziel 498.25)", 3),
+            (
+                "Wochenende ~ · Alarm ES ▲ 6,052.25 – Ausbruch über das Hoch der letzten \
+                 beiden Wochen, Stopp nachziehen",
+                1,
+            ),
+            ("SPY, QQQ · kein IB-Echtzeitkurs für Alarm", 0),
+        ] {
+            let toast = AlertToastLayout::new(top, right, w, h, scale, metrics, text, more);
+            if let Some(toast) = toast {
+                alert_toast_scene(&toast, &mut scene);
+                top = toast.y0 + toast.height;
+            }
+        }
+        if let Some((anchor, tip)) = tip {
+            tooltip_scene(
+                anchor,
+                &tip,
+                TooltipSide::Right,
+                w,
+                h,
+                scale,
+                metrics,
+                &mut scene,
+            );
+        }
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{tag}.ppm")),
         );
     }
 }
