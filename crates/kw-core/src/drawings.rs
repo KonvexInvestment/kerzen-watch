@@ -1275,6 +1275,8 @@ fn push_stroke(
     });
 }
 
+/// Halbtransparente Fläche. Gemischt wird in linearer Helligkeit: Auf Schwarz
+/// wirken 14 von 255 schon wie knapp ein Viertel, deshalb die kleinen Werte.
 fn push_polygon_fill(scene: &mut Scene, poly: &[(f64, f64)], ink: Ink, alpha: u8, clip: PlotRect) {
     if poly.len() < 3 {
         return;
@@ -1542,7 +1544,7 @@ pub fn draw_layer(
                         vec![(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)],
                         p,
                     );
-                    push_polygon_fill(scene, &clipped, ink, if is_draft { 26 } else { 36 }, p);
+                    push_polygon_fill(scene, &clipped, ink, if is_draft { 10 } else { 14 }, p);
                     for (sx0, sy0, sx1, sy1) in [
                         (x_lo, y_lo, x_hi, y_lo),
                         (x_hi, y_lo, x_hi, y_hi),
@@ -1573,7 +1575,7 @@ pub fn draw_layer(
                         view.price_to_y(b.price + price_offset),
                     );
                     let clipped = clip_polygon(vec![(ax, ay), (bx, by), (bx, by2), (ax, ay2)], p);
-                    push_polygon_fill(scene, &clipped, ink, if is_draft { 24 } else { 32 }, p);
+                    push_polygon_fill(scene, &clipped, ink, if is_draft { 9 } else { 12 }, p);
                     if let Some((x0, y0, x1, y1)) = clip_segment(ax, ay, bx, by, p) {
                         push_stroke(
                             scene, x0, y0, x1, y1, stroke_w, dashed, scale, ink, alpha, p,
@@ -1636,7 +1638,7 @@ pub fn draw_layer(
                         let p_lvl = b.price + (a.price - b.price) * lvl;
                         let ly = view.price_to_y(p_lvl);
                         if let Some(py) = prev_y {
-                            let band_alpha = if idx % 2 == 1 { 22 } else { 12 };
+                            let band_alpha = if idx % 2 == 1 { 9 } else { 5 };
                             let clipped = clip_polygon(
                                 vec![(x_lo, py), (x_hi, py), (x_hi, ly), (x_lo, ly)],
                                 p,
@@ -1737,7 +1739,7 @@ pub fn draw_layer(
             vec![(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)],
             p,
         );
-        push_polygon_fill(scene, &clipped, ink, 12, p);
+        push_polygon_fill(scene, &clipped, ink, 6, p);
         // Feiner Rahmen, darin ein Pfeil vom Start- zum Zielpreis.
         let thin = scale.max(1.0) as f32;
         let mut line = |(x0, y0): (f64, f64), (x1, y1): (f64, f64), width: f32, alpha: u8| {
