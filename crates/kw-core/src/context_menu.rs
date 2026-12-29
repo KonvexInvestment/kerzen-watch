@@ -9,7 +9,7 @@
 use crate::alerts::fit_text;
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
-use crate::toolrail::{split_shortcut, ui_text_width};
+use crate::toolrail::split_shortcut;
 use crate::{Face, Ink, Scene, TextStyle, ui};
 
 /// Die übrigen Schalter heißen wie im Einstellungsmenü.
@@ -155,8 +155,8 @@ impl ContextMenuLayout {
         let px = |logical: f64| (logical * scale).round() as i64;
         let pad_x = px(14.0);
         let box_h = i64::from(metrics.box_height(scale));
-        let text_w = |t: &str| ui_text_width(t, Face::Body, scale);
-        let key_w = |t: &str| ui_text_width(t, Face::Caption, scale);
+        let text_w = |t: &str| ui::ui_width_px(t, Face::Body, scale);
+        let key_w = |t: &str| ui::ui_width_px(t, Face::Caption, scale);
         let (ww, wh) = (i64::from(win_w), i64::from(win_h));
 
         let mut rows: Vec<MenuRow> = entries
@@ -307,7 +307,7 @@ pub fn context_menu_scene(l: &ContextMenuLayout, hover: Option<usize>, scene: &m
             ui::switch(scene, inner, l.scale, on);
         }
         if let Some(key) = &r.shortcut {
-            let w = ui_text_width(key, Face::Caption, l.scale);
+            let w = ui::ui_width_px(key, Face::Caption, l.scale);
             // Bis an die Kante offen, falls der Satz etwas breiter ausfällt.
             let room = (inner.0 + inner.2 - w, rect.1, w + l.pad_x, rect.3);
             ui::text(scene, room, line_h, key, Face::Caption, TextStyle::Faint);
@@ -443,7 +443,7 @@ mod tests {
             assert_eq!(label("Zeichnung löschen").style, TextStyle::Down);
             let key = label("Alt+A");
             assert_eq!(key.style, TextStyle::Faint);
-            let key_end = i64::from(key.left) + ui_text_width("Alt+A", Face::Caption, scale);
+            let key_end = i64::from(key.left) + ui::ui_width_px("Alt+A", Face::Caption, scale);
             assert_eq!(key_end, m.x0 + m.width - m.pad_x, "rechtsbündig");
         }
         // Zu niedrig für alles: Schalter weichen, Befehle bleiben.

@@ -285,54 +285,12 @@ impl Stage {
     }
 }
 
-/// Breite eines Texts in der Schrift der Oberfläche, in physischen Pixeln.
-///
-/// Inter ist proportional; damit Symbol, Text und Pfeil gleiche Abstände
-/// haben und Spalten zu ihrem Inhalt passen, rechnet der Kern mit den
-/// Vorschüben der mitgelieferten Schrift (Hundertstel Geviert, halbfett).
-/// Unterschneidung bleibt außen vor; das Ergebnis liegt dadurch höchstens
-/// wenige Prozent über der geformten Breite.
+/// Breite eines Texts in physischen Pixeln; Symbole und Formeln stehen in
+/// Mono, alles andere in der Schrift der Oberfläche.
 pub(crate) fn ui_width(text: &str, face: Face, metrics: TextMetrics, scale: f64) -> i64 {
-    let size = match face {
-        Face::Mono => return i64::from(metrics.box_width(text, scale)),
-        // Fett läuft etwas breiter.
-        Face::Title => 15.0 * 1.02,
-        Face::Body | Face::Button => 13.0,
-        Face::Caption => 11.5,
-        Face::Tool => 10.5,
-    };
-    let hundredths: u32 = text.chars().map(advance).sum();
-    (f64::from(hundredths) / 100.0 * size * scale).ceil() as i64
-}
-
-fn advance(c: char) -> u32 {
-    match c {
-        ' ' => 25,
-        'i' | 'j' | 'l' => 26,
-        'I' => 28,
-        '!' | '\'' | ',' | '.' | ':' | ';' | '·' => 33,
-        'f' | 't' | '|' => 36,
-        '(' | ')' | '/' | '[' | ']' => 38,
-        'r' | '1' => 42,
-        '-' | '_' | '–' => 50,
-        '"' | '*' | '?' | 's' => 55,
-        'a' | 'c' | 'k' | 'x' | 'z' | 'ä' | 'L' | 'J' => 58,
-        'e' | 'v' | 'y' | 'é' | 'F' | '7' => 59,
-        'h' | 'n' | 'o' | 'u' | 'ö' | 'ü' | 'E' | '5' => 61,
-        'b' | 'd' | 'g' | 'p' | 'q' | '2' => 63,
-        'ß' | '#' | '3' | '6' | '8' | '9' => 64,
-        '$' | 'B' | 'P' | 'R' | 'S' | 'T' | 'Z' | '&' | '0' => 66,
-        '4' | '+' | '=' | '<' | '>' | '×' | '±' => 67,
-        'D' | 'K' | 'X' | 'Y' => 72,
-        'A' | 'C' | 'G' | 'H' | 'U' | 'V' | 'Ä' | 'Ü' => 75,
-        'N' | 'O' | 'Q' | 'Ö' => 77,
-        'w' => 84,
-        '↑' | '↓' => 88,
-        'm' => 90,
-        'M' => 92,
-        '%' | '@' | '…' | '⌘' => 100,
-        'W' => 104,
-        _ => 70,
+    match face {
+        Face::Mono => i64::from(metrics.box_width(text, scale)),
+        _ => ui::ui_width_px(text, face, scale),
     }
 }
 

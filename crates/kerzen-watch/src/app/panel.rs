@@ -2,7 +2,7 @@
 //! Ereignisse verwenden immer die Ziele des zuletzt gezeichneten Bildes.
 use super::*;
 use crate::watchlist::market::{Column, Filter};
-use kw_core::sidebar::{ui_fitted, ui_width};
+use kw_core::ui::{ui_fitted, ui_width};
 use kw_core::{DrawingColor, Face, Ink, Scene, Stroke, topbar::UiBox, ui};
 pub(super) use ui::Control;
 

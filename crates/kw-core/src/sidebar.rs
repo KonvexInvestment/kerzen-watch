@@ -4,7 +4,6 @@
 //!
 //! Farbe trägt nur die Tagesänderung, als Text ohne Kasten. Der Chart des
 //! Fensters hat eine graue Zeile; Überschriften und Hinweise bleiben grau.
-mod width;
 
 use crate::geometry::{Direction, DrawingColor, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
@@ -13,7 +12,6 @@ use crate::topbar::{UiBox, area, label, overlay, push_ui_line};
 use crate::{Face, ui};
 #[cfg(test)]
 use crate::{Label, Overlay};
-pub use width::{ui_fitted, ui_width};
 
 /// Breite der Leiste in Zeichen.
 pub const SIDEBAR_CHARS: usize = 28;
@@ -261,7 +259,7 @@ impl SidebarLayout {
 
     /// Breite in der Bedienschrift, physisch.
     fn ui_width(&self, text: &str, face: Face) -> i64 {
-        (ui_width(text, face) * self.scale).ceil() as i64
+        ui::ui_width_px(text, face, self.scale)
     }
 
     /// Erster Pixel rechts der Trennlinie.
@@ -578,7 +576,7 @@ fn header_scene(
     let left = x + px(17.0);
     let gap = px(HELD_GAP);
     let room = note_left - 2 * gap - count_w - gap - left;
-    let title = ui_fitted(&h.title, Face::Caption, room as f64 / l.scale);
+    let title = ui::ui_fitted(&h.title, Face::Caption, room as f64 / l.scale);
     let title_w = l.ui_width(&title, Face::Caption).min(room);
     let style = if h.active {
         TextStyle::Strong
@@ -627,7 +625,7 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
         0
     };
     let room = price_left - l.chars_width(1) - held_w - left;
-    let symbol = ui_fitted(&row.symbol, Face::Body, room as f64 / l.scale);
+    let symbol = ui::ui_fitted(&row.symbol, Face::Body, room as f64 / l.scale);
     ui::text(
         scene,
         (left, y, room, l.row_h),

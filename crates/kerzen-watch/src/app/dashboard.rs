@@ -3,8 +3,8 @@
 use super::panel::{Action, Canvas, Hits, Page, contains};
 use super::*;
 use crate::watchlist::market::{Column, Filter, View};
-use kw_core::sidebar::{sort_mark_scene, ui_width};
 use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
+use kw_core::{sidebar::sort_mark_scene, ui::ui_width};
 
 #[derive(Default)]
 pub(super) struct Dashboard {

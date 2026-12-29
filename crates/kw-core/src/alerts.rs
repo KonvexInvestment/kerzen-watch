@@ -18,7 +18,7 @@ use crate::geometry::{Face, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_lines::{LineKind, PriceLine};
 use crate::text::TextMetrics;
-use crate::toolrail::{IconPen, arc, ui_text_width};
+use crate::toolrail::{IconPen, arc};
 use crate::topbar::area;
 use crate::ui;
 
@@ -483,7 +483,7 @@ impl AlertToastLayout {
         let scale = normalize_scale(scale);
         let px = |logical: f64| (logical * scale).round() as i64;
         let line_h = i64::from(metrics.box_height(scale));
-        let width = |face| move |t: &str| ui_text_width(t, face, scale);
+        let width = |face| move |t: &str| ui::ui_width_px(t, face, scale);
         let (title_w, small_w) = (width(Face::Title), width(Face::Caption));
         let margin = px(10.0);
         // Breite höchstens bis vor `right_edge` (Preisachse), Texte werden
@@ -589,7 +589,7 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
     };
     put(left, top, &l.text.title, Face::Title, TextStyle::Strong);
     if let Some((up, price)) = &l.text.price {
-        let arrow = left + ui_text_width(&l.text.title, Face::Title, l.scale) + px(6.0);
+        let arrow = left + ui::ui_width_px(&l.text.title, Face::Title, l.scale) + px(6.0);
         let (mark, style) = if *up {
             ("▲", TextStyle::Up)
         } else {
@@ -604,7 +604,7 @@ pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
         let y = below + i as i64 * l.line_h;
         put(left, y, line, Face::Caption, TextStyle::Normal);
     }
-    let extra_x = l.close_x - ui_text_width(&l.extra, Face::Caption, l.scale);
+    let extra_x = l.close_x - ui::ui_width_px(&l.extra, Face::Caption, l.scale);
     put(extra_x, below, &l.extra, Face::Caption, TextStyle::Faint);
 
     let close = (l.close_x, top, px(TOAST_CLOSE), l.line_h);

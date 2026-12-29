@@ -756,51 +756,6 @@ pub(crate) fn draw_rail_icon(
     }
 }
 
-/// Vorschub der ASCII-Zeichen ab dem Leerzeichen in Inter SemiBold,
-/// Tausendstel der Schriftgröße.
-const INTER_ADVANCE: [u16; 95] = [
-    252, 321, 500, 644, 660, 1004, 663, 326, 373, 373, 540, 673, 319, 465, 319, 379, 660, 423, 623,
-    636, 666, 612, 640, 595, 640, 640, 319, 329, 673, 673, 673, 543, 1000, 742, 659, 737, 722, 605,
-    588, 749, 746, 277, 580, 703, 565, 922, 759, 769, 645, 773, 652, 650, 660, 736, 742, 1042, 720,
-    713, 652, 373, 379, 373, 500, 500, 350, 574, 624, 583, 624, 591, 348, 625, 612, 262, 262, 569,
-    262, 900, 612, 609, 624, 624, 407, 549, 346, 612, 587, 839, 569, 588, 566, 400, 350, 400, 673,
-];
-
-/// Breite eines Texts der Bedienoberfläche in physischen Pixeln, damit
-/// Kürzel rechtsbündig stehen und Menüs so breit wie ihr Inhalt sind. Die
-/// Tabelle weicht wenige Prozent vom Satz ab
-/// (`kw-render/tests/ui_text_width.rs`); [`TextMetrics`] zählt dagegen
-/// gleich breite Zeichen und gilt nur für [`Face::Mono`].
-pub fn ui_text_width(text: &str, face: Face, scale: f64) -> i64 {
-    let size = match face {
-        Face::Title => 15.0 * 1.02,
-        Face::Mono | Face::Body | Face::Button => 13.0,
-        Face::Caption => 11.5,
-        Face::Tool => 10.5,
-    };
-    let units: u32 = text
-        .chars()
-        .map(|c| {
-            let base = match c {
-                'ä' => 'a',
-                'ö' => 'o',
-                'ü' => 'u',
-                'Ä' => 'A',
-                'Ö' => 'O',
-                'Ü' => 'U',
-                '·' => '.',
-                c => c,
-            };
-            let index = u32::from(base).wrapping_sub(32) as usize;
-            u32::from(match base {
-                '…' | '▲' | '▼' => 1050,
-                _ => *INTER_ADVANCE.get(index).unwrap_or(&680),
-            })
-        })
-        .sum();
-    (f64::from(units) / 1000.0 * size * scale).ceil() as i64
-}
-
 /// Trennt ein Tastenkürzel vom Text: „Trendlinie (Alt+T)“ ergibt
 /// „Trendlinie“ und „Alt+T“. Andere Klammern bleiben stehen.
 pub fn split_shortcut(text: &str) -> (&str, Option<&str>) {
@@ -850,9 +805,9 @@ pub fn tooltip_scene(
     let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
     let box_h = i64::from(metrics.box_height(scale));
     let (name, key) = split_shortcut(text);
-    let name_w = ui_text_width(name, Face::Caption, scale);
+    let name_w = ui::ui_width_px(name, Face::Caption, scale);
     let key_gap = (10.0 * scale).round() as i64;
-    let key_w = key.map_or(0, |k| ui_text_width(k, Face::Caption, scale));
+    let key_w = key.map_or(0, |k| ui::ui_width_px(k, Face::Caption, scale));
     let w = 2 * pad_x + name_w + if key.is_some() { key_gap + key_w } else { 0 };
     let h = box_h + 2 * pad_y;
     let gap = (6.0 * scale).round().max(2.0) as i64;
@@ -1064,7 +1019,7 @@ mod tests {
         let tip = &above.layers[0].labels;
         assert_eq!(tip.len(), 1);
         assert!(tip[0].top < 575);
-        assert!(i64::from(tip[0].left) + ui_text_width(&tip[0].text, Face::Caption, 1.0) <= 800);
+        assert!(i64::from(tip[0].left) + ui::ui_width_px(&tip[0].text, Face::Caption, 1.0) <= 800);
     }
 
     #[test]

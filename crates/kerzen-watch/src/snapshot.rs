@@ -1358,11 +1358,11 @@ fn snapshot_layout_drawings() {
         );
         add_mark_scene(&sidebar, false, &mut scene);
         let choices = [
-            "ALFA      STK NASDAQ   ALFA TECH CORP",
-            "ALFB      STK NYSE     ALFA BIOSCIENCE",
-            "ALFC      FUT CME      ALFA INDEX FUT",
+            "ALFA  Aktie · NASDAQ  ALFA TECH CORP",
+            "ALFB  Aktie · NYSE  ALFA BIOSCIENCE",
+            "ALFC  Future · CME  ALFA INDEX FUT",
         ];
-        let header = "Treffer (Klick oder ↑/↓ + Enter)";
+        let header = kw_core::topbar::SEARCH_KEYS;
         let dd = SearchDropdownLayout::new(
             topbar.symbol_box,
             topbar.height,

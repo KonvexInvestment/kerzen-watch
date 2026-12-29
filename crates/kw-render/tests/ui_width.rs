@@ -1,7 +1,7 @@
-//! Die Vorschübe in `kw_core::sidebar::ui_width` gehören zur mitgelieferten
+//! Die Vorschübe in `kw_core::ui::ui_width` gehören zur mitgelieferten
 //! Schrift. Größen und Gewichte wie in `kw_render::text`.
 use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
-use kw_core::{Face, sidebar::ui_width};
+use kw_core::{Face, ui::ui_width};
 
 fn shaped(fs: &mut FontSystem, text: &str, size: f32, weight: Weight) -> f64 {
     let mut b = Buffer::new(fs, Metrics::new(size, 16.0));
@@ -32,6 +32,14 @@ fn the_estimated_width_follows_the_shipped_font() {
             "(AAPL+MSFT)/2",
             "steigt über",
             "Größe wählen …",
+            "Horizontale Linie bei 112'16.5",
+            "Hoch und Tief von Vortag und Nacht",
+            "Kein IB-Echtzeitkurs für Alarm",
+            "Ziel 506.25 – Ausbruch über Widerstand",
+            "Befehl/Strg+L",
+            "GRÖSSE ÄÖÜ äöüß … · % & /",
+            "↑ ↓ wählen, Enter öffnet",
+            "0123456789",
         ] {
             let (estimate, real) = (ui_width(text, face), shaped(&mut fs, text, size, weight));
             // Höchstens einen halben Pixel zu schmal, sonst liefe ein Text

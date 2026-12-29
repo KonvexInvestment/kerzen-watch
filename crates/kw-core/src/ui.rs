@@ -3,6 +3,9 @@
 use crate::topbar::{UiBox, area, label, overlay};
 use crate::{Face, Ink, Scene, TextStyle};
 
+mod width;
+pub use width::{ui_fitted, ui_width, ui_width_px};
+
 pub fn inset((x, y, w, h): UiBox, dx: i64, dy: i64) -> UiBox {
     (x + dx, y + dy, w - 2 * dx, h - 2 * dy)
 }

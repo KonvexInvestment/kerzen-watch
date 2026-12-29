@@ -35,6 +35,7 @@ fn advance(c: char) -> u16 {
         '–' => 500,
         '…' => 956,
         '×' | '−' => 673,
+        '↑' | '↓' => 880,
         // Unbekanntes eher zu breit als zu schmal.
         _ => 1048,
     }
@@ -56,5 +57,10 @@ pub fn ui_width(text: &str, face: Face) -> f64 {
 
 /// Kürzt `text` mit `…` auf `room` logische Pixel.
 pub fn ui_fitted(text: &str, face: Face, room: f64) -> String {
-    super::shortened(text, room, |t| ui_width(t, face))
+    crate::sidebar::shortened(text, room, |t| ui_width(t, face))
+}
+
+/// [`ui_width`] in physischen Pixeln, aufgerundet.
+pub fn ui_width_px(text: &str, face: Face, scale: f64) -> i64 {
+    (ui_width(text, face) * scale).ceil() as i64
 }

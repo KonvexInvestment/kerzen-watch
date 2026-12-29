@@ -601,18 +601,15 @@ impl ChartWindow {
         let size = window.inner_size();
         let choices = self.entry.choice_texts();
         let (header, is_err) = if self.entry.is_invalid() {
-            ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
+            ("Eingabe nicht erkannt, Esc bricht ab".to_owned(), true)
         } else if self.entry.text().is_empty() {
-            (
-                "Symbol, Zeitraum (5, 1h), Raster (2x2), #Gruppe oder /sma 50 tippen".to_owned(),
-                false,
-            )
+            (kw_core::topbar::SEARCH_HELP.to_owned(), false)
         } else if let Some(note) = self.entry.note() {
             (note.to_owned(), false)
         } else if choices.is_empty() {
-            ("Enter öffnet Eingabe – Esc bricht ab".to_owned(), false)
+            ("Enter öffnet, Esc bricht ab".to_owned(), false)
         } else {
-            ("Treffer (Klick oder ↑/↓ + Enter)".to_owned(), false)
+            (kw_core::topbar::SEARCH_KEYS.to_owned(), false)
         };
         let dd = SearchDropdownLayout::new(
             tb.symbol_box,
