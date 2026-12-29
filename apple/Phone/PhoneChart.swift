@@ -311,16 +311,18 @@ private struct ChartOptions: View {
     var body: some View {
         NavigationStack {
             Form {
-                ChartPreferences().listRowBackground(Ink.panel)
-                Section("Bedienung") {
+                ChartPreferences().settingsRows()
+                Section {
                     Label("Eine Kerze antippen und zum Ablesen über den Chart streichen.", systemImage: "hand.point.up.left")
                     Label("Ohne Auswahl horizontal wischen, um ältere Kurse anzusehen.", systemImage: "arrow.left.and.right")
                     Label("Mit dem Lineal zwei Schlusskurse vergleichen. Preis- und Trendlinien bleiben auf diesem Gerät.", systemImage: "pencil.and.ruler")
                     Label("Mit zwei Fingern zoomen. Doppeltippen setzt die Ansicht zurück.", systemImage: "plus.magnifyingglass")
+                } header: {
+                    SettingsTitle("Bedienung")
                 }
                 .font(.subheadline)
                 .tint(Ink.muted)
-                .listRowBackground(Ink.panel)
+                .settingsRows()
             }
             .scrollContentBackground(.hidden)
             .background(PhoneBackground())

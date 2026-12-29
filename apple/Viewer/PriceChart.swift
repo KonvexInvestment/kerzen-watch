@@ -16,7 +16,8 @@ struct PriceChart: View {
     var showsAxes = true
 
     #if os(tvOS)
-    nonisolated static let unit: CGFloat = 2.0
+    /// Achsentexte stehen damit in 23 pt, aus der Entfernung noch lesbar.
+    nonisolated static let unit: CGFloat = 2.1
     private static let axisWeight = Font.Weight.medium
     #else
     nonisolated static let unit: CGFloat = 1.0
