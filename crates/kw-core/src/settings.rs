@@ -111,7 +111,7 @@ pub struct Settings {
     pub grid: bool,
     /// Dezente senkrechte Sitzungsgrenzen (Session-Breaks) im Intraday-Chart.
     pub session_breaks: bool,
-    /// Automatische Schlüssel-Niveaus (PDH/PDL/PDC, PMH/PML, ONH/ONL).
+    /// Automatische Kursmarken von Vortag, Vorbörse und Nacht.
     pub key_levels: bool,
     /// Offene Positionen im Chart: Positionslinien, Kennzahlen der Optionen,
     /// erwartete Bewegung (±1σ), Verfallsmarken und Auszahlungsprofil. Aus

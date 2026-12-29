@@ -1683,7 +1683,7 @@ fn switching_positions_off_hides_their_lines_and_option_parts_only() {
             .all(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert))
     );
 
-    // Jahreseröffnung: nur mit dem Indikator, auch ohne „Levels“, und nur
+    // Jahreseröffnung: nur mit dem Indikator, auch ohne die Kursmarken, und nur
     // für den Kontrakt, den die Zelle zeigt; die neueste über den ganzen
     // Chart, ältere als Stücke.
     let mut pane = pane;

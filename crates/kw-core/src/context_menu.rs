@@ -41,7 +41,7 @@ pub enum ContextAction {
     ToggleGrid,
     /// Schaltet Sitzungsgrenzen (Session-Breaks) um.
     ToggleSessionBreaks,
-    /// Schaltet Vortages- und Overnight-Levels (PDH/PDL/PDC) um.
+    /// Schaltet die Kursmarken von Vortag, Vorbörse und Nacht um.
     ToggleKeyLevels,
     /// Schaltet Positionslinien und Options-Teile (Kennzahlen, ±1σ,
     /// Verfallsmarken, Auszahlungsprofil) in allen Charts um.

@@ -2759,7 +2759,7 @@ fn snapshot_p1() {
 }
 
 /// P2 Paket A („Profi-Alltag & Alarme“): Sitzungsgrenzen, Vortages-/Pre-Market-Levels
-/// (`PDH`/`PDL`/`PDC`, `PMH`/`PML`), Preis-Alarm-Linie, Rechtsklick-Kontextmenü,
+/// (Vortag und Vorbörse), Preis-Alarm-Linie, Rechtsklick-Kontextmenü,
 /// In-App-Alarm-Toast und erweitertes Einstellungsmenü (Dunkel & OLED-Schwarz).
 #[test]
 #[ignore]
@@ -2829,7 +2829,7 @@ fn snapshot_p2a() {
         kind: InstrumentKind::Stock,
     };
 
-    // 1) Dunkel: Session-Breaks + PDH/PDL/PDC/PMH/PML + Preis-Alarm + Kontextmenü + Alarm-Toast.
+    // 1) Dunkel: Sitzungsgrenzen + Kursmarken von Vortag und Vorbörse + Preis-Alarm + Kontextmenü + Alarm-Toast.
     {
         let (lw, lh, scale) = (1320.0, 780.0, 2.0);
         let (w, h) = ((lw * scale) as u32, (lh * scale) as u32);

@@ -588,7 +588,7 @@ impl Pane {
                 .is_some_and(FormulaChart::is_stock_eth_active)
     }
 
-    /// Automatische Schlüssel-Niveaus (`PDH`, `PDL`, `PDC`, `PMH`/`PML`, `ONH`/`ONL`),
+    /// Automatische Kursmarken von Vortag, Vorbörse und Nacht,
     /// strikt aus der maßgeblichen IB-Reihe ohne synthetische Wochenendkerzen.
     pub fn key_levels(&self) -> Vec<PriceLine> {
         let bars = match self.live.as_ref().and_then(Live::weekend_from) {

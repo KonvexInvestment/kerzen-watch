@@ -257,7 +257,7 @@ enum ListAction {
     Grid(bool),
     /// Sitzungsgrenzen (vertikale gestrichelte Linien) umgeschaltet.
     SessionBreaks(bool),
-    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`) umgeschaltet.
+    /// Kursmarken von Vortag, Vorbörse und Nacht umgeschaltet.
     KeyLevels(bool),
     /// Positionslinien und Options-Teile im Chart umgeschaltet
     /// ([`App::set_positions`]).
@@ -641,7 +641,7 @@ impl App {
         self.redraw_after_setting();
     }
 
-    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`)
+    /// Kursmarken von Vortag, Vorbörse und Nacht
     /// umschalten, gespeichert in `einstellungen.txt`.
     fn set_key_levels(&mut self, enabled: bool) {
         if self.settings.key_levels == enabled {
