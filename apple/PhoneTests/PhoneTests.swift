@@ -420,7 +420,8 @@ final class PhoneTests: XCTestCase {
         button("history.ALFA.15m").tap()
         XCTAssertTrue(button("interval.15m").isSelected)
         XCTAssertTrue(app.descendants(matching: .any)["chart.surface"].firstMatch.waitForExistence(timeout: 5))
-        let offline = button("Offline, Verbindungsdetails")
+        let offline = button("connection.details")
+        XCTAssertTrue(offline.label.contains("Stand"), offline.label)
         capture("Offline")
         offline.tap()
         let alert = app.alerts.firstMatch

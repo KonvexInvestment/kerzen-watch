@@ -1165,7 +1165,8 @@ fn any_volume(bars: &[Bar]) -> bool {
 /// Zeilen der Indikatoren im Chart (Volumen, SMA, EMA, VWAP, Bollinger) ab
 /// `top` in der Kerzenfläche. `span`: erste und letzte Kerze der Spalte der
 /// Werte; `visible`: die gezeichneten Kerzen ([`Viewport::drawn_range`]),
-/// für den Hinweis [`NO_VOLUME_HINT`]. Gibt rechte und untere Kante der
+/// für den Hinweis [`NO_VOLUME_HINT`]. `reserve` bleibt unten frei für eine
+/// Warnung. Gibt rechte und untere Kante der
 /// Zeilen zurück, `None` ohne Zeilen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
@@ -1178,6 +1179,7 @@ pub(crate) fn legend(
     format: &PriceFormat,
     tick_decimals: usize,
     top: i64,
+    reserve: i64,
     visible: std::ops::Range<usize>,
 ) -> Option<(i64, i64)> {
     let p = layout.plot;
@@ -1210,8 +1212,8 @@ pub(crate) fn legend(
     let span_volume = span
         .and_then(|(a, b)| bars.get(a.min(b)..=a.max(b)))
         .is_some_and(any_volume);
-    let fits =
-        usize::try_from((ph - top - i64::from(layout.pad_y)) / text.row_h.max(1)).unwrap_or(0);
+    let fits = usize::try_from((ph - top - reserve - i64::from(layout.pad_y)) / text.row_h.max(1))
+        .unwrap_or(0);
     let rows: Vec<(usize, Vec<Piece>)> = layer
         .outputs
         .iter()
@@ -2483,6 +2485,7 @@ mod tests {
             &format,
             2,
             0,
+            0,
             0..0,
         );
         assert!(hinted(&scene).is_empty());
@@ -2513,6 +2516,7 @@ mod tests {
             &format,
             2,
             0,
+            0,
             50..150,
         );
         assert_eq!(hinted(&scene), ["Volumenprofil 24  Volumen fehlt  ×"]);
@@ -2540,6 +2544,7 @@ mod tests {
             METRICS,
             &format,
             2,
+            0,
             0,
             0..index.len(),
         );
@@ -2785,6 +2790,7 @@ mod tests {
                 METRICS,
                 &PriceFormat::Decimal(2),
                 2,
+                0,
                 0,
                 0..bars.len(),
             );
@@ -3169,6 +3175,7 @@ mod tests {
             &format,
             7,
             0,
+            0,
             0..bars.len(),
         );
         assert_eq!(displayed_row(&scene, "MACD", METRICS, 1.), row);
@@ -3199,6 +3206,7 @@ mod tests {
             METRICS,
             &format,
             2,
+            0,
             0,
             0..bars.len(),
         );

@@ -112,7 +112,7 @@ struct PhoneWall: View {
                 Label("Tagesverläufe · Kerzen ab Mac-Build 6", systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(Ink.warning)
             }
-            if reader.error != nil { RetryNotice() }
+            if reader.error != nil { RetryNotice(list: true) }
             if page.rows.isEmpty {
                 ContentUnavailableView {
                     Label(scope == .favorites ? "Keine Favoriten" : "Gruppe ist leer",

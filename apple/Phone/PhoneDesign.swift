@@ -162,6 +162,8 @@ struct SourceLabel: View {
 
 struct RetryNotice: View {
     @Environment(Reader.self) private var reader
+    /// Liste und Raster nennen den Stand der Kurse, der Chart seinen eigenen.
+    var list = false
     @State private var details = false
 
     var body: some View {
@@ -177,7 +179,8 @@ struct RetryNotice: View {
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Offline, Verbindungsdetails")
+                .accessibilityLabel("\(text), Verbindungsdetails")
+                .accessibilityIdentifier("connection.details")
                 Button { reader.retry() } label: {
                     Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
                         .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -196,7 +199,7 @@ struct RetryNotice: View {
     }
 
     private var text: String {
-        guard let date = reader.displayDate else { return "Offline" }
+        guard let date = list ? reader.snapshot?.date : reader.displayDate else { return "Offline" }
         let time = date.formatted(.dateTime.hour().minute())
         return Calendar.current.isDateInToday(date)
             ? "Offline, Stand \(time)"

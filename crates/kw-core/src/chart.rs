@@ -2106,6 +2106,12 @@ pub fn chart_scene_cached(
             .or(bars.len().checked_sub(1).map(|l| (l, l)));
         let (tick_decimals, _) = studies::tick_parts(decor.tick);
         let top = legend_bottom;
+        // Eine Warnung wie „Kurse verzögert“ geht den letzten Zeilen vor.
+        let reserve = notice.as_ref().filter(|n| !n.typed).map_or(0, |n| {
+            let face = n.face();
+            let rows = wrap_rows(&n.text, pw - 2 * text.left, |t| text.width(t, face));
+            rows.lines().count() as i64 * text.row_h + text.clear
+        });
         if let Some((right, bottom)) = studies::legend(
             &mut scene,
             bars,
@@ -2116,6 +2122,7 @@ pub fn chart_scene_cached(
             &axis.format,
             tick_decimals,
             top,
+            reserve,
             view.drawn_range(bars.len()),
         ) {
             cross_boxes.push((0, top, right, bottom - top));
@@ -4172,6 +4179,39 @@ mod tests {
         let wide_layout = ChartLayout::new(1200, 600, 1.0, METRICS, 27);
         let cap_layout = ChartLayout::new(1200, 600, 1.0, METRICS, MAX_PRICE_CHARS);
         assert!(wide_layout.plot.width < cap_layout.plot.width);
+    }
+
+    /// Viele Indikatoren lassen in einer kleinen Zelle Platz für die Warnung
+    /// (Codex Gestaltung R2).
+    #[test]
+    fn a_warning_wins_against_the_last_rows_of_the_legend() {
+        use crate::indicators::{Indicator, IndicatorSet, SessionRule};
+        use crate::{BarSize, Change, InstrumentKind};
+        let data = bars(300);
+        let index = TimeIndex::new(&data, chicago(), 300);
+        let list = [5, 10, 20, 50, 100, 200].map(Indicator::Sma);
+        let rule = SessionRule::new(InstrumentKind::Stock, chicago(), BarSize::M5);
+        let mut set = IndicatorSet::new(&list, rule);
+        set.update(&data, Change::Full);
+        let layer = StudyLayer {
+            outputs: set.outputs(),
+        };
+        let layout = ChartLayout::new(320, 160, 1.0, METRICS, 6);
+        let view = Navigator::new(0.25).layout(&data, layout.plot, 1.0);
+        let mut decor = Decor::minimal(&index, Tick::of(0.25), METRICS);
+        decor.name = Some("SPY · 5m · Vor- und Nachbörse");
+        decor.studies = Some(&layer);
+        let rows = |decor: Decor<'_>| {
+            let scene = chart_scene(&data, &view, &layout, decor, None);
+            let warn = TextStyle::Drawing(crate::DrawingColor::Amber);
+            let count = scene.labels.iter().filter(|l| l.text.starts_with("SMA"));
+            let warned = scene.labels.iter().any(|l| l.style == warn);
+            (count.count(), warned)
+        };
+        let (all, _) = rows(decor);
+        decor.status = Some("Kurse verzögert");
+        let (left, warned) = rows(decor);
+        assert!(warned && left > 0 && left < all, "{all} {left}");
     }
 
     #[test]

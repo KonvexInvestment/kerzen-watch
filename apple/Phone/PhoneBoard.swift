@@ -126,7 +126,7 @@ struct PhoneBoard: View {
 
     @ViewBuilder private func content(_ tab: Page) -> some View {
         if let snapshot = reader.snapshot, !snapshot.rows.isEmpty {
-            RetryNotice().padding(.horizontal, Space.edge).padding(.bottom, Space.tight)
+            RetryNotice(list: true).padding(.horizontal, Space.edge).padding(.bottom, Space.tight)
             switch tab {
             case .list:
                 WatchlistPanel(snapshot: snapshot, wide: wide, scope: $scope) { showingGrid = true }

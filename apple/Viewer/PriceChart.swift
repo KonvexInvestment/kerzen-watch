@@ -40,14 +40,17 @@ struct PriceChart: View {
         #endif
     }
 
-    /// Das Schild des letzten Kurses weicht dem abgelesenen aus, sonst
-    /// überdeckten sich zwei nahe Kurse.
-    private static func lastTag(at y: CGFloat, beside reading: CGFloat?, height: CGFloat) -> CGFloat {
-        let gap = 19 * unit
-        guard let reading, abs(y - reading) < gap else { return y }
-        let above = reading - gap, below = reading + gap
-        if y < reading { return above >= 9 * unit ? above : below }
-        return below <= height - 9 * unit ? below : above
+    /// Höhen der Schilder für den letzten und den abgelesenen Kurs. Nahe
+    /// Kurse rücken auseinander, der höhere Kurs bleibt dabei immer oben.
+    private static func tagCenters(last: CGFloat, reading: CGFloat?, height: CGFloat) -> (CGFloat, CGFloat?) {
+        let gap = 19 * unit, edge = 9 * unit
+        guard let reading, abs(last - reading) < gap else { return (last, reading) }
+        if last < reading {
+            let top = max(edge, reading - gap)
+            return (top, max(reading, top + gap))
+        }
+        let bottom = min(height - edge, reading + gap)
+        return (bottom, min(reading, bottom - gap))
     }
 
     var body: some View {
@@ -72,8 +75,10 @@ struct PriceChart: View {
             let hairline = StrokeStyle(lineWidth: 0.5 * Self.unit)
             let inspected = window.inspection.flatMap { time in visible.firstIndex { $0.time == time } }
             // Schilder für den letzten und den abgelesenen Kurs verdecken die Achse.
-            let reading = inspected.flatMap { $0 == visible.indices.last ? nil : y(visible[$0].close) }
-            let lastTag = Self.lastTag(at: y(last.close), beside: reading, height: plot.height)
+            let (lastTag, reading) = Self.tagCenters(
+                last: y(last.close),
+                reading: inspected.flatMap { $0 == visible.indices.last ? nil : y(visible[$0].close) },
+                height: plot.height)
             let tags = [lastTag, reading].compactMap { $0 }
             func tag(_ value: Double, at center: CGFloat, fill: Color, text: Color) {
                 let box = CGRect(x: plot.width + 3 * Self.unit, y: center - 9 * Self.unit,
@@ -84,8 +89,9 @@ struct PriceChart: View {
             }
             if let from = series.weekendFrom, let i = visible.firstIndex(where: { $0.time >= from }) {
                 let start = x(i) - step / 2
+                // Als Schleier, damit er auch auf den Karten des Verlaufs zu sehen ist.
                 canvas.fill(Path(CGRect(x: start, y: 0, width: plot.width - start, height: area.height)),
-                            with: .color(Ink.panel))
+                            with: .color(Ink.bright.opacity(0.07)))
             }
             if axis > 0 {
                 let grid = ChartWindow.grid(minimum: minPrice, maximum: maxPrice, tick: series.tick,

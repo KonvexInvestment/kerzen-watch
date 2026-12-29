@@ -398,21 +398,25 @@ struct Table {
 
 impl Table {
     /// Alarme: vorn die Farbmarke, rechts der Abstand und „Pause“.
-    fn alerts(w: i64) -> Table {
-        Table::new(PAD + MARK, numbers_end(w), 64)
+    fn alerts(w: i64, prices: i64) -> Table {
+        Table::new(PAD + MARK, numbers_end(w), 64, prices)
     }
     /// Verlauf: rechts die Zeit.
-    fn history(w: i64) -> Table {
-        Table::new(PAD, w - PAD, 136)
+    fn history(w: i64, prices: i64) -> Table {
+        Table::new(PAD, w - PAD, 136, prices)
     }
-    fn new(left: i64, right: i64, last: i64) -> Table {
-        let price = right - last - 16 - 76;
+    /// `prices` ist die Breite des längsten Kurses. Eher wird die Notiz
+    /// kürzer als eine Zahl.
+    fn new(left: i64, right: i64, last: i64, prices: i64) -> Table {
         let note = left + 92 + 160 + 12;
+        let room = right - last - 16 - note - 16 - 60;
+        let width = prices.clamp(76, room.max(76));
+        let price = right - last - 16 - width;
         Table {
             symbol: (left, 88),
             event: (left + 92, 160),
             note: (note, price - 16 - note),
-            price: (price, 76),
+            price: (price, width),
             last: (right - last, last),
         }
     }
@@ -445,7 +449,7 @@ fn sentence(c: &mut Canvas, r: UiBox, words: [&str; 2], price: &str, style: Text
     }
 }
 
-fn history_row(c: &mut Canvas, r: &HistoryEntry, y: i64, h: i64) {
+fn history_row(c: &mut Canvas, r: &HistoryEntry, prices: i64, y: i64, h: i64) {
     let a = &r.event;
     let tick = r.min_tick.and_then(Tick::of);
     let time = |format: &str| {
@@ -476,7 +480,7 @@ fn history_row(c: &mut Canvas, r: &HistoryEntry, y: i64, h: i64) {
     }
     let (first, second) = lines(w, y, h);
     if w >= WIDE {
-        let t = Table::history(w);
+        let t = Table::history(w, prices);
         let cell = |(x, w): (i64, i64)| (x, y, w, h);
         c.fitted(cell(t.symbol), &a.symbol, Face::Body, TextStyle::Strong);
         sentence(c, cell(t.event), words, &target, TextStyle::Strong);
@@ -561,7 +565,7 @@ fn details(a: &Alert, r: &Reading) -> String {
     parts.join(", ")
 }
 
-fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
+fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, prices: i64, y: i64, h: i64) {
     let w = c.width;
     let row = (REACH, y + 1, w - 2 * REACH, h - 2);
     if c.target(row, Action::Edit(a.id)) {
@@ -602,7 +606,7 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
     let now = price(r.price, r.tick);
     let note = details(a, r);
     let symbol = if w >= WIDE {
-        let t = Table::alerts(w);
+        let t = Table::alerts(w, prices);
         let cell = |(x, w): (i64, i64)| (x, y, w, h);
         sentence(c, cell(t.event), words, &target, strong);
         c.fitted(cell(t.note), &note, Face::Caption, TextStyle::Normal);
@@ -611,7 +615,8 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
         cell(t.symbol)
     } else {
         let x = PAD + MARK;
-        let numbers = numbers_end(w) - 70;
+        let column = prices.clamp(70, 112);
+        let numbers = numbers_end(w) - column;
         let room = symbol_room(c, numbers - x, words[1], &target);
         let symbol = (x, first.0, width(&a.symbol, Face::Body).min(room), first.1);
         let left = x + symbol.2 + 8;
@@ -622,7 +627,12 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
             &target,
             strong,
         );
-        c.right((numbers, first.0, 70, first.1), &now, Face::Mono, strong);
+        c.right(
+            (numbers, first.0, column, first.1),
+            &now,
+            Face::Mono,
+            strong,
+        );
         c.fitted(
             (x, second.0, numbers - 8 - x, second.1),
             &note,
@@ -630,7 +640,7 @@ fn alert_row(c: &mut Canvas, a: &Alert, r: &Reading, y: i64, h: i64) {
             TextStyle::Normal,
         );
         c.right(
-            (numbers, second.0, 70, second.1),
+            (numbers, second.0, column, second.1),
             &distance,
             Face::Mono,
             TextStyle::Normal,
@@ -699,13 +709,26 @@ pub(super) fn draw(
     };
     let wide = w >= WIDE;
     let (top, h) = if wide { (110, 40) } else { (84, 50) };
+    let widest = |texts: &mut dyn Iterator<Item = String>| {
+        texts.map(|t| c.mono_width(&t)).max().unwrap_or(0)
+    };
+    let prices = if history {
+        widest(
+            &mut store
+                .history()
+                .iter()
+                .map(|r| price(Some(r.event.price), r.min_tick.and_then(Tick::of))),
+        )
+    } else {
+        widest(&mut readings.values().map(|r| price(r.price, r.tick)))
+    };
     if wide && count > 0 {
         let (t, names) = if history {
             let names = ["Symbol", "Auslösung", "Kurs", "Zeit (UTC)"];
-            (Table::history(w), names)
+            (Table::history(w, prices), names)
         } else {
             let names = ["Symbol", "Alarm", "Kurs", "Abstand"];
-            (Table::alerts(w), names)
+            (Table::alerts(w, prices), names)
         };
         c.area((PAD, top - 1, w - 2 * PAD, 1), Ink::Axis, 0.);
         for (i, ((x, w), name)) in [t.symbol, t.event, t.price, t.last]
@@ -729,11 +752,11 @@ pub(super) fn draw(
             c.area((PAD, y, w - 2 * PAD, 1), Ink::Axis, 0.);
         }
         if history {
-            history_row(c, &store.history()[k], y, h);
+            history_row(c, &store.history()[k], prices, y, h);
         } else {
             let a = &store.all()[k];
             if let Some(r) = readings.get(&a.id) {
-                alert_row(c, a, r, y, h);
+                alert_row(c, a, r, prices, y, h);
             }
         }
     }
@@ -792,6 +815,25 @@ mod tests {
         assert_eq!(details(&alert, &reading), "Einmalig, mit Wochenende");
         reading.weekend = true;
         assert_eq!(details(&alert, &reading), "Wochenendkurs, einmalig");
+    }
+    /// Eine lange Zahl nimmt sich Platz von der Notiz, statt gekürzt zu
+    /// werden (Codex Gestaltung R2).
+    #[test]
+    fn the_price_column_grows_with_the_longest_price() {
+        let exact = 94; // `123.45678901` in Fira Mono
+        for w in [WIDE, 680, 900, 1500] {
+            for (table, right) in [
+                (Table::alerts(w, exact), numbers_end(w)),
+                (Table::history(w, exact), w - PAD),
+            ] {
+                assert!(table.price.1 >= exact, "{w}");
+                assert!(table.note.1 >= 60, "{w}: {}", table.note.1);
+                assert!(table.note.0 + table.note.1 < table.price.0);
+                assert!(table.price.0 + table.price.1 < table.last.0);
+                assert_eq!(table.last.0 + table.last.1, right);
+            }
+            assert_eq!(Table::alerts(w, 40).price.1, 76);
+        }
     }
     #[test]
     fn new_alert_needs_an_explicit_price_if_chart_is_empty() {

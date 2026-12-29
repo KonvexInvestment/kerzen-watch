@@ -256,6 +256,7 @@ struct PhoneChart: View {
 /// Der Kurs steht groß und allein, die Änderung daneben. Verbindung und
 /// Hinweise folgen klein darunter.
 private struct QuoteHeader: View {
+    @Environment(Reader.self) private var reader
     @ScaledMetric(relativeTo: .largeTitle) private var size = 44
     let quote: Quote
 
@@ -271,7 +272,8 @@ private struct QuoteHeader: View {
             }
             .minimumScaleFactor(0.5)
             HStack(spacing: 10) {
-                SourceLabel()
+                // Bei einem Fehler steht der Stand im Hinweis darunter.
+                if reader.error == nil { SourceLabel() }
                 if quote.stale || quote.weekend {
                     Label(quote.stale ? "Kurs veraltet" : "Impliziter Wochenendkurs",
                           systemImage: quote.stale ? "clock" : "moon.stars")

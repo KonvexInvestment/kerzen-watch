@@ -1371,6 +1371,19 @@ pub fn format_duration(seconds: i64) -> String {
     }
 }
 
+/// Knappe Schreibweise von [`format_duration`], etwa `2h 15m` oder `3T 4h`.
+fn short_duration(long: &str) -> String {
+    [
+        (" Tage", "T"),
+        (" Tag", "T"),
+        (" min", "m"),
+        (" h", "h"),
+        (" s", "s"),
+    ]
+    .iter()
+    .fold(long.to_owned(), |t, (from, to)| t.replace(from, to))
+}
+
 /// Zeichnet alle Zeichnungen, Entwürfe, Magnet-Markierung und aktive Messung
 /// in `scene` (Koordinaten der Zelle) und liefert Achsen- sowie Flächenlabels
 /// zurück, die [`crate::chart::chart_scene`] gegen das Fadenkreuz abstimmt.
@@ -1778,9 +1791,20 @@ pub fn draw_layer(
         let bar_count = (idx_b - idx_a).abs().round() as i64;
         let dur = format_duration(m.b.time - m.a.time);
         let bars_word = if bar_count == 1 { "Kerze" } else { "Kerzen" };
-        let line2 = format!("{bar_count} {bars_word} · {dur}");
-        let w1 = i64::from(metrics.box_width(&line1, scale));
-        let w2 = i64::from(metrics.box_width(&line2, scale));
+        // In einer schmalen Zelle wird die Dauer knapper oder entfällt, damit
+        // Preis und Prozent stehen bleiben.
+        let width = |t: &str| i64::from(metrics.box_width(t, scale));
+        let count = format!("{bar_count} {bars_word}");
+        let line2 = [
+            format!("{count} · {dur}"),
+            format!("{count} · {}", short_duration(&dur)),
+            count,
+        ]
+        .into_iter()
+        .find(|t| width(t) + 2 * pad_x <= pw)
+        .unwrap_or_default();
+        let w1 = width(&line1);
+        let w2 = width(&line2);
         let box_w = w1.max(w2) + 2 * pad_x;
         let box_total_h = 2 * box_h + 2 * pad_y;
         if box_w <= pw && box_total_h <= ph {
@@ -2505,6 +2529,49 @@ mod tests {
             &layer,
         );
         assert!(!scene.strokes.is_empty());
+    }
+
+    /// In einer schmalen Rasterzelle bleibt das Ergebnis stehen, nur die
+    /// Dauer wird knapper (Codex Gestaltung R2).
+    #[test]
+    fn a_narrow_cell_still_shows_the_measured_change() {
+        let bars = sample_bars(60);
+        let index = TimeIndex::new(&bars, TimeZone::UTC, 300);
+        let shown = |width: u32| -> Vec<String> {
+            let layout = ChartLayout::new(width, 320, 1.0, METRICS, 7);
+            let view = Viewport::start(&bars, layout.plot, 1.0, 0.25);
+            let (a, b) = (&bars[30], &bars[50]);
+            let layer = DrawingLayer {
+                bar_seconds: 300,
+                drawings: &[],
+                draft: None,
+                selected: None,
+                hovered: None,
+                measure: Some(MeasureOverlay {
+                    a: Anchor {
+                        time: a.time,
+                        price: a.close,
+                    },
+                    b: Anchor {
+                        time: b.time,
+                        price: b.close,
+                    },
+                }),
+                magnet_snap: None,
+                hidden: false,
+            };
+            let format = PriceFormat::Decimal(2);
+            let mut scene = Scene::default();
+            let labels = draw_layer(
+                &mut scene, &bars, &view, &layout, &index, METRICS, format, &layer,
+            );
+            labels.plot.into_iter().map(|(_, l)| l.text).collect()
+        };
+        let wide = shown(800);
+        assert_eq!(wide[1], "20 Kerzen · 1 h 40 min");
+        for (width, second) in [(240, "20 Kerzen · 1h 40m"), (200, "20 Kerzen")] {
+            assert_eq!(shown(width), [wide[0].as_str(), second], "{width}");
+        }
     }
 
     #[test]
