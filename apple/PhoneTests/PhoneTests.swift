@@ -23,9 +23,10 @@ final class PhoneTests: XCTestCase {
 
         let host = app.textFields["pair.host"]
         if host.waitForExistence(timeout: 4) {
+            capture("Pairing")
             host.tap()
             host.typeText("simulator.test.ts.net")
-            let field = app.secureTextFields["pair.code"]
+            let field = app.textFields["pair.code"]
             field.tap()
             field.typeText(code)
             button("pair.submit").tap()
@@ -38,6 +39,13 @@ final class PhoneTests: XCTestCase {
 
     private func button(_ name: String) -> XCUIElement {
         let item = app.buttons[name].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 8), name)
+        return item
+    }
+    /// Listen legen ihre Zeilen erst beim Blättern an.
+    private func reach(_ name: String) -> XCUIElement {
+        let item = app.descendants(matching: .any)[name].firstMatch
+        for _ in 0..<4 where !(item.exists && item.isHittable) { app.swipeUp() }
         XCTAssertTrue(item.waitForExistence(timeout: 8), name)
         return item
     }
@@ -121,25 +129,24 @@ final class PhoneTests: XCTestCase {
         button("drive.listen").tap()
         XCTAssertTrue(answer.waitForExistence(timeout: 6))
         XCTAssertTrue(answer.label.contains("Bewegungen"), answer.label)
-        let picker = button("drive.widgetPicker")
-        if !picker.isHittable { app.swipeUp() }
-        picker.tap()
+        reach("drive.widgetPicker").tap()
         button("drive.pick.DELTA").tap()
         setDriveSwitch("drive.widget", on: true)
-        XCTAssertTrue(button("drive.refresh").exists)
+        XCTAssertTrue(reach("drive.refresh").exists)
         capture("DriveWidget")
         app.terminate()
         app.launchArguments += ["-OpenDriveSettings"]
         app.launch()
         XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.switches["drive.voice"].firstMatch.waitForExistence(timeout: 6))
+        capture("DriveActive")
         for id in ["drive.voice", "drive.widget"] {
-            let item = app.switches[id].firstMatch
-            XCTAssertTrue(item.waitForExistence(timeout: 6))
-            XCTAssertEqual(item.value as? String, "1")
+            _ = reach(id)
+            XCTAssertEqual(app.switches[id].firstMatch.value as? String, "1")
         }
+        _ = reach("drive.widgetPicker")
         let choice = button("drive.widgetPicker")
         XCTAssertTrue([choice.label, choice.value as? String ?? ""].joined().contains("DELTA"))
-        capture("DriveActive")
         button("drive.done").tap()
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
     }
@@ -191,7 +198,9 @@ final class PhoneTests: XCTestCase {
             XCTAssertFalse(result.contains("ALFA") || result.contains("GAMMA"))
             let hidden = try await entities.entities(matching: "ALFA")
             XCTAssertTrue(hidden.isEmpty)
+            button("drive.announcement").tap()
             setDriveSwitch("drive.holdings", on: true)
+            capture("DriveAnnouncement")
             let allowed = try await ask("ReadHoldings")
             XCTAssertTrue(allowed.contains("ALFA") && allowed.contains("GAMMA") && !allowed.contains("BETA"), allowed)
             setDriveSwitch("drive.holdings", on: false)
@@ -214,8 +223,7 @@ final class PhoneTests: XCTestCase {
         button("board.settings").tap()
         button("settings.drive").tap()
         setDriveSwitch("drive.voice", on: true)
-        let aliases = app.buttons["drive.aliases"].firstMatch
-        if !aliases.isHittable { app.swipeUp() }
+        button("drive.announcement").tap()
         button("drive.aliases").tap()
         button("drive.alias.BETA").tap()
         let field = app.alerts.textFields.firstMatch
@@ -368,11 +376,16 @@ final class PhoneTests: XCTestCase {
         XCTAssertTrue(info.label.contains("Gerät"))
         XCTAssertTrue(info.label.contains("Depot"))
         capture("Settings")
+        button("settings.chart").tap()
+        XCTAssertTrue(app.switches["chart.rsi14"].firstMatch.waitForExistence(timeout: 5))
+        capture("SettingsChart")
+        app.navigationBars.buttons.firstMatch.tap()
         button("settings.refresh").tap()
         let appearance = app.descendants(matching: .any)["settings.appearance"].firstMatch
         XCTAssertTrue(appearance.waitForExistence(timeout: 5))
         appearance.tap()
         button("Hell").tap()
+        capture("SettingsLight")
         button("settings.done").tap()
         XCTAssertTrue(app.buttons["settings.done"].waitForNonExistence(timeout: 5))
         capture("Light")

@@ -1,101 +1,131 @@
 import SwiftUI
 import WidgetKit
 
+/// Farbrollen des Kurswidgets, Werte wie in docs/design.md. Die
+/// Widget-Erweiterung enthält apple/Viewer und damit `Ink` nicht.
+struct CardInk: ShapeStyle {
+    private let dark: UInt32
+    private let light: UInt32
+
+    static let ground = CardInk(dark: 0x000000, light: 0xFFFFFF)
+    static let bright = CardInk(dark: 0xF5F6F8, light: 0x111318)
+    static let muted = CardInk(dark: 0x9AA0A9, light: 0x59616D)
+    static let up = CardInk(dark: 0x33D3AA, light: 0x00755A)
+    static let down = CardInk(dark: 0xFF687F, light: 0xBC2447)
+    static let warning = CardInk(dark: 0xFFB74D, light: 0x944B00)
+
+    func resolve(in environment: EnvironmentValues) -> Color.Resolved {
+        let rgb = environment.colorScheme == .dark ? dark : light
+        return Color(.sRGB, red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                     blue: Double(rgb & 255) / 255).resolve(in: environment)
+    }
+}
+
 /// Dieselbe Ansicht in der Widget-Erweiterung und in der iPhone-Vorschau.
-/// In CarPlay kann das System Hintergrund und Farben entfernen.
+/// In CarPlay kann das System Hintergrund und Farben entfernen. Richtung und
+/// Zustand stehen deshalb immer auch als Vorzeichen, Wort oder Symbol da.
 struct CourseCard<Refresh: View>: View {
     let card: DriveCard
     var example = false
     @ViewBuilder var refresh: () -> Refresh
-    @Environment(\.colorScheme) private var scheme
-
-    private var blue: Color { scheme == .dark ? Color(red: 0.61, green: 0.75, blue: 1) : .indigo }
-    private var warning: Color { scheme == .dark ? .orange : Color(red: 0.66, green: 0.28, blue: 0) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 0) {
             switch card {
             case .quote(let quote, let time, let aged):
-                header(quote.name)
+                title(quote.name)
                 Spacer(minLength: 0)
-                Text(quote.price ?? "—")
-                    .font(.system(size: 36, weight: .bold, design: .rounded))
-                    .monospacedDigit().minimumScaleFactor(0.39)
-                if let hint = quote.status.hint {
-                    Label(hint, systemImage: quote.status == .estimated ? "moon.stars" : "clock")
-                        .foregroundStyle(warning).minimumScaleFactor(0.64)
-                } else if let value = quote.delta {
-                    let change = quote.percent ?? 0
-                    Label(value, systemImage: change > 0 ? "arrow.up.right" : change < 0 ? "arrow.down.right" : "minus")
-                        .monospacedDigit().minimumScaleFactor(0.63)
-                        .foregroundStyle(changeColor(change))
-                } else {
-                    Text("Letzter Kurs").foregroundStyle(.secondary).minimumScaleFactor(0.65)
-                }
-                Spacer(minLength: 1)
-                HStack(spacing: 5) {
-                    Image(systemName: aged ? "clock.badge.exclamationmark" : "clock")
-                    Text(example ? "Beispiel" : aged ? "Älter" : "Mac")
-                    if !example { Text(time, style: .time).monospacedDigit() }
-                }
-                .font(.system(size: 14, weight: .medium, design: .rounded))
-                .foregroundStyle(aged ? warning : Color.secondary)
-                .minimumScaleFactor(0.65)
-                .accessibilityElement(children: .combine)
+                Text(quote.price ?? "–")
+                    .font(.system(size: 36, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(CardInk.bright)
+                    .minimumScaleFactor(0.4)
+                change(quote).font(.system(size: 17, weight: .medium)).minimumScaleFactor(0.65)
+                    .padding(.top, 2)
+                Spacer(minLength: 0)
+                stamp(time, aged: aged)
             case .setup:
-                header("Kurse")
-                message("Keine Auswahl", "Siri & CarPlay", icon: "car.side")
+                message("Keine Auswahl", "In der App unter „Siri & CarPlay“ wählen", icon: "plus.circle")
             case .unavailable(let problem):
-                header("Kurse")
                 switch problem {
-                case .expired, .noHoldings: message("Kein Zugriff", "Mac-Freigabe", icon: "lock")
-                case .storage: message("Gesperrt", "Kein Zugriff", icon: "lock")
-                case .missing, .noList: message("Titel fehlt", "Keine Daten", icon: "list.bullet")
-                case .old: message("Kein neuer Stand", "Abruf zu alt", icon: "clock.badge.exclamationmark")
-                default: message("Mac offline", "Kein Abruf", icon: "wifi.slash")
+                case .expired, .noHoldings: message("Kein Zugriff", "Freigabe am Mac prüfen", icon: "lock")
+                case .storage: message("Gesperrt", "Gerät einmal entsperren", icon: "lock")
+                case .missing, .noList: message("Titel fehlt", "In der App neu wählen", icon: "questionmark.circle")
+                case .old: message("Kein neuer Stand", "Der letzte Abruf ist zu alt", icon: "clock.badge.exclamationmark")
+                default: message("Mac offline", "Mac und Tailscale prüfen", icon: "wifi.slash")
                 }
             }
         }
-        .font(.system(size: 19, weight: .semibold, design: .rounded))
         .lineLimit(1)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) { refresh().foregroundStyle(CardInk.muted) }
     }
 
-    private func header(_ title: String) -> some View {
-        HStack(spacing: 2) {
-            Text(title)
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .minimumScaleFactor(0.55)
-                .widgetAccentable()
-            Spacer(minLength: 1)
-            refresh().foregroundStyle(blue)
+    /// Rechts bleibt Platz für den Kreispfeil.
+    private func title(_ name: String) -> some View {
+        Text(name).font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(CardInk.bright)
+            .minimumScaleFactor(0.6)
+            .padding(.trailing, 28)
+            .widgetAccentable()
+    }
+
+    @ViewBuilder private func change(_ quote: DriveQuote) -> some View {
+        if let hint = quote.status.hint {
+            Label(hint, systemImage: quote.status == .estimated ? "moon.stars" : "clock")
+                .labelStyle(CardHint())
+                .foregroundStyle(CardInk.warning)
+        } else if let value = quote.delta {
+            let percent = quote.percent ?? 0
+            Text(value).monospacedDigit()
+                .foregroundStyle(percent > 0 ? CardInk.up : percent < 0 ? .down : .muted)
+        } else {
+            Text("Letzter Kurs").foregroundStyle(CardInk.muted)
         }
     }
 
-    private func message(_ title: String, _ detail: String, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Spacer(minLength: 1)
-            Image(systemName: icon).foregroundStyle(blue)
-            Text(title).minimumScaleFactor(0.65)
-            Text(detail).font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.secondary).minimumScaleFactor(0.7)
-            Spacer(minLength: 1)
+    private func stamp(_ time: Date, aged: Bool) -> some View {
+        HStack(spacing: 4) {
+            if aged { Image(systemName: "clock.badge.exclamationmark") }
+            Text(example ? "Beispiel" : aged ? "Älter" : "Abruf")
+            if !example { Text(time, style: .time).monospacedDigit() }
         }
+        .font(.system(size: 13))
+        .foregroundStyle(aged ? CardInk.warning : .muted)
+        .minimumScaleFactor(0.65)
+        .accessibilityElement(children: .combine)
     }
 
-    private func changeColor(_ change: Double) -> Color {
-        if change == 0 { return .secondary }
-        if scheme == .light { return change > 0 ? Color(red: 0, green: 0.44, blue: 0.31) : Color(red: 0.74, green: 0.13, blue: 0.24) }
-        return change > 0 ? Color(red: 0.28, green: 0.9, blue: 0.7) : Color(red: 1, green: 0.5, blue: 0.57)
+    @ViewBuilder private func message(_ title: String, _ detail: String, icon: String) -> some View {
+        Image(systemName: icon).font(.system(size: 20, weight: .medium))
+            .foregroundStyle(CardInk.muted)
+            .accessibilityHidden(true)
+        Spacer(minLength: 0)
+        Text(title).font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(CardInk.bright)
+            .minimumScaleFactor(0.65)
+            .widgetAccentable()
+        Text(detail).font(.system(size: 13))
+            .foregroundStyle(CardInk.muted)
+            .lineLimit(3).minimumScaleFactor(0.8)
+            .padding(.top, 2)
+    }
+}
+
+private struct CardHint: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon.imageScale(.small)
+            configuration.title
+        }
     }
 }
 
 struct CardReloadGlyph: View {
     var body: some View {
         Image(systemName: "arrow.clockwise")
-            .font(.system(size: 16, weight: .semibold))
-            .frame(width: 34, height: 34)
-            .background(.secondary.opacity(0.12), in: Circle())
-            .contentShape(Circle())
+            .font(.system(size: 15, weight: .medium))
+            .padding(.top, 1)
+            .frame(width: 44, height: 44, alignment: .topTrailing)
+            .contentShape(Rectangle())
     }
 }
