@@ -1,4 +1,3 @@
-import AppIntents
 import SwiftUI
 import WidgetKit
 
@@ -58,6 +57,7 @@ struct DriveSheet: View {
                 }
         }
         .preferredColorScheme(appearance.scheme)
+        .presentationBackground(Ink.base)
     }
 }
 
@@ -69,49 +69,26 @@ struct DrivePanel: View {
     @State private var loadFailure = false
     @State private var confirmReset = false
     @State private var saveFailure = false
-    @State private var confirmDepot = false
     @State private var sample = DriveRequest.overview
 
     var body: some View {
         Form {
-            if let choices, choices.source == reader.link?.id {
-                let binding = Binding(get: { self.choices ?? choices }, set: update)
-                let rows = reader.snapshot.map { choices.rows(in: $0) } ?? []
-                voice(binding, rows)
-                widget(binding)
-                options(binding, rows)
-                instructions(choices, rows)
-            } else if loadFailure {
-                Section {
-                    Label("Einstellungen nicht lesbar", systemImage: "lock.trianglebadge.exclamationmark")
-                        .foregroundStyle(Ink.warning)
-                    Text("Der Schlüsselbund konnte die Einstellungen für Siri und das Widget nicht laden. Die zuletzt gespeicherten Freigaben können weiterhin gelten.")
-                        .font(.callout)
-                    Button("Einstellungen erneut laden") { load() }
-                        .accessibilityIdentifier("drive.retry")
-                    Button("Siri und Widget zurücksetzen", role: .destructive) { confirmReset = true }
-                        .accessibilityIdentifier("drive.reset")
+            SwiftUI.Group {
+                if let choices, choices.source == reader.link?.id {
+                    let binding = Binding(get: { self.choices ?? choices }, set: update)
+                    let rows = reader.snapshot.map { choices.rows(in: $0) } ?? []
+                    voice(binding, rows)
+                    if choices.voice { trial(choices, rows) }
+                    widget(binding)
+                } else if loadFailure {
+                    recovery
+                } else {
+                    ProgressView("Watchlist wird geladen …")
                 }
-                .confirmationDialog("Siri und Widget zurücksetzen?", isPresented: $confirmReset, titleVisibility: .visible) {
-                    Button("Freigaben und Auswahl löschen", role: .destructive) {
-                        do {
-                            try DriveStore.clear()
-                            sample = .overview
-                            load()
-                        } catch { saveFailure = true }
-                    }
-                    Button("Abbrechen", role: .cancel) {}
-                } message: {
-                    Text("Die Ansagen, Sprechnamen und die Widget-Auswahl auf diesem Gerät werden zurückgesetzt. Die Mac-Kopplung und deine Watchlist bleiben erhalten.")
-                }
-            } else {
-                ProgressView("Watchlist wird geladen …")
             }
+            .settingsRows()
         }
-        .scrollContentBackground(.hidden)
-        .background(PhoneBackground())
-        .navigationTitle("Siri & CarPlay")
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsForm("Siri & CarPlay")
         .onChange(of: reader.link?.id, initial: true) { load() }
         .onChange(of: reader.snapshot == nil) { load() }
         .onChange(of: reader.error) { if choices == nil { load() } }
@@ -126,17 +103,6 @@ struct DrivePanel: View {
             else { player.stop() }
         }
         .onDisappear { player.stop() }
-        .confirmationDialog("Depot vorlesen?", isPresented: $confirmDepot, titleVisibility: .visible) {
-            Button("Depotansage erlauben") {
-                if var next = choices, reader.snapshot?.device?.depot == true {
-                    next.holdings = true
-                    update(next)
-                }
-            }
-            Button("Abbrechen", role: .cancel) {}
-        } message: {
-            Text("Wer Siri bei gesperrtem iPhone verwenden darf, kann die ersten Depotwerte und Kurse hören. Stückzahlen und GuV bleiben am Mac.")
-        }
         .alert("Siri & CarPlay", isPresented: $saveFailure) {
             Button("Erneut versuchen") { load() }
         } message: {
@@ -171,36 +137,74 @@ struct DrivePanel: View {
         } catch { saveFailure = true }
     }
 
+    private var recovery: some View {
+        Section {
+            Label("Einstellungen nicht lesbar", systemImage: "lock.trianglebadge.exclamationmark")
+                .foregroundStyle(Ink.warning)
+            Text("Der Schlüsselbund konnte die Einstellungen für Siri und das Widget nicht laden. Die zuletzt gespeicherten Freigaben können weiterhin gelten.")
+                .font(.subheadline).foregroundStyle(Ink.muted)
+            Button("Einstellungen erneut laden") { load() }
+                .foregroundStyle(Ink.accent)
+                .accessibilityIdentifier("drive.retry")
+            Button("Siri und Widget zurücksetzen", role: .destructive) { confirmReset = true }
+                .foregroundStyle(Ink.down)
+                .accessibilityIdentifier("drive.reset")
+        }
+        .confirmationDialog("Siri und Widget zurücksetzen?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Freigaben und Auswahl löschen", role: .destructive) {
+                do {
+                    try DriveStore.clear()
+                    sample = .overview
+                    load()
+                } catch { saveFailure = true }
+            }
+            Button("Abbrechen", role: .cancel) {}
+        } message: {
+            Text("Die Ansagen, Sprechnamen und die Widget-Auswahl auf diesem Gerät werden zurückgesetzt. Die Mac-Kopplung und deine Watchlist bleiben erhalten.")
+        }
+    }
+
     private func voice(_ value: Binding<DriveSelection>, _ rows: [Quote]) -> some View {
         let selection = value.wrappedValue
         return Section {
-            Toggle(isOn: value.voice) {
-                Label("Kurse mit Siri", systemImage: "waveform")
-            }
-            .accessibilityIdentifier("drive.voice")
+            Toggle("Kurse mit Siri", isOn: value.voice)
+                .accessibilityIdentifier("drive.voice")
             NavigationLink {
                 DriveListEditor(selection: value)
             } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(selection.group.map { "Mac-Liste · " + $0 } ?? "Meine Auswahl")
-                        .foregroundStyle(Ink.bright)
-                    Text(rows.isEmpty ? "Titel wählen" : summary(rows, count: selection.count))
-                        .font(.subheadline).foregroundStyle(Ink.accent)
-                        .lineLimit(2)
-                }
-                .padding(.vertical, 3)
+                DriveRow(title: selection.group.map { "Mac-Liste „\($0)“" } ?? "Meine Auswahl",
+                         detail: rows.isEmpty ? "Titel wählen" : summary(rows, count: selection.count))
             }
             .accessibilityIdentifier("drive.list")
             if selection.voice {
-                let samples = DriveRequest.samples(rows: rows.count, depot: selection.holdings && reader.snapshot?.device?.depot == true)
-                let current = samples.contains(sample) ? sample : samples.first ?? .overview
-                if !rows.isEmpty {
-                    Text("„Siri, lies meine Kurse mit Kerzen Watch.“")
-                        .font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                } else if current == .holdings {
-                    Text("„Siri, lies mein Depot mit Kerzen Watch.“")
-                        .font(.body.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                NavigationLink {
+                    DriveAnnouncement(selection: value)
+                } label: {
+                    DriveRow(title: "Ansage anpassen",
+                             detail: (selection.count == 1 ? "1 Titel, " : "Bis zu \(selection.count) Titel, ")
+                                 + selection.detail.rawValue + (selection.holdings ? ", mit Depot" : ""))
                 }
+                .accessibilityIdentifier("drive.announcement")
+            }
+        } header: {
+            SettingsTitle("Siri")
+        } footer: {
+            SettingsNote("Siri antwortet auch bei gesperrtem iPhone. Dann können andere in Hörweite die ausgewählten Kurse abfragen und mithören.")
+        }
+    }
+
+    private func summary(_ rows: [Quote], count: Int) -> String {
+        let titles = rows.prefix(count).map(\.name).joined(separator: ", ")
+        return rows.count > count ? "\(titles) und \(rows.count - count) weitere" : titles
+    }
+
+    /// Satz und Hörprobe gehören zusammen: Der gewählte Befehl steht genau so
+    /// da, wie Siri ihn versteht (siehe DriveShortcuts).
+    @ViewBuilder private func trial(_ selection: DriveSelection, _ rows: [Quote]) -> some View {
+        let samples = DriveRequest.samples(rows: rows.count, depot: selection.holdings && reader.snapshot?.device?.depot == true)
+        if let first = samples.first {
+            let current = samples.contains(sample) ? sample : first
+            Section {
                 if samples.count > 1 {
                     Picker("Hörprobe", selection: Binding(get: { current }, set: { sample = $0 })) {
                         Text("Liste").tag(DriveRequest.overview)
@@ -209,115 +213,108 @@ struct DrivePanel: View {
                     }
                     .pickerStyle(.segmented)
                 }
+                Text(phrase(current)).fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button {
                     if player.busy { player.stop() }
                     else { player.play(current, source: selection.source) }
                 } label: {
                     Label(player.busy ? "Stoppen" : "Jetzt anhören",
                           systemImage: player.busy ? "stop.fill" : "play.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .fontWeight(.medium).foregroundStyle(Ink.accent)
                 }
-                .disabled(samples.isEmpty)
+                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                 .onChange(of: current) { player.stop() }
                 .accessibilityIdentifier("drive.listen")
                 if let line = player.failure ?? player.line {
-                    Text(line).font(.callout)
-                        .foregroundStyle(player.failure == nil ? Ink.bright : Ink.warning)
+                    Text(line).font(.subheadline)
+                        .foregroundStyle(player.failure == nil ? Ink.muted : Ink.warning)
                         .textSelection(.enabled).accessibilityIdentifier("drive.answer")
                 }
+            } header: {
+                SettingsTitle("Ausprobieren")
+            } footer: {
+                if let row = rows.first {
+                    SettingsNote("Einzelner Titel: „Siri, Kurs von \(selection.displayName(row)) mit Kerzen Watch.“")
+                }
             }
-        } header: {
-            Text("Sprachsteuerung")
-        } footer: {
-            Text("Bei aktivierter Siri-Abfrage können auch andere Personen in Hörweite die ausgewählten Kurse hören, selbst wenn das iPhone gesperrt ist.")
         }
     }
 
-    private func summary(_ rows: [Quote], count: Int) -> String {
-        let titles = rows.prefix(count).map(\.name).joined(separator: "  ·  ")
-        return rows.count > count ? "\(titles)  + \(rows.count - count) weitere" : titles
+    private func phrase(_ request: DriveRequest) -> String {
+        switch request {
+        case .movers: "„Siri, was bewegt sich bei Kerzen Watch?“"
+        case .holdings: "„Siri, lies mein Depot mit Kerzen Watch.“"
+        default: "„Siri, lies meine Kurse mit Kerzen Watch.“"
+        }
     }
 
     private func widget(_ value: Binding<DriveSelection>) -> some View {
         let selected = value.wrappedValue
         let quote = reader.snapshot?.quote(for: selected.widgetID)
         return Section {
-            Toggle(isOn: value.widget) {
-                Label("Kurs im Blick", systemImage: "car.side")
-            }
-            .disabled(quote == nil && !selected.widget)
-            .accessibilityIdentifier("drive.widget")
+            Toggle("Kurs im Blick", isOn: value.widget)
+                .disabled(quote == nil && !selected.widget)
+                .accessibilityIdentifier("drive.widget")
             NavigationLink {
                 DriveWidgetPicker(selection: value)
             } label: {
-                LabeledContent("Widget-Titel", value: quote?.name ?? "Auswählen")
+                LabeledContent("Widget-Titel") {
+                    Text(quote?.name ?? "Auswählen").foregroundStyle(Ink.muted)
+                }
             }
             .accessibilityIdentifier("drive.widgetPicker")
             if let quote, let snapshot = reader.snapshot {
                 DriveCardExample(quote: quote, date: snapshot.date, offline: reader.cached)
             }
-            DisclosureGroup("Widget hinzufügen") {
-                Text("Im Stand die iPhone-Einstellungen öffnen. Unter „Allgemein“ → „CarPlay“ dein Auto wählen. Unter „Widgets“ auf „Widgets hinzufügen“ tippen und kerzen-watch wählen.")
-                Text("Auf dem iPhone kannst du das Widget auch direkt zum Home-Bildschirm hinzufügen.")
-            }
-            .font(.callout)
+            NavigationLink("Widget hinzufügen") { DriveWidgetGuide() }
+                .accessibilityIdentifier("drive.widgetGuide")
         } header: {
-            Text("CarPlay & Home-Bildschirm")
+            SettingsTitle("Widget für Home-Bildschirm und CarPlay")
         } footer: {
-            Text("Das Widget zeigt nur den gewählten Titel, auch bei gesperrtem Gerät. iOS bestimmt die Aktualisierung. Die Uhrzeit ist der Abruf vom Mac. Ab iOS 26 auch in CarPlay.")
+            SettingsNote("Das Widget zeigt nur diesen Titel, auch bei gesperrtem Gerät. Wann es neue Kurse lädt, bestimmt iOS.")
         }
     }
+}
 
-    private func options(_ value: Binding<DriveSelection>, _ rows: [Quote]) -> some View {
-        let selected = value.wrappedValue
-        return Section {
-            Stepper(value: value.count, in: 1...5) {
-                LabeledContent("Titel je Ansage", value: "\(selected.count)")
-            }
-            .accessibilityIdentifier("drive.count")
-            Picker("Vorlesen", selection: value.detail) {
-                ForEach(DriveSelection.Detail.allCases, id: \.self) { item in
-                    Text(item.rawValue).tag(item)
+private struct DriveWidgetGuide: View {
+    var body: some View {
+        Form {
+            SwiftUI.Group {
+                Section {
+                    NumberedStep(1, "Eine freie Stelle auf dem Home-Bildschirm gedrückt halten.")
+                    NumberedStep(2, "„Bearbeiten“ und dann „Widget hinzufügen“ antippen.")
+                    NumberedStep(3, "Nach kerzen\u{2011}watch suchen und „Kurs im Blick“ hinzufügen.")
+                } header: {
+                    SettingsTitle("Home-Bildschirm")
+                }
+                Section {
+                    NumberedStep(1, "Im Stand am iPhone „Einstellungen“ → „Allgemein“ → „CarPlay“ öffnen.")
+                    NumberedStep(2, "Dein Auto wählen und „Widgets“ antippen.")
+                    NumberedStep(3, "„Widgets hinzufügen“ antippen und kerzen\u{2011}watch wählen.")
+                } header: {
+                    SettingsTitle("CarPlay ab iOS 26")
                 }
             }
-            .accessibilityIdentifier("drive.detail")
-            if !rows.isEmpty {
-                NavigationLink("Aussprache anpassen") {
-                    DriveAliases(selection: value)
-                }
-                .accessibilityIdentifier("drive.aliases")
-            }
-            Toggle(isOn: Binding(get: { selected.holdings }, set: { enabled in
-                if enabled { confirmDepot = true }
-                else { value.holdings.wrappedValue = false }
-            })) {
-                Label("Depot vorlesen", systemImage: "briefcase")
-            }
-            .disabled(!selected.voice || (!selected.holdings && reader.snapshot?.device?.depot != true))
-            .accessibilityIdentifier("drive.holdings")
-        } header: {
-            Text("Ansage anpassen")
-        } footer: {
-            Text(reader.snapshot?.device?.depot == true
-                 ? "Das Depot ist ein eigener Befehl. Die normale Ansage bleibt bei deiner Auswahl."
-                 : "Für die Depotansage muss der Mac das Depot für dieses iPhone freigeben.")
+            .settingsRows()
         }
+        .settingsForm("Widget hinzufügen")
     }
+}
 
-    private func instructions(_ selected: DriveSelection, _ rows: [Quote]) -> some View {
-        Section("Mit Siri ausprobieren") {
-            Label("Lies meine Kurse mit Kerzen Watch", systemImage: "list.bullet")
-            if let row = rows.first {
-                Label("Kurs von \(selected.displayName(row)) mit Kerzen Watch", systemImage: "chart.xyaxis.line")
-            }
-            Label("Was bewegt sich bei Kerzen Watch?", systemImage: "arrow.up.arrow.down")
-            if selected.holdings {
-                Label("Lies mein Depot mit Kerzen Watch", systemImage: "briefcase")
-            }
-            ShortcutsLink()
+/// Titel mit erklärender zweiter Zeile.
+struct DriveRow: View {
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).foregroundStyle(Ink.bright)
+            Text(detail).font(.subheadline).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.callout)
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -329,11 +326,12 @@ private struct DriveCardExample: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12))
-                                                : AnyLayout(HStackLayout(spacing: 17))
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.medium))
+                                                : AnyLayout(HStackLayout(spacing: Space.edge))
         layout { card; note }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, Space.small)
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
     }
 
     private var card: some View {
@@ -345,17 +343,14 @@ private struct DriveCardExample: View {
                 .accessibilityLabel("Kurs aktualisieren")
                 .accessibilityIdentifier("drive.refresh")
         }
-        .padding(14).frame(width: 158, height: 158)
-        .background(Ink.base, in: .rect(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(Ink.line, lineWidth: 0.6))
+        .padding(Space.edge).frame(width: 158, height: 158)
+        .background(CardInk.ground, in: .rect(cornerRadius: 24))
+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Ink.line, lineWidth: 1))
     }
 
     private var note: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Vorschau").font(.subheadline.weight(.semibold))
-            Text("Der Kreispfeil ruft den Kurs erneut ab.")
-                .font(.footnote).foregroundStyle(Ink.muted)
-        }
+        Text("„Abruf“ ist der letzte Stand vom Mac. Der Pfeil lädt den Kurs neu.")
+            .font(.footnote).foregroundStyle(Ink.muted)
         .fixedSize(horizontal: false, vertical: true)
     }
 }

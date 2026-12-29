@@ -65,11 +65,11 @@ struct KursWidget: Widget {
                         .accessibilityLabel("Kurs aktualisieren")
                 }
             }
-            .containerBackground(for: .widget) { Color(uiColor: .secondarySystemGroupedBackground) }
+            .containerBackground(CardInk.ground, for: .widget)
             .widgetURL(DriveStore.settingsURL)
         }
         .configurationDisplayName("Kurs im Blick")
-        .description("Ein Titel vom Mac mit Tagesänderung und Abrufzeit. Auswahl in kerzen-watch unter „Siri & CarPlay“.")
+        .description("Ein Titel mit Tagesänderung und Abrufzeit vom Mac. Du wählst ihn in kerzen-watch unter „Siri & CarPlay“.")
         .supportedFamilies([.systemSmall])
     }
 }
