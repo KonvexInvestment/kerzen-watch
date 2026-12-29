@@ -38,13 +38,14 @@ pub const MAX_CHOICES: usize = 8;
 /// Ein Treffer der Tickersuche.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    /// Eine Zeile wie `AAPL  STK NASDAQ  APPLE INC`.
+    /// Eine Zeile wie `AAPL  Aktie · NASDAQ  APPLE INC`; zwei Leerzeichen
+    /// trennen die Spalten ([`kw_core::SearchDropdownLayout`]).
     pub text: String,
     pub wish: Wish,
 }
 
-/// Höchstens so viele Zeichen je Trefferzeile.
-const CHOICE_WIDTH: usize = 44;
+/// Höchstens so viele Zeichen des Namens je Trefferzeile.
+const NAME_WIDTH: usize = 30;
 
 /// Ein Treffer der Suche als Zeile mit Ziel; `None`, wenn der Chart die Art
 /// nicht zeigt.
@@ -55,7 +56,7 @@ const CHOICE_WIDTH: usize = 44;
 ///   (Codex Paket 2 R1).
 /// - Index, den die App als Symbol kennt (`SPX`), und Index, auf den sie
 ///   den vorderen Future kennt (`ES`): das Symbol; die Zeile nennt dann
-///   `FUT`.
+///   „Future“.
 /// - Sonst der Kontrakt über seine Nummer.
 pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
     let by_number = m.spec()?;
@@ -81,14 +82,37 @@ pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
             },
         ),
     };
-    let text = format!(
-        "{:<9} {:<3} {:<8} {}",
-        m.symbol, kind, m.primary_exchange, m.description
-    );
     Some(Choice {
-        text: cut_at_word(text.trim_end(), CHOICE_WIDTH),
+        text: choice_text(&m.symbol, kind, &m.primary_exchange, &m.description),
         wish,
     })
+}
+
+/// Spalten einer Trefferzeile: Symbol, Art mit Börse, Name.
+fn choice_text(symbol: &str, kind: &str, exchange: &str, name: &str) -> String {
+    let kind = kind_name(kind);
+    let exchange = exchange.trim();
+    let kind = if exchange.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind} · {exchange}")
+    };
+    // Zwei Leerzeichen trennen Spalten, im Namen steht deshalb nur eines.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{symbol}  {kind}  {}", cut_at_word(&name, NAME_WIDTH))
+        .trim_end()
+        .to_owned()
+}
+
+/// Art eines Kontrakts in Worten; IB führt auch ETFs als `STK`. Eine
+/// unbekannte Art bleibt, wie IB sie nennt.
+fn kind_name(sec_type: &str) -> &str {
+    match sec_type {
+        "STK" => "Aktie",
+        "IND" => "Index",
+        "FUT" => "Future",
+        other => other,
+    }
 }
 
 /// Bei exaktem US-Aktientreffer eine zweite Zeile für den IB-Wochenendmarkt.
@@ -106,7 +130,12 @@ pub fn search_choices(query: &str, matches: &[SymbolMatch]) -> Vec<Choice> {
             && let Some(wish) = early_stock(query)
         {
             choices.push(Choice {
-                text: format!("{}@EARLY  IBKR Wochenende", query.to_ascii_uppercase()),
+                text: choice_text(
+                    &format!("{}@EARLY", query.to_ascii_uppercase()),
+                    &m.sec_type,
+                    "EARLY",
+                    "Wochenendhandel bei IBKR",
+                ),
                 wish,
             });
             offered = true;
@@ -665,16 +694,9 @@ mod tests {
                 exchange: Some("NASDAQ".into())
             }
         );
-        assert!(
-            stock.text.starts_with("AAPL      STK NASDAQ   EIN LANGER"),
-            "{}",
-            stock.text
-        );
-        assert!(stock.text.chars().count() <= CHOICE_WIDTH);
-        assert!(
-            stock.text.ends_with("NAME FÜR"),
-            "an der Wortgrenze: {}",
-            stock.text
+        assert_eq!(
+            stock.text, "AAPL  Aktie · NASDAQ  EIN LANGER NAME FÜR EIN",
+            "Name an der Wortgrenze gekürzt"
         );
         // Eine Aktie, deren Symbol die App als Future liest, über die Nummer.
         let es = choice_of(&found("ES", "STK", "NYSE")).unwrap();
@@ -688,7 +710,15 @@ mod tests {
             }
         );
         let fut = choice_of(&found("ES", "IND", "CME")).unwrap();
-        assert!(fut.text.starts_with("ES        FUT"), "{}", fut.text);
+        assert!(fut.text.starts_with("ES  Future · CME  "), "{}", fut.text);
+        // Ohne Börse und Name bleiben Symbol und Art; Leerzeichen im Namen
+        // erzeugen keine weitere Spalte.
+        assert_eq!(choice_text("SPX", "IND", "", ""), "SPX  Index");
+        assert_eq!(
+            choice_text("A", "STK", "NYSE", "AGILENT   TECH "),
+            "A  Aktie · NYSE  AGILENT TECH"
+        );
+        assert_eq!(choice_text("X", "NEU", "Y", ""), "X  NEU · Y");
         // Unbekannter Index, Future und Leerzeichen im Symbol: Nummer.
         assert_eq!(
             choice_of(&found("XYZ9", "IND", "CBOE")).unwrap().wish,
