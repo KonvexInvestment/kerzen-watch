@@ -37,6 +37,8 @@ mod input;
 mod lines;
 mod live;
 mod logger;
+#[cfg(target_os = "macos")]
+mod mobile;
 mod notify;
 mod pace;
 mod pane;
@@ -495,6 +497,8 @@ fn main() -> ExitCode {
                 .with_watchlist(list)
                 .with_drawings(drawings_store::DrawingStore::load())
                 .with_alerts(alerts_store::AlertStore::load());
+            #[cfg(target_os = "macos")]
+            app.restore_mobile();
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }

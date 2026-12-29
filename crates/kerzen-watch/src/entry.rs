@@ -28,9 +28,8 @@ use kw_ib::select::InstrumentSpec;
 pub const MAX_LEN: usize = 12;
 /// Zeichen vor einem getippten Indikator.
 pub const INDICATOR_MARK: char = '/';
-/// Längste Eingabe eines Indikators, etwa `/bollinger 200 2.5` (Codex
-/// Indikatoren R1).
-pub const MAX_INDICATOR_LEN: usize = 24;
+/// Platz auch für vier vierstellige Perioden bei StochRSI.
+pub const MAX_INDICATOR_LEN: usize = 32;
 /// Längste Eingabe einer Formel, etwa `(AAPL+MSFT+GOOGL)/3`.
 pub const MAX_FORMULA_LEN: usize = 48;
 /// Höchstens so viele Treffer der Suche unter der Eingabe.
@@ -827,6 +826,24 @@ mod tests {
             Some(Wish::Indicator(Indicator::Bollinger(20, 25)))
         );
         assert!(!e.is_active());
+    }
+
+    #[test]
+    fn every_library_command_can_be_typed_without_a_symbol_query() {
+        use kw_core::Indicator;
+        for i in Indicator::MENU.into_iter().chain([
+            Indicator::StochRsi(1000, 1000, 1000, 1000),
+            Indicator::Supertrend(35, 18),
+            Indicator::Keltner(800, 900, 45),
+        ]) {
+            let mut entry = Entry::default();
+            let command = i.command();
+            for c in command.chars() {
+                assert!(entry.type_text(&c.to_string()), "{command}");
+                assert_eq!(entry.query(), None, "{command}");
+            }
+            assert_eq!(entry.submit(), Some(Wish::Indicator(i)), "{command}");
+        }
     }
 
     #[test]

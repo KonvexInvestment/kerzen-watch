@@ -1274,6 +1274,7 @@ impl Pane {
             && !self.chart.bars.is_empty()
             && self.live.as_ref().is_none_or(Live::own_last))
         .then_some(LastPrice {
+            premarket: self.live.as_ref().and_then(Live::premarket),
             countdown: extra.countdown.as_deref(),
         });
         let jump_latest = (extra.show_jump

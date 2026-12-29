@@ -1,0 +1,255 @@
+import SwiftUI
+
+struct InteractivePlot: View {
+    @Environment(Reader.self) private var reader
+    let series: Series
+    @Binding var drawing: DrawingSession
+    @Binding var window: ChartWindow
+    let plot: PlotType
+    let volume: Bool
+    let initialCount: Int
+
+    @State private var dragStart: ChartWindow?
+    @State private var zoomStart: ChartWindow?
+
+    var body: some View {
+        GeometryReader { geo in
+            let axis = PriceChart.margin(width: geo.size.width, series: series)
+            let width = max(1, geo.size.width - axis)
+            let saved = reader.drawings.drawings(for: series.selection)
+            let area = CGSize(width: width, height: geo.size.height - 25 * PriceChart.unit)
+            PriceChart(series: series, window: window, type: plot, showVolume: volume)
+                .overlay {
+                    if !saved.isEmpty || drawing.first != nil,
+                       let scale = PlotScale(series: series, window: window, area: area, volume: volume) {
+                        DrawingOverlay(series: series, scale: scale, saved: saved, draft: drawing)
+                    }
+                }
+                .contentShape(Rectangle())
+                .gesture(taps(area: area))
+                .simultaneousGesture(pan(width: width))
+                .simultaneousGesture(pinch(width: width))
+                .sensoryFeedback(.selection, trigger: window.inspection) { _, value in value != nil }
+                .sensoryFeedback(.selection, trigger: drawing.first)
+                .sensoryFeedback(.success, trigger: saved.count) { old, new in new > old }
+                .accessibilityHint(drawing.tool == nil
+                    ? "Tippen zeigt Kerzenwerte, Ziehen verschiebt den Chart. Doppeltippen setzt die Ansicht zurück."
+                    : "Kerze auswählen und die Aktion zum Setzen des Punkts verwenden.")
+                .accessibilityActions {
+                    if drawing.tool != nil {
+                        Button("Punkt am Schlusskurs setzen") {
+                            guard let time = window.readingTime(in: series.bars),
+                                  let bar = series.bars.first(where: { $0.time == time }) else { return }
+                            place(DrawingPoint(time: time, price: bar.close))
+                        }
+                    }
+                }
+                .accessibilityValue(reading)
+                .accessibilityIdentifier("chart.surface")
+                .accessibilityAdjustableAction { direction in
+                    window.stepInspection(by: direction == .increment ? 1 : -1, in: series.bars)
+                }
+        }
+        .onChange(of: series.selection) {
+            dragStart = nil
+            zoomStart = nil
+        }
+    }
+
+    private var reading: String {
+        guard let time = window.readingTime(in: series.bars), let bar = series.bars.first(where: { $0.time == time })
+        else { return "Keine Kerzen" }
+        return "\(series.timestamp(bar)), Schluss \(series.prices.text(bar.close))"
+    }
+
+    private func place(_ point: DrawingPoint) {
+        window.inspection = nil
+        if let item = drawing.place(point, on: series) {
+            Task { await reader.editDrawings { $0.add(item) } }
+        }
+    }
+
+    private func taps(area: CGSize) -> some Gesture {
+        SpatialTapGesture(count: 2)
+            .exclusively(before: SpatialTapGesture())
+            .onEnded { outcome in
+                switch outcome {
+                case .first: window = ChartWindow(count: initialCount)
+                case .second(let tap):
+                    if let tool = drawing.tool {
+                        let scale = PlotScale(series: series, window: window, area: area, volume: volume)
+                        if let point = scale?.anchor(at: tap.location, in: series.bars, close: tool == .measure) {
+                            place(point)
+                        }
+                    } else {
+                        window.inspect(at: tap.location.x / area.width, in: series.bars)
+                    }
+                }
+            }
+    }
+
+    private func pan(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 7)
+            .onChanged { drag in
+                guard zoomStart == nil,
+                      abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                let start = dragStart ?? window
+                dragStart = start
+                var next = start
+                if start.inspection != nil {
+                    next.inspection = nil
+                    next.inspect(at: drag.location.x / width, in: series.bars)
+                } else {
+                    let bars = CGFloat(start.range(in: series.bars).count)
+                    next.move(by: Int((-drag.translation.width / width * bars).rounded()), in: series.bars)
+                }
+                if next != window { window = next }
+            }
+            .onEnded { _ in dragStart = nil }
+    }
+
+    private func pinch(width: CGFloat) -> some Gesture {
+        MagnifyGesture().onChanged { gesture in
+            let start = zoomStart ?? window
+            zoomStart = start
+            dragStart = nil
+            var next = start
+            let shown = start.range(in: series.bars).count
+            let size = Int((CGFloat(shown) / max(0.1, gesture.magnification)).rounded())
+            next.zoom(to: size, anchor: gesture.startLocation.x / width, in: series.bars)
+            if window != next { window = next }
+        }.onEnded { _ in zoomStart = nil }
+    }
+}
+
+struct IntervalStrip: View {
+    @Environment(Reader.self) private var reader
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            strip(minWidth: typeSize.isAccessibilitySize ? 75 : 37)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) { strip(minWidth: typeSize.isAccessibilitySize ? 75 : 43) }
+                    .scrollIndicators(.hidden)
+                    .onChange(of: reader.interval, initial: true) { proxy.scrollTo(reader.interval, anchor: .center) }
+            }
+        }
+        .padding(3).background(Ink.panel, in: .rect(cornerRadius: 16))
+        .sensoryFeedback(.selection, trigger: reader.interval)
+    }
+
+    private func strip(minWidth: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(Interval.allCases, id: \.self) { interval in
+                let selected = reader.interval == interval
+                Button { reader.interval = interval } label: {
+                    Text(interval.title)
+                        .font(.subheadline.weight(selected ? .bold : .medium))
+                        .lineLimit(1).minimumScaleFactor(0.72)
+                        .foregroundStyle(selected ? Ink.base : Ink.bright)
+                        .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 39)
+                        .background(selected ? Ink.accent : .clear, in: .rect(cornerRadius: 13))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("interval.\(interval.rawValue)")
+                .id(interval)
+            }
+        }
+    }
+}
+
+struct PlotStyleButton: View {
+    @Binding var plot: PlotType
+
+    var body: some View {
+        Button {
+            plot = plot == .candles ? .line : .candles
+        } label: {
+            if plot == .candles {
+                Image(systemName: "chart.xyaxis.line").frame(width: 44, height: 44)
+            } else {
+                Brand().frame(width: 38, height: 38).frame(width: 44, height: 44)
+            }
+        }
+        .accessibilityLabel(plot == .candles ? "Linie anzeigen" : "Kerzen anzeigen")
+        .accessibilityIdentifier("chart.plot")
+    }
+}
+
+struct LatestButton: View {
+    @Binding var window: ChartWindow
+
+    var body: some View {
+        Button {
+            window.through = nil
+            window.inspection = nil
+        } label: {
+            Image(systemName: "forward.end.fill")
+                .frame(width: 44, height: 44)
+                .background(Ink.accent.opacity(0.14), in: Circle())
+        }
+        .accessibilityLabel("Zur neuesten Kerze")
+        .accessibilityIdentifier("chart.latest")
+    }
+}
+
+struct PlotControls: View {
+    let series: Series
+    @Binding var drawing: DrawingSession
+    @Binding var window: ChartWindow
+    @Binding var plot: PlotType
+    var expand: (() -> Void)?
+
+    var body: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 8) { controls }
+        } else {
+            controls
+        }
+    }
+
+    private var controls: some View {
+        let count = window.range(in: series.bars).count
+        return HStack(spacing: 5) {
+            HStack(spacing: 0) {
+                Button { window.zoom(to: min(series.bars.count, count * 2)) } label: {
+                    Image(systemName: "minus").frame(width: 44, height: 44)
+                }
+                .disabled(count >= series.bars.count)
+                .accessibilityLabel("Herauszoomen")
+                .accessibilityIdentifier("chart.out")
+                Text("\(count)").monospacedDigit().font(.subheadline.weight(.semibold))
+                    .frame(minWidth: 29)
+                    .accessibilityLabel("\(count) Kerzen")
+                    .accessibilityIdentifier("chart.count")
+                Button { window.zoom(to: count / 2) } label: {
+                    Image(systemName: "plus").frame(width: 44, height: 44)
+                }
+                .disabled(count <= 12)
+                .accessibilityLabel("Hineinzoomen")
+                .accessibilityIdentifier("chart.in")
+            }
+            .floatingControls()
+            Spacer(minLength: 0)
+            if window.inspection != nil || window.through != nil {
+                LatestButton(window: $window)
+            }
+            HStack(spacing: 0) {
+                DrawingMenu(series: series, window: $window, drawing: $drawing)
+                PlotStyleButton(plot: $plot)
+                if let expand {
+                    Button(action: expand) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Vollbild")
+                    .accessibilityIdentifier("chart.expand")
+                }
+            }
+            .floatingControls()
+        }
+        .font(.body.weight(.medium))
+    }
+}

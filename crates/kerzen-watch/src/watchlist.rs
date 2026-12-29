@@ -718,7 +718,7 @@ impl Watchlist {
     /// ausgelaufenes Bezugsrecht); sie hätten weder Kurs noch Chart
     /// (Wunsch nach dem Live-Test). Der Kurs-Thread behält sie, damit sie
     /// nicht nach jedem Versuch wieder auftauchen.
-    fn depot_shown(&self) -> Vec<usize> {
+    pub(crate) fn depot_shown(&self) -> Vec<usize> {
         (0..self.depot.len())
             .filter(|&k| {
                 let key = self.depot[k].item.key();
@@ -864,20 +864,36 @@ impl Watchlist {
         self.weekend_quotes = rows;
     }
 
-    /// `true`, wenn für `key` gerade ein frischer Wochenendkurs aktiv ist.
-    pub fn has_weekend_quote(&self, key: &str) -> bool {
+    pub fn has_premarket(&self, key: &str) -> bool {
+        self.quotes
+            .iter()
+            .any(|q| q.key.eq_ignore_ascii_case(key) && q.premarket_price().is_some())
+    }
+
+    /// Charts und Depot können denselben Kontrakt unter verschiedenen
+    /// Schlüsseln führen. Nur der aufgelöste Kontrakt zählt.
+    pub fn premarket_price(&self, con_id: i64) -> Option<f64> {
+        self.quotes
+            .iter()
+            .filter(|q| q.con_id == Some(con_id))
+            .find_map(QuoteRow::premarket_price)
+    }
+
+    /// Den letzten HL-Stand für einen Ausfall behalten. Auch ein später
+    /// eintreffender HL-Batch darf IB nicht wieder verdrängen.
+    fn weekend_quote(&self, key: &str) -> Option<&WeekendQuote> {
         self.weekend_quotes
             .iter()
-            .any(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
+            .find(|q| q.key.eq_ignore_ascii_case(key))
+            .filter(|_| !self.has_premarket(key))
+    }
+
+    pub fn has_weekend_quote(&self, key: &str) -> bool {
+        self.weekend_quote(key).is_some_and(|q| !q.stale)
     }
 
     pub fn alarm_quote(&self, key: &str, weekend: bool) -> AlarmQuote {
-        if weekend
-            && let Some(q) = self
-                .weekend_quotes
-                .iter()
-                .find(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
-        {
+        if weekend && let Some(q) = self.weekend_quote(key).filter(|q| !q.stale) {
             return AlarmQuote {
                 price: Some(q.price),
                 tick: Some(q.min_tick),
@@ -989,7 +1005,7 @@ impl Watchlist {
                 held: false,
             };
         }
-        if let Some(wq) = self.weekend_quotes.iter().find(|q| q.key == key) {
+        if let Some(wq) = self.weekend_quote(&key) {
             let (price, change, direction) = weekend_quote_texts(wq);
             return SidebarRow {
                 symbol: key,
@@ -1130,6 +1146,7 @@ fn formula_quote(formula: &Formula, rows: &[QuoteRow]) -> Option<QuoteRow> {
         delayed: parts.iter().any(|q| q.delayed),
         name: None,
         unknown: false,
+        premarket: false,
         last_ticks: Vec::new(),
         con_id: None,
         generation: 0,
@@ -1250,6 +1267,7 @@ mod tests {
             delayed: false,
             name: None,
             unknown: false,
+            premarket: false,
             last_ticks: Vec::new(),
             con_id: None,
             generation: 0,
@@ -1570,6 +1588,7 @@ mod tests {
                 delayed: false,
                 name: None,
                 unknown: false,
+                premarket: false,
                 last_ticks: Vec::new(),
                 con_id: None,
                 generation: 0,
@@ -2023,6 +2042,70 @@ mod tests {
             std::fs::read(&path).unwrap(),
             [0xff, 0xfe, b'V', 0, b'X', 0]
         );
+    }
+
+    #[test]
+    fn ib_premarket_wins_per_symbol_for_sidebar_market_and_alerts() {
+        let mut list = Watchlist::parse("SPY\nQQQ\n");
+        let mut ib = quote("SPY", Some(102.), Some(100.), 0.01);
+        ib.con_id = Some(42);
+        let weekend = |key: &str| WeekendQuote {
+            key: key.into(),
+            coin: "xyz:SP500".into(),
+            price: 99.,
+            change_percent: -1.,
+            min_tick: 0.01,
+            stale: false,
+        };
+        list.set_weekend_quotes(vec![weekend("SPY"), weekend("QQQ")]);
+        list.set_quotes(vec![ib.clone()]);
+        assert!(list.has_weekend_quote("SPY"));
+        ib.premarket = true;
+        assert!(list.quotes_change_rows(&[ib.clone()]));
+        list.set_quotes(vec![ib.clone()]);
+        // Ein neuer HL-Stand kommt nach dem IB-Stand an.
+        list.set_weekend_quotes(vec![weekend("SPY"), weekend("QQQ")]);
+        assert!(!list.has_weekend_quote("SPY"));
+        assert!(list.has_weekend_quote("QQQ"));
+        assert_eq!(list.premarket_price(42), Some(102.));
+        assert_eq!(list.premarket_price(43), None);
+        let spy = list.market_row(list.slots()[1]).unwrap();
+        assert_eq!(spy.label.price, "102.00");
+        assert_eq!(spy.label.change, "+2.00%");
+        assert_eq!(spy.price, Some(102.));
+        assert_eq!(spy.day, Some(2.));
+        assert_eq!(list.alarm_quote("SPY", true).price, Some(102.));
+        assert!(!list.alarm_quote("SPY", true).weekend);
+        for bad in [
+            QuoteRow {
+                stale: true,
+                ..ib.clone()
+            },
+            QuoteRow {
+                delayed: true,
+                ..ib.clone()
+            },
+            QuoteRow {
+                status: QuoteStatus::Waiting,
+                ..ib.clone()
+            },
+            QuoteRow {
+                quote: Quote {
+                    last: None,
+                    close: Some(100.),
+                },
+                ..ib
+            },
+        ] {
+            list.set_quotes(vec![bad]);
+            assert_eq!(list.premarket_price(42), None);
+            assert!(list.has_weekend_quote("SPY"));
+            assert_eq!(list.alarm_quote("SPY", true).price, Some(99.));
+            assert_eq!(
+                list.market_row(list.slots()[1]).unwrap().label.price,
+                "~99.00"
+            );
+        }
     }
 
     #[test]

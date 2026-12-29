@@ -1,5 +1,6 @@
 // Im Projektordner mit „swift scripts/app-icon.swift“ die App-Icons
-// aktualisieren. Der normale Build verwendet die fertigen Dateien.
+// aktualisieren. „--apple“ baut nur die Kataloge der Apple-Begleiter.
+// Der normale Build verwendet die fertigen Dateien.
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -11,11 +12,28 @@ func color(_ hex: Int, _ alpha: CGFloat = 1) -> CGColor {
     return CGColor(colorSpace: space, components: rgb + [alpha])!
 }
 
-func icon(_ size: Int) -> Data {
+enum Layer { case desktop, full, background, candles }
+
+func icon(_ size: Int, width: Int? = nil, layer: Layer = .desktop) -> Data {
+    let width = width ?? size
     let scale = CGFloat(size) / 1024
-    let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
-        bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    ctx.translateBy(x: 0, y: CGFloat(size))
+    let margin = CGFloat(width - size) / 2
+    let alpha: CGImageAlphaInfo = layer == .desktop || layer == .candles ? .premultipliedLast : .noneSkipLast
+    let ctx = CGContext(data: nil, width: width, height: size, bitsPerComponent: 8,
+        bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue)!
+    // Gleichmäßiger Verlauf bis zur Kante. Identische Pixel pro Zeile halten
+    // auch das große Top-Shelf-Bild auf dem Apple TV klein.
+    if layer == .full || layer == .background {
+        for y in 0..<size {
+            let t = Double(y) / Double(size - 1)
+            let r = Int((7 + 31 * t).rounded())
+            let g = Int((15 + 47 * t).rounded())
+            let b = Int((37 + 77 * t).rounded())
+            ctx.setFillColor(color(r << 16 | g << 8 | b))
+            ctx.fill(CGRect(x: 0, y: y, width: width, height: 1))
+        }
+    }
+    ctx.translateBy(x: margin, y: CGFloat(size))
     ctx.scaleBy(x: scale, y: -scale)
 
     func gradient(_ colors: [CGColor]) -> CGGradient {
@@ -55,22 +73,24 @@ func icon(_ size: Int) -> Data {
         plate.addLine(to: CGPoint(x: 112, y: -412).applying(t))
     }
     plate.closeSubpath()
-    shadow(plate, dy: 14, blur: 20, ink: color(0x020819, 0.30))
-    fill(plate, [color(0x263e72), color(0x101f41), color(0x060c1b)],
-        CGPoint(x: 380, y: 98), CGPoint(x: 580, y: 904))
-    ctx.saveGState()
-    ctx.addPath(plate)
-    ctx.clip()
-    let light = CGPoint(x: 770, y: 880)
-    ctx.drawRadialGradient(gradient([color(0x2d61de, 0.49), color(0x1a45dc, 0)]),
-        startCenter: light, startRadius: 0, endCenter: light, endRadius: 565, options: [])
-    ctx.addPath(plate)
-    ctx.setLineWidth(10)
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    ctx.drawLinearGradient(gradient([color(0xc3deff, 0.58), color(0x5d89ca, 0.14), color(0x010516, 0.8)]),
-        start: .zero, end: CGPoint(x: 240, y: 930), options: [])
-    ctx.restoreGState()
+    if layer == .desktop {
+        shadow(plate, dy: 14, blur: 20, ink: color(0x020819, 0.30))
+        fill(plate, [color(0x263e72), color(0x101f41), color(0x060c1b)],
+            CGPoint(x: 380, y: 98), CGPoint(x: 580, y: 904))
+        ctx.saveGState()
+        ctx.addPath(plate)
+        ctx.clip()
+        let light = CGPoint(x: 770, y: 880)
+        ctx.drawRadialGradient(gradient([color(0x2d61de, 0.49), color(0x1a45dc, 0)]),
+            startCenter: light, startRadius: 0, endCenter: light, endRadius: 565, options: [])
+        ctx.addPath(plate)
+        ctx.setLineWidth(10)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        ctx.drawLinearGradient(gradient([color(0xc3deff, 0.58), color(0x5d89ca, 0.14), color(0x010516, 0.8)]),
+            start: .zero, end: CGPoint(x: 240, y: 930), options: [])
+        ctx.restoreGState()
+    }
 
     // Dieselbe Staffelung wie im Kopf des Charts. Bei 16 px bleiben
     // die 1 px breiten Dochte genau auf dem Pixelraster.
@@ -108,15 +128,72 @@ func icon(_ size: Int) -> Data {
             ctx.restoreGState()
         }
     }
-    candle(x: 320, y: 604)
-    candle(x: 512, y: 420, white: true)
-    candle(x: 704, y: 512)
+    if layer != .background {
+        if layer == .full && size == width {
+            ctx.translateBy(x: 512, y: 512)
+            ctx.scaleBy(x: 1.12, y: 1.12)
+            ctx.translateBy(x: -512, y: -512)
+        }
+        candle(x: 320, y: 604)
+        candle(x: 512, y: 420, white: true)
+        candle(x: 704, y: 512)
+    }
 
     let data = NSMutableData()
     let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
     precondition(CGImageDestinationFinalize(dest))
     return data as Data
+}
+
+if CommandLine.arguments.contains("--apple") {
+    func catalog(_ dir: URL, _ key: String = "images", _ items: [[String: String]] = []) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var contents: [String: Any] = ["info": ["author": "xcode", "version": 1]]
+        if !items.isEmpty { contents[key] = items }
+        let data = try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted, .sortedKeys])
+        try (data + [10]).write(to: dir.appendingPathComponent("Contents.json"))
+    }
+    for (folder, platform) in [("Phone", "ios"), ("Watch", "watchos")] {
+        let root = URL(fileURLWithPath: "apple/\(folder)/Assets.xcassets")
+        try catalog(root)
+        let app = root.appendingPathComponent("AppIcon.appiconset")
+        try catalog(app, "images", [["filename": "Icon.png", "idiom": "universal",
+                                     "platform": platform, "size": "1024x1024"]])
+        try icon(1024, layer: .full).write(to: app.appendingPathComponent("Icon.png"))
+    }
+    let tv = URL(fileURLWithPath: "apple/TV/Assets.xcassets")
+    try catalog(tv)
+    let brand = tv.appendingPathComponent("AppIcon.brandassets")
+    func variants(_ folder: URL, _ w: Int, _ h: Int, _ layer: Layer, _ scales: [Int]) throws {
+        try catalog(folder, "images", scales.map {
+            ["filename": "Image@\($0)x.png", "idiom": "tv", "scale": "\($0)x"]
+        })
+        for zoom in scales {
+            let data = icon(h * zoom, width: w * zoom, layer: layer)
+            try data.write(to: folder.appendingPathComponent("Image@\(zoom)x.png"))
+        }
+    }
+    var assets: [[String: String]] = []
+    for (name, w, h, scales) in [("Icon", 400, 240, [1, 2]), ("Store", 1280, 768, [1])] {
+        let filename = "\(name).imagestack"
+        assets.append(["filename": filename, "idiom": "tv", "role": "primary-app-icon", "size": "\(w)x\(h)"])
+        let stack = brand.appendingPathComponent(filename)
+        let layers: [(String, Layer)] = [("Candles", .candles), ("Background", .background)]
+        try catalog(stack, "layers", layers.map { ["filename": "\($0.0).imagestacklayer"] })
+        for (title, layer) in layers {
+            let part = stack.appendingPathComponent("\(title).imagestacklayer")
+            try catalog(part)
+            try variants(part.appendingPathComponent("Content.imageset"), w, h, layer, scales)
+        }
+    }
+    for (w, role) in [(1920, "top-shelf-image"), (2320, "top-shelf-image-wide")] {
+        let filename = "Shelf\(w).imageset"
+        assets.append(["filename": filename, "idiom": "tv", "role": role, "size": "\(w)x720"])
+        try variants(brand.appendingPathComponent(filename), w, 720, .full, [1, 2])
+    }
+    try catalog(brand, "assets", assets)
+    exit(0)
 }
 
 let assets = URL(fileURLWithPath: "crates/kerzen-watch/assets", isDirectory: true)

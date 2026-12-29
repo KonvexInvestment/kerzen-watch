@@ -541,7 +541,13 @@ impl TopBarLayout {
                 }
             }
             TopBarHit::Settings => "Einstellungen (Befehl/Strg+,)",
-            TopBarHit::Indicators => "Indikatoren wählen oder tippen, z. B. /sma 50",
+            TopBarHit::Indicators => {
+                if cfg!(target_os = "macos") {
+                    "Indikatorenbibliothek (Befehl + I)"
+                } else {
+                    "Indikatorenbibliothek (Strg + I)"
+                }
+            }
             TopBarHit::ChartStyle => "Darstellung: Kerzen, Balken, Linie, Fläche, Heikin-Ashi",
         };
         Some(((fx, fy, fw, fh), text))

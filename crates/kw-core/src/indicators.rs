@@ -1,14 +1,15 @@
-//! Volumen und Indikatoren (Paket „Volumen und Indikatoren“), rein.
+//! Die Indikatorenbibliothek und ihre Berechnungen je Chart.
 //!
 //! Ein Chart (eine Zelle im Raster) hat eine Auswahl von höchstens
 //! [`MAX_INDICATORS`] Indikatoren. Sie bleibt beim Wechsel von Symbol oder
 //! Kerzengröße und steht je Zelle in `zuletzt.txt` ([`Indicator::word`]).
 //!
-//! - **Wo:** [`Place::Price`] im Chart auf der Preisskala (SMA, EMA, VWAP,
-//!   Bollinger; das Volumenprofil als waagrechtes Histogramm am rechten
-//!   Rand), [`Place::Volume`] als halbtransparente Balken unten in der
-//!   Kerzenfläche ohne eigene Achse, [`Place::Pane`] in einer eigenen
-//!   Fläche unter dem Chart mit eigener Werteachse (RSI, ATR, MACD).
+//! - Der [Katalog](Indicator::MENU) liefert Bezeichnungen, Parameter und
+//!   Standardwerte für die Suche, die Eingabe per `/` und die Benutzerdatei.
+//!   [`Place::Price`] steht im Chart, [`Place::Volume`] am unteren Rand der
+//!   Kerzenfläche und [`Place::Pane`] in einem Bereich mit eigener Skala.
+//! - Weitere Berechnungen stehen nach Thema in `trend`, `momentum` und
+//!   `volume`. Versetzte Ichimoku-Linien werden erst beim Zeichnen verschoben.
 //! - **Formeln** nach den üblichen Definitionen:
 //!   SMA über die Schlusskurse; EMA mit `α = 2 / (n + 1)`, begonnen mit dem
 //!   ersten Schlusskurs (Codex Indikatoren R1); Bollinger als SMA ± `k` mal
@@ -38,8 +39,6 @@
 //! - **Ohne Wert** ist `f64::NAN`: vor der Einschwingzeit, VWAP ohne
 //!   Volumen in der Sitzung und VWAP bei Tages- und Wochenkerzen.
 
-use std::fmt;
-
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
@@ -47,7 +46,13 @@ use crate::bar::{Bar, BarSize, Change};
 use crate::instrument::InstrumentKind;
 use crate::volume_profile::ProfileCache;
 
+mod catalog;
+mod momentum;
 mod td_sequential;
+mod trend;
+mod volume;
+pub use catalog::{Category, IndicatorInfo, Parameter};
+
 pub mod yearly_open;
 
 use td_sequential::TdState;
@@ -61,8 +66,7 @@ pub use td_sequential::{
 pub const MAX_INDICATORS: usize = 8;
 /// Längste Periode.
 pub const MAX_PERIOD: u32 = 1000;
-/// Breite der Bollinger-Bänder in Zehnteln der Standardabweichung:
-/// 0,1 bis 10.
+/// Faktoren für Bollinger, Keltner und Supertrend von 0,1 bis 10 in Zehnteln.
 pub const MAX_BAND_TENTHS: u32 = 100;
 /// Perioden des MACD im Menü: schnell, langsam, Signal.
 pub const DEFAULT_MACD: (u32, u32, u32) = (12, 26, 9);
@@ -110,6 +114,46 @@ pub enum Indicator {
     /// Jahreseröffnung als beschriftete Linie ([`yearly_open`]); keine
     /// Werte aus den Kerzen des Charts.
     YearlyOpen,
+    /// Linear gewichteter gleitender Durchschnitt.
+    Wma(u32),
+    /// Hull-Durchschnitt mit geglätteter Differenz zweier WMA.
+    Hma(u32),
+    /// Doppelter exponentieller Durchschnitt.
+    Dema(u32),
+    /// ATR-Periode und Abstand in Zehnteln der ATR.
+    Supertrend(u32, u32),
+    /// Wilder-Richtungsindikatoren und Trendstärke (ADX, +DI, −DI).
+    Adx(u32),
+    /// Tenkan, Kijun, Senkou B und Versatz in Kerzen.
+    Ichimoku(u32, u32, u32, u32),
+    /// Schritt und Obergrenze des Beschleunigungsfaktors in Hundertsteln.
+    ParabolicSar(u32, u32),
+    /// Hoch, Tief und Mitte eines rollierenden Fensters.
+    Donchian(u32),
+    /// EMA-Periode, ATR-Periode und Abstand in Zehnteln der ATR.
+    Keltner(u32, u32, u32),
+    /// Standardabweichung der Schlusskurse (Grundgesamtheit).
+    StdDev(u32),
+    /// Spanne, Glättung von %K und Periode für %D.
+    Stochastic(u32, u32, u32),
+    /// RSI-Periode, Spanne, Glättung von %K und Periode für %D.
+    StochRsi(u32, u32, u32, u32),
+    Cci(u32),
+    Roc(u32),
+    Momentum(u32),
+    WilliamsR(u32),
+    /// Gleitender volumengewichteter Schlusskurs.
+    Vwma(u32),
+    /// On-Balance Volume.
+    Obv,
+    /// Money Flow Index.
+    Mfi(u32),
+    /// Chaikin Money Flow.
+    Cmf(u32),
+    /// Accumulation/Distribution Line nach Chaikin.
+    AdLine,
+    /// Aktuelles Volumen relativ zum Mittel der vorigen n Kerzen.
+    RelativeVolume(u32),
 }
 
 /// Wo ein Indikator steht.
@@ -121,268 +165,6 @@ pub enum Place {
     Volume,
     /// Eigene Fläche unter dem Chart.
     Pane,
-}
-
-impl Indicator {
-    /// Einträge des Menüs „Indikatoren“, mit Standardwerten.
-    pub const MENU: [Indicator; 12] = [
-        Indicator::Volume,
-        Indicator::Sma(20),
-        Indicator::Ema(20),
-        Indicator::Vwap,
-        Indicator::Bollinger(20, 20),
-        Indicator::Rsi(14),
-        Indicator::Atr(14),
-        Indicator::Macd(DEFAULT_MACD.0, DEFAULT_MACD.1, DEFAULT_MACD.2),
-        Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS),
-        Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1),
-        Indicator::TdSequential,
-        Indicator::YearlyOpen,
-    ];
-
-    /// Das Volumenprofil steht auf der Preisskala, gezeichnet wird es am
-    /// rechten Rand der Kerzenfläche ([`crate::studies`]).
-    pub fn place(self) -> Place {
-        match self {
-            Indicator::Volume => Place::Volume,
-            Indicator::Sma(_)
-            | Indicator::Ema(_)
-            | Indicator::Vwap
-            | Indicator::Bollinger(..)
-            | Indicator::VolumeProfile(_)
-            | Indicator::Pivots(..)
-            | Indicator::TdSequential
-            | Indicator::YearlyOpen => Place::Price,
-            Indicator::Rsi(_) | Indicator::Atr(_) | Indicator::Macd(..) => Place::Pane,
-        }
-    }
-
-    /// Art ohne Parameter, etwa `SMA`.
-    pub fn kind_name(self) -> &'static str {
-        match self {
-            Indicator::Volume => "Vol",
-            Indicator::Sma(_) => "SMA",
-            Indicator::Ema(_) => "EMA",
-            Indicator::Vwap => "VWAP",
-            Indicator::Bollinger(..) => "BB",
-            Indicator::Rsi(_) => "RSI",
-            Indicator::Atr(_) => "ATR",
-            Indicator::Macd(..) => "MACD",
-            Indicator::VolumeProfile(_) => "VP",
-            Indicator::Pivots(..) => "Pivots",
-            Indicator::TdSequential => "TD Seq",
-            Indicator::YearlyOpen => yearly_open::YEAR_OPEN_TAG,
-        }
-    }
-
-    /// Gleiche Art, Parameter egal.
-    pub fn same_kind(self, other: Indicator) -> bool {
-        std::mem::discriminant(&self) == std::mem::discriminant(&other)
-    }
-
-    /// Anzeige in Legende und Menü, etwa `SMA 20`, `BB 20 2.5`,
-    /// `MACD 12 26 9`, `VP 24` oder `Pivots 10 10`.
-    pub fn label(self) -> String {
-        match self {
-            Indicator::Volume
-            | Indicator::Vwap
-            | Indicator::TdSequential
-            | Indicator::YearlyOpen => self.kind_name().to_owned(),
-            Indicator::Sma(n)
-            | Indicator::Ema(n)
-            | Indicator::Rsi(n)
-            | Indicator::Atr(n)
-            | Indicator::VolumeProfile(n) => format!("{} {n}", self.kind_name()),
-            Indicator::Bollinger(n, k) => format!("BB {n} {}", tenths(k)),
-            Indicator::Macd(fast, slow, signal) => format!("MACD {fast} {slow} {signal}"),
-            Indicator::Pivots(left, right) => format!("Pivots {left} {right}"),
-        }
-    }
-
-    /// Schreibweise in `zuletzt.txt`, etwa `sma20`, `bb20-2.5`, `vol`,
-    /// `macd12-26-9`, `vp24`, `piv10-10`.
-    pub fn word(self) -> String {
-        match self {
-            Indicator::Volume => "vol".into(),
-            Indicator::Vwap => "vwap".into(),
-            Indicator::Sma(n) => format!("sma{n}"),
-            Indicator::Ema(n) => format!("ema{n}"),
-            Indicator::Rsi(n) => format!("rsi{n}"),
-            Indicator::Atr(n) => format!("atr{n}"),
-            Indicator::Bollinger(n, k) => format!("bb{n}-{}", tenths(k)),
-            Indicator::Macd(fast, slow, signal) => format!("macd{fast}-{slow}-{signal}"),
-            Indicator::VolumeProfile(rows) => format!("vp{rows}"),
-            Indicator::Pivots(left, right) => format!("piv{left}-{right}"),
-            Indicator::TdSequential => "td".into(),
-            Indicator::YearlyOpen => "yo".into(),
-        }
-    }
-
-    /// Liest ein Wort aus `zuletzt.txt` ([`Self::word`]).
-    pub fn from_word(word: &str) -> Option<Indicator> {
-        let word = word.trim().to_ascii_lowercase();
-        if let Some(rest) = word.strip_prefix("bb") {
-            let (n, k) = rest.split_once('-')?;
-            return bollinger(n, Some(k));
-        }
-        if let Some(rest) = word.strip_prefix("macd") {
-            let numbers: Vec<&str> = rest.split('-').collect();
-            return match numbers[..] {
-                [fast, slow, signal] => macd(fast, slow, signal),
-                _ => None,
-            };
-        }
-        if let Some(rest) = word.strip_prefix("piv") {
-            let (left, right) = rest.split_once('-')?;
-            return pivots(left, right);
-        }
-        let split = word
-            .find(|c: char| c.is_ascii_digit())
-            .unwrap_or(word.len());
-        let (name, number) = word.split_at(split);
-        build(name, (!number.is_empty()).then_some(number))
-    }
-
-    /// Liest eine getippte Eingabe wie `sma 50`, `sma50`, `ema`, `bb 20 2.5`
-    /// (auch `2,5`), `rsi 9`, `atr`, `vwap`, `vol`, `macd 12 26 9` (mit
-    /// zwei Zahlen ist das Signal 9), `vp 24`, `pivots 10 5` (mit einer
-    /// Zahl links und rechts gleich, auch `piv`), `td` (auch `tdseq`), `yo` (auch `jahr`); Groß- und Kleinschreibung
-    /// egal. Ohne Zahl gilt der Standardwert des Menüs.
-    pub fn parse(text: &str) -> Option<Indicator> {
-        let text = text.trim().to_ascii_lowercase();
-        let mut words = text.split_whitespace();
-        let first = words.next()?;
-        let split = first
-            .find(|c: char| c.is_ascii_digit())
-            .unwrap_or(first.len());
-        let (name, glued) = first.split_at(split);
-        let mut numbers: Vec<&str> = Vec::new();
-        if !glued.is_empty() {
-            numbers.push(glued);
-        }
-        numbers.extend(words);
-        match name {
-            "bb" | "boll" | "bollinger" => {
-                if numbers.len() > 2 {
-                    return None;
-                }
-                let n = numbers.first().copied().unwrap_or("20");
-                bollinger(n, numbers.get(1).copied())
-            }
-            "macd" => {
-                let signal = DEFAULT_MACD.2.to_string();
-                match numbers[..] {
-                    [] => Some(Indicator::Macd(
-                        DEFAULT_MACD.0,
-                        DEFAULT_MACD.1,
-                        DEFAULT_MACD.2,
-                    )),
-                    [fast, slow] => macd(fast, slow, &signal),
-                    [fast, slow, signal] => macd(fast, slow, signal),
-                    _ => None,
-                }
-            }
-            "piv" | "pivot" | "pivots" => match numbers[..] {
-                [] => Some(Indicator::Pivots(DEFAULT_PIVOTS.0, DEFAULT_PIVOTS.1)),
-                [both] => pivots(both, both),
-                [left, right] => pivots(left, right),
-                _ => None,
-            },
-            _ => {
-                if numbers.len() > 1 {
-                    return None;
-                }
-                build(name, numbers.first().copied())
-            }
-        }
-    }
-}
-
-impl fmt::Display for Indicator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.label())
-    }
-}
-
-/// Zehntel als Zahl ohne unnötige Stellen: `20` → `2`, `25` → `2.5`.
-fn tenths(k: u32) -> String {
-    if k.is_multiple_of(10) {
-        format!("{}", k / 10)
-    } else {
-        format!("{}.{}", k / 10, k % 10)
-    }
-}
-
-fn period(text: &str, min: u32) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: u32 = text.parse().ok()?;
-    (min..=MAX_PERIOD).contains(&n).then_some(n)
-}
-
-/// Breite wie `2`, `2.5` oder `2,5` in Zehnteln, höchstens eine
-/// Nachkommastelle.
-fn band(text: &str) -> Option<u32> {
-    let text = text.replace(',', ".");
-    let (whole, frac) = match text.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (text.as_str(), ""),
-    };
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if whole.is_empty() || !digits(whole) || !digits(frac) || frac.len() > 1 || whole.len() > 3 {
-        return None;
-    }
-    let k = whole.parse::<u32>().ok()? * 10 + frac.parse::<u32>().unwrap_or(0);
-    (1..=MAX_BAND_TENTHS).contains(&k).then_some(k)
-}
-
-fn bollinger(n: &str, k: Option<&str>) -> Option<Indicator> {
-    let n = period(n, 2)?;
-    let k = match k {
-        Some(k) => band(k)?,
-        None => 20,
-    };
-    Some(Indicator::Bollinger(n, k))
-}
-
-/// MACD aus drei Perioden; die schnelle muss kürzer sein als die langsame.
-fn macd(fast: &str, slow: &str, signal: &str) -> Option<Indicator> {
-    let (fast, slow, signal) = (period(fast, 1)?, period(slow, 2)?, period(signal, 1)?);
-    (fast < slow).then_some(Indicator::Macd(fast, slow, signal))
-}
-
-/// Pivots aus Kerzen links und rechts, je 1 bis [`MAX_PIVOT_BARS`].
-fn pivots(left: &str, right: &str) -> Option<Indicator> {
-    let side = |text: &str| period(text, 1).filter(|&n| n <= MAX_PIVOT_BARS);
-    Some(Indicator::Pivots(side(left)?, side(right)?))
-}
-
-/// Zeilen des Volumenprofils, [`MIN_PROFILE_ROWS`] bis [`MAX_PROFILE_ROWS`].
-fn profile_rows(text: &str) -> Option<u32> {
-    period(text, MIN_PROFILE_ROWS).filter(|&n| n <= MAX_PROFILE_ROWS)
-}
-
-fn build(name: &str, number: Option<&str>) -> Option<Indicator> {
-    let with = |default: u32, make: fn(u32) -> Indicator| match number {
-        Some(n) => period(n, 1).map(make),
-        None => Some(make(default)),
-    };
-    match name {
-        "vol" | "volume" | "volumen" => number.is_none().then_some(Indicator::Volume),
-        "vwap" => number.is_none().then_some(Indicator::Vwap),
-        "td" | "tdseq" | "tdsequential" => number.is_none().then_some(Indicator::TdSequential),
-        "yo" | "jahr" => number.is_none().then_some(Indicator::YearlyOpen),
-        "sma" | "ma" => with(20, Indicator::Sma),
-        "ema" => with(20, Indicator::Ema),
-        "rsi" => with(14, Indicator::Rsi),
-        "atr" => with(14, Indicator::Atr),
-        "vp" | "profil" | "volumenprofil" => match number {
-            Some(n) => profile_rows(n).map(Indicator::VolumeProfile),
-            None => Some(Indicator::VolumeProfile(DEFAULT_PROFILE_ROWS)),
-        },
-        _ => None,
-    }
 }
 
 /// Liest eine Liste aus `zuletzt.txt` wie `sma20,vol,rsi14`; `-` ist die
@@ -418,7 +200,7 @@ pub fn default_list() -> Vec<Indicator> {
     vec![Indicator::Volume]
 }
 
-/// Getippter Indikator: gibt es ihn schon, fällt er weg, sonst kommt er
+/// Angezeigte oder getippte Variante. Gibt es sie schon, fällt sie weg, sonst kommt sie
 /// dazu, solange Platz ist. `true`, wenn sich die Auswahl geändert hat.
 pub fn toggle(list: &mut Vec<Indicator>, indicator: Indicator) -> bool {
     if let Some(i) = list.iter().position(|x| *x == indicator) {
@@ -432,9 +214,8 @@ pub fn toggle(list: &mut Vec<Indicator>, indicator: Indicator) -> bool {
     true
 }
 
-/// Klick auf einen Eintrag des Menüs: Gibt es die Art schon (mit
-/// beliebigen Parametern), fallen alle dieser Art weg, sonst kommt der
-/// Standard des Menüs dazu.
+/// Schaltet alle Varianten einer Art zusammen um. Für einzelne Varianten
+/// aus der Bibliothek oder der Direkteingabe dient [`toggle`].
 pub fn toggle_kind(list: &mut Vec<Indicator>, entry: Indicator) -> bool {
     if list.iter().any(|x| x.same_kind(entry)) {
         list.retain(|x| !x.same_kind(entry));
@@ -447,7 +228,7 @@ pub fn toggle_kind(list: &mut Vec<Indicator>, entry: Indicator) -> bool {
 ///
 /// Futures beginnen ihre Sitzung um 17:00 in Chicago (Beginn der
 /// Globex-Sitzung); alles andere zählt je Kalendertag in der Börsenzeitzone
-/// (Aktien und Indizes zeigen nur die reguläre Zeit). VWAP gibt es nur bei
+/// der jeweiligen Kursreihe. VWAP gibt es nur bei
 /// Kerzen unter einem Tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRule {
@@ -505,11 +286,13 @@ impl SessionRule {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Output {
     pub indicator: Indicator,
-    /// SMA, EMA, VWAP, RSI, ATR: eine Linie; Bollinger: Mitte, oben, unten;
-    /// MACD: MACD-Linie, Signal, Histogramm ([`MACD_LINE`], [`MACD_SIGNAL`],
-    /// [`MACD_HISTOGRAM`]); Pivots: Hochs und Tiefs ([`PIVOT_HIGH`],
-    /// [`PIVOT_LOW`]); Volumen und Volumenprofil: keine (gezeichnet wird
-    /// [`Bar::volume`]).
+    /// Bänder und Kanäle haben Mitte, oberes und unteres Band. Stochastik
+    /// und StochRSI führen %K und %D, ADX führt ADX, +DI und −DI. Supertrend
+    /// trennt steigende und fallende Abschnitte. Bei Ichimoku stehen Tenkan,
+    /// Kijun, Senkou A, Senkou B und Schlusskurs noch ohne Versatz.
+    /// Beim MACD folgen auf die Linie Signal und Histogramm ([`MACD_LINE`],
+    /// [`MACD_SIGNAL`], [`MACD_HISTOGRAM`]). Pivots enthalten Hochs und Tiefs
+    /// ([`PIVOT_HIGH`], [`PIVOT_LOW`]). Volumen und Profil nutzen [`Bar::volume`].
     pub lines: Vec<Vec<f64>>,
     /// Zuletzt gezeichnetes Volumenprofil ([`Indicator::VolumeProfile`]);
     /// [`IndicatorSet`] leert es bei jeder Änderung der Kerzen.
@@ -668,13 +451,14 @@ impl IndicatorSet {
                         i,
                         track.before_last,
                         &mut output.lines,
+                        &mut track.scratch,
                     );
                 }
             }
             Change::Appended if self.len > 0 && bars.len() == self.len + 1 => {
                 let i = self.len;
                 for (output, track) in self.outputs.iter_mut().zip(&mut self.tracks) {
-                    for line in &mut output.lines {
+                    for line in output.lines.iter_mut().chain(&mut track.scratch) {
                         line.push(f64::NAN);
                     }
                     let previous = step(
@@ -684,6 +468,7 @@ impl IndicatorSet {
                         i - 1,
                         track.before_last,
                         &mut output.lines,
+                        &mut track.scratch,
                     );
                     let last = step(
                         output.indicator,
@@ -692,11 +477,10 @@ impl IndicatorSet {
                         i,
                         previous,
                         &mut output.lines,
+                        &mut track.scratch,
                     );
-                    *track = Track {
-                        before_last: previous,
-                        last,
-                    };
+                    track.before_last = previous;
+                    track.last = last;
                 }
                 self.len = bars.len();
             }
@@ -732,16 +516,14 @@ fn distinct(list: &[Indicator]) -> Vec<Indicator> {
 
 /// Zahl der Linien eines Indikators ([`Output::lines`]).
 fn line_count(indicator: Indicator) -> usize {
+    use Indicator::*;
     match indicator {
-        Indicator::Volume | Indicator::VolumeProfile(_) | Indicator::YearlyOpen => 0,
-        Indicator::Bollinger(..) | Indicator::Macd(..) => 3,
-        Indicator::Pivots(..) => 2,
-        Indicator::TdSequential => TD_LINES,
-        Indicator::Sma(_)
-        | Indicator::Ema(_)
-        | Indicator::Vwap
-        | Indicator::Rsi(_)
-        | Indicator::Atr(_) => 1,
+        Volume | VolumeProfile(_) | YearlyOpen => 0,
+        Bollinger(..) | Macd(..) | Donchian(_) | Keltner(..) | Adx(_) => 3,
+        Pivots(..) | Supertrend(..) | Stochastic(..) | StochRsi(..) => 2,
+        Ichimoku(..) => 5,
+        TdSequential => TD_LINES,
+        _ => 1,
     }
 }
 
@@ -752,11 +534,14 @@ enum Carry {
     /// SMA, Bollinger, Volumen, Volumenprofil, Pivots: nichts; jeder Wert
     /// kommt aus seinem Fenster.
     Nothing,
-    /// EMA, ATR: der Wert der Kerze (`NaN` vor der Einschwingzeit).
+    /// Letzter Wert von EMA, ATR, OBV oder A/D.
     Value(f64),
     /// RSI: Durchschnitte von Gewinn und Verlust nach Wilder (`NaN` vor der
     /// Einschwingzeit).
-    Wilder { gain: f64, loss: f64 },
+    Wilder {
+        gain: f64,
+        loss: f64,
+    },
     /// VWAP: Sitzung der Kerze ([`SessionRule::session_key`]) und Summen
     /// von Preis mal Volumen und von Volumen seit Sitzungsbeginn.
     Session {
@@ -766,7 +551,16 @@ enum Carry {
     },
     /// MACD: Werte der schnellen und der langsamen EMA und des Signals
     /// (`NaN` vor der ersten Kerze).
-    Macd { fast: f64, slow: f64, signal: f64 },
+    Macd {
+        fast: f64,
+        slow: f64,
+        signal: f64,
+    },
+    /// DEMA (EMA und EMA der EMA) bzw. Keltner (EMA und ATR).
+    Pair(f64, f64),
+    Supertrend(trend::Supertrend),
+    Sar(trend::Sar),
+    Adx(trend::Directional),
     /// TD Sequential: Zählungen, Countdowns und TDST-Linien.
     Td(TdState),
 }
@@ -775,14 +569,10 @@ impl Carry {
     /// Stand vor der ersten Kerze.
     fn start(indicator: Indicator) -> Carry {
         match indicator {
-            Indicator::Volume
-            | Indicator::Sma(_)
-            | Indicator::Bollinger(..)
-            | Indicator::VolumeProfile(_)
-            | Indicator::Pivots(..)
-            | Indicator::YearlyOpen => Carry::Nothing,
             Indicator::Ema(_) | Indicator::Atr(_) => Carry::Value(f64::NAN),
-            Indicator::Rsi(_) => Carry::Wilder {
+            Indicator::Obv | Indicator::AdLine => Carry::Value(0.0),
+            Indicator::Dema(_) | Indicator::Keltner(..) => Carry::Pair(f64::NAN, f64::NAN),
+            Indicator::Rsi(_) | Indicator::StochRsi(..) => Carry::Wilder {
                 gain: f64::NAN,
                 loss: f64::NAN,
             },
@@ -797,6 +587,7 @@ impl Carry {
                 signal: f64::NAN,
             },
             Indicator::TdSequential => Carry::Td(TdState::START),
+            _ => Carry::Nothing,
         }
     }
 
@@ -811,8 +602,12 @@ impl Carry {
 /// Stände eines Indikators an den beiden letzten Kerzen. Der vorletzte
 /// reicht, um die letzte Kerze ([`Change::LastBar`]) oder die bisher
 /// letzte und eine neue ([`Change::Appended`]) neu zu rechnen.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Track {
+    /// Zwischenergebnisse mehrstufiger Glättungen. Sie werden bei Live-
+    /// Änderungen genau wie die sichtbaren Linien ab dem ersten geänderten
+    /// Wert überschrieben, aber nie gezeichnet oder in die Skala einbezogen.
+    scratch: Vec<Vec<f64>>,
     /// Nach der vorletzten Kerze; bei einer oder keiner Kerze der Stand vor
     /// der ersten.
     before_last: Carry,
@@ -828,16 +623,27 @@ fn compute(indicator: Indicator, rule: &SessionRule, bars: &[Bar]) -> (Output, T
     let len = if count == 0 { 0 } else { bars.len() };
     let mut lines = vec![vec![f64::NAN; len]; count];
     let start = Carry::start(indicator);
+    let scratch_count = match indicator {
+        Indicator::Hma(_) | Indicator::Stochastic(..) => 1,
+        Indicator::StochRsi(..) => 2,
+        _ => 0,
+    };
     let mut track = Track {
         before_last: start,
         last: start,
+        scratch: (0..scratch_count).map(|_| vec![f64::NAN; len]).collect(),
     };
     for i in 0..len {
-        let next = step(indicator, rule, bars, i, track.last, &mut lines);
-        track = Track {
-            before_last: track.last,
-            last: next,
-        };
+        track.before_last = track.last;
+        track.last = step(
+            indicator,
+            rule,
+            bars,
+            i,
+            track.before_last,
+            &mut lines,
+            &mut track.scratch,
+        );
     }
     (Output::new(indicator, lines), track)
 }
@@ -858,11 +664,128 @@ fn step(
     i: usize,
     previous: Carry,
     lines: &mut [Vec<f64>],
+    scratch: &mut [Vec<f64>],
 ) -> Carry {
     match indicator {
         Indicator::Volume | Indicator::VolumeProfile(_) | Indicator::YearlyOpen => Carry::Nothing,
         Indicator::Sma(n) => {
             lines[0][i] = sma(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Wma(n) => {
+            lines[0][i] = trend::wma(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Hma(n) => {
+            lines[0][i] = trend::hma(bars, i, n, &mut scratch[0]);
+            Carry::Nothing
+        }
+        Indicator::Dema(n) => {
+            let Carry::Pair(first, second) = previous else {
+                unreachable!()
+            };
+            let first = ema(bars, i, n, first);
+            let second = smooth(first, n, second);
+            lines[0][i] = 2.0 * first - second;
+            Carry::Pair(first, second)
+        }
+        Indicator::Supertrend(n, factor) => trend::supertrend(bars, i, n, factor, previous, lines),
+        Indicator::Adx(n) => trend::directional(bars, i, n, previous, lines),
+        Indicator::ParabolicSar(step, max) => {
+            trend::sar(bars, i, step, max, previous, &mut lines[0])
+        }
+        Indicator::Ichimoku(t, k, b, _) => {
+            // Der Versatz gehört zur Anzeige. Die Werte hängen nur von
+            // Kerzen bis i ab und ändern nie die Vergangenheit der Rechnung.
+            let midpoint = |n| {
+                let (low, high) = trend::extremes(bars, i, n);
+                (low + high) / 2.0
+            };
+            let tenkan = midpoint(t);
+            let kijun = midpoint(k);
+            lines[0][i] = tenkan;
+            lines[1][i] = kijun;
+            lines[2][i] = (tenkan + kijun) / 2.0;
+            lines[3][i] = midpoint(b);
+            lines[4][i] = bars[i].close;
+            Carry::Nothing
+        }
+        Indicator::Donchian(n) => {
+            let (low, high) = trend::extremes(bars, i, n);
+            lines[0][i] = (high + low) / 2.0;
+            lines[1][i] = high;
+            lines[2][i] = low;
+            Carry::Nothing
+        }
+        Indicator::Keltner(m, n, factor) => {
+            let Carry::Pair(mid, range) = previous else {
+                unreachable!()
+            };
+            let mid = ema(bars, i, m, mid);
+            let range = atr(bars, i, n, range);
+            let width = f64::from(factor) / 10.0 * range;
+            lines[0][i] = mid;
+            lines[1][i] = mid + width;
+            lines[2][i] = mid - width;
+            Carry::Pair(mid, range)
+        }
+        Indicator::StdDev(n) => {
+            lines[0][i] = bands(bars, i, n, 10).1;
+            Carry::Nothing
+        }
+        Indicator::Stochastic(n, k, d) => {
+            let raw = &mut scratch[0];
+            raw[i] = momentum::stochastic(bars, i, n);
+            momentum::smooth_pair(raw, i, k, d, lines);
+            Carry::Nothing
+        }
+        Indicator::StochRsi(r, n, k, d) => {
+            let Carry::Wilder { gain, loss } = previous else {
+                unreachable!()
+            };
+            let (gain, loss) = rsi_averages(bars, i, r, gain, loss);
+            let [rsi, raw] = scratch else { unreachable!() };
+            rsi[i] = rsi_of(gain, loss);
+            raw[i] = momentum::stoch_rsi(rsi, i, n);
+            momentum::smooth_pair(raw, i, k, d, lines);
+            Carry::Wilder { gain, loss }
+        }
+        Indicator::Cci(n) => {
+            lines[0][i] = momentum::cci(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Roc(n) | Indicator::Momentum(n) => {
+            lines[0][i] = momentum::change(bars, i, n, matches!(indicator, Indicator::Roc(_)));
+            Carry::Nothing
+        }
+        Indicator::WilliamsR(n) => {
+            lines[0][i] = momentum::stochastic(bars, i, n) - 100.0;
+            Carry::Nothing
+        }
+        Indicator::Vwma(n) => {
+            lines[0][i] = volume::vwma(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Obv | Indicator::AdLine => {
+            let delta = if indicator == Indicator::Obv {
+                volume::signed_volume(bars, i)
+            } else {
+                volume::flow(&bars[i])
+            };
+            let sum = previous.value() + delta;
+            lines[0][i] = sum;
+            Carry::Value(sum)
+        }
+        Indicator::Mfi(n) => {
+            lines[0][i] = volume::mfi(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::Cmf(n) => {
+            lines[0][i] = volume::cmf(bars, i, n);
+            Carry::Nothing
+        }
+        Indicator::RelativeVolume(n) => {
+            lines[0][i] = volume::relative(bars, i, n);
             Carry::Nothing
         }
         Indicator::Bollinger(n, k) => {
@@ -930,7 +853,7 @@ fn length(n: u32) -> Option<usize> {
 }
 
 /// Die letzten `n` Kerzen bis `i`, wenn es so viele gibt.
-fn window(bars: &[Bar], i: usize, n: u32) -> Option<&[Bar]> {
+fn window<T>(bars: &[T], i: usize, n: u32) -> Option<&[T]> {
     let n = length(n)?;
     (i + 1 >= n).then(|| &bars[i + 1 - n..=i])
 }
@@ -1343,9 +1266,9 @@ mod tests {
         assert_eq!(Indicator::VolumeProfile(24).place(), Place::Price);
         assert!(Indicator::MENU.contains(&Indicator::Macd(12, 26, 9)));
         assert!(Indicator::MENU.contains(&Indicator::VolumeProfile(24)));
-        // Die neuen Einträge stehen hinten im Menü.
+        // Die bisherigen Einträge behalten ihre Reihenfolge.
         assert_eq!(
-            Indicator::MENU[Indicator::MENU.len() - 5..],
+            Indicator::MENU[7..12],
             [
                 Indicator::Macd(12, 26, 9),
                 Indicator::VolumeProfile(24),
@@ -1394,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_toggles_one_and_the_menu_toggles_a_kind() {
+    fn individual_and_group_toggles_preserve_other_kinds() {
         let mut list = default_list();
         assert!(toggle(&mut list, Indicator::Sma(50)));
         assert!(toggle(&mut list, Indicator::Sma(200)));
@@ -1404,7 +1327,7 @@ mod tests {
         );
         assert!(toggle(&mut list, Indicator::Sma(50)));
         assert_eq!(list, [Indicator::Volume, Indicator::Sma(200)]);
-        // Menü: SMA ist da (200) → alle SMA weg; dann wieder der Standard.
+        // Der Gruppenbefehl wirkt auf alle SMA-Varianten.
         assert!(toggle_kind(&mut list, Indicator::Sma(20)));
         assert_eq!(list, [Indicator::Volume]);
         assert!(toggle_kind(&mut list, Indicator::Sma(20)));
@@ -1540,6 +1463,214 @@ mod tests {
 
     fn same_value(a: f64, b: f64) -> bool {
         (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+    }
+
+    #[test]
+    fn every_library_entry_round_trips_and_has_a_live_test() {
+        let mut names = std::collections::HashSet::new();
+        for (i, study) in Indicator::MENU.iter().copied().enumerate() {
+            assert!(!Indicator::MENU[..i].iter().any(|e| e.same_kind(study)));
+            assert!(
+                ALL_KINDS.iter().flatten().any(|e| e.same_kind(study)),
+                "{study}"
+            );
+            let info = study.info();
+            for name in std::iter::once(info.code).chain(info.aliases.iter().copied()) {
+                assert!(names.insert(name), "{name}");
+                assert_eq!(Indicator::parse(name), Some(study));
+            }
+            assert_eq!(Indicator::parse(&study.command()[1..]), Some(study));
+            assert_eq!(Indicator::from_word(&study.word()), Some(study));
+            let mut args = study.arguments();
+            for (j, field) in study.parameters().iter().enumerate() {
+                for bad in ["0", "-1", "3,14", "1.2.3", "1001", "NaN", "5a", ""] {
+                    args[j] = bad.to_owned();
+                    assert!(study.configured(&args).is_none(), "{study} {args:?}");
+                }
+                for n in [field.min, field.max] {
+                    args[j] = field.format(n);
+                    if let Some(other) = study.configured(&args) {
+                        assert_eq!(other.standard(), study);
+                        assert_eq!(Indicator::from_word(&other.word()), Some(other));
+                        assert_eq!(Indicator::parse(&other.command()[1..]), Some(other));
+                    } else {
+                        assert!(
+                            matches!(study, Indicator::Macd(..) | Indicator::ParabolicSar(..)),
+                            "{study} {args:?}"
+                        );
+                    }
+                }
+                args[j] = field.format(field.value);
+            }
+        }
+        for chunk in Indicator::MENU.chunks(MAX_INDICATORS) {
+            assert_eq!(parse_list(&list_word(chunk)), chunk);
+        }
+        assert_eq!(
+            Indicator::parse("kc 21 9 2,5"),
+            Some(Indicator::Keltner(21, 9, 25))
+        );
+        assert_eq!(
+            Indicator::parse("stoch14 1"),
+            Some(Indicator::Stochastic(14, 1, 3))
+        );
+        assert_eq!(
+            Indicator::parse("supertrend 7 1.5"),
+            Some(Indicator::Supertrend(7, 15))
+        );
+        for invalid in [
+            "hma 1",
+            "dema -1",
+            "stochrsi 14 2 0",
+            "st 10 0",
+            "kc 20 1 11",
+            "obv 1",
+            "adl 1",
+        ] {
+            assert!(Indicator::parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ichimoku_keeps_each_midpoint_at_its_calculation_bar() {
+        let bars = closes(&[10., 14., 11., 16., 21.]);
+        let lines = lines_of(Indicator::Ichimoku(2, 3, 4, 2), stock_rule(), &bars);
+        assert_close(&lines[0], &[NAN, 12., 12.5, 13.5, 18.5]);
+        assert_close(&lines[1], &[NAN, NAN, 12., 13.5, 16.]);
+        assert_close(&lines[2], &[NAN, NAN, 12.25, 13.5, 17.25]);
+        assert_close(&lines[3], &[NAN, NAN, NAN, 13., 16.]);
+        assert_close(&lines[4], &[10., 14., 11., 16., 21.]);
+    }
+
+    #[test]
+    fn parabolic_sar_limits_acceleration_reverses_and_resets_the_step() {
+        use Indicator::ParabolicSar;
+        // Zunächst begrenzen die vorigen Tiefs den SAR auf 10. Das
+        // nächste Extrem hebt die Beschleunigung bis zur Grenze 0,15.
+        let bars = closes(&[10., 11., 12., 13., 9., 8., 7., 14.]);
+        assert_close(
+            &line(ParabolicSar(10, 15), &bars),
+            &[NAN, 10., 10., 10.3, 13., 13., 12.25, 7.],
+        );
+        assert_eq!(
+            Indicator::parse("psar 0,02 0.20"),
+            Some(ParabolicSar(2, 20))
+        );
+        assert_eq!(Indicator::parse("sar 0.3 0.2"), None);
+        assert_eq!(Indicator::parse("sar 0.022 0.2"), None);
+        let falling = closes(&[21., 20., 19., 18., 17.]);
+        assert_close(
+            &line(ParabolicSar(2, 20), &falling),
+            &[NAN, 21., 21., 20.92, 20.7448],
+        );
+    }
+
+    #[test]
+    fn weighted_and_double_averages_and_channels_use_complete_windows() {
+        use Indicator::*;
+        let bars = closes(&[1., 2., 3., 4., 5.]);
+        assert_close(
+            &line(Wma(3), &bars),
+            &[NAN, NAN, 14. / 6., 20. / 6., 26. / 6.],
+        );
+        assert_close(&line(Hma(4), &bars), &[NAN, NAN, NAN, NAN, 5.]);
+        assert_close(&line(Dema(3), &bars), &[1., 1.75, 2.75, 3.8125, 4.875]);
+        assert_close(&line(StdDev(2), &bars), &[NAN, 0.5, 0.5, 0.5, 0.5]);
+        let dc = lines_of(Donchian(2), stock_rule(), &bars);
+        assert_close(&dc[0], &[NAN, 1.5, 2.5, 3.5, 4.5]);
+        assert_close(&dc[1], &[NAN, 2., 3., 4., 5.]);
+        assert_close(&dc[2], &[NAN, 1., 2., 3., 4.]);
+        let kc = lines_of(Keltner(3, 2, 20), stock_rule(), &bars[..3]);
+        assert_close(&kc[0], &[1., 1.5, 2.25]);
+        assert_close(&kc[1], &[NAN, 2.5, 3.75]);
+        assert_close(&kc[2], &[NAN, 0.5, 0.75]);
+    }
+
+    #[test]
+    fn supertrend_changes_sides_and_directional_index_uses_wilder_smoothing() {
+        let bars = closes(&[10., 11., 13., 9., 10., 7.]);
+        let st = lines_of(Indicator::Supertrend(1, 10), stock_rule(), &bars);
+        assert_close(&st[0], &[NAN, 10., 11., NAN, NAN, NAN]);
+        assert_close(&st[1], &[10., NAN, NAN, 13., 11., 10.]);
+        let bars = closes(&[10., 12., 14., 12., 10., 11.]);
+        let adx = lines_of(Indicator::Adx(2), stock_rule(), &bars);
+        assert_close(&adx[0], &[NAN, NAN, NAN, 50., 50., 25.]);
+        assert_close(&adx[1], &[NAN, NAN, 100., 50., 25., 50.]);
+        assert_close(&adx[2], &[NAN, NAN, 0., 50., 75., 50.]);
+        // Gleich weit in beide Richtungen zählt für keine davon.
+        let both = highs_lows(&[4., 5., 6.], &[3., 2., 1.]);
+        for l in lines_of(Indicator::Adx(1), stock_rule(), &both) {
+            assert_close(&l, &[NAN, 0., 0.]);
+        }
+    }
+
+    #[test]
+    fn stochastic_curves_have_separate_warmup_and_use_the_correct_input() {
+        use Indicator::*;
+        let bars: Vec<_> = [2., 6., 8., 2., 4., 0.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| candle(i as i64, 11., 1., v + 1., 1.))
+            .collect();
+        let st = lines_of(Stochastic(2, 2, 2), stock_rule(), &bars);
+        assert_close(&st[0], &[NAN, NAN, 70., 50., 30., 20.]);
+        assert_close(&st[1], &[NAN, NAN, NAN, 60., 40., 25.]);
+        assert_close(
+            &line(WilliamsR(2), &bars),
+            &[NAN, -40., -20., -80., -60., -100.],
+        );
+        let bars = closes(&[1., 2., 1., 2., 1., 2.]);
+        let sr = lines_of(StochRsi(2, 2, 1, 2), stock_rule(), &bars);
+        assert_close(&sr[0], &[NAN, NAN, NAN, 100., 0., 100.]);
+        assert_close(&sr[1], &[NAN, NAN, NAN, NAN, 50., 50.]);
+        // Formeln können auch null ergeben. Die Validierung echter IB-
+        // Kerzen bleibt positiv.
+        let mut bars = closes(&[1., 2., 3., 2., 1.]);
+        for b in &mut bars {
+            b.open -= 1.;
+            b.high -= 1.;
+            b.low -= 1.;
+            b.close -= 1.;
+        }
+        assert_close(&line(Cci(3), &bars), &[NAN, NAN, 100., -50., -100.]);
+        assert_close(&line(Roc(2), &bars), &[NAN, NAN, NAN, 0., -100.]);
+        assert_close(&line(Momentum(2), &bars), &[NAN, NAN, 2., 0., -2.]);
+        let flat = closes(&[0.1; 30]);
+        assert_eq!(line(Cci(20), &flat)[29], 0.);
+        assert!(line(WilliamsR(5), &flat).iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn volume_studies_distinguish_unchanged_prices_gaps_and_missing_volume() {
+        use Indicator::*;
+        let mut bars = closes(&[10., 12., 11., 11., 13.]);
+        for (i, bar) in bars.iter_mut().enumerate() {
+            bar.volume = (i + 1) as f64;
+        }
+        assert_close(&line(Obv, &bars), &[0., 2., -1., -1., 4.]);
+        assert_close(
+            &line(Vwma(2), &bars),
+            &[NAN, 34. / 3., 57. / 5., 11., 109. / 9.],
+        );
+        assert_close(&line(Mfi(2), &bars), &[NAN, NAN, 2400. / 57., 0., 100.]);
+        assert_close(
+            &line(RelativeVolume(2), &bars),
+            &[NAN, NAN, 2., 4. / 2.5, 5. / 3.5],
+        );
+        assert_close(&line(AdLine, &bars), &[0.; 5]);
+        for b in &mut bars {
+            b.volume = 0.;
+        }
+        for study in [Vwma(2), Cmf(2), RelativeVolume(2), Mfi(2)] {
+            assert_close(&line(study, &bars), &[NAN; 5]);
+        }
+        let bars = [
+            candle(1, 10., 6., 10., 8.),
+            candle(2, 10., 6., 7., 4.),
+            candle(3, 10., 6., 8., 6.),
+        ];
+        assert_close(&line(AdLine, &bars), &[8., 6., 6.]);
+        assert_close(&line(Cmf(2), &bars), &[NAN, 0.5, -0.2]);
     }
 
     /// Erster Unterschied zweier Ausgaben, bitgenau (NaN gleich NaN).
@@ -2001,6 +2132,11 @@ mod tests {
             (100_000, 1, Indicator::VolumeProfile(24)),
             (100_000, 1, Indicator::YearlyOpen),
             (100_000, 1, Indicator::Sma(20)),
+            (100_000, 1, Indicator::Adx(14)),
+            (100_000, 1, Indicator::StochRsi(14, 14, 3, 3)),
+            (100_000, 1, Indicator::Ichimoku(9, 26, 52, 26)),
+            (100_000, 1, Indicator::Supertrend(10, 30)),
+            (100_000, 1, Indicator::Mfi(14)),
             (100_000, 16, Indicator::Volume),
         ] {
             let bars = mixed_bars(n * charts);
@@ -2179,7 +2315,7 @@ mod tests {
 
     /// Alle Arten, auch Perioden 1 und 2, verteilt auf Auswahlen zu je
     /// höchstens [`MAX_INDICATORS`].
-    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 5] = [
+    const ALL_KINDS: [[Indicator; MAX_INDICATORS]; 8] = [
         [
             Indicator::Volume,
             Indicator::Sma(1),
@@ -2217,8 +2353,8 @@ mod tests {
             Indicator::Macd(3, 4, 20),
             Indicator::VolumeProfile(24),
             Indicator::VolumeProfile(2),
-            Indicator::Ema(3),
-            Indicator::Sma(3),
+            Indicator::Ichimoku(3, 5, 8, 5),
+            Indicator::ParabolicSar(2, 20),
         ],
         [
             Indicator::Pivots(1, 1),
@@ -2229,6 +2365,36 @@ mod tests {
             Indicator::TdSequential,
             Indicator::YearlyOpen,
             Indicator::Vwap,
+        ],
+        [
+            Indicator::Wma(3),
+            Indicator::Hma(5),
+            Indicator::Dema(3),
+            Indicator::Adx(3),
+            Indicator::Supertrend(3, 10),
+            Indicator::Donchian(2),
+            Indicator::Keltner(3, 2, 15),
+            Indicator::StdDev(4),
+        ],
+        [
+            Indicator::Stochastic(3, 2, 2),
+            Indicator::StochRsi(3, 4, 2, 2),
+            Indicator::Cci(4),
+            Indicator::Momentum(3),
+            Indicator::Roc(5),
+            Indicator::WilliamsR(4),
+            Indicator::Adx(1),
+            Indicator::Supertrend(1, 5),
+        ],
+        [
+            Indicator::Vwma(3),
+            Indicator::Obv,
+            Indicator::Mfi(3),
+            Indicator::Cmf(4),
+            Indicator::AdLine,
+            Indicator::RelativeVolume(2),
+            Indicator::StochRsi(1, 2, 1, 1),
+            Indicator::Hma(20),
         ],
     ];
 

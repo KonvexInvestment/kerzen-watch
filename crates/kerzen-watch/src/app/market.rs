@@ -19,6 +19,11 @@ impl App {
             .iter()
             .any(|&col| view.sort == Some(col) || (open && view.shown(col)));
         let intraday = open && view.shown(Column::Spark);
+        #[cfg(target_os = "macos")]
+        let (daily, intraday) = (
+            daily || self.mobile.watching(),
+            intraday || self.mobile.watching(),
+        );
         let needs = Needs { daily, intraday };
         p.market(
             if daily || intraday {

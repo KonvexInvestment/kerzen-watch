@@ -2,6 +2,7 @@
 //! Die Auswahl gilt sofort für alle Fenster.
 use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{Ink, Scene, TextStyle};
+use crate::indicator_menu::Favorites;
 use crate::nav::normalize_scale;
 use crate::text::TextMetrics;
 use crate::topbar::overlay;
@@ -41,6 +42,7 @@ const KEY_LEVELS_KEY: &str = "levels";
 const POSITIONS_KEY: &str = "positionen";
 /// Schlüssel für Desktop-Benachrichtigung & Ton bei Preis-Alarmen.
 const ALERT_SOUND_KEY: &str = "alarm_ton";
+const FAVORITES_KEY: &str = "indikator_favoriten";
 
 /// Farben des Programms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -99,6 +101,8 @@ pub struct Settings {
     pub positions: bool,
     /// Desktop-Benachrichtigung und Ton beim Auslösen eines Preis-Alarms.
     pub alert_sound: bool,
+    /// Favorisierte Indikatorarten für alle Fenster.
+    pub indicator_favorites: Favorites,
 }
 
 impl Default for Settings {
@@ -112,6 +116,7 @@ impl Default for Settings {
             key_levels: false,
             positions: true,
             alert_sound: true,
+            indicator_favorites: Favorites::default(),
         }
     }
 }
@@ -174,6 +179,7 @@ impl Settings {
                         out.positions = on;
                     }
                 }
+                FAVORITES_KEY => out.indicator_favorites = Favorites::parse(value),
                 ALERT_SOUND_KEY => {
                     if let Some(on) = parse_bool_word(value) {
                         out.alert_sound = on;
@@ -204,7 +210,9 @@ impl Settings {
              # {POSITIONS_KEY}: an oder aus (Positionslinien und Optionen im Chart)\n\
              {POSITIONS_KEY}={}\n\
              # {ALERT_SOUND_KEY}: an oder aus (Benachrichtigung und Ton bei Alarmen)\n\
-             {ALERT_SOUND_KEY}={}\n",
+             {ALERT_SOUND_KEY}={}\n\
+             # {FAVORITES_KEY}: Kürzel aus der Indikatorenbibliothek, mit Komma getrennt\n\
+             {FAVORITES_KEY}={}\n",
             Theme::ALL.map(Theme::word).join(" oder "),
             self.theme.word(),
             on_off(self.weekend),
@@ -214,6 +222,7 @@ impl Settings {
             on_off(self.key_levels),
             on_off(self.positions),
             on_off(self.alert_sound),
+            self.indicator_favorites.text(),
         )
     }
 }
@@ -221,6 +230,8 @@ impl Settings {
 /// Treffer im Menü.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsHit {
+    #[cfg(target_os = "macos")]
+    Mobile,
     Theme(Theme),
     Weekend(bool),
     ExtendedHours(bool),
@@ -262,6 +273,16 @@ pub struct SettingsLayout {
 }
 
 impl SettingsLayout {
+    /// Im normalen Live-Fenster auf dem Mac öffnet die Fußzeile die Kopplung.
+    #[cfg(target_os = "macos")]
+    pub fn enable_mobile(&mut self) {
+        if let Some(row) = self.rows.last_mut().filter(|r| r.text == FOOTER) {
+            row.text = "Mobilgeräte verbinden …".to_owned();
+            row.hit = Some(SettingsHit::Mobile);
+            row.style = TextStyle::Accent;
+        }
+    }
+
     /// Menü mit dem Stand `settings` mitten in einem Fenster von
     /// `width × height` physischen Pixeln; `None`, wenn es nicht ganz
     /// hineinpasst.
@@ -647,7 +668,7 @@ pub fn settings_scene_hover(l: &SettingsLayout, hover: Option<SettingsHit>, scen
                 let pad = (3.0 * s).round() as i64;
                 ui::surface(scene, ui::inset(radio, pad, pad), s, 5.0, Ink::Accent);
             }
-        } else if r.hit.is_some() {
+        } else if r.hit.is_some() && r.reserve > 0 {
             ui::switch(scene, inner, s, selected);
         }
     }
@@ -678,6 +699,7 @@ mod tests {
             key_levels: true,
             positions: false,
             alert_sound: false,
+            indicator_favorites: Favorites::parse("sma,st,macd"),
         };
         assert_eq!(Settings::parse(&black.to_text()), black);
         assert!(black.to_text().contains("\nfarben=schwarz\n"));
@@ -731,6 +753,26 @@ mod tests {
         };
         assert!(off.to_text().contains("\npositionen=aus\n"));
         assert_eq!(Settings::parse(&off.to_text()), off);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn live_mac_can_open_pairing_from_the_settings_footer() {
+        for scale in [1.0, 1.25, 2.0] {
+            let mut menu =
+                SettingsLayout::new(1800, 1500, scale, METRICS, &Settings::default()).unwrap();
+            menu.enable_mobile();
+            let mut scene = Scene::default();
+            settings_scene(&menu, &mut scene);
+            let entry = scene
+                .all_labels()
+                .find(|label| label.text == "Mobilgeräte verbinden …")
+                .unwrap();
+            assert_eq!(
+                menu.hit(f64::from(entry.left) + 1., f64::from(entry.top) + 1.),
+                Some(SettingsHit::Mobile)
+            );
+        }
     }
 
     #[test]
@@ -815,6 +857,7 @@ mod tests {
                 key_levels: true,
                 positions: false,
                 alert_sound: false,
+                ..Settings::default()
             },
         )
         .unwrap();

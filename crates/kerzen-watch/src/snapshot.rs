@@ -1535,16 +1535,12 @@ fn snapshot_indikatoren() {
             &mut scene,
         );
         if menu {
-            let m = IndicatorMenuLayout::new(
-                topbar.indicators_box.unwrap(),
-                w,
-                h,
-                scale,
-                metrics,
-                &full,
-            )
-            .unwrap();
-            indicator_menu_scene(&m, Some(Indicator::Ema(20)), &mut scene);
+            let library = kw_core::indicator_menu::Library {
+                mark: Some(Indicator::Ema(20)),
+                ..Default::default()
+            };
+            let m = IndicatorMenuLayout::new(w, h, scale, metrics, &full, &library).unwrap();
+            indicator_menu_scene(&m, None, &mut scene);
         }
         render_ppm(
             &g,
@@ -1592,6 +1588,131 @@ fn snapshot_indikatoren() {
             Palette::of_theme(Theme::Standard),
             &scene,
             &out.join(format!("{tag}.ppm")),
+        );
+    }
+}
+
+/// Die Bibliothek auf künstlichen Daten, mit denselben Layouts, die auch
+/// Mausklicks und die Zeichnung des aktiven Charts verwenden.
+#[test]
+#[ignore = "von Hand: legt Bilder unter captures/bibliothek/ ab"]
+fn snapshot_bibliothek() {
+    use crate::pane::{Extras, Pane};
+    use kw_core::indicator_menu::{Editor, Favorites, Filter, Library};
+    use kw_core::indicators::Category;
+    use kw_core::{
+        Indicator::*, IndicatorMenuLayout, PlotRect, Theme, TopBarHit, TopBarLayout, TopBarState,
+        indicator_menu_scene, topbar_scene,
+    };
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/bibliothek");
+    std::fs::create_dir_all(&out).unwrap();
+    let g = Headless::new().unwrap();
+    let metrics = kw_render::metrics();
+    let mut chart = Chart::synthetic();
+    chart.bars.truncate(1200);
+    for (name, width, height, scale) in [
+        ("bibliothek", 1280, 800, 1.0),
+        ("treffer", 940, 620, 1.25),
+        ("trend", 1024, 800, 1.0),
+        ("aktiv", 830, 600, 1.5),
+        ("favoriten", 650, 540, 1.0),
+        ("klein", 360, 240, 1.5),
+        ("parameter", 1040, 680, 1.0),
+        ("felder", 360, 240, 1.5),
+        ("kurs", 1280, 800, 1.0),
+        ("wolke", 1280, 800, 1.0),
+        ("volumen", 1280, 800, 1.0),
+    ] {
+        let (w, h) = (
+            (width as f64 * scale) as u32,
+            (height as f64 * scale) as u32,
+        );
+        let show = !matches!(name, "kurs" | "volumen" | "wolke");
+        let state = TopBarState {
+            symbol: "DEMO",
+            bar_size: Some(chart.bar_size),
+            search_text: None,
+            search_invalid: false,
+            grid: kw_core::Grid::ONE,
+            extended_hours: false,
+            layout_open: false,
+            same_size: false,
+            list_open: false,
+            settings_open: false,
+            can_switch: true,
+            indicators_open: show,
+            chart_style: Default::default(),
+            chart_style_open: false,
+            continuous: None,
+        };
+        let topbar = TopBarLayout::new(w, h, scale, metrics, &state).unwrap();
+        let cell = PlotRect {
+            x0: 0,
+            y0: topbar.height as i32,
+            width: w,
+            height: h - topbar.height as u32,
+        };
+        let mut pane = Pane::new(1, chart.clone(), None, metrics);
+        let list = match name {
+            "kurs" => vec![
+                Volume,
+                Supertrend(10, 30),
+                Keltner(20, 10, 20),
+                Adx(14),
+                Stochastic(14, 3, 3),
+            ],
+            "volumen" => vec![Volume, Vwma(20), Obv, Mfi(14), Cmf(20)],
+            "wolke" => vec![Ichimoku(9, 26, 52, 26), ParabolicSar(2, 20), WilliamsR(14)],
+            _ => vec![Volume, Sma(50), Sma(200), Ema(20), StochRsi(14, 14, 3, 3)],
+        };
+        pane.set_indicators(&list);
+        if !show {
+            pane.input(Input::CursorMoved { x: 810., y: 240. }, cell, scale);
+        }
+        let (mut scene, _) = pane.scene_with(
+            cell,
+            scale,
+            &Extras {
+                name: Some("DEMO · 1m".into()),
+                show_grid: true,
+                ..Default::default()
+            },
+            None,
+        );
+        scene.translate(0, cell.y0);
+        topbar_scene(
+            &topbar,
+            &state,
+            show.then_some(TopBarHit::Indicators),
+            &mut scene,
+        );
+        if show {
+            let mut library = Library {
+                favorites: Favorites::parse("sma,vwap,rsi,st,macd,stochrsi"),
+                ..Default::default()
+            };
+            match name {
+                "treffer" => library.input("stoch", &list),
+                "trend" => library.filter = Filter::Category(Category::Trend),
+                "aktiv" => library.filter = Filter::Active,
+                "favoriten" => library.filter = Filter::Favorites,
+                "parameter" | "felder" => library.editor = Editor::new(StochRsi(14, 14, 3, 3)),
+                _ => {}
+            }
+            let layout = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
+            indicator_menu_scene(&layout, None, &mut scene);
+        }
+        let theme = if matches!(name, "trend" | "volumen") {
+            Theme::Black
+        } else {
+            Theme::Standard
+        };
+        render_ppm(
+            &g,
+            (w, h, scale),
+            Palette::of_theme(theme),
+            &scene,
+            &out.join(format!("{name}.ppm")),
         );
     }
 }
@@ -1699,16 +1820,12 @@ fn snapshot_analyse() {
             &mut scene,
         );
         if menu {
-            let m = IndicatorMenuLayout::new(
-                topbar.indicators_box.unwrap(),
-                w,
-                h,
-                scale,
-                metrics,
-                &list,
-            )
-            .unwrap();
-            indicator_menu_scene(&m, Some(Indicator::VolumeProfile(24)), &mut scene);
+            let library = kw_core::indicator_menu::Library {
+                mark: Some(Indicator::VolumeProfile(24)),
+                ..Default::default()
+            };
+            let m = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
+            indicator_menu_scene(&m, None, &mut scene);
         }
         render_ppm(
             &g,
@@ -1852,16 +1969,12 @@ fn snapshot_pivots() {
             &mut scene,
         );
         if menu {
-            let m = IndicatorMenuLayout::new(
-                topbar.indicators_box.unwrap(),
-                w,
-                h,
-                scale,
-                metrics,
-                &list,
-            )
-            .unwrap();
-            indicator_menu_scene(&m, Some(Indicator::Pivots(10, 10)), &mut scene);
+            let library = kw_core::indicator_menu::Library {
+                mark: Some(Indicator::Pivots(10, 10)),
+                ..Default::default()
+            };
+            let m = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
+            indicator_menu_scene(&m, None, &mut scene);
         }
         render_ppm(
             &g,
@@ -2000,16 +2113,12 @@ fn snapshot_td() {
             &mut scene,
         );
         if menu {
-            let m = IndicatorMenuLayout::new(
-                topbar.indicators_box.unwrap(),
-                w,
-                h,
-                scale,
-                metrics,
-                &list,
-            )
-            .unwrap();
-            indicator_menu_scene(&m, Some(Indicator::TdSequential), &mut scene);
+            let library = kw_core::indicator_menu::Library {
+                mark: Some(Indicator::TdSequential),
+                ..Default::default()
+            };
+            let m = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
+            indicator_menu_scene(&m, None, &mut scene);
         }
         render_ppm(
             &g,
@@ -2245,16 +2354,12 @@ fn snapshot_yo() {
             &mut scene,
         );
         if menu {
-            let m = IndicatorMenuLayout::new(
-                topbar.indicators_box.unwrap(),
-                w,
-                h,
-                scale,
-                metrics,
-                &list,
-            )
-            .unwrap();
-            indicator_menu_scene(&m, Some(Indicator::YearlyOpen), &mut scene);
+            let library = kw_core::indicator_menu::Library {
+                mark: Some(Indicator::YearlyOpen),
+                ..Default::default()
+            };
+            let m = IndicatorMenuLayout::new(w, h, scale, metrics, &list, &library).unwrap();
+            indicator_menu_scene(&m, None, &mut scene);
         }
         render_ppm(
             &g,
@@ -2427,6 +2532,7 @@ fn snapshot_p1() {
                 key_levels: true,
                 positions: true,
                 alert_sound: true,
+                ..Settings::default()
             };
             let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
             settings_scene(&menu, &mut scene);
@@ -2845,6 +2951,7 @@ fn snapshot_p2a() {
             key_levels: true,
             positions: true,
             alert_sound: true,
+            ..Settings::default()
         };
         let menu = SettingsLayout::new(w, h, scale, metrics, &s).unwrap();
         settings_scene(&menu, &mut scene);
@@ -4000,6 +4107,7 @@ fn snapshot_formeln() {
         delayed: false,
         name: None,
         unknown: false,
+        premarket: false,
         last_ticks: Vec::new(),
         con_id: None,
         generation: 0,

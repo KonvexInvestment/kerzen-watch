@@ -254,16 +254,24 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     // Ohne Markierung: Enter tut nichts, ↓ beginnt oben, ↑ unten.
     assert_eq!(w.open_menu_key(&enter, false), Some(None));
     assert_eq!(w.open_menu_key(&up, false), Some(None));
-    assert_eq!(w.hover_indicator, Indicator::MENU.last().copied());
-    w.hover_indicator = None;
+    assert_eq!(w.library.mark, Indicator::MENU.last().copied());
+    w.library.mark = None;
+    w.library.first = 0;
     assert_eq!(w.open_menu_key(&down, false), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[0]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[0]));
     assert_eq!(w.open_menu_key(&down, false), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
-    // Watchlist-Tasten bleiben im Menü.
+    assert_eq!(w.library.mark, Some(Indicator::MENU[1]));
+    // Auch +DI und -DI gehören nur zur Suche der Bibliothek.
     assert_eq!(w.open_menu_key(&key("-"), false), Some(None));
+    assert_eq!(w.open_menu_key(&key("di"), false), Some(None));
+    assert_eq!(w.library.mark, Some(Indicator::Adx(14)));
+    w.library_key(&Key::Named(NamedKey::Delete), false);
     assert_eq!(w.open_menu_key(&key("+"), false), Some(None));
-    assert_eq!(w.open_menu_key(&key("s"), false), None);
+    assert_eq!(w.open_menu_key(&key("DI"), false), Some(None));
+    assert_eq!(w.library.mark, Some(Indicator::Adx(14)));
+    w.library_key(&Key::Named(NamedKey::Delete), false);
+    w.library_key(&down, false);
+    w.library_key(&down, false);
     // Enter schaltet die Art um, das Menü bleibt offen; noch einmal
     // schaltet sie wieder ab.
     let before = w.current().indicators.list();
@@ -273,7 +281,7 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     );
     assert!(w.indicators_open);
     assert_ne!(w.current().indicators.list(), before);
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[1]));
     assert_eq!(
         w.open_menu_key(&enter, false),
         Some(Some(ListAction::Indicators))
@@ -287,17 +295,142 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     assert_eq!(w.current().indicators.list(), before);
     assert!(w.indicators_open);
     assert_eq!(w.open_menu_key(&down, true), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[2]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[2]));
+    // Text gehört nur zur Suche der Bibliothek.
+    assert_eq!(w.open_menu_key(&key("s"), false), Some(None));
+    assert_eq!(w.library.query, "s");
+    assert!(!w.entry.is_open());
     // Nach Escape gehen die Tasten wieder an die Watchlist.
     assert!(w.close_indicator_menu());
     assert_eq!(w.open_menu_key(&down, false), None);
 }
 
 #[test]
+fn keyboard_library_edits_only_the_active_chart_and_keeps_favorites_separate() {
+    use kw_core::indicator_menu::Filter;
+    use winit::keyboard::NamedKey::{ArrowRight, Backspace, End, Enter, Escape, Tab};
+    for (mac, mods) in [
+        (true, ModifiersState::SUPER),
+        (false, ModifiersState::CONTROL),
+    ] {
+        assert_eq!(
+            shortcut_for(&key("I"), true, mods, mac),
+            Some(Shortcut::Indicators)
+        );
+        assert_eq!(shortcut_for(&key("i"), false, mods, mac), None);
+        assert_eq!(
+            shortcut_for(&key("i"), true, mods | ModifiersState::SHIFT, mac),
+            None
+        );
+    }
+    let mut w = ChartWindow::new(109, Pane::new(11, Chart::synthetic(), None, METRICS), None);
+    w.panes
+        .push(Pane::new(12, Chart::synthetic(), None, METRICS));
+    w.grid = Grid::new(2, 1).unwrap();
+    w.active = 1;
+    let initial = w.current().indicators.list();
+    let settings = Settings {
+        indicator_favorites: Favorites::parse("vol"),
+        ..Settings::default()
+    };
+    w.entry.type_text("/mac");
+    w.toggle_library(&settings);
+    assert!(w.indicators_open && !w.entry.is_open());
+    assert_eq!(w.open_menu_key(&Key::Named(Tab), false), Some(None));
+    assert_eq!(w.library.filter, Filter::Favorites);
+    w.modifiers = ModifiersState::SHIFT;
+    w.library_key(&Key::Named(Tab), false);
+    assert_eq!(w.library.filter, Filter::All);
+    w.modifiers = ModifiersState::empty();
+    for c in ["s", "m", "a"] {
+        assert_eq!(w.open_menu_key(&key(c), false), Some(None));
+    }
+    assert_eq!(w.library.mark, Some(Indicator::Sma(20)));
+    w.modifiers = ModifiersState::SHIFT;
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::IndicatorFavorites(Favorites::parse("vol,sma")))
+    );
+    w.modifiers = ModifiersState::empty();
+    assert_eq!(w.current().indicators.list(), initial);
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&key("50"), false);
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&key("200"), false);
+    w.modifiers = ModifiersState::SHIFT;
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    assert_eq!(
+        w.current().indicators.list(),
+        [Indicator::Volume, Indicator::Sma(50), Indicator::Sma(200)]
+    );
+    w.modifiers = ModifiersState::empty();
+    w.library_action(LibraryHit::Filter(Filter::Active), 6);
+    w.library_key(&Key::Named(End), false);
+    assert_eq!(w.library.mark, Some(Indicator::Sma(200)));
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&Key::Named(Backspace), false);
+    assert_eq!(w.library_key(&Key::Named(Enter), false), None);
+    assert!(w.library.editor.is_some());
+    w.library_key(&Key::Named(Escape), false);
+    assert!(w.indicators_open && w.library.editor.is_none());
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    assert_eq!(
+        w.current().indicators.list(),
+        [Indicator::Volume, Indicator::Sma(50)]
+    );
+    assert_eq!(w.panes[0].indicators.list(), initial);
+    w.library_key(&Key::Named(Escape), false);
+    assert!(!w.indicators_open);
+    assert_eq!(w.library, Library::default());
+}
+
+#[test]
+fn library_scroll_accumulates_pixels_and_resets_on_a_filter_change() {
+    use kw_core::indicator_menu::Filter;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+    let mut w = ChartWindow::new(110, Pane::new(13, Chart::synthetic(), None, METRICS), None);
+    w.toggle_library(&Settings::default());
+    let layout = IndicatorMenuLayout::new(
+        1600,
+        1000,
+        2.,
+        METRICS,
+        &w.current().indicators.list(),
+        &w.library,
+    )
+    .unwrap();
+    let half = PixelDelta(PhysicalPosition::new(0., -layout.row_pixels() / 2.));
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 0);
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 1);
+    w.library_scroll(&LineDelta(0., -3.), &layout);
+    assert_eq!(w.library.first, 4);
+    w.library_scroll(&LineDelta(1., 0.), &layout);
+    assert_eq!(w.library.first, 4);
+    w.library_scroll(&half, &layout);
+    w.library_action(LibraryHit::Filter(Filter::All), layout.capacity);
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 0);
+    assert_eq!(w.current().indicators.list(), [Indicator::Volume]);
+}
+
+#[test]
 fn a_hidden_indicator_menu_closes_when_the_window_shrinks() {
     let mut w = ChartWindow::new(109, Pane::new(11, Chart::synthetic(), None, METRICS), None);
     w.indicators_open = true;
-    w.hover_indicator = Some(Indicator::MENU[2]);
+    w.library.mark = Some(Indicator::MENU[2]);
     assert!(!w.close_hidden_menus(1200, 800, 1.0));
     assert!(w.indicators_open);
     // Ohne Feld „Indikatoren“ (zu schmal) geht das Menü zu.
@@ -310,7 +443,7 @@ fn a_hidden_indicator_menu_closes_when_the_window_shrinks() {
         .unwrap();
     assert!(w.close_hidden_menus(narrow, 800, 1.0));
     assert!(!w.indicators_open);
-    assert_eq!(w.hover_indicator, None);
+    assert_eq!(w.library.mark, None);
     assert!(!w.close_hidden_menus(1200, 800, 1.0));
     assert!(!w.indicators_open);
     // Zu niedrig für das Menü, obwohl das Feld da ist: ebenfalls zu.
@@ -1269,6 +1402,7 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
         delayed,
         name: None,
         unknown: false,
+        premarket: false,
         last_ticks: Vec::new(),
         con_id: None,
         generation: 0,

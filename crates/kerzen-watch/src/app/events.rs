@@ -178,6 +178,8 @@ impl ChartWindow {
                         Some(SettingsHit::AlertSound(on)) => {
                             return Ok(Some(ListAction::AlertSound(on)));
                         }
+                        #[cfg(target_os = "macos")]
+                        Some(SettingsHit::Mobile) => return Ok(Some(ListAction::Mobile)),
                         Some(SettingsHit::Close) => self.toggle_settings(&settings),
                         None if !on_menu => self.toggle_settings(&settings),
                         None => {}
@@ -343,40 +345,32 @@ impl ChartWindow {
                 | WindowEvent::CursorEntered { .. }
         );
 
-        // 2b. Menü „Indikatoren“: Klick auf eine Zeile schaltet die Art in
-        //     der aktiven Zelle um, das Menü bleibt offen; Klick daneben
-        //     schließt.
+        // Die Bibliothek belegt das Fenster. Insbesondere Mausrad und
+        // Pinch dürfen keinen Chart hinter dem Dialog bewegen.
         if let Some(m) = ind_menu.as_ref() {
-            let next = if on_ind_menu {
-                self.mouse.and_then(|(x, y)| m.hit(x, y))
-            } else {
-                None
-            };
-            if pointer && next != self.hover_indicator {
-                self.hover_indicator = next;
+            let hit = self.mouse.and_then(|(x, y)| m.hit(x, y));
+            if pointer && hit != self.hover_indicator {
+                self.hover_indicator = hit;
+                if let Some(i) = hit.and_then(LibraryHit::row) {
+                    self.library.mark = Some(i);
+                }
                 self.want_frame();
             }
-            if press {
+            if press || right_press {
                 self.price_axis_click = None;
-                if let Some(entry) = self.mouse.and_then(|(x, y)| m.hit(x, y)) {
-                    return Ok(self
-                        .toggle_indicator(entry, false)
-                        .then_some(ListAction::Indicators));
-                }
-                if !on_ind_menu {
+                if right_press || !on_ind_menu {
                     self.close_indicator_menu();
+                    return Ok(None);
+                }
+                return Ok(hit.and_then(|h| self.library_action(h, m.capacity)));
+            }
+            if let WindowEvent::MouseWheel { delta, .. } = &event {
+                if on_ind_menu && self.library.editor.is_none() {
+                    self.library_scroll(delta, m);
                 }
                 return Ok(None);
             }
-            if right_press {
-                self.close_indicator_menu();
-                return Ok(None);
-            }
-            if matches!(
-                event,
-                WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. }
-            ) && on_ind_menu
-            {
+            if matches!(event, WindowEvent::PinchGesture { .. }) {
                 return Ok(None);
             }
         } else if self.hover_indicator.take().is_some() {
@@ -491,7 +485,7 @@ impl ChartWindow {
             || on_ctx
             || on_menu
             || on_layout
-            || on_ind_menu
+            || ind_menu.is_some()
             || on_style_menu
             || on_search
             || on_top
@@ -643,10 +637,15 @@ impl ChartWindow {
             } else {
                 CursorIcon::Default
             }
-        } else if on_menu || on_layout || on_ind_menu || on_style_menu || on_search {
+        } else if ind_menu.is_some() {
+            match self.hover_indicator {
+                Some(LibraryHit::Search | LibraryHit::Field(_)) => CursorIcon::Text,
+                Some(_) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            }
+        } else if on_menu || on_layout || on_style_menu || on_search {
             if settings_hit.is_some()
                 || self.hover_layout.is_some()
-                || self.hover_indicator.is_some()
                 || self.hover_chart_style.is_some()
                 || self.hover_search.is_some()
             {
@@ -773,14 +772,7 @@ impl ChartWindow {
                             return Ok(Some(ListAction::ToggleList));
                         }
                         TopBarHit::Settings => self.toggle_settings(&settings),
-                        TopBarHit::Indicators => {
-                            self.indicators_open = !self.indicators_open;
-                            self.hover_indicator = None;
-                            self.layout_open = false;
-                            self.close_chart_style_menu();
-                            self.entry.cancel();
-                            self.want_frame();
-                        }
+                        TopBarHit::Indicators => self.toggle_library(&settings),
                         TopBarHit::ChartStyle => {
                             self.chart_style_open = !self.chart_style_open;
                             self.hover_chart_style = None;

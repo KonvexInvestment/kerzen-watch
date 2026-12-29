@@ -6,6 +6,8 @@ use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
+    #[cfg(target_os = "macos")]
+    Mobile,
     Alerts,
     History,
     Market,
@@ -13,6 +15,8 @@ pub(super) enum Page {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
+    #[cfg(target_os = "macos")]
+    Mobile(mobile::Command),
     Open(Page),
     Close,
     Edit(u64),

@@ -23,7 +23,13 @@ impl ChartWindow {
         let area = self.area();
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
-        let ind_menu = self.indicator_menu(topbar.as_ref());
+        let ind_menu = self.indicator_menu(topbar.as_ref()).map(|menu| {
+            let chart = self.current();
+            let panes = cells
+                .get(self.active)
+                .map_or(0, |cell| chart.layout(*cell, scale).panes);
+            menu.with_chart(panes, chart.bar_size_effective(), chart.live.is_some())
+        });
         let style_menu = self.chart_style_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);

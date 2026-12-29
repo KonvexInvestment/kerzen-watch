@@ -78,7 +78,7 @@ pub struct ChartLayout {
     pub box_h: u32,
     pub pad_x: u32,
     pub pad_y: u32,
-    /// Zahl der Unterflächen (RSI, ATR) zwischen Kerzenfläche und
+    /// Zahl der sichtbaren Unterflächen zwischen Kerzenfläche und
     /// Zeitachse ([`Self::with_panes`]); jede mit einer Trennlinie darüber.
     pub panes: u32,
     /// Höhe einer Unterfläche ohne Trennlinie.
@@ -133,20 +133,20 @@ impl ChartLayout {
     /// Mit `count` Unterflächen unter der Kerzenfläche. Jede nimmt
     /// [`PANE_SHARE`] der Höhe über der Zeitachse, aber die Kerzenfläche
     /// behält mindestens `keep_plot` Pixel, damit die Texte des
-    /// Fadenkreuzes passen ([`min_window_logical`]). Wird eine Unterfläche
-    /// so niedriger als [`PANE_MIN_ROWS`] Textzeilen, fehlen alle.
+    /// Fadenkreuzes passen ([`min_window_logical`]). Es bleiben so viele
+    /// Flächen in Auswahlreihenfolge sichtbar, wie mit mindestens
+    /// [`PANE_MIN_ROWS`] Textzeilen passen. Der Rest steht in der Legende.
     pub fn with_panes(mut self, count: usize, keep_plot: u32) -> ChartLayout {
-        let count = u32::try_from(count).unwrap_or(0);
+        let avail = self.plot.height;
+        let room = avail.saturating_sub(keep_plot);
+        let minimum = PANE_MIN_ROWS.saturating_mul(self.box_h);
+        let fits = room / minimum.saturating_add(1);
+        let count = u32::try_from(count).unwrap_or(0).min(fits);
         if count == 0 || !self.plot.is_drawable() {
             return self;
         }
-        let avail = self.plot.height;
         let share = (f64::from(avail) * PANE_SHARE).round() as u32;
-        let room = avail.saturating_sub(keep_plot) / count;
-        let pane_h = share.min(room.saturating_sub(1));
-        if pane_h < PANE_MIN_ROWS * self.box_h {
-            return self;
-        }
+        let pane_h = share.max(minimum).min(room / count - 1);
         self.panes = count;
         self.pane_h = pane_h;
         self.plot.height = avail - count * (pane_h + 1);
@@ -368,8 +368,11 @@ pub enum JumpButton {
 }
 
 /// Aktuelle Preislinie, Preis-Badge auf der Achse und optional Kerzen-Countdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LastPrice<'a> {
+    /// Aktueller IB-Handel außerhalb der regulären Sitzung. Nur Anzeige,
+    /// weder der Schluss der letzten Kerze noch ein Wert für Indikatoren.
+    pub premarket: Option<f64>,
     /// Restzeit der laufenden Intraday-Kerze (`"04:12"` / `"1:05:30"`).
     pub countdown: Option<&'a str>,
 }
@@ -1627,14 +1630,18 @@ pub fn chart_scene_cached(
     // `(top, height, ink, price_label, countdown_label)`
     let mut last_price_tag: Option<(i64, i64, Ink, Label, Option<Label>)> = None;
     if let (Some(lp), Some(last)) = (decor.last_price, bars.last()) {
-        let dir = if last.close > last.open {
+        let (price, reference) = match lp.premarket {
+            Some(p) if p.is_finite() && p > 0.0 => (p, last.close),
+            _ => (last.close, last.open),
+        };
+        let dir = if price > reference {
             Direction::Up
-        } else if last.close < last.open {
+        } else if price < reference {
             Direction::Down
         } else {
             Direction::Flat
         };
-        let row = view.local_row(last.close);
+        let row = view.local_row(price);
         if (0..ph).contains(&row) {
             let ink = Ink::LastPrice(dir);
             let dash = (DASH_LOGICAL * scale).round().max(1.0) as i64;
@@ -1646,7 +1653,7 @@ pub fn chart_scene_cached(
                     .extend(overlay(x, row, dash.min(pw - x), 1, ink));
                 x += dash + gap;
             }
-            let p_text = crosshair::price_format_exact(last.close, decor.tick).text(last.close);
+            let p_text = crosshair::price_format_exact(price, decor.tick).text(price);
             if ph >= box_h && width_of(&p_text) + 2 * pad_x < w - pw {
                 let cd_str = lp
                     .countdown
@@ -3320,7 +3327,10 @@ mod tests {
                 assert_eq!(price.left, left_of(&price.text), "{scale} {}", price.text);
             }
             let live = Decor {
-                last_price: Some(LastPrice { countdown: None }),
+                last_price: Some(LastPrice {
+                    premarket: None,
+                    countdown: None,
+                }),
                 ..decor
             };
             let scene = chart_scene(&data, &view, &layout, live, None);
@@ -4179,6 +4189,23 @@ mod tests {
     }
 
     #[test]
+    fn adding_an_oscillator_never_hides_the_ones_that_fit() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let base = ChartLayout::new(900, 600, scale, METRICS, 7);
+            let minimum = PANE_MIN_ROWS * base.box_h;
+            let keep = base.plot.height - 2 * (minimum + 1);
+            let two = base.with_panes(2, keep);
+            assert_eq!(two.panes, 2);
+            assert_eq!(two.plot.height, keep);
+            assert_eq!(two.pane_h, minimum);
+            assert_eq!(base.with_panes(8, keep), two);
+            assert_eq!(base.with_panes(8, keep + 1).panes, 1);
+            assert_eq!(base.with_panes(8, keep + minimum + 2).panes, 0);
+            assert_eq!(base.time_top(), two.time_top());
+        }
+    }
+
+    #[test]
     fn removal_marks_stay_inside_a_narrow_plot() {
         use crate::indicators::{Indicator, IndicatorSet, SessionRule};
         use crate::{BarSize, Change, InstrumentKind};
@@ -4303,6 +4330,7 @@ mod tests {
         assert!(sync.is_some());
         let decor = Decor {
             last_price: Some(LastPrice {
+                premarket: None,
                 countdown: Some("03:45"),
             }),
             show_grid: true,
@@ -4686,7 +4714,10 @@ mod tests {
             },
         ];
         let decor = Decor {
-            last_price: Some(LastPrice { countdown: None }),
+            last_price: Some(LastPrice {
+                premarket: None,
+                countdown: None,
+            }),
             lines: &lines,
             ..Decor::minimal(&idx, Tick::of(0.01), METRICS)
         };
@@ -4700,6 +4731,36 @@ mod tests {
             scene.labels.iter().any(|l| l.text == "109.20"),
             "zweiter Strike muss auf freien Platz unterhalb ausweichen: {:?}",
             scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn premarket_badge_and_line_follow_quote_instead_of_previous_close() {
+        let bars = [Bar {
+            time: 1_700_000_000,
+            open: 100.,
+            high: 110.,
+            low: 90.,
+            close: 105.75,
+            volume: 100.,
+        }];
+        let idx = TimeIndex::new(&bars, TimeZone::UTC, 86400);
+        let layout = ChartLayout::new(800, 400, 1.0, METRICS, 12);
+        let view = Viewport::start(&bars, layout.plot, 1.0, 0.01);
+        let decor = Decor {
+            last_price: Some(LastPrice {
+                premarket: Some(102.13),
+                countdown: None,
+            }),
+            ..Decor::minimal(&idx, Tick::of(0.01), METRICS)
+        };
+        let scene = chart_scene(&bars, &view, &layout, decor, None);
+        assert!(scene.labels.iter().any(|l| l.text == "102.13"));
+        assert!(
+            scene
+                .overlays
+                .iter()
+                .any(|o| o.ink == Ink::LastPrice(Direction::Down))
         );
     }
 
@@ -4718,7 +4779,10 @@ mod tests {
         let layout = ChartLayout::new(800, 400, 1.0, METRICS, 12);
         let view = Viewport::start(&bars, layout.plot, 1.0, tick.value());
         let decor = Decor {
-            last_price: Some(LastPrice { countdown: None }),
+            last_price: Some(LastPrice {
+                premarket: None,
+                countdown: None,
+            }),
             ..Decor::minimal(&idx, Some(tick), METRICS)
         };
         let scene = chart_scene(&bars, &view, &layout, decor, None);
@@ -4742,7 +4806,10 @@ mod tests {
         let es_idx = TimeIndex::new(&es_bars, TimeZone::UTC, 300);
         let es_view = Viewport::start(&es_bars, layout.plot, 1.0, es_tick.value());
         let es_decor = Decor {
-            last_price: Some(LastPrice { countdown: None }),
+            last_price: Some(LastPrice {
+                premarket: None,
+                countdown: None,
+            }),
             ..Decor::minimal(&es_idx, Some(es_tick), METRICS)
         };
         let es_scene = chart_scene(&es_bars, &es_view, &layout, es_decor, None);

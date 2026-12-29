@@ -1,5 +1,10 @@
 # Build
 target/
+apple/.build/
+apple/.swiftpm/
+apple/DerivedData/
+xcuserdata/
+*.xcuserstate
 
 # Marktdaten, Mitschnitte und Berichte bleiben auf dem Rechner, der sie erzeugt
 captures/

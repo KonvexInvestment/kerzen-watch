@@ -962,7 +962,10 @@ mod tests {
         let mut nav = Navigator::new(0.25);
         let view = nav.layout(&ha, layout.plot, 1.0);
         let decor = Decor {
-            last_price: Some(LastPrice { countdown: None }),
+            last_price: Some(LastPrice {
+                premarket: None,
+                countdown: None,
+            }),
             ..Decor::minimal(&index, tick, METRICS)
         };
         let k = 30;

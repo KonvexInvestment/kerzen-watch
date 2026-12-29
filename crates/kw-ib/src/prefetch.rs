@@ -8,21 +8,13 @@
 //!   mal die Kerzengrößen der offenen Fenster, in dieser Reihenfolge.
 //! - Kontrakte nur aus dem Hub: Kurs-Thread und Charts lösen sie auf und
 //!   merken sie dort. Der Vorlader sucht selbst keine.
-//! - Je Reihe ohne Stand im Cache ([`Hub::has_series`]) und ohne Stream
-//!   ([`Hub::streaming`]) eine einmalige Abfrage der Historie über die
-//!   volle Länge ([`default_duration`], nach einem Zeitablauf kürzer:
-//!   [`Session::history_or_shorter`]), eine zur Zeit und nur, wenn die
-//!   Bremse [`QUIET`] lang frei war und der Hintergrund dran ist
-//!   ([`Session::background_turn_when_quiet`]: erst 30 s nach dem
-//!   Verbinden, dann höchstens alle 2,5 s; Ruhe und Takt unter einer
-//!   Sperre): Charts gehen vor. Die Abfrage ist
-//!   dieselbe wie die volle eines Charts, nur ohne `keepUpToDate`; IB nur
-//!   lesend. Als erledigt gilt eine Reihe mit Stand je Epoche; verwirft der
-//!   Hub sie, kommt sie wieder dran.
-//! - Das Ergebnis übernimmt der Hub nur, wenn die Reihe dann noch keinen
-//!   Stand hat, kein Stream sie lädt und ihre Epoche dieselbe ist
-//!   ([`Hub::adopt_series`]). Der Chart, der sie später zeigt, fragt nur
-//!   noch die Lücke ab und prüft dabei den Überlapp wie bei jedem Cache.
+//! - Fehlende und veraltete Reihen der offenen Kerzengrößen werden vorab
+//!   abgeglichen. In der Regel reicht das Delta mit geprüftem Überlapp.
+//!   Einmal zum Start und nach Sitzungswechseln, kein laufendes Polling.
+//! - Nur bei freier Bremse und im gemeinsamen Hintergrund-Takt
+//!   ([`Session::background_turn_when_quiet`]). Charts haben Vorrang.
+//!   Stream, Epoche und Schreibrevision schützen zwischenzeitliche Änderungen
+//!   ([`Hub::adopt_series`], [`Hub::refresh_series`]).
 //! - Scheitert eine Reihe, kommt sie nach [`RETRY`] wieder dran.
 //! - Jahreseröffnungen ([`crate::year_open`]) der Charts mit dem Indikator
 //!   ([`Prefetcher::set_year_opens`]) gehen allem anderen vor, je Abfrage
@@ -41,13 +33,14 @@ use jiff::tz::TimeZone;
 use kw_core::cache::{self, CachedSeries, Fetch, Mismatch};
 use kw_core::weekend::{
     WeekendWindow, anchor_time_of, match_instrument, weekend_refresh_bar_size, weekend_window,
+    weekend_window_for,
 };
 use kw_core::{BarSize, Instrument};
 
 use crate::cache::SeriesKey;
 use crate::feed::{ib_duration, seconds_allowed};
 use crate::hub::Hub;
-use crate::ib::{HistoryRequest, Session, default_duration};
+use crate::ib::{HistoryRequest, Session};
 use crate::quotes::QUIET;
 use crate::select::InstrumentSpec;
 use crate::year_open;
@@ -159,7 +152,7 @@ impl Prefetcher {
     }
 
     /// Wochenend-Auffrischung: am Wochenende fehlende oder veraltete
-    /// IB-Freitagsanker (`1h`) für Watchlist- und Depot-Symbole mit aktivem
+    /// IB-Freitagsanker für Watchlist- und Depot-Symbole mit aktivem
     /// Hyperliquid-Pendant im Hintergrund aus der TWS nachladen.
     pub fn set_weekend(
         &self,
@@ -209,13 +202,23 @@ pub fn next_job_for(
     known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
     mut skip: impl FnMut(&SeriesKey) -> bool,
 ) -> Option<(Instrument, SeriesKey)> {
+    next_series(specs, sizes, extended_hours, known, |_, key| skip(key))
+}
+
+fn next_series(
+    specs: &[InstrumentSpec],
+    sizes: &[BarSize],
+    extended_hours: bool,
+    known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
+    mut skip: impl FnMut(&Instrument, &SeriesKey) -> bool,
+) -> Option<(Instrument, SeriesKey)> {
     for spec in specs {
         let Some(instrument) = known(spec) else {
             continue;
         };
         for &bar_size in sizes {
             let key = Hub::series_key_for(&instrument, bar_size, extended_hours);
-            if !skip(&key) {
+            if !skip(&instrument, &key) {
                 return Some((instrument, key));
             }
         }
@@ -234,6 +237,18 @@ pub fn next_weekend_job(
     active_coins: &[String],
     wall: Timestamp,
     known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
+    skip: impl FnMut(&Instrument, &SeriesKey, WeekendWindow) -> bool,
+    has_anchor: impl FnMut(&Instrument, WeekendWindow) -> bool,
+) -> Option<(Instrument, SeriesKey, WeekendWindow)> {
+    weekend_job(specs, active_coins, wall, false, known, skip, has_anchor)
+}
+
+fn weekend_job(
+    specs: &[InstrumentSpec],
+    active_coins: &[String],
+    wall: Timestamp,
+    daily: bool,
+    known: impl Fn(&InstrumentSpec) -> Option<Instrument>,
     mut skip: impl FnMut(&Instrument, &SeriesKey, WeekendWindow) -> bool,
     mut has_anchor: impl FnMut(&Instrument, WeekendWindow) -> bool,
 ) -> Option<(Instrument, SeriesKey, WeekendWindow)> {
@@ -250,8 +265,16 @@ pub fn next_weekend_job(
         if match_instrument(&instrument, active_coins).is_none() {
             continue;
         }
-        let target_size = weekend_refresh_bar_size(instrument.kind, window);
-        let key = Hub::series_key(&instrument, target_size);
+        // Tageschart und Watchlist mit derselben Anfrage versorgen. Bei
+        // Futures kann das Settlement vom letzten Kurs abweichen,
+        // daher dort wie bisher den Intraday-Anker verwenden.
+        let size = match weekend_refresh_bar_size(instrument.kind, window) {
+            BarSize::H1 if daily && instrument.kind != kw_core::InstrumentKind::Future => {
+                BarSize::D1
+            }
+            size => size,
+        };
+        let key = Hub::series_key(&instrument, size);
         if skip(&instrument, &key, window) {
             continue;
         }
@@ -295,47 +318,27 @@ fn find_weekend_anchor(
     None
 }
 
-/// Lädt die Reihe `key` voll und gibt sie dem Hub. `Some(true)` wenn übernommen,
-/// `Some(false)` wenn sie schon da war, `None` bei Fehler.
-fn fetch(hub: &Hub, session: &mut Session, instrument: Instrument, key: SeriesKey) -> Option<bool> {
-    let epoch = hub.epoch(&key);
-    let started = Instant::now();
-    let request = HistoryRequest {
-        instrument,
-        bar_size: key.bar_size,
-        use_rth: key.use_rth(),
-        duration: default_duration(key.bar_size),
-        end: None,
-    };
-    let history = match session.history_or_shorter(&request) {
-        Ok(h) => h,
-        Err(e) => {
-            log::info!("Vorladen {key}: {e}");
-            return None;
-        }
-    };
-    let bars = history.series.bars().to_vec();
-    let count = bars.len();
-    // Wie beim vollen Snapshot eines Streams: alles vor der letzten Kerze
-    // ist bestätigt ([`crate::feed`]).
-    let verified = bars.last().map_or(i64::MIN, |b| b.time);
-    let series = match CachedSeries::new(key.bar_size, bars, verified) {
-        Ok(s) => s.with_saved_at(Some(Timestamp::now().as_second())),
-        Err(e) => {
-            log::warn!("Vorladen {key}: {e}");
-            return None;
-        }
-    };
-    if hub.adopt_series(&key, series, epoch) {
-        log::info!(
-            "Vorladen {key}: {count} Kerzen in {} ms",
-            started.elapsed().as_millis()
-        );
-        Some(true)
-    } else {
-        log::info!("Vorladen {key}: nicht übernommen, die Reihe hat schon einen Stand");
-        Some(false)
+/// Eine alte Datei allein genügt nicht. Beim Start auch ohne aktuelle
+/// Handelszeiten einmal nachziehen. Im laufenden Betrieb nur bei Wechsel
+/// der Sitzung, am Wochenende genügt die Abdeckung bis zum Schluss.
+fn fresh_since(instrument: &Instrument, key: &SeriesKey, started: i64, wall: Timestamp) -> i64 {
+    let extended = !key.use_rth() && instrument.supports_us_eth();
+    if !instrument.is_early()
+        && let Some(window) =
+            weekend_window_for(instrument.kind, &instrument.currency, extended, wall)
+    {
+        return window.start;
     }
+    let mut since = started.saturating_sub(300);
+    if let Some(hours) = instrument.hours_for(extended) {
+        for &(start, end) in hours.sessions() {
+            if start > wall.as_second() {
+                break;
+            }
+            since = since.max(if end <= wall.as_second() { end } else { start });
+        }
+    }
+    since
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +367,7 @@ fn is_confirmed_mismatch(mismatch: &Mismatch, rejected: u32) -> bool {
     }
 }
 
-/// Frischt eine reine IB-Reihe für Wochenendanker oder Marktübersicht auf:
+/// Frischt eine reine IB-Reihe für Chart, Wochenendanker oder Marktübersicht auf:
 /// bei vorhandenem Cache möglichst nur die kurze Lücke (`cache::plan` +
 /// `cache::merge`), sonst voll (mit `force_full` nach einem Delta-Mismatch
 /// auf einem eigenen `background_turn`). Vermischt niemals Hyperliquid-Daten.
@@ -528,15 +531,16 @@ fn run(
     let mut conn: Option<Session> = None;
     let mut joining: Option<u64> = None;
     let mut next_connect = Instant::now();
-    // Reihen mit Stand, je Epoche: nicht mehr nachsehen. Gescheiterte: erst
-    // wieder ab.
-    let mut done: HashMap<SeriesKey, u64> = HashMap::new();
+    let started = Timestamp::now().as_second();
+    // Einmal je Epoche und Sitzungswechsel prüfen, auch bei mehr Reihen
+    // als im Speicher Platz haben.
+    let mut done: HashMap<SeriesKey, (u64, i64)> = HashMap::new();
     // Memoisierte verifizierte Freitagsanker je `con_id`: verhindert im
     // Leerlauf wiederholtes Durchsuchen der Cache-Reihen.
     let mut weekend_anchored: HashMap<i64, (WeekendWindow, SeriesKey, u64, u64)> = HashMap::new();
     // Reihen, deren Delta-Überlapp nicht reichte und die im nächsten
     // Hintergrund-Takt einmal voll nachladen.
-    let mut weekend_force_full: HashSet<SeriesKey> = HashSet::new();
+    let mut force_full_keys: HashSet<SeriesKey> = HashSet::new();
     let mut retry: HashMap<SeriesKey, Instant> = HashMap::new();
     'run: loop {
         let mut command = match rx.recv_timeout(TICK) {
@@ -637,10 +641,11 @@ fn run(
         if has_weekend {
             let wall = Timestamp::now();
             let mut newly_anchored = Vec::new();
-            let job = next_weekend_job(
+            let job = weekend_job(
                 &weekend_specs,
                 &active_coins,
                 wall,
+                sizes.contains(&BarSize::D1),
                 |spec| hub.instrument(spec, None),
                 |inst, key, win| {
                     if let Some(&(m_win, m_key, m_ep, m_rev)) = weekend_anchored.get(&inst.con_id)
@@ -666,10 +671,10 @@ fn run(
                 if !session.background_turn_when_quiet(QUIET) {
                     continue;
                 }
-                let force_full = weekend_force_full.remove(&key);
+                let force_full = force_full_keys.remove(&key);
                 let outcome = refresh_history(&hub, session, instrument.clone(), key, force_full);
                 if outcome == RefreshOutcome::NeedFull {
-                    weekend_force_full.insert(key);
+                    force_full_keys.insert(key);
                     continue;
                 }
                 if outcome == RefreshOutcome::Stored {
@@ -694,14 +699,20 @@ fn run(
         if !has_regular {
             continue;
         }
-        let job = next_job_for(
+        let stamp = Timestamp::now();
+        let job = next_series(
             &specs,
             &sizes,
             extended_hours,
             |spec| hub.instrument(spec, None),
-            |key| {
+            |inst, key| {
                 let epoch = hub.epoch(key);
-                if done.get(key) == Some(&epoch) || retry.get(key).is_some_and(|&t| now < t) {
+                let since = fresh_since(inst, key, started, stamp);
+                if done
+                    .get(key)
+                    .is_some_and(|&(ep, at)| ep == epoch && at >= since)
+                    || retry.get(key).is_some_and(|&t| now < t)
+                {
                     return true;
                 }
                 // Ein Stream lädt sie: jetzt nicht, aber nicht erledigt; er
@@ -709,8 +720,11 @@ fn run(
                 if hub.streaming(key) {
                     return true;
                 }
-                if hub.has_series(key) {
-                    done.insert(*key, epoch);
+                if !force_full_keys.contains(key)
+                    && let Some((_, Some(at), ep, _)) = hub.series_tail(key)
+                    && (since..=stamp.as_second()).contains(&at)
+                {
+                    done.insert(*key, (ep, at));
                     return true;
                 }
                 false
@@ -723,14 +737,19 @@ fn run(
             continue;
         }
         let epoch = hub.epoch(&key);
-        match fetch(&hub, session, instrument, key) {
-            Some(stored) => {
-                done.insert(key, epoch);
-                if stored && key.bar_size != BarSize::W1 {
+        let force = force_full_keys.remove(&key);
+        match refresh_history(&hub, session, instrument, key, force) {
+            RefreshOutcome::Stored => {
+                done.insert(key, (epoch, stamp.as_second()));
+                if key.bar_size != BarSize::W1 {
                     on_updated(key.con_id);
                 }
             }
-            None => {
+            RefreshOutcome::Skipped => {}
+            RefreshOutcome::NeedFull => {
+                force_full_keys.insert(key);
+            }
+            RefreshOutcome::Failed => {
                 retry.insert(key, Instant::now() + RETRY);
             }
         }
@@ -831,6 +850,52 @@ mod tests {
             daily.use_rth(),
             "Tageskerzen bleiben bei regulärer Handelszeit"
         );
+    }
+
+    #[test]
+    fn an_old_daily_cache_needs_a_refresh_even_with_an_hourly_anchor() {
+        let inst = stock(1, "NVDA");
+        let day = Hub::series_key(&inst, BarSize::D1);
+        let mon: Timestamp = "2026-12-28T12:43:00Z".parse().unwrap();
+        let close = "2026-12-24T18:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        assert_eq!(fresh_since(&inst, &day, mon.as_second(), mon), close);
+        let intraday = Hub::series_key_for(&inst, BarSize::M5, true);
+        assert!(fresh_since(&inst, &intraday, mon.as_second(), mon) > close);
+
+        let specs = [InstrumentSpec::parse("NVDA", None)];
+        let job = weekend_job(
+            &specs,
+            &["xyz:NVDA".into()],
+            mon,
+            true,
+            |_| Some(inst.clone()),
+            |_, _, _| false,
+            |_, _| false,
+        )
+        .unwrap();
+        assert_eq!(job.1, day, "fehlender Anker und Chart in einer Anfrage");
+    }
+
+    #[test]
+    fn premarket_refresh_follows_the_selected_ib_session() {
+        let mut inst = stock(1, "NVDA");
+        let zone = inst.exchange_time_zone().unwrap();
+        inst.trading_hours =
+            Some(kw_core::MarketHours::parse(&["20261229:0400-2000"], &zone).unwrap());
+        inst.liquid_hours =
+            Some(kw_core::MarketHours::parse(&["20261229:0930-1600"], &zone).unwrap());
+        let start = "2026-12-29T08:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let pre = "2026-12-29T09:15:00Z".parse::<Timestamp>().unwrap();
+        let eth = Hub::series_key_for(&inst, BarSize::M5, true);
+        let rth = Hub::series_key_for(&inst, BarSize::M5, false);
+        assert_eq!(fresh_since(&inst, &eth, start, pre), pre.as_second() - 900);
+        assert!(fresh_since(&inst, &rth, start, pre) < start);
     }
 
     #[test]

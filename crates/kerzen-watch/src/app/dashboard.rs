@@ -8,6 +8,8 @@ use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 #[derive(Default)]
 pub(super) struct Dashboard {
     pub page: Option<Page>,
+    #[cfg(target_os = "macos")]
+    pub mobile: mobile::Panel,
     pub(super) hits: Hits,
     editor: Option<alarms::Editor>,
     readings: HashMap<u64, alarms::Reading>,
@@ -158,6 +160,12 @@ impl Dashboard {
         let Some(page) = self.page else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if page == Page::Mobile {
+            let mut c = Canvas::new(scene, &mut self.hits, mouse, metrics, size, (680, 426));
+            self.mobile.draw(&mut c);
+            return;
+        }
         let max = if self.editor.is_some() || self.columns {
             (548, 348)
         } else if page == Page::Market {
@@ -309,6 +317,10 @@ impl App {
             return false;
         }
         if matches!(event, WindowEvent::RedrawRequested) {
+            #[cfg(target_os = "macos")]
+            if self.windows[i].dashboard.page == Some(Page::Mobile) {
+                self.windows[i].dashboard.mobile = self.mobile.panel();
+            }
             if self.windows[i].dashboard.page == Some(Page::Alerts) {
                 self.windows[i].dashboard.readings = self.readings();
             }
@@ -331,6 +343,8 @@ impl App {
                 }) =>
             {
                 match key.key_without_modifiers() {
+                    #[cfg(target_os = "macos")]
+                    Key::Character(c) if c.eq_ignore_ascii_case("k") => Some(Page::Mobile),
                     Key::Character(c) if c.eq_ignore_ascii_case("a") => Some(Page::Alerts),
                     Key::Character(c) if c.eq_ignore_ascii_case("m") => Some(Page::Market),
                     _ => None,
@@ -417,6 +431,11 @@ impl App {
     }
 
     pub(super) fn dashboard_action(&mut self, i: usize, action: Action) {
+        #[cfg(target_os = "macos")]
+        if let Action::Mobile(command) = action {
+            self.mobile_command(command);
+            return;
+        }
         let w = &mut self.windows[i];
         w.want_frame();
         let mut changed = false;
@@ -489,7 +508,7 @@ impl App {
                 self.sync_market();
                 self.sync_prefetch(false);
                 self.sync_option_quotes();
-                self.sync_weekend_charts();
+                self.sync_chart_sources();
                 self.sync_weekend_quotes();
                 return;
             }
@@ -511,6 +530,8 @@ impl App {
             }
         }
         w.dashboard.hits = Hits::default();
+        #[cfg(target_os = "macos")]
+        self.mobile_panel_closed();
         if changed {
             self.save_alerts();
             for w in &mut self.windows {
@@ -617,6 +638,7 @@ mod tests {
                 delayed: false,
                 name: None,
                 unknown: false,
+                premarket: false,
                 last_ticks: vec![],
                 con_id: Some(i as i64 + 1),
                 generation: 1,

@@ -133,6 +133,8 @@ pub struct Live {
     weekend_info: Option<WeekendInfo>,
     /// Zeit der ersten sichtbaren Wochenendkerze in `chart.bars`.
     weekend_from: Option<i64>,
+    /// IB-Echtzeitkurs aus dem Kursabo, unabhängig vom ETH-Kerzenfilter.
+    premarket: Option<f64>,
     /// Fortlaufende Reihe gewünscht (Schalter „fortl.“ der Zelle); gilt nur
     /// für eine Futures-Wurzel ohne Monat und nie mit `--record`
     /// ([`Self::continuous`]).
@@ -231,6 +233,7 @@ impl Live {
             weekend_bars: Vec::new(),
             weekend_info: None,
             weekend_from: None,
+            premarket: None,
             continuous: false,
             series_key: None,
             rolls: Vec::new(),
@@ -552,6 +555,7 @@ impl Live {
         self.series = LiveSeries::new(bar_size);
         self.status = Status::Loading;
         self.instrument = None;
+        self.premarket = None;
         self.rejected = 0;
         self.gaps.clear();
         self.epoch = None;
@@ -603,9 +607,8 @@ impl Live {
         }
     }
 
-    /// Beschreibung dieses Charts für den Wochenend-Worker; `None`, solange
-    /// kein Instrument vorliegt, bei `--record`, bei Wechsel oder „keine Daten“.
-    pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
+    /// Nur ein aufgelöster Live-Chart darf zusätzliche Kurse übernehmen.
+    fn overlay_instrument(&self) -> Option<&Instrument> {
         if self.record.is_some()
             || self.spec.is_early()
             || self.stopped.is_some()
@@ -614,7 +617,57 @@ impl Live {
         {
             return None;
         }
-        let instrument = self.instrument.clone()?;
+        self.instrument.as_ref()
+    }
+
+    pub fn premarket_instrument(&self) -> Option<&Instrument> {
+        self.overlay_instrument().filter(|i| i.supports_us_eth())
+    }
+
+    pub fn premarket(&self) -> Option<f64> {
+        self.premarket
+    }
+
+    /// Ein Quellenwechsel entfernt auch bereits gezeichnete HL-Kerzen.
+    /// Spätere Änderungen der Preislinie brauchen keine neuen Indikatoren.
+    pub fn set_premarket(
+        &mut self,
+        price: Option<f64>,
+        chart: &mut Chart,
+        nav: &mut Navigator,
+    ) -> Applied {
+        if self.premarket == price {
+            return Applied::default();
+        }
+        let title = self.premarket.is_some() != price.is_some();
+        self.premarket = price;
+        if title {
+            log::info!(
+                "{}: IB-Vorbörse {}",
+                self.label,
+                if price.is_some() { "aktiv" } else { "beendet" }
+            );
+            if price.is_some() {
+                let cleared = self.clear_weekend(chart, nav);
+                if cleared.data.is_some() {
+                    return cleared;
+                }
+            }
+            chart.title = self.title();
+        }
+        Applied {
+            title,
+            frame: true,
+            ..Applied::default()
+        }
+    }
+
+    /// Beschreibung dieses Charts für den Wochenend-Worker.
+    pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
+        if self.premarket.is_some() {
+            return None;
+        }
+        let instrument = self.overlay_instrument()?.clone();
         Some(ChartWatch {
             chart,
             generation: self.generation,
@@ -694,7 +747,8 @@ impl Live {
         chart: &mut Chart,
         nav: &mut Navigator,
     ) -> Applied {
-        if self.spec.is_early()
+        if self.premarket.is_some()
+            || self.spec.is_early()
             || self.stopped.is_some()
             || self.record.is_some()
             || self.awaiting.is_some()
@@ -1098,6 +1152,12 @@ impl Live {
     }
 
     pub fn title(&self) -> String {
+        if self.premarket.is_some() {
+            let status = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" – {s}"));
+            return format!("kerzen-watch – {} – IB Vorbörse{status}", self.label);
+        }
         if let Some(info) = self
             .weekend_info
             .as_ref()
@@ -1130,6 +1190,17 @@ impl Live {
     /// Text im Bild: der Zustand, außer bei „live“; am Wochenende der aktive
     /// Hyperliquid-Markt (plus handlungsbedürftige IB-Fehler).
     pub fn overlay_text(&self) -> Option<String> {
+        if let Some(price) = self.premarket {
+            let tick = self
+                .instrument
+                .as_ref()
+                .and_then(|i| kw_core::Tick::of(i.min_tick));
+            let text = kw_core::crosshair::price_format_exact(price, tick).text(price);
+            let status = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" · {s}"));
+            return Some(format!("IB Vorbörse · {text}{status}"));
+        }
         if let Some(info) = self
             .weekend_info
             .as_ref()
@@ -1250,6 +1321,7 @@ impl Live {
                     .is_some_and(|old| old.con_id != instrument.con_id)
                 {
                     log::info!("Anderer Kontrakt, Reihe beginnt neu");
+                    self.premarket = None;
                     self.series = LiveSeries::new(self.series.bar_size());
                     self.older = Older::default();
                     self.ib_covered_at = None;
@@ -2986,6 +3058,76 @@ mod tests {
         assert!(live.set_extended_hours(true).is_none());
         assert!(!live.is_stock_eth_active());
         assert!(!live.older_request(1, true).unwrap().use_rth);
+    }
+
+    #[test]
+    fn premarket_clears_hl_and_preserves_ib_candles_for_daily_and_intraday() {
+        use kw_core::weekend::{Anchor, WeekendWindow};
+        for size in [BarSize::M5, BarSize::D1] {
+            for eth in [false, true] {
+                let mut live = Live::new("SPY", size, None).with_extended_hours(eth);
+                let mut chart = live.empty_chart();
+                let mut nav = Navigator::new(chart.min_tick);
+                let stock = Instrument {
+                    kind: InstrumentKind::Stock,
+                    time_zone: "US/Eastern".into(),
+                    min_tick: 0.01,
+                    ..instrument()
+                };
+                live.apply(LiveEvent::Instrument(Box::new(stock)), &mut chart, &mut nav);
+                assert!(live.premarket_instrument().is_some());
+                let prior = bar(86400, 10.25);
+                live.apply(
+                    LiveEvent::Snapshot {
+                        session: 1,
+                        span: span(86400, 86400),
+                        bars: vec![prior],
+                        rejected: 0,
+                        epoch: 0,
+                    },
+                    &mut chart,
+                    &mut nav,
+                );
+                let overlay = || WeekendEvent::ChartSnapshot {
+                    chart: 1,
+                    generation: 0,
+                    info: WeekendInfo {
+                        coin: "xyz:SP500".into(),
+                        kind: MatchKind::Proxy,
+                        anchor: Anchor::new(172800, 10.25, 100., false).unwrap(),
+                        window: WeekendWindow {
+                            start: 172800,
+                            end: 345600,
+                        },
+                        stale: false,
+                    },
+                    bars: vec![bar(172800, 10.5)],
+                };
+                live.apply_weekend(overlay(), &mut chart, &mut nav);
+                assert_eq!(live.weekend_from(), Some(172800));
+                let applied = live.set_premarket(Some(10.31), &mut chart, &mut nav);
+                assert_eq!(applied.data, Some(Change::Full));
+                assert_eq!(live.weekend_from(), None);
+                assert!(live.chart_watch(1).is_none());
+                assert!(chart.title.contains("IB Vorbörse"));
+                assert_eq!(live.overlay_text().as_deref(), Some("IB Vorbörse · 10.31"));
+                assert_eq!(
+                    live.apply_weekend(overlay(), &mut chart, &mut nav),
+                    Applied::default()
+                );
+                assert!(
+                    live.set_premarket(Some(10.32), &mut chart, &mut nav)
+                        .data
+                        .is_none()
+                );
+                assert_eq!(chart.bars, [prior]);
+                assert_eq!(live.series(), [prior]);
+                live.set_premarket(None, &mut chart, &mut nav);
+                assert!(live.chart_watch(1).is_some());
+                assert!(!chart.title.contains("IB Vorbörse"));
+                assert_eq!(chart.bars, [prior]);
+            }
+        }
     }
 
     #[test]

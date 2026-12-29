@@ -784,6 +784,28 @@ mod tests {
     }
 
     #[test]
+    fn library_variants_survive_reopening_a_two_chart_grid() {
+        use kw_core::Indicator::*;
+        let line = "fenster=SPY 5m raster=2x1 aktiv=1 zelle=QQQ:15m \
+                    ind=0:sma50,sma200,st12-2.5,kc25-10-1.6 ind=1:adx9,stochrsi10-14-2-3,adl,wr16";
+        let z = Zuletzt::parse(line);
+        assert_eq!(
+            z.windows[0].indicators,
+            [
+                (
+                    0,
+                    vec![Sma(50), Sma(200), Supertrend(12, 25), Keltner(25, 10, 16)]
+                ),
+                (
+                    1,
+                    vec![Adx(9), StochRsi(10, 14, 2, 3), AdLine, WilliamsR(16)]
+                ),
+            ]
+        );
+        assert_eq!(Zuletzt::parse(&z.to_text()).windows, z.windows);
+    }
+
+    #[test]
     fn indicators_are_kept_per_cell_and_only_when_not_the_default() {
         use kw_core::Indicator;
         let line = "fenster=SPY 5m raster=2x1 aktiv=0 zelle=QQQ:5m \
