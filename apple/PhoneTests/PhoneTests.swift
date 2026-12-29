@@ -644,4 +644,21 @@ final class PhoneTests: XCTestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
         XCTAssertTrue(button("interval.15m").isSelected)
     }
+
+    /// Senkrecht über den Chart gewischt scrollt die Seite.
+    func testScrollOverChart() throws {
+        try start()
+        button("watchlist.ALFA").tap()
+        let surface = app.descendants(matching: .any)["chart.surface"].firstMatch
+        XCTAssertTrue(surface.waitForExistence(timeout: 8))
+        button("chart.settings").tap()
+        _ = button("chart.done")
+        capture("Options")
+        button("chart.done").tap()
+        let before = surface.frame.minY
+        surface.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.85))
+            .press(forDuration: 0.02, thenDragTo: surface.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.1)))
+        XCTAssertLessThan(surface.frame.minY, before - 40)
+        capture("Scrolled")
+    }
 }

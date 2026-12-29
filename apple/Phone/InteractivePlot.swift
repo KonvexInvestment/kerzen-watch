@@ -27,7 +27,7 @@ struct InteractivePlot: View {
                 }
                 .contentShape(Rectangle())
                 .gesture(taps(area: area))
-                .simultaneousGesture(pan(width: width))
+                .modifier(HorizontalDrag(changed: { move(to: $0, width: width) }, ended: { dragStart = nil }))
                 .simultaneousGesture(pinch(width: width))
                 .sensoryFeedback(.selection, trigger: window.inspection) { _, value in value != nil }
                 .sensoryFeedback(.selection, trigger: drawing.first)
@@ -88,24 +88,20 @@ struct InteractivePlot: View {
             }
     }
 
-    private func pan(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 7)
-            .onChanged { drag in
-                guard zoomStart == nil,
-                      abs(drag.translation.width) > abs(drag.translation.height) else { return }
-                let start = dragStart ?? window
-                dragStart = start
-                var next = start
-                if start.inspection != nil {
-                    next.inspection = nil
-                    next.inspect(at: drag.location.x / width, in: series.bars)
-                } else {
-                    let bars = CGFloat(start.range(in: series.bars).count)
-                    next.move(by: Int((-drag.translation.width / width * bars).rounded()), in: series.bars)
-                }
-                if next != window { window = next }
-            }
-            .onEnded { _ in dragStart = nil }
+    /// Mit Markierung wandert die Ablesung, sonst der Ausschnitt.
+    private func move(to drag: HorizontalDrag.Value, width: CGFloat) {
+        guard zoomStart == nil else { return }
+        let start = dragStart ?? window
+        dragStart = start
+        var next = start
+        if start.inspection != nil {
+            next.inspection = nil
+            next.inspect(at: drag.x / width, in: series.bars)
+        } else {
+            let bars = CGFloat(start.range(in: series.bars).count)
+            next.move(by: Int((-drag.distance / width * bars).rounded()), in: series.bars)
+        }
+        if next != window { window = next }
     }
 
     private func pinch(width: CGFloat) -> some Gesture {
@@ -119,6 +115,66 @@ struct InteractivePlot: View {
             next.zoom(to: size, anchor: gesture.startLocation.x / width, in: series.bars)
             if window != next { window = next }
         }.onEnded { _ in zoomStart = nil }
+    }
+}
+
+/// Waagrechtes Ziehen gehört dem Chart, senkrechtes scrollt die Seite.
+private struct HorizontalDrag: ViewModifier {
+    struct Value {
+        let x: CGFloat
+        let distance: CGFloat
+    }
+
+    let changed: (Value) -> Void
+    let ended: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.gesture(HorizontalPan(changed: changed, ended: ended))
+        } else {
+            content.simultaneousGesture(DragGesture(minimumDistance: 7)
+                .onChanged { drag in
+                    guard abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                    changed(Value(x: drag.location.x, distance: drag.translation.width))
+                }
+                .onEnded { _ in ended() })
+        }
+    }
+}
+
+/// Beginnt nur bei waagrechter Bewegung. Eine `DragGesture` hielte auch
+/// senkrechte Wische fest, die Seite ließe sich über dem Chart nicht scrollen.
+@available(iOS 18, *)
+private struct HorizontalPan: UIGestureRecognizerRepresentable {
+    let changed: (HorizontalDrag.Value) -> Void
+    let ended: () -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: pan.view)
+            return abs(velocity.x) > abs(velocity.y)
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        switch pan.state {
+        case .began, .changed:
+            changed(.init(x: context.converter.localLocation.x, distance: pan.translation(in: pan.view).x))
+        case .ended, .cancelled, .failed:
+            ended()
+        default:
+            break
+        }
     }
 }
 
@@ -150,7 +206,7 @@ struct IntervalStrip: View {
                         .font(.subheadline.weight(selected ? .semibold : .regular))
                         .lineLimit(1).minimumScaleFactor(0.72)
                         .foregroundStyle(selected ? Ink.bright : Ink.muted)
-                        .frame(minWidth: minWidth, maxWidth: 72, minHeight: 32)
+                        .frame(minWidth: minWidth, maxWidth: max(72, minWidth), minHeight: 32)
                         .background(selected ? Ink.selected : .clear, in: .rect(cornerRadius: Space.controlRadius))
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())

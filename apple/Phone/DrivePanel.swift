@@ -57,7 +57,7 @@ struct DriveSheet: View {
                 }
         }
         .preferredColorScheme(appearance.scheme)
-        .presentationBackground(Ink.base)
+        .sheetSurface()
     }
 }
 

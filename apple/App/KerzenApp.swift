@@ -51,7 +51,11 @@ private struct RootView: View {
         }
         .sheet(item: $reader.pairing) { pairing in
             PairView(pairing: pairing)
+                #if os(iOS)
+                .sheetSurface()
+                #else
                 .presentationBackground(Ink.base)
+                #endif
         }
         #if os(iOS)
         .onOpenURL { url in

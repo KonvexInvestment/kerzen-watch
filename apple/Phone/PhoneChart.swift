@@ -32,7 +32,7 @@ struct PhoneChart: View {
     var body: some View {
         GeometryReader { geo in
             if landscape {
-                immersive(height: geo.size.height, compact: true)
+                immersive(height: geo.size.height, compact: true, covers: false)
             } else {
                 detail(height: geo.size.height)
             }
@@ -97,7 +97,7 @@ struct PhoneChart: View {
         .sheet(isPresented: $search) { SymbolSearch().driveLinkTarget() }
         .fullScreenCover(isPresented: $expanded) {
             GeometryReader { geo in
-                immersive(height: geo.size.height, compact: geo.size.height < 500)
+                immersive(height: geo.size.height, compact: geo.size.height < 500, covers: true)
             }
             .background(Ink.base.ignoresSafeArea())
             .privacySensitive()
@@ -155,10 +155,12 @@ struct PhoneChart: View {
         }
     }
 
-    private func immersive(height: CGFloat, compact: Bool) -> some View {
+    /// `covers` steht für das Vollbild. Der Zustand `expanded` taugt dafür nicht:
+    /// Beim Öffnen kann er hier noch alt sein, dann fehlte der Schließen-Knopf.
+    private func immersive(height: CGFloat, compact: Bool, covers: Bool) -> some View {
         let series = chart
         return VStack(spacing: compact ? 2 : 4) {
-            if expanded {
+            if covers {
                 HStack(spacing: 8) {
                     Button { expanded = false } label: {
                         Image(systemName: "xmark").font(.body.weight(.medium))
@@ -194,12 +196,12 @@ struct PhoneChart: View {
             if compact {
                 HStack(spacing: 4) {
                     IntervalStrip()
-                    if !expanded { SourceLabel().padding(.trailing, Space.small) }
+                    if !covers { SourceLabel().padding(.trailing, Space.small) }
                     if let series, !series.bars.isEmpty {
                         DrawingMenu(series: series, window: $window, drawing: $drawing)
                     }
                     PlotStyleButton(plot: $plot)
-                    if !expanded {
+                    if !covers {
                         Button { expanded = true } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right").chartTool()
                         }
@@ -336,5 +338,6 @@ private struct ChartOptions: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .sheetSurface()
     }
 }

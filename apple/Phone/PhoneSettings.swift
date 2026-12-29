@@ -43,7 +43,7 @@ struct PhoneSettings: View {
             }
         }
         .preferredColorScheme(appearance.scheme)
-        .presentationBackground(Ink.base)
+        .sheetSurface()
     }
 
     private var display: some View {

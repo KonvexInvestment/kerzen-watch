@@ -200,7 +200,7 @@ struct PhoneWall: View {
         return GeometryReader { geo in
             let width = max(1, (geo.size.width + gap) / CGFloat(page.columns) - gap)
             let height = max(1, (geo.size.height + gap) / CGFloat(page.rowCount) - gap)
-            VStack(spacing: gap) {
+            VStack(alignment: .leading, spacing: gap) {
                 ForEach(0..<page.rowCount, id: \.self) { row in
                     HStack(spacing: gap) {
                         ForEach(0..<page.columns, id: \.self) { column in
@@ -235,7 +235,7 @@ struct PhoneWall: View {
                     }
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .background(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
                     ForEach(1..<max(1, page.rowCount), id: \.self) { row in

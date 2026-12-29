@@ -27,7 +27,35 @@ struct PhoneBackground: View {
     var body: some View { Ink.base.ignoresSafeArea() }
 }
 
+/// Blätter sind so schwarz wie der Grund darunter. Eine feine Kante zeigt,
+/// wo sie beginnen. Auf dem iPhone läuft sie nach unten aus, weil das Blatt
+/// dort am Bildschirmrand endet.
+private struct SheetSurface: ViewModifier {
+    private static let radius: CGFloat = 38
+    private var iPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+                    .strokeBorder(Ink.line, lineWidth: 1)
+                    .mask {
+                        LinearGradient(stops: [.init(color: .black, location: 0),
+                                               .init(color: iPad ? .black : .clear, location: iPad ? 1 : 0.3)],
+                                       startPoint: .top, endPoint: .bottom)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .presentationCornerRadius(Self.radius)
+            .presentationBackground(Ink.base)
+    }
+}
+
 extension View {
+    func sheetSurface() -> some View { modifier(SheetSurface()) }
+
     /// Ruhige Fläche für Bedienelemente und die wenigen echten Karten.
     /// Listen und Kurse liegen direkt auf dem Grund.
     func panel(radius: CGFloat = Space.cardRadius) -> some View {

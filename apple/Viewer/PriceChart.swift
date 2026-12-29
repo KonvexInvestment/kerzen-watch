@@ -40,6 +40,16 @@ struct PriceChart: View {
         #endif
     }
 
+    /// Das Schild des letzten Kurses weicht dem abgelesenen aus, sonst
+    /// überdeckten sich zwei nahe Kurse.
+    private static func lastTag(at y: CGFloat, beside reading: CGFloat?, height: CGFloat) -> CGFloat {
+        let gap = 19 * unit
+        guard let reading, abs(y - reading) < gap else { return y }
+        let above = reading - gap, below = reading + gap
+        if y < reading { return above >= 9 * unit ? above : below }
+        return below <= height - 9 * unit ? below : above
+    }
+
     var body: some View {
         Canvas { canvas, size in
             let axis = showsAxes ? Self.margin(width: size.width, series: series) : 0
@@ -62,9 +72,11 @@ struct PriceChart: View {
             let hairline = StrokeStyle(lineWidth: 0.5 * Self.unit)
             let inspected = window.inspection.flatMap { time in visible.firstIndex { $0.time == time } }
             // Schilder für den letzten und den abgelesenen Kurs verdecken die Achse.
-            let tags = [last.close, inspected.map { visible[$0].close }].compactMap { $0.map(y) }
-            func tag(_ value: Double, fill: Color, text: Color) {
-                let box = CGRect(x: plot.width + 3 * Self.unit, y: y(value) - 9 * Self.unit,
+            let reading = inspected.flatMap { $0 == visible.indices.last ? nil : y(visible[$0].close) }
+            let lastTag = Self.lastTag(at: y(last.close), beside: reading, height: plot.height)
+            let tags = [lastTag, reading].compactMap { $0 }
+            func tag(_ value: Double, at center: CGFloat, fill: Color, text: Color) {
+                let box = CGRect(x: plot.width + 3 * Self.unit, y: center - 9 * Self.unit,
                                  width: axis - 3 * Self.unit, height: 18 * Self.unit)
                 canvas.fill(Path(roundedRect: box, cornerRadius: 3 * Self.unit), with: .color(fill))
                 canvas.draw(Text(price.text(value)).font(font.weight(.semibold)).foregroundStyle(text),
@@ -164,7 +176,7 @@ struct PriceChart: View {
                         p.addLine(to: CGPoint(x: plot.width, y: cy))
                     }, with: .color(color.opacity(0.7)), style: StrokeStyle(lineWidth: 0.75 * Self.unit, dash: [2, 3]))
                 }
-                tag(last.close, fill: color, text: Ink.base)
+                tag(last.close, at: lastTag, fill: color, text: Ink.base)
             }
             if let i = inspected {
                 let center = CGPoint(x: x(i), y: y(visible[i].close))
@@ -178,8 +190,8 @@ struct PriceChart: View {
                 let dot = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r))
                 canvas.fill(dot, with: .color(Ink.bright))
                 canvas.stroke(dot, with: .color(Ink.base), lineWidth: 1.5 * Self.unit)
-                if axis > 0, i != visible.indices.last {
-                    tag(visible[i].close, fill: Ink.selected, text: Ink.bright)
+                if axis > 0, let reading {
+                    tag(visible[i].close, at: reading, fill: Ink.selected, text: Ink.bright)
                 }
             }
         }
@@ -199,7 +211,7 @@ struct TimeMark {
     }
 
     private static let units: [Unit] = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 720].map(Unit.minutes)
-        + [.days(1), .days(2), .weeks(1), .weeks(2)] + [1, 2, 3, 6, 12].map(Unit.months)
+        + [.days(1), .days(2), .weeks(1), .weeks(2)] + [1, 2, 3, 6, 12, 24, 60, 120].map(Unit.months)
 
     static func marks(series: Series, visible: Range<Int>, step: CGFloat, spacing: CGFloat) -> [TimeMark] {
         guard !visible.isEmpty, step > 0, spacing > 0 else { return [] }

@@ -113,6 +113,7 @@ private struct DrawingList: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .sheetSurface()
     }
 }
 

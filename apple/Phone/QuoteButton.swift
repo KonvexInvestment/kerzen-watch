@@ -178,6 +178,7 @@ struct SymbolSearch: View {
             }
             .onAppear { focused = true }
         }
+        .sheetSurface()
     }
 
     private var results: [Quote] { reader.snapshot?.matchingSymbols(query) ?? [] }
