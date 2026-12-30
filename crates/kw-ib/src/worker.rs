@@ -616,6 +616,19 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             self.raw = Some(instrument);
         }
         if self.raw.is_none() {
+            // Eine abgelaufene Zuordnung darf die alte Reihe zeigen,
+            // aber weder die Kontraktsuche noch ein Abo vorwegnehmen.
+            if let Some(instrument) = self
+                .hub
+                .display_instrument(&self.request.spec, self.request.month.as_deref())
+            {
+                let key = Hub::series_key_for(
+                    &instrument,
+                    self.request.bar_size,
+                    self.request.extended_hours,
+                );
+                self.send_preview(key, Some(instrument));
+            }
             return;
         }
         self.known_chain();
@@ -628,7 +641,18 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
         };
         self.primed = true;
         self.send_rolls();
-        if let Some((cached, epoch)) = self.hub.cached_series(&key) {
+        self.send_preview(key, None);
+    }
+
+    fn send_preview(&mut self, key: SeriesKey, display_only: Option<Instrument>) {
+        if let Some((cached, epoch)) = self.hub.preview_series(&key) {
+            if let Some(instrument) = display_only {
+                self.send(LiveEvent::Instrument(Box::new(instrument)));
+                self.send(LiveEvent::Series {
+                    key,
+                    own_from: None,
+                });
+            }
             log::info!("Reihe {key}: {} Kerzen aus dem Cache", cached.bars().len());
             self.send(LiveEvent::Cached {
                 bars: cached.bars().to_vec(),
@@ -1820,6 +1844,75 @@ mod tests {
             .filter(|e| **e == LiveEvent::Status(Status::Loading))
             .count();
         assert_eq!(loading, 2, "{seen:?}");
+    }
+
+    #[test]
+    fn expired_stock_and_old_ohlc_are_previewed_without_reusing_them_for_ib() {
+        use crate::cache::{DiskCache, SERIES_DIR, StoredInstrument, spec_key};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_owned());
+        let spy = crate::cache::tests::instrument();
+        let spec = request().spec;
+        let key = Hub::series_key(&spy, BarSize::M5);
+        cache.save_instruments(&[StoredInstrument {
+            spec: spec_key(&spec),
+            month: None,
+            until: wall() - 1,
+            instrument: spy.clone(),
+        }]);
+        let path = dir.path().join(SERIES_DIR).join(format!("{key}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = format!(
+            r#"{{"version":1,"key":"{key}","bar_size":"5m","verified":600,"bars":[[300,1,3,1,2]]}}"#
+        );
+        std::fs::write(&path, &legacy).unwrap();
+        let open =
+            || Arc::new(Hub::new(hub(1).endpoint().clone()).with_cache(dir.path().to_owned()));
+        let first = open();
+        assert!(first.instrument(&spec, None).is_none());
+        first.remember(
+            &InstrumentSpec::parse("QQQ", None),
+            None,
+            &Instrument {
+                con_id: 2,
+                symbol: "QQQ".into(),
+                local_symbol: "QQQ".into(),
+                ..spy.clone()
+            },
+        );
+        let shared = open();
+        let (events, emit) = collect();
+        let mut r = Run::new(shared.clone(), request(), emit);
+        r.prime();
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen[0], LiveEvent::Instrument(Box::new(spy.clone())));
+        assert!(
+            matches!(&seen[2], LiveEvent::Cached { bars, .. } if bars[0].close == 2.0 && bars[0].volume == 0.0)
+        );
+        assert!(r.raw.is_none() && r.instrument.is_none());
+        assert!(shared.instrument(&spec, None).is_none());
+        assert!(shared.instrument_in_memory(&spec, None).is_none());
+        assert!(shared.display_instrument(&spec, Some("2026-12")).is_none());
+        assert!(
+            shared
+                .display_instrument(&InstrumentSpec::parse("SPY", Some("ARCA")), None)
+                .is_none()
+        );
+        assert!(
+            shared.cached_series(&key).is_none(),
+            "Vollabfrage bleibt nötig"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), legacy);
+        r.on(1, Input::Connected);
+        assert_eq!(r.sup.step(Instant::now()), Step::Resolve);
+        let fresh = Instrument { con_id: 3, ..spy };
+        r.resolved(fresh.clone());
+        r.prime();
+        assert_eq!(r.instrument, Some(fresh.clone()));
+        assert_eq!(
+            events.lock().unwrap()[3],
+            LiveEvent::Instrument(Box::new(fresh))
+        );
     }
 
     #[test]

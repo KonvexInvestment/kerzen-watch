@@ -24,6 +24,8 @@
 //!   2104). Nach 1101 (Daten verloren) wird jedes Abo neu gestellt, im
 //!   selben Abstand wie neue Abos; ein neues Abo beginnt ohne alte Werte,
 //!   damit kein neuer Kurs mit einem alten Schluss verrechnet wird.
+//! - Die Vorschau der eigenen Watchlist aus `kurse.json` und vorhandenen
+//!   Kerzen bleibt bis zum ersten Kurs getrennt vom Abo ([`QuoteStatus::Saved`]).
 //! - Scheitert ein Symbol, versucht der Thread es nach [`RETRY`] erneut.
 //!   Beantwortet die TWS die Kontraktsuche an der laufenden Verbindung mit
 //!   „No security definition“ ([`NO_SECURITY_DEFINITION`], nicht die
@@ -62,6 +64,8 @@ use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
 use crate::live::{Fault, Notice};
 use crate::select::{InstrumentSpec, SelectError};
+
+mod saved;
 
 /// So lange muss die Bremse frei sein, bevor die Watchlist einen Kontrakt
 /// sucht oder das Vorladen eine Reihe lädt ([`crate::prefetch`]). Die
@@ -113,14 +117,9 @@ impl Quote {
     /// Verzögerte Kurse zählen wie laufende; Preise ≤ 0 (bei IB „keiner“)
     /// nicht.
     pub fn apply(&mut self, tick: &TickTypes) -> bool {
-        let (kind, price) = match tick {
-            TickTypes::Price(p) => (&p.tick_type, p.price),
-            TickTypes::PriceSize(p) => (&p.price_tick_type, p.price),
-            _ => return false,
-        };
-        if !(price.is_finite() && price > 0.0) {
+        let Some((kind, price)) = price_tick(tick) else {
             return false;
-        }
+        };
         let slot = match kind {
             TickType::Last | TickType::DelayedLast => &mut self.last,
             TickType::Close | TickType::DelayedClose => &mut self.close,
@@ -138,15 +137,20 @@ impl Quote {
     }
 }
 
-/// Echtzeit-Handelskurs (`TickType::Last`, nie verzögert) für die
-/// ungepufferte Alarm-Auswertung vor dem 250-ms-UI-Batching.
-fn realtime_last_price(tick: &TickTypes) -> Option<f64> {
+fn price_tick(tick: &TickTypes) -> Option<(&TickType, f64)> {
     let (kind, price) = match tick {
         TickTypes::Price(p) => (&p.tick_type, p.price),
         TickTypes::PriceSize(p) => (&p.price_tick_type, p.price),
         _ => return None,
     };
-    (matches!(kind, TickType::Last) && price.is_finite() && price > 0.0).then_some(price)
+    (price.is_finite() && price > 0.0).then_some((kind, price))
+}
+
+/// Echtzeit-Handelskurs (`TickType::Last`, nie verzögert) für die
+/// ungepufferte Alarm-Auswertung vor dem 250-ms-UI-Batching.
+fn realtime_last_price(tick: &TickTypes) -> Option<f64> {
+    let (kind, price) = price_tick(tick)?;
+    matches!(kind, TickType::Last).then_some(price)
 }
 
 /// `true` bei einem Tick mit verzögertem Kurs oder der Meldung, dass
@@ -177,6 +181,10 @@ fn delayed_tick(tick: &TickTypes) -> Option<bool> {
 pub enum QuoteStatus {
     /// Noch kein Kurs: Verbindung, Kontraktsuche oder Abo laufen.
     Waiting,
+    /// Keine Verbindung und kein Kurs auf diesem Rechner.
+    Offline,
+    /// Lokaler Stand für die Anzeige, niemals für Alarme.
+    Saved,
     Live,
     /// Kurz für die Liste, etwa „kein Abo“; der Grund steht im Log.
     Failed(&'static str),
@@ -375,6 +383,7 @@ enum Command {
 pub struct QuoteWorker {
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    saved: Arc<saved::Store>,
 }
 
 impl QuoteWorker {
@@ -386,12 +395,15 @@ impl QuoteWorker {
         emit: impl FnMut(Vec<QuoteRow>) -> bool + Send + 'static,
     ) -> std::io::Result<QuoteWorker> {
         let (commands, rx) = mpsc::channel();
+        let saved = Arc::new(saved::Store::new(&hub));
+        let store = saved.clone();
         let thread = thread::Builder::new()
             .name("kw-ib-kurse".into())
-            .spawn(move || run(hub, list, rx, emit))?;
+            .spawn(move || run(hub, list, rx, emit, store))?;
         Ok(QuoteWorker {
             commands,
             thread: Some(thread),
+            saved,
         })
     }
 
@@ -400,9 +412,10 @@ impl QuoteWorker {
         let _ = self.commands.send(Command::List(list));
     }
 
-    /// Beendet den Thread, ohne zu warten.
+    /// Sichert die letzten Kurse, ohne auf die Verbindung zu warten.
     pub fn close(&mut self) {
         let _ = self.commands.send(Command::Close);
+        self.saved.flush(true);
         self.thread.take();
     }
 }
@@ -416,6 +429,8 @@ impl Drop for QuoteWorker {
 struct Entry {
     key: String,
     spec: InstrumentSpec,
+    /// Nur für die Anzeige. Weder in `quote` noch im Strom der Alarm-Ticks.
+    preview: Option<saved::Preview>,
     instrument: Option<Instrument>,
     /// Handelsende bei Futures.
     expires: Option<Timestamp>,
@@ -448,6 +463,7 @@ impl Entry {
         Entry {
             key: l.key.clone(),
             spec: l.spec.clone(),
+            preview: None,
             instrument: None,
             expires: None,
             sub: None,
@@ -492,6 +508,13 @@ impl Entry {
     }
 
     fn set_instrument(&mut self, instrument: Instrument) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.con_id != instrument.con_id)
+        {
+            self.preview = None;
+        }
         self.expires = self.spec.trading_end(&instrument);
         self.instrument = Some(instrument);
         self.retry_at = None;
@@ -542,8 +565,28 @@ impl Entry {
         }
     }
 
-    fn take_row(&mut self, stale: bool) -> QuoteRow {
-        let is_stale = stale || self.sub.is_none() || self.renew;
+    fn take_row(&mut self, offline: bool, stale: bool) -> QuoteRow {
+        let failed_offline =
+            offline && !self.unknown && matches!(self.status, QuoteStatus::Failed(_));
+        if (self.status == QuoteStatus::Waiting || failed_offline)
+            && let Some(p) = &self.preview
+        {
+            self.pending_last.clear();
+            return QuoteRow {
+                key: self.key.clone(),
+                con_id: Some(p.con_id),
+                quote: p.quote,
+                min_tick: Some(p.min_tick),
+                status: QuoteStatus::Saved,
+                stale: true,
+                delayed: p.delayed,
+                name: None,
+                unknown: false,
+                last_ticks: Vec::new(),
+                generation: self.generation,
+            };
+        }
+        let is_stale = offline || stale || self.sub.is_none() || self.renew;
         let last_ticks = if is_stale || self.delayed {
             self.pending_last.clear();
             Vec::new()
@@ -555,7 +598,11 @@ impl Entry {
             con_id: self.instrument.as_ref().map(|i| i.con_id),
             quote: self.quote,
             min_tick: self.instrument.as_ref().map(|i| i.min_tick),
-            status: self.status.clone(),
+            status: if offline && self.status == QuoteStatus::Waiting {
+                QuoteStatus::Offline
+            } else {
+                self.status.clone()
+            },
             // Nach 1101 gilt das alte Abo erst nach der Erneuerung wieder
             // (Codex Review Takt): Depot-Zeilen warten darauf im Takt.
             stale: is_stale,
@@ -599,16 +646,27 @@ impl Entry {
         changed
     }
 
-    /// Liest alles Eingegangene; `true`, wenn sich der Stand geändert hat.
-    fn read(&mut self, now: Instant) -> bool {
+    /// Liest alles Eingegangene und meldet Änderungen und Kurs-Empfang
+    /// getrennt. Auch ein unveränderter letzter Handel ist ein neuer Stand.
+    fn read(&mut self, now: Instant) -> (bool, bool) {
         let Some(sub) = self.sub.take() else {
-            return false;
+            return (false, false);
         };
         let mut changed = false;
+        let mut received = false;
         let mut failed: Option<IbError> = None;
         while let Some(item) = sub.try_next() {
             match item {
                 Ok(SubscriptionItem::Data(tick)) => {
+                    // Eine neue Meldung zum Vortagsschluss frischt den
+                    // Zeitstempel eines älteren Handels nicht auf.
+                    received |= match price_tick(&tick) {
+                        Some((TickType::Last | TickType::DelayedLast, _)) => true,
+                        Some((TickType::Close | TickType::DelayedClose, _)) => {
+                            self.quote.last.is_none()
+                        }
+                        _ => false,
+                    };
                     changed |= self.apply_tick(&tick);
                 }
                 Ok(SubscriptionItem::Notice(n)) => {
@@ -637,7 +695,7 @@ impl Entry {
             self.fail(now, Fault::of(e.class()), &e);
             changed = true;
         }
-        changed
+        (changed, received)
     }
 }
 
@@ -680,8 +738,14 @@ fn run(
     list: Vec<Listed>,
     rx: Receiver<Command>,
     mut emit: impl FnMut(Vec<QuoteRow>) -> bool,
+    saved: Arc<saved::Store>,
 ) {
-    let mut entries = reconcile(Vec::new(), &list, |e: &Entry| &e.key, Entry::new);
+    saved.load();
+    let make = |l: &Listed| Entry {
+        preview: saved.preview(&hub, l),
+        ..Entry::new(l)
+    };
+    let mut entries = reconcile(Vec::new(), &list, |e: &Entry| &e.key, make);
     let mut conn: Option<Session> = None;
     let mut feed = Feed::default();
     let mut joining: Option<u64> = None;
@@ -706,12 +770,16 @@ fn run(
             match c {
                 Command::Close => break 'run,
                 Command::List(list) => {
-                    entries = reconcile(entries, &list, |e: &Entry| &e.key, Entry::new);
+                    entries = reconcile(entries, &list, |e: &Entry| &e.key, make);
                     for e in &mut entries {
-                        e.background = list
-                            .iter()
-                            .find(|l| l.key == e.key)
-                            .is_some_and(|l| l.background);
+                        if let Some(listed) = list.iter().find(|l| l.key == e.key) {
+                            if listed.background {
+                                e.preview = None;
+                            } else if e.background {
+                                e.preview = saved.preview(&hub, listed);
+                            }
+                            e.background = listed.background;
+                        }
                     }
                     dirty = true;
                 }
@@ -765,6 +833,8 @@ fn run(
             log::info!("Kurse: Verbindung weg");
             conn = None;
             feed = Feed::default();
+            saved.flush(true);
+            dirty = true;
         }
         if conn.is_none() {
             for e in &mut entries {
@@ -914,20 +984,30 @@ fn run(
         }
         let now = Instant::now();
         for e in &mut entries {
-            dirty |= e.read(now);
+            let (changed, received) = e.read(now);
+            dirty |= changed;
+            if received && conn.is_some() && !feed.stale() {
+                saved.remember(e, Timestamp::now().as_second());
+            }
             if let Some(con_id) = e.forget.take() {
                 hub.forget(&e.spec, None, con_id);
             }
         }
+        saved.flush(false);
         if dirty && last_emit.is_none_or(|t| now >= t + EMIT_EVERY) {
-            let stale = conn.is_none() || feed.stale();
-            if !emit(entries.iter_mut().map(|e| e.take_row(stale)).collect()) {
+            if !emit(
+                entries
+                    .iter_mut()
+                    .map(|e| e.take_row(conn.is_none(), feed.stale()))
+                    .collect(),
+            ) {
                 break;
             }
             last_emit = Some(now);
             dirty = false;
         }
     }
+    saved.flush(true);
     log::info!("Kurse: Thread endet");
 }
 
@@ -943,6 +1023,191 @@ mod tests {
             price,
             attributes: TickAttribute::default(),
         })
+    }
+
+    #[test]
+    fn offline_watchlist_restores_quotes_and_bars_without_starting_a_connection() {
+        use kw_core::{Bar, BarSize, CachedSeries};
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            Arc::new(
+                Hub::new(crate::ib::Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    client_id: 81,
+                })
+                .with_cache(dir.path().to_owned()),
+            )
+        };
+        let listed = |symbol: &str| Listed {
+            key: symbol.to_owned(),
+            spec: InstrumentSpec::parse(symbol, None),
+            background: false,
+        };
+        let (spy, qqq, empty) = (listed("SPY"), listed("QQQ"), listed("AAA"));
+        let instrument = crate::cache::tests::instrument();
+        let other = Instrument {
+            con_id: 2,
+            symbol: "QQQ".into(),
+            local_symbol: "QQQ".into(),
+            ..instrument.clone()
+        };
+        let now = Timestamp::now().as_second();
+        {
+            let hub = open();
+            hub.remember(&spy.spec, None, &instrument);
+            hub.remember(&qqq.spec, None, &other);
+            let saved = saved::Store::new(&hub);
+            let mut e = Entry::new(&spy);
+            e.set_instrument(instrument.clone());
+            e.apply_tick(&price(TickType::Last, 51.25));
+            saved.remember(&mut e, now - 60);
+            saved.flush(false);
+            e.apply_tick(&price(TickType::Last, 52.75));
+            saved.remember(&mut e, now);
+            saved.flush(true);
+            // Für die zweite Zeile existieren nur Kerzen. Die jüngste
+            // ist hier eine Intraday-Kerze, nicht die Tageskerze.
+            for (size, time, p) in [
+                (BarSize::M5, now - 300, 65.0),
+                (BarSize::D1, now - 86400, 50.0),
+            ] {
+                let bar = Bar {
+                    time,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: 0.0,
+                };
+                let series = CachedSeries::new(size, vec![bar], time).unwrap();
+                assert!(hub.store_series(&Hub::series_key(&other, size), series));
+            }
+        }
+        let hub = open();
+        let (tx, rx) = mpsc::channel();
+        let mut worker = QuoteWorker::start(hub.clone(), vec![spy.clone(), qqq], move |rows| {
+            tx.send(rows).is_ok()
+        })
+        .unwrap();
+        let rows = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|q| q.status == QuoteStatus::Saved
+            && q.stale
+            && q.last_ticks.is_empty()
+            && q.generation == 0));
+        assert_eq!(rows[0].quote.last, Some(52.75));
+        assert_eq!(rows[1].quote.close, Some(65.0));
+        assert_eq!(rows[1].quote.last, None);
+        worker.set_list(vec![empty, spy.clone()]);
+        let rows = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(rows[0].status, QuoteStatus::Offline);
+        assert_eq!(rows[1].quote.last, Some(52.75));
+        worker.set_list(vec![Listed {
+            background: true,
+            ..spy.clone()
+        }]);
+        let rows = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(rows[0].status, QuoteStatus::Offline);
+        assert_eq!(rows[0].quote, Quote::default());
+        worker.set_list(vec![spy.clone()]);
+        let rows = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(rows[0].status, QuoteStatus::Saved);
+        assert_eq!(rows[0].quote.last, Some(52.75));
+        assert_eq!(hub.current(), None);
+        worker.close();
+
+        // Der Wechsel ins Abo darf keine alten Werte in den Livezustand
+        // übernehmen. Ein anderer Kontrakt verliert die alte Vorschau.
+        let saved = saved::Store::new(&hub);
+        saved.load();
+        let mut e = Entry::new(&spy);
+        e.preview = saved.preview(&hub, &spy);
+        e.set_instrument(instrument);
+        assert_eq!(e.take_row(false, false).status, QuoteStatus::Saved);
+        assert_eq!(e.quote, Quote::default());
+        e.set_instrument(other);
+        assert_eq!(e.take_row(false, false).status, QuoteStatus::Waiting);
+        e.apply_tick(&price(TickType::Last, 80.0));
+        assert_eq!(e.quote.last, Some(80.0));
+        assert_eq!(e.quote.change_percent(), None);
+        assert_eq!(e.pending_last, [80.0]);
+    }
+
+    #[test]
+    fn connection_failure_preserves_a_known_quote_but_respects_ib_errors() {
+        let mut e = entry_of("SPY");
+        e.background = false;
+        let instrument = crate::cache::tests::instrument();
+        e.preview = Some(saved::Preview {
+            con_id: instrument.con_id,
+            min_tick: instrument.min_tick,
+            quote: Quote {
+                last: Some(12.25),
+                close: None,
+            },
+            delayed: false,
+        });
+        e.set_instrument(instrument);
+        e.fail(Instant::now(), Fault::NoPermission, &"Test");
+        assert!(matches!(
+            e.take_row(false, false).status,
+            QuoteStatus::Failed(_)
+        ));
+        let offline = e.take_row(true, false);
+        assert_eq!(offline.status, QuoteStatus::Saved);
+        assert_eq!(offline.quote.last, Some(12.25));
+        assert!(offline.stale && offline.last_ticks.is_empty());
+        e.fail(Instant::now(), Fault::UnknownContract, &"Test");
+        let unknown = e.take_row(true, false);
+        assert!(unknown.unknown);
+        assert!(matches!(unknown.status, QuoteStatus::Failed(_)));
+    }
+
+    #[test]
+    fn saved_quotes_ignore_background_symbols_and_damaged_or_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(crate::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+            client_id: 81,
+        })
+        .with_cache(dir.path().to_owned());
+        let instrument = crate::cache::tests::instrument();
+        let listed = Listed {
+            key: "SPY".into(),
+            spec: InstrumentSpec::parse("SPY", None),
+            background: false,
+        };
+        hub.remember(&listed.spec, None, &instrument);
+        let mut e = entry_of("SPY");
+        e.set_instrument(instrument);
+        e.apply_tick(&price(TickType::DelayedLast, 88.5));
+        let path = dir.path().join("kurse.json");
+        let saved = saved::Store::new(&hub);
+        let now = Timestamp::now().as_second();
+        saved.remember(&mut e, now);
+        saved.flush(true);
+        assert!(!path.exists());
+        e.background = false;
+        saved.remember(&mut e, now);
+        saved.flush(true);
+        let fresh = saved::Store::new(&hub);
+        fresh.load();
+        assert!(fresh.preview(&hub, &listed).unwrap().delayed);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            "{".into(),
+            text.replace("\"version\":1", "\"version\":99"),
+            text.replace("88.5", "-1.0"),
+            text.replace(&now.to_string(), &(now + 3600).to_string()),
+            text.replace(&now.to_string(), &(now - 70 * 86400).to_string()),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let saved = saved::Store::new(&hub);
+            saved.load();
+            assert!(saved.preview(&hub, &listed).is_none());
+        }
     }
 
     #[test]

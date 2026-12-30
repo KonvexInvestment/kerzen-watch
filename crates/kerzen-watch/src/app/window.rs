@@ -1635,10 +1635,14 @@ impl ChartWindow {
         changed
     }
 
-    /// Ein neues Bild, falls die Leiste zu sehen ist (neue Kurse oder
-    /// Liste).
+    /// Auch ein leerer Offline-Chart kann den gespeicherten Kurs zeigen.
     pub(super) fn list_changed(&mut self) {
-        if self.sidebar().is_some() {
+        if self.sidebar().is_some()
+            || self
+                .panes
+                .iter()
+                .any(|p| p.live.as_ref().is_some_and(|l| l.needs_offline_price()))
+        {
             self.want_frame();
         }
     }

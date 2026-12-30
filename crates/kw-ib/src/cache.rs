@@ -5,6 +5,8 @@
 //!
 //! - `kontrakte.json`: je Anfrage (Symbol, Börse, Kontraktmonat) das
 //!   Instrument und bis wann es gilt ([`StoredInstrument`]).
+//! - `kurse.json`: der letzte Kurs je Kontrakt der eigenen Watchlist,
+//!   ausschließlich für die Anzeige ([`crate::quotes`]).
 //! - `kerzen/<conId>-<Größe>-<rth|voll>.json`: Kerzen einer Reihe
 //!   ([`kw_core::cache`]); ein fortlaufender Futures-Chart hat die Endung
 //!   `-fort` ([`SeriesKey::continuous`]). Ihr Name in der Datei nennt dazu
@@ -27,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Once, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use kw_core::cache::CacheError;
 use kw_core::{BarSize, CachedSeries, Instrument, YearOpen};
 use serde::{Deserialize, Serialize};
 
@@ -267,9 +270,27 @@ impl DiskCache {
     /// ([`crate::continuous::Chain::basis_tag`]). Ein anderer Name zählt, als
     /// gäbe es keine Datei.
     pub fn load_series_as(&self, key: &SeriesKey, name: &str) -> Option<CachedSeries> {
+        self.read_series(key, name, false)
+    }
+
+    /// Nur die Vorschau darf alte Dateien ohne Volumen lesen. Der
+    /// Stream lädt diese Reihen weiterhin vollständig von IB.
+    pub(crate) fn read_series(
+        &self,
+        key: &SeriesKey,
+        name: &str,
+        preview: bool,
+    ) -> Option<CachedSeries> {
         let path = self.series_path(key);
         let text = self.read(&path)?;
-        match CachedSeries::from_json(&text, name, key.bar_size) {
+        let result = match CachedSeries::from_json(&text, name, key.bar_size) {
+            Err(CacheError::Version(1)) if preview => {
+                CachedSeries::legacy_preview(&text, name, key.bar_size)
+            }
+            Err(CacheError::Version(1)) => return None,
+            result => result,
+        };
+        match result {
             Ok(c) => Some(c),
             Err(e) => {
                 log::warn!("Cache {key} verworfen: {e}");

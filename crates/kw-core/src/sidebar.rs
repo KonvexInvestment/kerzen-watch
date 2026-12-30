@@ -13,6 +13,8 @@ use crate::{Label, Overlay};
 /// Breite der Leiste in Zeichen.
 pub const SIDEBAR_CHARS: usize = 28;
 const SIDE_PAD: f64 = 16.0;
+/// Eigene Klickfläche vor dem Ticker, unabhängig von Kurs und Depotpunkt.
+pub const NOTE_WIDTH: f64 = 22.0;
 /// Breite der Spalte der Änderung in Zeichen, etwa `+12.34%`.
 pub const CHANGE_CHARS: usize = 7;
 /// Markierung eines Symbols mit offener Position.
@@ -75,7 +77,7 @@ pub struct SidebarLayout {
 
 /// Breite der Leiste in logischen Pixeln.
 pub fn sidebar_width_logical(metrics: TextMetrics) -> f64 {
-    (SIDEBAR_CHARS as f64 * metrics.advance).ceil() + 2.0 * SIDE_PAD + 1.0
+    (SIDEBAR_CHARS as f64 * metrics.advance).ceil() + 2.0 * SIDE_PAD + 1.0 + NOTE_WIDTH
 }
 
 impl SidebarLayout {
@@ -202,6 +204,17 @@ impl SidebarLayout {
             && (self.y0 as f64..(self.y0 + self.row_h) as f64).contains(&y)
     }
 
+    /// Platz für den Notizknopf in einer sichtbaren Zeile ab null.
+    pub fn note_field(&self, visible_index: usize) -> crate::topbar::UiBox {
+        let w = (NOTE_WIDTH * self.scale).round() as i64;
+        (
+            self.inner_x() + self.pad_x - (5. * self.scale).round() as i64,
+            self.y0 + self.header_h() + self.row_h * visible_index as i64,
+            w,
+            self.row_h,
+        )
+    }
+
     /// Nummer der Zeile unter der Maus bei `(x, y)` physisch, wenn die
     /// Leiste ab Zeile `first` zeigt; `None` außerhalb der gezeigten
     /// Zeilen.
@@ -294,7 +307,7 @@ pub fn sidebar_scene_hover(
         let y = l.y0 + l.row_h;
         let price_right = l.right() - l.chars_width(CHANGE_CHARS + 1);
         for (left, name) in [
-            (x, "Symbol"),
+            (x + (NOTE_WIDTH * l.scale).round() as i64, "Symbol"),
             (price_right - (26.0 * l.scale).round() as i64, "Kurs"),
             (l.right() - (47.0 * l.scale).round() as i64, "Tag in %"),
         ] {
@@ -353,6 +366,12 @@ pub fn sidebar_scene_hover(
             Some(SidebarEntry::Header(h)) if h.collapsed => "Gruppe ausklappen",
             Some(SidebarEntry::Header(_)) => "Gruppe einklappen",
             Some(SidebarEntry::Row(row)) if row.price == "..." => "Kurs wird geladen",
+            Some(SidebarEntry::Row(row)) if row.price == "kein Kurs" => "Kein Kurs gespeichert",
+            Some(SidebarEntry::Row(row)) if row.change == "Schluss" => "Gespeicherter Schlusskurs",
+            Some(SidebarEntry::Row(row)) if row.change == "gesp." => "Zuletzt gespeicherter Kurs",
+            Some(SidebarEntry::Row(row)) if row.stale && row.change == "verz." => {
+                "Verzögerter Kurs · veraltet"
+            }
             Some(SidebarEntry::Row(row)) if row.change == "verz." => "Verzögerter Kurs",
             Some(SidebarEntry::Row(row)) if row.held && row.stale => {
                 "Im Depot · Kurs evtl. veraltet"
@@ -551,7 +570,7 @@ fn row_scene(l: &SidebarLayout, row: &SidebarRow, y: i64, hover: bool, scene: &m
     // Das Symbol endet ein Zeichen vor dem Kurs; ein langes (etwa eine
     // Formel) wird gekürzt und endet mit `…`. Verglichen wird gebrochen,
     // der Ausschnitt endet am ersten ganzen Pixel dahinter.
-    let symbol_left = inner_x + l.pad_x;
+    let symbol_left = inner_x + l.pad_x + (NOTE_WIDTH * l.scale).round() as i64;
     // Dazu ein Hauch gegen Rundungsfehler der Gleitkommazahlen, wenn die
     // Zeichen die Leiste genau füllen.
     let room = (right - symbol_left) as f64 - l.chars_exact(price_from + 1) + 1e-6;
@@ -835,13 +854,23 @@ mod tests {
     #[test]
     fn the_bar_sits_at_the_right_edge_and_leaves_the_rest_to_the_chart() {
         let l = SidebarLayout::new(1200, 700, 1.0, METRICS).unwrap();
-        // 28 Zeichen à 7,8 = 218,4, dazu 2 × 16 Rand und 1 Linie.
-        assert_eq!(l.width, 252);
-        assert_eq!(l.chart_width(), 948);
-        assert!(l.contains(948.0) && l.contains(1199.5) && !l.contains(947.9));
+        // 28 Zeichen à 7,8, dazu 2 × 16 Rand, 1 Linie und 22 für die Notiz.
+        assert_eq!(l.width, 274);
+        assert_eq!(l.chart_width(), 926);
+        assert!(l.contains(926.0) && l.contains(1199.5) && !l.contains(925.9));
         let l2 = SidebarLayout::new(2400, 1400, 2.0, METRICS).unwrap();
         assert_eq!(l2.width, 2 * l.width);
-        assert_eq!(SidebarLayout::new(252, 700, 1.0, METRICS), None);
+        assert_eq!(SidebarLayout::new(274, 700, 1.0, METRICS), None);
+        for scale in [1., 1.25, 1.5, 2.] {
+            let layout = SidebarLayout::new(1200, 700, scale, METRICS).unwrap();
+            let (x, y, w, h) = layout.note_field(1);
+            let symbol_left = layout.inner_x() + layout.pad_x + (NOTE_WIDTH * scale).round() as i64;
+            assert!(x > layout.x0 && x + w < symbol_left);
+            assert_eq!(
+                layout.row_at((x + w / 2) as f64, (y + h / 2) as f64, 10, 3),
+                Some(4)
+            );
+        }
     }
 
     #[test]

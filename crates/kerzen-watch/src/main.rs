@@ -40,6 +40,7 @@ mod logger;
 mod notify;
 mod pace;
 mod pane;
+mod research;
 #[cfg(test)]
 mod snapshot;
 mod timing;

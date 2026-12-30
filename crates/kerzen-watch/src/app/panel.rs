@@ -9,11 +9,16 @@ pub(super) enum Page {
     Alerts,
     History,
     Market,
+    Research,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
     Open(Page),
+    Research(crate::research::Ticker),
+    EditResearch,
+    ReloadResearch,
+    Source(usize),
     Close,
     Edit(u64),
     Pause(u64),

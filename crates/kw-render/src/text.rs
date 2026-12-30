@@ -78,6 +78,24 @@ fn shape(font_system: &mut FontSystem, text: &str) -> Buffer {
 }
 
 fn shape_face(font_system: &mut FontSystem, text: &str, face: Face) -> Buffer {
+    shape_sized(font_system, text, face, None)
+}
+
+/// Umbruch nach den realen Breiten der mitgelieferten Schriften.
+/// Auch lange Wörter und Umlaute werden an Glyphengrenzen getrennt.
+pub fn wrap_lines(fonts: &mut FontSystem, text: &str, face: Face, width: f32) -> Vec<String> {
+    let buf = shape_sized(fonts, text, face, Some(width.max(1.)));
+    buf.layout_runs()
+        .filter_map(|run| {
+            let start = run.glyphs.iter().map(|g| g.start).min()?;
+            let end = run.glyphs.iter().map(|g| g.end).max()?;
+            let line = run.text.get(start..end)?.trim();
+            (!line.is_empty()).then(|| line.to_owned())
+        })
+        .collect()
+}
+
+fn shape_sized(font_system: &mut FontSystem, text: &str, face: Face, width: Option<f32>) -> Buffer {
     use glyphon::Weight;
     let (size, weight) = match face {
         Face::Mono => (FONT_SIZE, Weight::MEDIUM),
@@ -93,7 +111,7 @@ fn shape_face(font_system: &mut FontSystem, text: &str, face: Face) -> Buffer {
         Family::SansSerif
     };
     let mut b = Buffer::new(font_system, Metrics::new(size, LINE_HEIGHT));
-    b.set_size(None, None);
+    b.set_size(width, None);
     b.set_text(
         text,
         &Attrs::new().family(family).weight(weight),
@@ -315,6 +333,21 @@ mod tests {
     const ALPHABET: &str = "0123456789.-:+– ABCDEFGHIJKLMNOPQRSTUVWXYZ\
         abcdefghijklmnopqrstuvwxyzäöüÄÖÜß()/%_,·●○×»◆▲▼σΔ±− \
         MoDiMiDoFrSaSo JanFebMärAprMaiJunJulAugSepOktNovDez Keine Kerzen";
+
+    #[test]
+    fn wrap_lines_preserves_words_umlauts_and_long_runs() {
+        let mut fs = font_system();
+        let text = "Überprüfen der Bären und Bullen. LangfristigeLiefervereinbarungen";
+        let lines = wrap_lines(&mut fs, text, Face::Body, 100.);
+        assert!(lines.len() > 3);
+        assert_eq!(lines.join("").replace(' ', ""), text.replace(' ', ""));
+        for line in lines {
+            assert!(
+                extent(&shape_face(&mut fs, &line, Face::Body)).0 < 101.,
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn every_character_has_its_own_glyph() {

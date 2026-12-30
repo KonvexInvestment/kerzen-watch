@@ -784,6 +784,25 @@ impl Watchlist {
         self.quotes = rows;
     }
 
+    /// Nur Beschriftung für einen leeren Offline-Chart mit passender Börse
+    /// und, falls bereits aufgelöst, identischem Kontrakt.
+    pub fn offline_price(&self, item: &Item, con_id: Option<i64>) -> Option<String> {
+        let key = item.key();
+        let row = self.quotes.iter().find(|q| {
+            q.key == key
+                && q.stale
+                && matches!(q.status, QuoteStatus::Saved | QuoteStatus::Live)
+                && con_id.is_none_or(|id| q.con_id == Some(id))
+        })?;
+        row.quote.last.or(row.quote.close)?;
+        let label = match (row.delayed, row.quote.last.is_some()) {
+            (true, _) => "Verzögerter Kurs",
+            (false, true) => "Letzter Kurs",
+            (false, false) => "Letzter Schlusskurs",
+        };
+        Some(format!("{label} {}", quote_texts(Some(row)).0))
+    }
+
     /// Schlüssel aller Zeilen, die die Leiste zeigen kann (auch hinter der
     /// Grenze der Abos, [`MAX_ITEMS`]).
     fn shown_keys(&self) -> Vec<String> {
@@ -876,11 +895,16 @@ impl Watchlist {
         self.held = symbols;
     }
 
+    #[cfg(test)]
     /// Einträge der Leiste, Zeile für Zeile wie [`Self::slots`]; `current`
     /// ist der Chart des Fensters. Zeilen der Gruppe „Depot“ zeigen wie alle
     /// die Tagesänderung, nur ohne Punkt für die Position.
     pub fn entries(&self, current: Option<&Item>) -> Vec<SidebarEntry> {
-        let slots = self.slots();
+        self.entries_for(current, &self.slots())
+    }
+
+    /// Nutzt genau dieselben (gefilterten, sortierten) Zeilen wie die Notizknöpfe.
+    pub fn entries_for(&self, current: Option<&Item>, slots: &[Slot]) -> Vec<SidebarEntry> {
         let count = |index: usize, total, collapsed| {
             if collapsed || self.view.filter == market::Filter::All {
                 total
@@ -1027,7 +1051,7 @@ fn formula_quote_texts(formula: &Formula, quote: Option<&QuoteRow>) -> (String, 
         return texts;
     };
     let percent = last > 0.0 && close > 0.0 && !formula.text().contains('-');
-    if percent || q.delayed || matches!(q.status, QuoteStatus::Failed(_)) {
+    if percent || q.stale || q.delayed || matches!(q.status, QuoteStatus::Failed(_)) {
         return texts;
     }
     let format = q
@@ -1076,6 +1100,10 @@ fn formula_quote(formula: &Formula, rows: &[QuoteRow]) -> Option<QuoteRow> {
     let ticks: Vec<f64> = parts.iter().filter_map(|q| q.min_tick).collect();
     let status = match failed {
         Some(why) => QuoteStatus::Failed(why),
+        None if parts.iter().any(|q| q.status == QuoteStatus::Offline) => QuoteStatus::Offline,
+        None if last.is_some() && parts.iter().any(|q| q.status == QuoteStatus::Saved) => {
+            QuoteStatus::Saved
+        }
         None if last.is_some() => QuoteStatus::Live,
         // Alle Ticker haben einen Kurs, die Formel aber keinen Wert (etwa
         // `1/(A-B)` bei `A = B`): ein Hinweis statt des Schlusses vom
@@ -1114,6 +1142,9 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
     if let QuoteStatus::Failed(why) = q.status {
         return (why.to_owned(), String::new(), Direction::Flat);
     }
+    if q.status == QuoteStatus::Offline {
+        return ("kein Kurs".into(), String::new(), Direction::Flat);
+    }
     let Some(price) = q.quote.last.or(q.quote.close) else {
         return waiting;
     };
@@ -1122,6 +1153,19 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
         .min_tick
         .and_then(Tick::of)
         .map_or(PriceFormat::Decimal(2), PriceFormat::of);
+    // Kein Tagesvergleich aus Kursen vor einer Unterbrechung.
+    if q.stale || q.delayed {
+        let hint = if q.delayed {
+            "verz."
+        } else if q.status == QuoteStatus::Saved && q.quote.last.is_none() {
+            "Schluss"
+        } else if q.status == QuoteStatus::Saved {
+            "gesp."
+        } else {
+            "alt"
+        };
+        return (format.exact_text(price), hint.into(), Direction::Flat);
+    }
     let (change, direction) = match q.quote.change_percent() {
         Some(p) if p.is_finite() => {
             let text = format!("{p:+.2}%");
@@ -1139,10 +1183,6 @@ fn quote_texts(quote: Option<&QuoteRow>) -> (String, String, Direction) {
         }
         _ => (String::new(), Direction::Flat),
     };
-    // Verzögert: statt der Änderung der Hinweis.
-    if q.delayed {
-        return (format.exact_text(price), "verz.".into(), Direction::Flat);
-    }
     (format.exact_text(price), change, direction)
 }
 
@@ -1458,6 +1498,56 @@ mod tests {
         assert_eq!(list.fill(Some(&item("QQQ")), &[], 2), vec![spy, rty]);
         assert!(Watchlist::default().fill(None, &[], 3).is_empty());
         assert!(list.fill(None, &[], 0).is_empty());
+    }
+
+    #[test]
+    fn saved_prices_are_for_display_only_including_formulas_and_market_view() {
+        let mut list = Watchlist::parse("AAA\nBBB\n=AAA/BBB\nCCC\n");
+        let saved = |key: &str, last, close| QuoteRow {
+            status: QuoteStatus::Saved,
+            stale: true,
+            ..quote(key, last, close, 0.01)
+        };
+        list.set_quotes(vec![
+            saved("AAA", Some(21.0), None),
+            saved("BBB", None, Some(10.0)),
+            QuoteRow {
+                status: QuoteStatus::Offline,
+                stale: true,
+                ..quote("CCC", None, None, 0.01)
+            },
+        ]);
+        let rows = row_list(&list, None);
+        assert!(
+            rows.iter()
+                .all(|r| r.stale && r.direction == Direction::Flat)
+        );
+        assert_eq!((&*rows[0].price, &*rows[0].change), ("21.00", "gesp."));
+        assert_eq!((&*rows[1].price, &*rows[1].change), ("10.00", "Schluss"));
+        assert_eq!(rows[2].price.parse::<f64>().unwrap(), 2.1);
+        assert_eq!(rows[2].change, "gesp.");
+        assert_eq!(rows[3].price, "kein Kurs");
+        assert_eq!(
+            list.offline_price(&item("AAA"), None).as_deref(),
+            Some("Letzter Kurs 21.00")
+        );
+        assert_eq!(
+            list.offline_price(&item("BBB"), None).as_deref(),
+            Some("Letzter Schlusskurs 10.00")
+        );
+        assert_eq!(list.offline_price(&item("AAA@ARCA"), None), None);
+        assert_eq!(list.offline_price(&item("AAA"), Some(42)), None);
+        assert_eq!(list.offline_price(&item("CCC"), None), None);
+        assert_eq!(list.alarm_quote("AAA", false).price, None);
+        let row = list.market_row(Slot::Item(GroupId::User(0), 0)).unwrap();
+        assert_eq!(row.label.price, "21.00");
+        assert!(row.price.is_none() && row.day.is_none());
+        list.set_quotes(vec![quote("AAA", Some(22.0), Some(20.0), 0.01)]);
+        let rows = row_list(&list, None);
+        assert_eq!((&*rows[0].price, &*rows[0].change), ("22.00", "+10.00%"));
+        assert!(!rows[0].stale);
+        assert_eq!(list.alarm_quote("AAA", false).price, Some(22.0));
+        assert_eq!(list.offline_price(&item("AAA"), None), None);
     }
 
     #[test]

@@ -165,6 +165,7 @@ mod keys;
 mod market;
 mod panel;
 mod redraw;
+mod research_panel;
 #[cfg(test)]
 mod tests;
 mod window;

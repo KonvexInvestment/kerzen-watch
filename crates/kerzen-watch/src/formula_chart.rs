@@ -196,6 +196,9 @@ impl FormulaChart {
             .parts
             .iter()
             .find(|p| p.live.status() != Status::Live)?;
+        if p.live.disconnected() {
+            return Some("Interactive Brokers nicht verbunden".into());
+        }
         let text = p.live.status().text();
         Some(match self.parts.len() > 1 {
             true => format!("{}: {text}", p.key()),

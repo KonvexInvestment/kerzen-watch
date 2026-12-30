@@ -585,8 +585,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Sekundentakt für den Kerzen-Countdown: weckt die Schleife nur dann
     /// genau zur nächsten vollen Sekunde, wenn mindestens ein sichtbares
-    /// Fenster eine laufende Intraday-Kerze zeigt; sonst `ControlFlow::Wait`
-    /// ohne jede CPU-Last im Leerlauf.
+    /// Fenster eine laufende Intraday-Kerze zeigt. Weitere Weckzeiten gibt
+    /// es nur für eine sichtbare Notiz oder eine laufende Benachrichtigung.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.failure.is_some() {
             return;
@@ -601,7 +601,11 @@ impl ApplicationHandler<UserEvent> for App {
         let now = Timestamp::now();
         let now_secs = now.as_second();
         let mut any_active = false;
+        let mut note_deadline = None;
         for w in &mut self.windows {
+            if let Some(next) = w.check_note(now_instant) {
+                note_deadline = Some(note_deadline.map_or(next, |t: Instant| t.min(next)));
+            }
             if w.has_active_countdown(now_secs) {
                 any_active = true;
                 if self.countdown_sec != Some(now_secs) {
@@ -629,11 +633,10 @@ impl ApplicationHandler<UserEvent> for App {
             None
         };
         let toast_deadline = self.toast.as_ref().map(|t| t.shown_at + TOAST_TTL);
-        let next_wake = match (countdown_deadline, toast_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let next_wake = [countdown_deadline, toast_deadline, note_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         match next_wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

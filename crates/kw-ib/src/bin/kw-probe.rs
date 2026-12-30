@@ -1869,6 +1869,8 @@ fn option_quote_line(q: &OptionQuote) -> String {
         .map_or("–".to_owned(), |v| format!("{:.1}%", v * 100.0));
     let status = match &q.status {
         QuoteStatus::Waiting => "wartet".to_owned(),
+        QuoteStatus::Offline => "offline".to_owned(),
+        QuoteStatus::Saved => "gespeichert".to_owned(),
         QuoteStatus::Live => "live".to_owned(),
         QuoteStatus::Failed(why) => format!("gescheitert: {why}"),
     };
@@ -1918,6 +1920,7 @@ fn option_quote_outcome(failed: bool, status: &QuoteStatus) -> Result<(), String
         QuoteStatus::Live => Ok(()),
         QuoteStatus::Failed(why) => Err(format!("Endstand: {why}")),
         QuoteStatus::Waiting => Err("Endstand: kein Wert".into()),
+        QuoteStatus::Offline | QuoteStatus::Saved => Err("Kein aktueller IB-Kurs".into()),
     }
 }
 
@@ -3757,6 +3760,8 @@ mod tests {
             Err("Endstand: kein Abo".into())
         );
         assert!(option_quote_outcome(false, &QuoteStatus::Waiting).is_err());
+        assert!(option_quote_outcome(false, &QuoteStatus::Offline).is_err());
+        assert!(option_quote_outcome(false, &QuoteStatus::Saved).is_err());
         // 10089 ohne je einen Wert: Endstand „kein Abo“.
         let mut w = OptionWatch::default();
         w.state.notice(10089);

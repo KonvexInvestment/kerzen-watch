@@ -128,17 +128,28 @@ impl std::fmt::Display for CacheError {
 impl std::error::Error for CacheError {}
 
 /// Dateiformat: Kerzen als `[Zeit, Open, High, Low, Close, Volumen]`.
-/// Version 1 hatte kein Volumen; solche Dateien gelten nicht mehr, die
-/// Reihe wird einmal voll geladen.
+/// Version 1 hatte kein Volumen und dient nur noch zur Anzeige.
 #[derive(Serialize, Deserialize)]
-struct File {
+struct File<B> {
     version: u32,
     key: String,
     bar_size: BarSize,
     verified: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_at: Option<i64>,
-    bars: Vec<(i64, f64, f64, f64, f64, f64)>,
+    bars: Vec<B>,
+}
+
+impl<B> File<B> {
+    fn check(&self, key: &str, bar_size: BarSize) -> Result<(), CacheError> {
+        if self.key != key || self.bar_size != bar_size {
+            return Err(CacheError::Other(format!(
+                "Datei gehört zu {} {}",
+                self.key, self.bar_size
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl CachedSeries {
@@ -249,13 +260,10 @@ impl CachedSeries {
         if only.version != CACHE_VERSION {
             return Err(CacheError::Version(only.version));
         }
-        let file: File = serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
-        if file.key != key || file.bar_size != bar_size {
-            return Err(CacheError::Other(format!(
-                "Datei gehört zu {} {}",
-                file.key, file.bar_size
-            )));
-        }
+        type Row = (i64, f64, f64, f64, f64, f64);
+        let file: File<Row> =
+            serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
+        file.check(key, bar_size)?;
         let bars = file
             .bars
             .into_iter()
@@ -269,6 +277,33 @@ impl CachedSeries {
             })
             .collect();
         CachedSeries::new(bar_size, bars, file.verified)
+            .map(|c| c.with_saved_at(file.saved_at).trimmed())
+            .map_err(CacheError::Series)
+    }
+
+    /// Alte OHLC-Dateien nur für die Vorschau. Kein bestätigter Bereich
+    /// für eine Delta-Abfrage. Null steht wie bei `Bar` für unbekanntes Volumen.
+    pub fn legacy_preview(text: &str, key: &str, bar_size: BarSize) -> Result<Self, CacheError> {
+        type Row = (i64, f64, f64, f64, f64);
+        let file: File<Row> =
+            serde_json::from_str(text).map_err(|e| CacheError::Json(e.to_string()))?;
+        if file.version != 1 {
+            return Err(CacheError::Version(file.version));
+        }
+        file.check(key, bar_size)?;
+        let bars = file
+            .bars
+            .into_iter()
+            .map(|(time, open, high, low, close)| Bar {
+                time,
+                open,
+                high,
+                low,
+                close,
+                volume: 0.0,
+            })
+            .collect();
+        CachedSeries::new(bar_size, bars, i64::MIN)
             .map(|c| c.with_saved_at(file.saved_at).trimmed())
             .map_err(CacheError::Series)
     }
@@ -750,6 +785,23 @@ mod tests {
         assert_eq!(
             CachedSeries::from_json(v1, "SPY", BarSize::M1),
             Err(CacheError::Version(1))
+        );
+        let preview = CachedSeries::legacy_preview(v1, "SPY", BarSize::M1).unwrap();
+        assert_eq!(preview.bars()[0].volume, 0.0);
+        assert_eq!(preview.bars()[0].close, 1.0);
+        assert_eq!(preview.verified_count(), 0);
+        assert!(CachedSeries::legacy_preview(v1, "QQQ", BarSize::M1).is_err());
+        assert!(CachedSeries::legacy_preview(v1, "SPY", BarSize::M5).is_err());
+        assert!(
+            CachedSeries::legacy_preview(&v1.replace("1.0", "-1.0"), "SPY", BarSize::M1).is_err()
+        );
+        assert!(
+            CachedSeries::legacy_preview(
+                &v1.replace("version\":1", "version\":3"),
+                "SPY",
+                BarSize::M1
+            )
+            .is_err()
         );
         let broken = text.replace("1800000060", "1800000000");
         assert!(matches!(

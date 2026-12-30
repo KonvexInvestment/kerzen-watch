@@ -73,7 +73,7 @@ use kw_core::hours::MarketHours;
 use kw_core::{Bar, BarSize, CachedSeries, Instrument, InstrumentKind};
 
 use crate::cache::{
-    DiskCache, SeriesKey, StoredChain, StoredInstrument, StoredYearOpens, spec_key,
+    DiskCache, SERIES_MAX_AGE, SeriesKey, StoredChain, StoredInstrument, StoredYearOpens, spec_key,
 };
 use crate::continuous::{self, Chain, Offsets, RollOffset, Section};
 use crate::feed::{self, Feed, Tap};
@@ -175,6 +175,14 @@ struct Known {
 }
 
 impl Known {
+    /// Aktien und Indizes bleiben nach Ablauf der Auflösung für alte
+    /// Kerzen auffindbar. Ein abgelaufener Future wäre ein anderer Monat.
+    fn for_display(&self, now: Timestamp) -> bool {
+        self.until > now
+            || (self.instrument.kind != InstrumentKind::Future
+                && now.as_second() - self.until.as_second() < SERIES_MAX_AGE.as_secs() as i64)
+    }
+
     fn stored(&self) -> StoredInstrument {
         StoredInstrument {
             spec: self.spec.clone(),
@@ -532,6 +540,10 @@ impl Hub {
         self.cache.is_some()
     }
 
+    pub(crate) fn cache_dir(&self) -> Option<&std::path::Path> {
+        self.cache.as_ref().map(DiskCache::dir)
+    }
+
     pub fn is_exclusive(&self) -> bool {
         self.exclusive
     }
@@ -674,11 +686,31 @@ impl Hub {
         self.load_instruments();
         let key = spec_key(spec);
         let mut inner = self.inner();
-        inner.instruments.retain(|k| now < k.until);
+        inner
+            .instruments
+            .retain(|k| now < k.until || (self.has_cache() && k.for_display(now)));
         inner
             .instruments
             .iter()
-            .find(|k| k.spec == key && k.month.as_deref() == month)
+            .find(|k| now < k.until && k.spec == key && k.month.as_deref() == month)
+            .map(|k| k.instrument.clone())
+    }
+
+    /// Ausschließlich für lokale Anzeigen. Die IB-Auflösung und alle
+    /// Abos verwenden weiterhin `instrument` mit der normalen Frist.
+    pub(crate) fn display_instrument(
+        &self,
+        spec: &InstrumentSpec,
+        month: Option<&str>,
+    ) -> Option<Instrument> {
+        self.cache.as_ref()?;
+        self.load_instruments();
+        let key = spec_key(spec);
+        let now = Timestamp::now();
+        self.inner()
+            .instruments
+            .iter()
+            .find(|k| k.spec == key && k.month.as_deref() == month && k.for_display(now))
             .map(|k| k.instrument.clone())
     }
 
@@ -698,7 +730,7 @@ impl Hub {
         inner.instruments_loaded = true;
     }
 
-    /// Schreibt die Kontrakte, die bei `now` gelten, auf die Platte; der
+    /// Schreibt die für Abos oder Vorschau gültigen Kontrakte auf die Platte. Der
     /// Aufrufer hält die Sperre `disk` seit seiner Änderung, damit niemand
     /// dazwischen den alten Stand von der Platte zurückholt (Codex Leistung
     /// R2). Was dort sonst liegt, bleibt (außer `removed`).
@@ -730,7 +762,7 @@ impl Hub {
             inner
                 .instruments
                 .iter()
-                .filter(|k| now < k.until)
+                .filter(|k| k.for_display(now))
                 .map(Known::stored)
                 .collect()
         };
@@ -825,11 +857,12 @@ impl Hub {
     /// `trading_hours`) zu `con_id` rein aus dem Speicher (ohne Platten-I/O),
     /// sodass alle parallel laufenden Charts aufgefrischte Kalender übernehmen.
     pub fn cached_hours(&self, con_id: i64) -> Option<(Option<MarketHours>, Option<MarketHours>)> {
+        let now = Timestamp::now();
         let inner = self.inner();
         inner
             .instruments
             .iter()
-            .find(|k| k.instrument.con_id == con_id)
+            .find(|k| k.instrument.con_id == con_id && k.until > now)
             .map(|k| {
                 (
                     k.instrument.liquid_hours.clone(),
@@ -1301,13 +1334,24 @@ impl Hub {
         }
     }
 
+    /// Für den ersten Bildaufbau, auch ohne Verbindung. Vorschauen von
+    /// der Platte gelangen nie in den gemeinsamen Vorrat für Live-Abfragen.
+    pub(crate) fn preview_series(&self, key: &SeriesKey) -> Option<(CachedSeries, u64)> {
+        let _io = self
+            .series_io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (series, epoch) = self.cached_locked(key, true);
+        series.map(|s| (s, epoch))
+    }
+
     /// Stand der Reihe aus dem Cache samt Epoche und Schreib-Revision.
     pub fn cached_series_versioned(&self, key: &SeriesKey) -> Option<(CachedSeries, u64, u64)> {
         let _io = self
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (series, epoch) = self.cached_locked(key);
+        let (series, epoch) = self.cached_locked(key, false);
         let rev = self.inner().revision(key);
         series.map(|s| (s, epoch, rev))
     }
@@ -1384,10 +1428,10 @@ impl Hub {
             .series_io
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.cached_locked(key)
+        self.cached_locked(key, false)
     }
 
-    fn cached_locked(&self, key: &SeriesKey) -> (Option<CachedSeries>, u64) {
+    fn cached_locked(&self, key: &SeriesKey, preview: bool) -> (Option<CachedSeries>, u64) {
         let Some(cache) = self.cache.as_ref() else {
             return (None, self.epoch(key));
         };
@@ -1400,6 +1444,12 @@ impl Hub {
         };
         if unread {
             return (None, epoch);
+        }
+        if preview {
+            let series = self
+                .disk_name(key)
+                .and_then(|name| cache.read_series(key, &name, true));
+            return (series, epoch);
         }
         let loaded = self.load_disk(cache, key);
         if let Some(series) = &loaded {

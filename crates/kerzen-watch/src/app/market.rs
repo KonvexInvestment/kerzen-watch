@@ -176,7 +176,7 @@ fn columns(v: &View, w: i64) -> Vec<(Column, i64, i64)> {
     cols.extend(extras);
     let cell = ((w - SYMBOL_AND_GUTTERS) / cols.len() as i64).clamp(MIN_CELL, 116);
     let start = w - 14 - cell * cols.len() as i64;
-    let mut result = vec![(Column::Symbol, 14, start - 14)];
+    let mut result = vec![(Column::Symbol, 38, start - 38)];
     result.extend(
         cols.into_iter()
             .enumerate()
@@ -192,6 +192,7 @@ pub(super) fn draw(
     options: bool,
     drag: Option<Slot>,
     note: Option<&str>,
+    index: &crate::research::Index,
 ) {
     let w = c.width;
     let v = &list.view;
@@ -337,6 +338,15 @@ pub(super) fn draw(
         let Some(row) = list.market_row(slot) else {
             continue;
         };
+        if let Some(ticker) = list
+            .item_at(slot)
+            .and_then(crate::research::Ticker::from_item)
+        {
+            let field = (14, y, 24, h - 1);
+            let filled = index.contains(&ticker);
+            let hover = c.target(field, Action::Research(ticker));
+            research_panel::note_icon(c.scene, c.rect(field), c.scale, hover, filled);
+        }
         for &(col, x, cw) in &cols {
             let num = (x + 4, y, cw - 8, h);
             match col {
@@ -415,7 +425,7 @@ pub(super) fn draw(
     } else if narrow {
         "Spaltenkopf sortiert"
     } else {
-        "Zeilen und Gruppen ziehen   ·   Klick öffnet Chart   ·   Historie lädt im Hintergrund   ·   ~ Wochenende"
+        "Blatt öffnet Research   ·   Zeile öffnet Chart   ·   Ziehen zum Sortieren   ·   ~ Wochenende"
     };
     c.footer(*first, visible, slots.len(), note.unwrap_or(hint));
 }

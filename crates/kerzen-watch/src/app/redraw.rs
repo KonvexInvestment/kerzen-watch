@@ -58,7 +58,19 @@ impl ChartWindow {
                 let status = fallback_typed
                     .clone()
                     .filter(|_| i == self.active)
-                    .or_else(|| p.overlay_text())
+                    .or_else(|| {
+                        let mut text = p.overlay_text()?;
+                        if let Some(live) = p.live.as_ref().filter(|l| l.needs_offline_price())
+                            && let Some(price) = list.offline_price(
+                                &Item::of(&live.chart_spec()),
+                                live.instrument().map(|i| i.con_id),
+                            )
+                        {
+                            text.push('\n');
+                            text.push_str(&price);
+                        }
+                        Some(text)
+                    })
                     .or_else(|| {
                         (has_chrome && i == self.active)
                             .then_some(tool_hint)
@@ -231,7 +243,8 @@ impl ChartWindow {
             .as_ref()
             .zip(mouse)
             .is_some_and(|(t, (x, y))| t.contains(x, y));
-        let show_tooltip = menu.is_none()
+        let show_tooltip = self.dashboard.page.is_none()
+            && menu.is_none()
             && ctx_menu.is_none()
             && layout_pop.is_none()
             && ind_menu.is_none()
@@ -313,8 +326,10 @@ impl ChartWindow {
             if let Some(rail) = toolrail.as_ref() {
                 toolrail_scene(rail, rail_state, hover_rail, &mut scene);
             }
+            self.dashboard.sidebar_notes = panel::Hits::default();
             if let Some(l) = sidebar {
-                let entries = list.entries(shown.as_ref());
+                let slots = list.slots();
+                let entries = list.entries_for(shown.as_ref(), &slots);
                 sidebar_scene_hover(
                     &l,
                     watchlist::TITLE,
@@ -322,6 +337,15 @@ impl ChartWindow {
                     list_first,
                     Some(watchlist::HINT),
                     hover_list_row,
+                    &mut scene,
+                );
+                self.dashboard.sidebar_notes = research_panel::sidebar_notes(
+                    &l,
+                    list,
+                    &slots,
+                    &self.dashboard.research_index,
+                    list_first,
+                    mouse,
                     &mut scene,
                 );
                 add_mark_scene(&l, hover_list_add, &mut scene);
@@ -394,6 +418,29 @@ impl ChartWindow {
                                 )
                             })
                         })
+                    })
+                    .or_else(|| {
+                        self.dashboard
+                            .sidebar_notes
+                            .buttons
+                            .iter()
+                            .find_map(|(r, a)| {
+                                if let panel::Action::Research(t) = a
+                                    && panel::contains(*r, mouse)
+                                {
+                                    Some((
+                                        *r,
+                                        if self.dashboard.research_index.contains(t) {
+                                            format!("{} · Bull Case und Bear Case", t.name())
+                                        } else {
+                                            format!("{} · Research-Notiz anlegen", t.name())
+                                        },
+                                        TooltipSide::Below,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
                     })
                     .or(auto_tip)
                     .or(log_tip)

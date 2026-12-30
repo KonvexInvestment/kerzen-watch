@@ -1,7 +1,9 @@
 //! Modale Eingaben haben Vorrang vor den Chartkürzeln. Die Kursverarbeitung
 //! für alle Fenster und die Alarmüberwachung laufen unverändert weiter.
 use super::panel::{Action, Canvas, Hits, Page, contains};
+use super::research_panel::Research;
 use super::*;
+use crate::research::Ticker;
 use crate::watchlist::market::{Column, View};
 use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 
@@ -9,6 +11,9 @@ use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 pub(super) struct Dashboard {
     pub page: Option<Page>,
     pub(super) hits: Hits,
+    pub(super) sidebar_notes: Hits,
+    pub(super) research_index: crate::research::Index,
+    research: Option<Research>,
     editor: Option<alarms::Editor>,
     readings: HashMap<u64, alarms::Reading>,
     first: usize,
@@ -72,7 +77,11 @@ pub(super) fn dock(
             );
         }
         if sorted {
-            let offset = if col == Column::Symbol { 67. } else { -1. };
+            let offset = if col == Column::Symbol {
+                67. + kw_core::sidebar::NOTE_WIDTH
+            } else {
+                -1.
+            };
             let left = x + (offset * l.scale).round() as i64;
             ui::text(
                 scene,
@@ -158,6 +167,11 @@ impl Dashboard {
         let Some(page) = self.page else {
             return;
         };
+        if let Some(research) = self.research.as_mut() {
+            let mut c = Canvas::new(scene, &mut self.hits, mouse, metrics, size, (748, 670));
+            research.draw(&mut c, &mut self.first);
+            return;
+        }
         let max = if self.editor.is_some() || self.columns {
             (548, 348)
         } else if page == Page::Market {
@@ -176,6 +190,7 @@ impl Dashboard {
                 self.columns,
                 self.drag.filter(|_| self.dragging).map(|d| d.0),
                 self.note,
+                &self.research_index,
             );
         } else {
             alarms::draw(
@@ -229,7 +244,20 @@ impl Dashboard {
 }
 
 impl ChartWindow {
-    pub(super) fn dock_hit(&self) -> Option<Action> {
+    pub(super) fn check_note(&mut self, now: Instant) -> Option<Instant> {
+        if self.dashboard.research.is_none() || !self.is_visible_window() {
+            return None;
+        }
+        let (next, changed) = self.dashboard.research.as_mut()?.check(now);
+        if changed {
+            self.dashboard.hits = Hits::default();
+            self.dashboard.research_index = Default::default();
+            self.want_frame();
+        }
+        Some(next)
+    }
+
+    fn active_sidebar(&self) -> Option<SidebarLayout> {
         if self.settings_open
             || self.layout_open
             || self.context_menu.is_some()
@@ -239,7 +267,14 @@ impl ChartWindow {
         {
             return None;
         }
-        sidebar_actions(&self.sidebar()?).find_map(|(r, p)| contains(r, self.mouse).then_some(p))
+        self.sidebar()
+    }
+
+    pub(super) fn dock_hit(&self) -> Option<Action> {
+        let side = self.active_sidebar()?;
+        sidebar_actions(&side)
+            .find_map(|(r, p)| contains(r, self.mouse).then_some(p))
+            .or_else(|| self.dashboard.sidebar_notes.hit(self.mouse))
     }
 
     fn dashboard_input(&mut self, event: &WindowEvent) -> Option<Action> {
@@ -316,6 +351,20 @@ impl App {
         }
         let w = &mut self.windows[i];
         let open = w.dashboard.page.is_some();
+        if matches!(event, WindowEvent::Focused(true)) {
+            w.dashboard.research_index = Default::default();
+            if let Some(view) = &mut w.dashboard.research {
+                view.reload();
+                w.dashboard.hits = Hits::default();
+            }
+            w.want_frame();
+        }
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            w.dashboard.sidebar_notes = Hits::default();
+        }
         let shortcut_page = match event {
             WindowEvent::KeyboardInput {
                 event: key,
@@ -333,6 +382,12 @@ impl App {
                 match key.key_without_modifiers() {
                     Key::Character(c) if c.eq_ignore_ascii_case("a") => Some(Page::Alerts),
                     Key::Character(c) if c.eq_ignore_ascii_case("m") => Some(Page::Market),
+                    Key::Character(c)
+                        if c.eq_ignore_ascii_case("r")
+                            && (!open || w.dashboard.page == Some(Page::Research)) =>
+                    {
+                        Some(Page::Research)
+                    }
                     _ => None,
                 }
             }
@@ -346,7 +401,10 @@ impl App {
             && let Some(l) = w.sidebar()
             && [w.mouse, Some((position.x, position.y))]
                 .into_iter()
-                .any(|m| sidebar_actions(&l).any(|(r, _)| contains(r, m)))
+                .any(|m| {
+                    sidebar_actions(&l).any(|(r, _)| contains(r, m))
+                        || w.dashboard.sidebar_notes.hit(m).is_some()
+                })
         {
             w.want_frame();
         }
@@ -357,6 +415,23 @@ impl App {
                 ..
             } = event
             && let Some(action) = w.dock_hit()
+        {
+            self.dashboard_action(i, action);
+            return true;
+        }
+        if !open
+            && w.draft.is_none()
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                }
+            )
+            && let Some(side) = w.active_sidebar()
+            && let Some(action) =
+                research_panel::note_for_row(&side, &w.dashboard.sidebar_notes, w.mouse)
         {
             self.dashboard_action(i, action);
             return true;
@@ -420,8 +495,21 @@ impl App {
         let w = &mut self.windows[i];
         w.want_frame();
         let mut changed = false;
+        let action = if action == Action::Open(Page::Research) {
+            let Some(ticker) = w
+                .current()
+                .current_item()
+                .as_ref()
+                .and_then(Ticker::from_item)
+            else {
+                return;
+            };
+            Action::Research(ticker)
+        } else {
+            action
+        };
         match action {
-            Action::Open(page) => {
+            Action::Research(_) | Action::Open(_) => {
                 w.settings_open = false;
                 w.close_context_menu();
                 w.close_indicator_menu();
@@ -429,9 +517,38 @@ impl App {
                 w.entry.cancel();
                 w.layout_open = false;
                 w.price_axis_click = None;
-                w.dashboard.show(Some(page));
+                if let Action::Research(ticker) = action {
+                    let back =
+                        (w.dashboard.page == Some(Page::Market)).then_some(w.dashboard.first);
+                    w.dashboard.show(Some(Page::Research));
+                    w.dashboard.research = Some(Research::new(ticker, back));
+                } else if let Action::Open(page) = action {
+                    w.dashboard.show(Some(page));
+                }
+            }
+            Action::EditResearch | Action::ReloadResearch | Action::Source(_) => {
+                w.dashboard.research_index = Default::default();
+                if let Some(view) = &mut w.dashboard.research {
+                    match action {
+                        Action::EditResearch => view.edit(),
+                        Action::ReloadResearch => view.reload(),
+                        Action::Source(n) => view.link(n),
+                        _ => unreachable!(),
+                    }
+                }
             }
             Action::Close => {
+                if let Some(first) = w
+                    .dashboard
+                    .research
+                    .as_ref()
+                    .and_then(|view| view.market_first)
+                {
+                    w.dashboard.show(Some(Page::Market));
+                    w.dashboard.first = first;
+                    self.sync_market();
+                    return;
+                }
                 w.dashboard.show(None);
                 if let Some(g) = w.gfx.as_ref() {
                     g.window.set_cursor(CursorIcon::Default);
@@ -531,6 +648,7 @@ mod tests {
     fn example() -> (Dashboard, AlertStore, Watchlist) {
         let mut d = Dashboard {
             page: Some(Page::Alerts),
+            research_index: crate::research::Index::example(),
             ..Dashboard::default()
         };
         let mut store = AlertStore::default();
@@ -681,6 +799,16 @@ mod tests {
                 );
                 assert!(l.row_at(center.0, center.1, 10, 0).is_none());
             }
+            let links = research_panel::sidebar_notes(
+                &l,
+                &list,
+                &list.slots(),
+                &d.research_index,
+                0,
+                None,
+                &mut sidebar,
+            );
+            assert!(!links.buttons.is_empty());
             check("leiste", &sidebar, size);
             list.view = View::default();
             for (name, page) in [
@@ -689,10 +817,12 @@ mod tests {
                 ("verlauf", Page::History),
                 ("markt", Page::Market),
                 ("spalten", Page::Market),
+                ("research", Page::Research),
             ] {
                 d.page = Some(page);
                 d.editor = (name == "editor").then(|| alarms::Editor::edit(&store.all()[0]));
                 d.columns = name == "spalten";
+                d.research = (name == "research").then(Research::example);
                 let mut scene = Scene::default();
                 d.draw(
                     &mut scene,
@@ -718,6 +848,34 @@ mod tests {
                     );
                 }
                 assert!(d.hits.buttons.iter().any(|(_, act)| *act == Action::Close));
+                if name == "research" {
+                    assert!(
+                        scene
+                            .all_labels()
+                            .any(|t| t.text == "Bull Case" && t.style == TextStyle::Up)
+                    );
+                    assert!(
+                        d.hits
+                            .buttons
+                            .iter()
+                            .any(|(_, a)| *a == Action::EditResearch)
+                    );
+                    if w == 1100 {
+                        assert!(
+                            scene
+                                .all_labels()
+                                .any(|t| t.text == "Bear Case" && t.style == TextStyle::Down)
+                        );
+                        assert_eq!(
+                            d.hits
+                                .buttons
+                                .iter()
+                                .filter(|(_, a)| matches!(a, Action::Source(_)))
+                                .count(),
+                            2
+                        );
+                    }
+                }
                 if name == "alarme" {
                     assert!(
                         d.hits
@@ -734,6 +892,90 @@ mod tests {
                 check(name, &scene, size);
             }
         }
+    }
+
+    #[test]
+    fn notes_match_sorted_filtered_scrolled_rows_and_leave_chart_buttons_intact() {
+        let (mut d, store, mut list) = example();
+        list.view.sort_by(Column::Day);
+        list.view.filter = crate::watchlist::market::Filter::Up;
+        let slots = list.slots();
+        let metrics = kw_render::metrics();
+        let l = SidebarLayout::new(1080, 480, 1.25, metrics).unwrap();
+        let mut scene = Scene::default();
+        let links = research_panel::sidebar_notes(
+            &l,
+            &list,
+            &slots,
+            &d.research_index,
+            1,
+            None,
+            &mut scene,
+        );
+        assert!(links.buttons.len() >= 2);
+        for (i, &slot) in slots.iter().skip(1).enumerate() {
+            let (x, y, w, h) = l.note_field(i);
+            let pos = (x as f64 + 1., y as f64 + (h / 2) as f64);
+            let want = list
+                .item_at(slot)
+                .and_then(Ticker::from_item)
+                .map(Action::Research);
+            assert_eq!(links.hit(Some(pos)), want);
+            assert_eq!(
+                research_panel::note_for_row(&l, &links, Some((pos.0 + 100., pos.1))),
+                want
+            );
+            assert_eq!(
+                research_panel::note_for_row(&l, &links, Some((l.x0 as f64 - 1., pos.1))),
+                None
+            );
+            assert_eq!(links.hit(Some((pos.0 + w as f64, pos.1))), None);
+        }
+        d.page = Some(Page::Market);
+        d.draw(
+            &mut scene,
+            (1080, 620, 1.0),
+            metrics,
+            None,
+            &store,
+            &list,
+            true,
+            true,
+        );
+        let mut found = 0;
+        for (r, action) in &d.hits.buttons {
+            if let Action::Research(ticker) = action {
+                let x = (r.0 + 4) as f64;
+                let y = (r.1 + 4) as f64;
+                assert_eq!(d.hits.hit(Some((x, y))), Some(action.clone()));
+                let Some(Action::Row(slot)) = d.hits.hit(Some((x + 38., y))) else {
+                    panic!("Zeile fehlt")
+                };
+                assert_eq!(list.item_at(slot).unwrap().symbol, ticker.name());
+                found += 1;
+            }
+        }
+        assert_eq!(found, links.buttons.len());
+    }
+
+    #[test]
+    fn notes_skip_headers_collapsed_groups_formulas_and_share_a_ticker() {
+        let list =
+            Watchlist::parse("[Erste]\nTEST\n=SPY/QQQ\n[Zweite] zu\nHIDDEN\n[Dritte]\nTEST@NYSE");
+        let index = crate::research::Index::example();
+        let l = SidebarLayout::new(1000, 620, 1., kw_render::metrics()).unwrap();
+        let hits = research_panel::sidebar_notes(
+            &l,
+            &list,
+            &list.slots(),
+            &index,
+            0,
+            None,
+            &mut Scene::default(),
+        );
+        assert_eq!(hits.buttons.len(), 2);
+        assert_eq!(hits.buttons[0].1, hits.buttons[1].1);
+        assert_ne!(hits.buttons[0].0, hits.buttons[1].0);
     }
 
     #[test]

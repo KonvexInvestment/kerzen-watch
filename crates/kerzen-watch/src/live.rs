@@ -89,6 +89,8 @@ pub struct Live {
     label: String,
     series: LiveSeries,
     status: Status,
+    /// Bleibt beim automatischen Wiederverbinden bis zur Antwort sichtbar.
+    disconnected: bool,
     instrument: Option<Instrument>,
     /// Kerzen, die eine Prüfregel verletzten: in übernommenen Snapshots
     /// und in Updates, die der Worker abwies.
@@ -188,6 +190,7 @@ impl Live {
             label: format!("{symbol} {}", bar_size.as_str()),
             series: LiveSeries::new(bar_size),
             status: Status::Loading,
+            disconnected: false,
             instrument: None,
             rejected: 0,
             gaps: Vec::new(),
@@ -1013,6 +1016,9 @@ impl Live {
     /// IB-Fehler, die Handeln des Nutzers verlangen und auch während einer
     /// aktiven Wochenendüberlagerung sichtbar bleiben müssen.
     fn actionable_ib_status(&self) -> Option<String> {
+        if self.disconnected {
+            return Some("nicht verbunden".into());
+        }
         matches!(
             self.status,
             Status::NoPermission
@@ -1045,6 +1051,12 @@ impl Live {
                 self.label, info.coin
             );
         }
+        if self.disconnected {
+            return format!(
+                "kerzen-watch · {} · Interactive Brokers nicht verbunden",
+                self.label
+            );
+        }
         format!("kerzen-watch – {} – {}", self.label, self.status.text())
     }
 
@@ -1068,7 +1080,55 @@ impl Live {
                 .map_or_else(String::new, |s| format!(" · IB: {s}"));
             return Some(format!("Wochenende · {}{stale}{ib}", info.coin));
         }
+        if self.disconnected {
+            let Some(last) = self.series.bars().last() else {
+                return Some(if self.record.is_some() {
+                    "Interactive Brokers nicht verbunden".into()
+                } else {
+                    format!(
+                        "Interactive Brokers nicht verbunden\nKeine gespeicherten Kerzen für {}",
+                        self.series.bar_size().label()
+                    )
+                });
+            };
+            let zone = self
+                .instrument
+                .as_ref()
+                .and_then(Instrument::exchange_time_zone)
+                .unwrap_or(TimeZone::UTC);
+            let format = if self.series.bar_size().is_dated() {
+                "%d.%m.%Y"
+            } else {
+                "%d.%m.%Y %H:%M %Z"
+            };
+            let detail = Timestamp::from_second(last.time)
+                .map(|t| {
+                    format!(
+                        "Letzte Kerze {}",
+                        t.to_zoned_datetime(zone).strftime(format)
+                    )
+                })
+                .unwrap_or_else(|_| "Gespeicherte Kurse".into());
+            return Some(format!("IBKR offline\n{detail}"));
+        }
+        if self.status == Status::Loading && !self.series.bars().is_empty() {
+            return Some("Kurse werden aktualisiert".into());
+        }
         (self.status != Status::Live).then(|| self.status.text())
+    }
+
+    pub fn disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// Für den leeren Chart darf die Watchlist einen Einzelkurs ergänzen.
+    /// Sie kennt nur den vorderen Kontrakt, keinen fest gewählten Monat.
+    pub fn needs_offline_price(&self) -> bool {
+        self.disconnected
+            && self.record.is_none()
+            && self.month.is_none()
+            && self.weekend_info.is_none()
+            && self.series.bars().is_empty()
     }
 
     /// Zustand der Verbindung des Charts.
@@ -1214,7 +1274,15 @@ impl Live {
                 if status == self.status {
                     return Applied::default();
                 }
+                let was_disconnected = self.disconnected;
+                self.disconnected = matches!(status, Status::Disconnected { .. })
+                    || (was_disconnected && status == Status::Loading);
                 self.status = status;
+                // Der Countdown läuft im Worker weiter. Der Hinweis bleibt
+                // zwischen den Versuchen gleich und braucht kein neues Bild.
+                if was_disconnected && self.disconnected {
+                    return Applied::default();
+                }
                 // „keine Daten“: leere Fläche mit Leerhinweis (Plan S5.3).
                 let clear = status == Status::NoData
                     && (!chart.bars.is_empty() || self.weekend_info.is_some());
@@ -1648,6 +1716,87 @@ mod tests {
         );
         assert_eq!(chart.bars.len(), 10);
         assert_eq!(live.spec, InstrumentSpec::parse("VX", None));
+    }
+
+    #[test]
+    fn offline_start_keeps_the_chart_and_hint_until_new_data_arrives() {
+        let (mut live, mut chart, mut nav) = setup();
+        let at = "2026-12-18T21:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        live.apply(
+            LiveEvent::Instrument(Box::new(instrument())),
+            &mut chart,
+            &mut nav,
+        );
+        let bars = vec![bar(at, 10.0)];
+        live.apply(
+            LiveEvent::Cached {
+                bars: bars.clone(),
+                epoch: 0,
+                saved_at: Some(at + 300),
+            },
+            &mut chart,
+            &mut nav,
+        );
+        assert!(!live.has_snapshot());
+        assert!(!live.is_live_or_weekend());
+        assert_eq!(live.kept(), None);
+        let offline = |retry_in| LiveEvent::Status(Status::Disconnected { retry_in });
+        live.apply(offline(4), &mut chart, &mut nav);
+        assert!(chart.title.contains("Interactive Brokers nicht verbunden"));
+        let hint = live.overlay_text().unwrap();
+        assert!(hint.contains("IBKR offline"));
+        assert!(!live.needs_offline_price());
+        assert!(hint.contains("18.12.2026 15:00 CST"), "{hint}");
+        for event in [offline(1), LiveEvent::Status(Status::Loading), offline(8)] {
+            assert_eq!(live.apply(event, &mut chart, &mut nav), Applied::default());
+            assert_eq!(live.overlay_text().as_deref(), Some(hint.as_str()));
+            assert_eq!(chart.bars, bars);
+            assert!(!live.is_live_or_weekend());
+        }
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 4,
+                span: span(at, at + 300),
+                bars: vec![bar(at, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        assert!(live.is_live_or_weekend());
+        assert_eq!(live.overlay_text(), None);
+        assert_eq!(chart.bars, [bar(at, 10.5)]);
+        live.apply(offline(2), &mut chart, &mut nav);
+        assert!(!live.is_live_or_weekend());
+        assert_eq!(chart.bars, [bar(at, 10.5)]);
+        live.apply(
+            LiveEvent::Status(Status::NoPermission),
+            &mut chart,
+            &mut nav,
+        );
+        assert_eq!(live.overlay_text().as_deref(), Some("keine Berechtigung"));
+    }
+
+    #[test]
+    fn offline_without_cached_bars_names_the_missing_interval() {
+        let (mut live, mut chart, mut nav) = setup();
+        live.apply(
+            LiveEvent::Status(Status::Disconnected { retry_in: 3 }),
+            &mut chart,
+            &mut nav,
+        );
+        assert!(chart.bars.is_empty());
+        let text = live.overlay_text().unwrap();
+        assert!(text.contains("Interactive Brokers nicht verbunden"));
+        assert!(text.contains("Keine gespeicherten Kerzen für 5m"));
+        assert!(live.needs_offline_price());
+        live.month = Some("202703".to_owned());
+        assert!(!live.needs_offline_price());
     }
 
     #[test]
