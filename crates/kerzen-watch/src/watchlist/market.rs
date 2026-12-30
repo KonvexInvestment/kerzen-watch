@@ -27,7 +27,7 @@ impl Column {
             Self::Month => "1 Monat",
             Self::Year => "1 Jahr",
             Self::High => "52W-Hoch",
-            Self::Spark => "Intraday",
+            Self::Spark => "Verlauf",
         }
     }
 }
@@ -38,6 +38,17 @@ pub enum Filter {
     Up,
     Down,
     Held,
+}
+impl Filter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Up, Self::Down, Self::Held];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Alle",
+            Self::Up => "Gewinner",
+            Self::Down => "Verlierer",
+            Self::Held => "Depot",
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct View {
@@ -159,7 +170,7 @@ impl Watchlist {
         let q = computed
             .as_ref()
             .or_else(|| self.quotes.iter().find(|q| q.key == key));
-        let weekend = self.weekend_quotes.iter().find(|w| w.key == key);
+        let weekend = self.weekend_quote(&key);
         let (price, day) = if label.stale {
             (None, None)
         } else if let Some(w) = weekend {
@@ -317,6 +328,7 @@ mod tests {
             delayed: false,
             name: None,
             unknown: false,
+            premarket: false,
             last_ticks: vec![],
             con_id: Some(1),
             generation: 1,

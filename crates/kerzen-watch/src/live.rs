@@ -55,7 +55,9 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::RollMark;
 use kw_core::weekend::{MatchKind, compose_bars};
-use kw_core::{Bar, BarSize, Edit, Fixture, Instrument, LiveSeries, Navigator, SCHEMA_VERSION};
+use kw_core::{
+    Bar, BarSize, Edit, Fixture, Instrument, InstrumentKind, LiveSeries, Navigator, SCHEMA_VERSION,
+};
 use kw_hl::worker::{ChartWatch, QuoteRef, WeekendEvent, WeekendInfo};
 use kw_ib::backfill::{OlderBars, OlderOutcome, OlderRequest};
 use kw_ib::cache::SeriesKey;
@@ -133,6 +135,8 @@ pub struct Live {
     weekend_info: Option<WeekendInfo>,
     /// Zeit der ersten sichtbaren Wochenendkerze in `chart.bars`.
     weekend_from: Option<i64>,
+    /// IB-Echtzeitkurs aus dem Kursabo, unabhängig vom ETH-Kerzenfilter.
+    premarket: Option<f64>,
     /// Fortlaufende Reihe gewünscht (Schalter „fortl.“ der Zelle); gilt nur
     /// für eine Futures-Wurzel ohne Monat und nie mit `--record`
     /// ([`Self::continuous`]).
@@ -153,6 +157,9 @@ pub struct Live {
 /// wieder fragen.
 pub const OLDER_RETRY: Duration = Duration::from_secs(10);
 
+/// Beim Durchklicken der Watchlist keine Historie für kurz angezeigte Charts laden.
+const HISTORY_DELAY: Duration = Duration::from_secs(1);
+
 /// Stand des Nachladens älterer Kerzen; gilt für die gezeigte Reihe und
 /// beginnt mit ihr neu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -163,6 +170,25 @@ struct Older {
     end: Option<i64>,
     /// Nach einem Fehler erst ab dann wieder.
     retry: Option<Instant>,
+    /// Nächste automatische Seite. Beim Scrollen gilt nur die Fehlerpause.
+    auto_at: Option<Instant>,
+    failures: u8,
+}
+
+impl Older {
+    fn ready(&mut self) {
+        self.failures = 0;
+        self.retry = None;
+        self.auto_at = Some(Instant::now() + HISTORY_DELAY);
+    }
+
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry = Some(Instant::now() + OLDER_RETRY * (1 << (self.failures.min(4) - 1)));
+        // Nach wiederholtem Fehler erst beim Scrollen oder nach dem
+        // nächsten Snapshot weiter. Ein Fehler ist kein Historienende.
+        self.auto_at = self.retry.filter(|_| self.failures < 3);
+    }
 }
 
 /// Woher ein Ereignis Kerzen bringt, für die Stoppuhr.
@@ -210,6 +236,7 @@ impl Live {
             weekend_bars: Vec::new(),
             weekend_info: None,
             weekend_from: None,
+            premarket: None,
             continuous: false,
             series_key: None,
             rolls: Vec::new(),
@@ -277,6 +304,8 @@ impl Live {
         let size = self.series.bar_size().as_str();
         self.label = if self.continuous_shown() {
             format!("{} fortl. {size}", spec_symbol(&self.spec))
+        } else if self.spec.is_early() {
+            format!("{}@EARLY {size}", spec_symbol(&self.spec))
         } else if let Some(i) = &self.instrument {
             format!("{} {size}", i.local_symbol)
         } else {
@@ -440,7 +469,7 @@ impl Live {
             return None;
         }
         self.extended_hours = on;
-        if !self.can_switch() || self.series.bar_size().is_dated() {
+        if self.spec.is_early() || !self.can_switch() || self.series.bar_size().is_dated() {
             return None;
         }
         if self
@@ -529,6 +558,7 @@ impl Live {
         self.series = LiveSeries::new(bar_size);
         self.status = Status::Loading;
         self.instrument = None;
+        self.premarket = None;
         self.rejected = 0;
         self.gaps.clear();
         self.epoch = None;
@@ -580,17 +610,67 @@ impl Live {
         }
     }
 
-    /// Beschreibung dieses Charts für den Wochenend-Worker; `None`, solange
-    /// kein Instrument vorliegt, bei `--record`, bei Wechsel oder „keine Daten“.
-    pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
+    /// Nur ein aufgelöster Live-Chart darf zusätzliche Kurse übernehmen.
+    fn overlay_instrument(&self) -> Option<&Instrument> {
         if self.record.is_some()
+            || self.spec.is_early()
             || self.stopped.is_some()
             || self.awaiting.is_some()
             || self.status == Status::NoData
         {
             return None;
         }
-        let instrument = self.instrument.clone()?;
+        self.instrument.as_ref()
+    }
+
+    pub fn premarket_instrument(&self) -> Option<&Instrument> {
+        self.overlay_instrument().filter(|i| i.supports_us_eth())
+    }
+
+    pub fn premarket(&self) -> Option<f64> {
+        self.premarket
+    }
+
+    /// Ein Quellenwechsel entfernt auch bereits gezeichnete HL-Kerzen.
+    /// Spätere Änderungen der Preislinie brauchen keine neuen Indikatoren.
+    pub fn set_premarket(
+        &mut self,
+        price: Option<f64>,
+        chart: &mut Chart,
+        nav: &mut Navigator,
+    ) -> Applied {
+        if self.premarket == price {
+            return Applied::default();
+        }
+        let title = self.premarket.is_some() != price.is_some();
+        self.premarket = price;
+        if title {
+            log::info!(
+                "{}: IB-Vorbörse {}",
+                self.label,
+                if price.is_some() { "aktiv" } else { "beendet" }
+            );
+            if price.is_some() {
+                let cleared = self.clear_weekend(chart, nav);
+                if cleared.data.is_some() {
+                    return cleared;
+                }
+            }
+            chart.title = self.title();
+        }
+        Applied {
+            title,
+            frame: true,
+            ..Applied::default()
+        }
+    }
+
+    /// Beschreibung dieses Charts für den Wochenend-Worker.
+    pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
+        if self.premarket.is_some() {
+            return None;
+        }
+        let instrument = self.overlay_instrument()?.clone();
         Some(ChartWatch {
             chart,
             generation: self.generation,
@@ -613,6 +693,7 @@ impl Live {
     /// (`None` bei `1W`, leerer Reihe, `--record`, Wechsel oder „keine Daten“).
     pub fn quote_ref(&self) -> Option<QuoteRef> {
         if self.record.is_some()
+            || self.spec.is_early()
             || self.stopped.is_some()
             || self.awaiting.is_some()
             || self.status == Status::NoData
@@ -669,7 +750,9 @@ impl Live {
         chart: &mut Chart,
         nav: &mut Navigator,
     ) -> Applied {
-        if self.stopped.is_some()
+        if self.premarket.is_some()
+            || self.spec.is_early()
+            || self.stopped.is_some()
             || self.record.is_some()
             || self.awaiting.is_some()
             || self.status == Status::NoData
@@ -809,33 +892,70 @@ impl Live {
         }
     }
 
-    /// Anfrage nach älteren Kerzen für das Fenster `chart`, wenn die
-    /// Ansicht nah am Anfang ist (`near_start`, [`Navigator::near_start`]),
-    /// keine Anfrage läuft und der Anfang nicht erreicht ist. Erst nach dem
-    /// ersten Snapshot: Er ersetzt, was davor gezeigt wurde. Nicht beim
-    /// Mitschnitt, der dem Snapshot gleichen muss.
-    pub fn older_request(&mut self, chart: u64, near_start: bool) -> Option<OlderRequest> {
-        if !near_start
-            || self.record.is_some()
+    /// Erst nach dem ersten Snapshot. Cache allein, Mitschnitte und
+    /// ausstehende oder bereits beantwortete Anfragen bleiben außen vor.
+    fn older_before(&self) -> Option<i64> {
+        if self.record.is_some()
             || self.stopped.is_some()
             || self.awaiting.is_some()
             || self.series.session() == 0
             || self.older.pending.is_some()
-            || self.older.retry.is_some_and(|t| Instant::now() < t)
+            || self.epoch.is_none()
+            || (self.continuous() && self.series_key.is_none())
         {
             return None;
         }
         let before = self.series.bars().first()?.time;
-        if self.older.end == Some(before) {
+        (self.older.end != Some(before)).then_some(before)
+    }
+
+    /// Tages- und Wochencharts von Aktien, ETFs und Indizes laden auch
+    /// ohne Scrollen. Intraday und Futures bleiben bedarfsgesteuert.
+    pub fn auto_older_at(&self) -> Option<Instant> {
+        if !self.series.bar_size().is_dated()
+            || !matches!(self.status, Status::Live | Status::Delayed)
+            || self.instrument.as_ref()?.kind == InstrumentKind::Future
+        {
             return None;
         }
+        self.older_before()?;
+        self.older.auto_at
+    }
+
+    /// Hinweis neben dem Chartnamen, solange die erste Kerze sichtbar ist.
+    pub fn history_hint(&self, chart: &Chart, nav: &Navigator) -> Option<String> {
+        if !self.series.bar_size().is_dated()
+            || self.instrument.as_ref()?.kind == InstrumentKind::Future
+            || !nav.view()?.drawn_range(chart.bars.len()).contains(&0)
+        {
+            return None;
+        }
+        let first = chart.bars.first()?.time;
+        if self.older.end == Some(first) {
+            let date = chart
+                .time_zone
+                .to_datetime(Timestamp::from_second(first).ok()?);
+            let unit = if chart.bar_size == BarSize::W1 {
+                "Woche vom "
+            } else {
+                ""
+            };
+            Some(format!("TWS ab {unit}{}", date.strftime("%d.%m.%Y")))
+        } else if self.older.pending == Some(first) {
+            Some("Lade Historie …".into())
+        } else {
+            self.older.retry.map(|_| "Historie pausiert".into())
+        }
+    }
+
+    /// Ein Block vor der ersten Kerze, beim Scrollen oder im Hintergrund.
+    pub fn older_request(&mut self, chart: u64, wanted: bool) -> Option<OlderRequest> {
+        if !wanted || self.older.retry.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        let before = self.older_before()?;
         let instrument = self.instrument.clone()?;
         let epoch = self.epoch?;
-        // Fortlaufend nur in die gemeldete Reihe: Ohne sie lüde das
-        // Nachladen den rohen Kontrakt vor die zurückgerechneten Kerzen.
-        if self.continuous() && self.series_key.is_none() {
-            return None;
-        }
         let bar_size = self.series.bar_size();
         let use_rth = use_rth_for(&instrument, bar_size, self.extended_hours());
         self.older.pending = Some(before);
@@ -866,7 +986,7 @@ impl Live {
         if self.epoch != Some(answer.epoch) {
             log::info!("Ältere Kerzen einer verworfenen Reihe übergangen");
             self.older.pending = None;
-            self.older.retry = Some(Instant::now() + OLDER_RETRY);
+            self.older.failed();
             return Applied::default();
         }
         // Beginnt die Reihe inzwischen später, bliebe eine Lücke (Gemini
@@ -897,17 +1017,24 @@ impl Live {
                         ..Applied::default()
                     };
                 }
-                return Applied::default();
+                return Applied {
+                    frame: self.series.bar_size().is_dated(),
+                    ..Applied::default()
+                };
             }
             OlderOutcome::Failed(_) => {
-                self.older.retry = Some(Instant::now() + OLDER_RETRY);
-                return Applied::default();
+                self.older.failed();
+                return Applied {
+                    frame: self.series.bar_size().is_dated(),
+                    ..Applied::default()
+                };
             }
         };
         let mark = nav.mark(&chart.bars);
         match self.series.prepend(bars) {
             Ok(0) => Applied::default(),
             Ok(_) => {
+                self.older.ready();
                 // Die Antwort nennt alle Rolls der Reihe (Codex R2).
                 if self.series_key.is_some_and(|k| k.continuous) {
                     self.rolls = answer.rolls;
@@ -924,7 +1051,7 @@ impl Live {
             }
             Err(e) => {
                 log::warn!("Ältere Kerzen verworfen: {e}");
-                self.older.retry = Some(Instant::now() + OLDER_RETRY);
+                self.older.failed();
                 Applied::default()
             }
         }
@@ -1031,6 +1158,12 @@ impl Live {
     }
 
     pub fn title(&self) -> String {
+        if self.premarket.is_some() {
+            let status = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" – {s}"));
+            return format!("kerzen-watch – {} – IB Vorbörse{status}", self.label);
+        }
         if let Some(info) = self
             .weekend_info
             .as_ref()
@@ -1069,6 +1202,17 @@ impl Live {
     /// Text im Bild: der Zustand, außer bei „live“; am Wochenende der aktive
     /// Hyperliquid-Markt (plus handlungsbedürftige IB-Fehler).
     pub fn overlay_text(&self) -> Option<String> {
+        if let Some(price) = self.premarket {
+            let tick = self
+                .instrument
+                .as_ref()
+                .and_then(|i| kw_core::Tick::of(i.min_tick));
+            let text = kw_core::crosshair::price_format_exact(price, tick).text(price);
+            let status = self
+                .actionable_ib_status()
+                .map_or_else(String::new, |s| format!(" · {s}"));
+            return Some(format!("IB Vorbörse · {text}{status}"));
+        }
         if let Some(info) = self
             .weekend_info
             .as_ref()
@@ -1237,6 +1381,7 @@ impl Live {
                     .is_some_and(|old| old.con_id != instrument.con_id)
                 {
                     log::info!("Anderer Kontrakt, Reihe beginnt neu");
+                    self.premarket = None;
                     self.series = LiveSeries::new(self.series.bar_size());
                     self.older = Older::default();
                     self.ib_covered_at = None;
@@ -1365,6 +1510,7 @@ impl Live {
                 };
                 let mut kept = false;
                 if result.is_ok() {
+                    self.older.ready();
                     self.ib_covered_at = Some(now);
                     let spec = self.chart_spec();
                     let continuous = self.continuous();
@@ -2010,7 +2156,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 1,
             bar_size: BarSize::M5,
-            use_rth: false,
+            hours: kw_ib::cache::SeriesHours::Full,
             continuous: true,
         };
         live.apply(
@@ -2194,7 +2340,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 1,
             bar_size: BarSize::M5,
-            use_rth: false,
+            hours: kw_ib::cache::SeriesHours::Full,
             continuous: true,
         };
         live.apply(
@@ -2308,6 +2454,22 @@ mod tests {
             .with_continuous(true);
         assert!(!recorded.continuous());
         assert_eq!(recorded.continuous_toggle(), None);
+    }
+
+    #[test]
+    fn history_retries_back_off_without_claiming_the_first_bar() {
+        let mut older = Older::default();
+        for delay in [10, 20, 40] {
+            let now = Instant::now();
+            older.failed();
+            assert!(older.retry.unwrap() >= now + Duration::from_secs(delay));
+            assert_eq!(older.auto_at, older.retry.filter(|_| delay < 40));
+            assert_eq!(older.end, None);
+        }
+        older.ready();
+        assert_eq!(older.failures, 0);
+        assert_eq!(older.retry, None);
+        assert!(older.auto_at.is_some());
     }
 
     #[test]
@@ -3009,6 +3171,112 @@ mod tests {
         assert_eq!(chart.bars.len(), 3);
         assert_eq!(chart.bars.last().unwrap().time, 4800);
         assert_eq!(live.series().len(), 3);
+    }
+
+    #[test]
+    fn early_label_and_watchlist_key_survive_resolution_without_hyperliquid() {
+        let spec = InstrumentSpec::parse("TEST", Some("EARLY"));
+        let mut live = with_worker(None).with_request(spec, None);
+        assert_eq!(live.name(), "TEST@EARLY");
+        let mut chart = live.empty_chart();
+        let mut nav = Navigator::new(chart.min_tick);
+        let mut stock = instrument();
+        stock.kind = InstrumentKind::Stock;
+        stock.exchange = "EARLY".into();
+        stock.time_zone = "US/Eastern".into();
+        live.apply(LiveEvent::Instrument(Box::new(stock)), &mut chart, &mut nav);
+        live.apply(
+            LiveEvent::Snapshot {
+                session: 1,
+                span: span(300, 600),
+                bars: vec![bar(300, 10.25), bar(600, 10.5)],
+                rejected: 0,
+                epoch: 0,
+            },
+            &mut chart,
+            &mut nav,
+        );
+        live.apply(LiveEvent::Status(Status::Live), &mut chart, &mut nav);
+        assert_eq!(live.name(), "TEST@EARLY");
+        assert_eq!(
+            crate::watchlist::Item::of(&live.chart_spec()).key(),
+            "TEST@EARLY"
+        );
+        assert!(live.chart_watch(1).is_none());
+        assert!(live.quote_ref().is_none());
+        assert!(live.set_extended_hours(true).is_none());
+        assert!(!live.is_stock_eth_active());
+        assert!(!live.older_request(1, true).unwrap().use_rth);
+    }
+
+    #[test]
+    fn premarket_clears_hl_and_preserves_ib_candles_for_daily_and_intraday() {
+        use kw_core::weekend::{Anchor, WeekendWindow};
+        for size in [BarSize::M5, BarSize::D1] {
+            for eth in [false, true] {
+                let mut live = Live::new("SPY", size, None).with_extended_hours(eth);
+                let mut chart = live.empty_chart();
+                let mut nav = Navigator::new(chart.min_tick);
+                let stock = Instrument {
+                    kind: InstrumentKind::Stock,
+                    time_zone: "US/Eastern".into(),
+                    min_tick: 0.01,
+                    ..instrument()
+                };
+                live.apply(LiveEvent::Instrument(Box::new(stock)), &mut chart, &mut nav);
+                assert!(live.premarket_instrument().is_some());
+                let prior = bar(86400, 10.25);
+                live.apply(
+                    LiveEvent::Snapshot {
+                        session: 1,
+                        span: span(86400, 86400),
+                        bars: vec![prior],
+                        rejected: 0,
+                        epoch: 0,
+                    },
+                    &mut chart,
+                    &mut nav,
+                );
+                let overlay = || WeekendEvent::ChartSnapshot {
+                    chart: 1,
+                    generation: 0,
+                    info: WeekendInfo {
+                        coin: "xyz:SP500".into(),
+                        kind: MatchKind::Proxy,
+                        anchor: Anchor::new(172800, 10.25, 100., false).unwrap(),
+                        window: WeekendWindow {
+                            start: 172800,
+                            end: 345600,
+                        },
+                        stale: false,
+                    },
+                    bars: vec![bar(172800, 10.5)],
+                };
+                live.apply_weekend(overlay(), &mut chart, &mut nav);
+                assert_eq!(live.weekend_from(), Some(172800));
+                let applied = live.set_premarket(Some(10.31), &mut chart, &mut nav);
+                assert_eq!(applied.data, Some(Change::Full));
+                assert_eq!(live.weekend_from(), None);
+                assert!(live.chart_watch(1).is_none());
+                assert!(chart.title.contains("IB Vorbörse"));
+                assert_eq!(live.overlay_text().as_deref(), Some("IB Vorbörse · 10.31"));
+                assert_eq!(
+                    live.apply_weekend(overlay(), &mut chart, &mut nav),
+                    Applied::default()
+                );
+                assert!(
+                    live.set_premarket(Some(10.32), &mut chart, &mut nav)
+                        .data
+                        .is_none()
+                );
+                assert_eq!(chart.bars, [prior]);
+                assert_eq!(live.series(), [prior]);
+                live.set_premarket(None, &mut chart, &mut nav);
+                assert!(live.chart_watch(1).is_some());
+                assert!(!chart.title.contains("IB Vorbörse"));
+                assert_eq!(chart.bars, [prior]);
+            }
+        }
     }
 
     #[test]

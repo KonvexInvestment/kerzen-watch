@@ -16,12 +16,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::bar::Bar;
 use crate::chart::{ChartLayout, PAD_X_LOGICAL, PAD_Y_LOGICAL};
-use crate::geometry::{DrawingColor, Fill, Ink, Label, Overlay, Scene, Stroke, TextStyle};
+use crate::geometry::{DrawingColor, Fill, Ink, Label, Scene, Stroke, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_format::PriceFormat;
 use crate::price_lines::{DASH_LOGICAL, GAP_LOGICAL, snap};
 use crate::text::TextMetrics;
 use crate::time_axis::TimeIndex;
+use crate::toolrail::{RailHit, draw_rail_icon};
+use crate::ui;
 use crate::view::{PlotRect, Viewport};
 
 /// Fangradius für Linien und Kanten in logischen Pixeln.
@@ -30,8 +32,10 @@ pub const HIT_DRAWING_LOGICAL: f64 = 6.0;
 pub const HANDLE_HIT_LOGICAL: f64 = 8.0;
 /// Fangradius für den OHLC-Magneten in logischen Pixeln.
 pub const MAGNET_RADIUS_LOGICAL: f64 = 28.0;
-/// Halbe Größe eines gezeichneten Anker-Quadrats in logischen Pixeln.
-const HANDLE_HALF_LOGICAL: f64 = 3.5;
+/// Durchmesser eines gezeichneten Griffs in logischen Pixeln.
+const HANDLE_LOGICAL: f64 = 9.0;
+/// Stärke seines farbigen Rings in logischen Pixeln.
+const HANDLE_RING_LOGICAL: f64 = 1.5;
 
 /// Standard-Fibonacci-Stufen.
 pub const FIB_LEVELS: [f64; 7] = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
@@ -76,15 +80,15 @@ impl DrawTool {
     /// Deutscher Name mit Tastenkürzel für den Tooltip.
     pub fn tooltip(self) -> &'static str {
         match self {
-            DrawTool::Crosshair => "Fadenkreuz / Auswahl (Esc)",
+            DrawTool::Crosshair => "Auswählen und verschieben (Esc)",
             DrawTool::Trendline => "Trendlinie (Alt+T)",
             DrawTool::Ray => "Strahl (Alt+R)",
             DrawTool::HorizontalLine => "Horizontale Linie (Alt+H)",
             DrawTool::VerticalLine => "Vertikale Linie (Alt+V)",
-            DrawTool::Rectangle => "Rechteck / Zone (Alt+B)",
+            DrawTool::Rectangle => "Rechteck (Alt+B)",
             DrawTool::Channel => "Parallelkanal (Alt+C)",
             DrawTool::FibRetracement => "Fibonacci-Retracement (Alt+F)",
-            DrawTool::Measure => "Messen: Preis & Kerzen (Alt+M)",
+            DrawTool::Measure => "Preis und Zeit messen (Alt+M)",
         }
     }
 
@@ -1271,6 +1275,8 @@ fn push_stroke(
     });
 }
 
+/// Halbtransparente Fläche. Gemischt wird in linearer Helligkeit: Auf Schwarz
+/// wirken 14 von 255 schon wie knapp ein Viertel, deshalb die kleinen Werte.
 fn push_polygon_fill(scene: &mut Scene, poly: &[(f64, f64)], ink: Ink, alpha: u8, clip: PlotRect) {
     if poly.len() < 3 {
         return;
@@ -1297,37 +1303,26 @@ fn push_polygon_fill(scene: &mut Scene, poly: &[(f64, f64)], ink: Ink, alpha: u8
     }
 }
 
+/// Runder Griff: farbiger Ring mit dem Grund des Charts in der Mitte.
 fn push_handle(scene: &mut Scene, x: f64, y: f64, scale: f64, color: DrawingColor, clip: PlotRect) {
-    let half = (HANDLE_HALF_LOGICAL * scale).round().max(2.0);
-    let stroke_w = scale.round().max(1.0) as f32;
-    let x0 = x - half;
-    let x1 = x + half;
-    let y0 = y - half;
-    let y1 = y + half;
-    // Innere Füllung in Hintergrundfarbe (über `strokes` als breiter Punkt/Balken),
-    // darüber farbiger Rahmen.
-    push_stroke(
-        scene,
-        x0 + f64::from(stroke_w) * 0.5,
-        y,
-        x1 - f64::from(stroke_w) * 0.5,
-        y,
-        (2.0 * half - f64::from(stroke_w)).max(1.0) as f32,
-        false,
-        scale,
-        Ink::Background,
-        255,
-        clip,
-    );
-    let ink = Ink::Drawing(color);
-    for (ax, ay, bx, by) in [
-        (x0, y0, x1, y0),
-        (x1, y0, x1, y1),
-        (x1, y1, x0, y1),
-        (x0, y1, x0, y0),
+    let ring = (HANDLE_RING_LOGICAL * scale).max(1.0);
+    let outer = (HANDLE_LOGICAL * scale).max(4.0 + 2.0 * ring);
+    for (diameter, ink) in [
+        (outer, Ink::Drawing(color)),
+        (outer - 2.0 * ring, Ink::Background),
     ] {
         push_stroke(
-            scene, ax, ay, bx, by, stroke_w, false, scale, ink, 255, clip,
+            scene,
+            x,
+            y,
+            x,
+            y,
+            diameter as f32,
+            false,
+            scale,
+            ink,
+            255,
+            clip,
         );
     }
 }
@@ -1358,29 +1353,35 @@ fn make_label(
     })
 }
 
-/// Formatiert eine Zeitspanne kompakt auf Deutsch, etwa `2h 15m` oder `3 T 4h`.
+/// Formatiert eine Zeitspanne kompakt auf Deutsch, etwa `2 h 15 min` oder
+/// `3 Tage 4 h`.
 pub fn format_duration(seconds: i64) -> String {
     let s = seconds.unsigned_abs();
     let days = s / 86_400;
     let hours = (s % 86_400) / 3_600;
     let mins = (s % 3_600) / 60;
-    if days > 0 {
-        if hours > 0 {
-            format!("{days} T {hours}h")
-        } else {
-            format!("{days} T")
-        }
-    } else if hours > 0 {
-        if mins > 0 {
-            format!("{hours}h {mins}m")
-        } else {
-            format!("{hours}h")
-        }
-    } else if mins > 0 {
-        format!("{mins}m")
-    } else {
-        format!("{s}s")
+    let day_word = if days == 1 { "Tag" } else { "Tage" };
+    match (days, hours, mins) {
+        (0, 0, 0) => format!("{s} s"),
+        (0, 0, _) => format!("{mins} min"),
+        (0, _, 0) => format!("{hours} h"),
+        (0, _, _) => format!("{hours} h {mins} min"),
+        (_, 0, _) => format!("{days} {day_word}"),
+        _ => format!("{days} {day_word} {hours} h"),
     }
+}
+
+/// Knappe Schreibweise von [`format_duration`], etwa `2h 15m` oder `3T 4h`.
+fn short_duration(long: &str) -> String {
+    [
+        (" Tage", "T"),
+        (" Tag", "T"),
+        (" min", "m"),
+        (" h", "h"),
+        (" s", "s"),
+    ]
+    .iter()
+    .fold(long.to_owned(), |t, (from, to)| t.replace(from, to))
 }
 
 /// Zeichnet alle Zeichnungen, Entwürfe, Magnet-Markierung und aktive Messung
@@ -1556,7 +1557,7 @@ pub fn draw_layer(
                         vec![(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)],
                         p,
                     );
-                    push_polygon_fill(scene, &clipped, ink, if is_draft { 26 } else { 36 }, p);
+                    push_polygon_fill(scene, &clipped, ink, if is_draft { 10 } else { 14 }, p);
                     for (sx0, sy0, sx1, sy1) in [
                         (x_lo, y_lo, x_hi, y_lo),
                         (x_hi, y_lo, x_hi, y_hi),
@@ -1587,7 +1588,7 @@ pub fn draw_layer(
                         view.price_to_y(b.price + price_offset),
                     );
                     let clipped = clip_polygon(vec![(ax, ay), (bx, by), (bx, by2), (ax, ay2)], p);
-                    push_polygon_fill(scene, &clipped, ink, if is_draft { 24 } else { 32 }, p);
+                    push_polygon_fill(scene, &clipped, ink, if is_draft { 9 } else { 12 }, p);
                     if let Some((x0, y0, x1, y1)) = clip_segment(ax, ay, bx, by, p) {
                         push_stroke(
                             scene, x0, y0, x1, y1, stroke_w, dashed, scale, ink, alpha, p,
@@ -1650,7 +1651,7 @@ pub fn draw_layer(
                         let p_lvl = b.price + (a.price - b.price) * lvl;
                         let ly = view.price_to_y(p_lvl);
                         if let Some(py) = prev_y {
-                            let band_alpha = if idx % 2 == 1 { 22 } else { 12 };
+                            let band_alpha = if idx % 2 == 1 { 6 } else { 3 };
                             let clipped = clip_polygon(
                                 vec![(x_lo, py), (x_hi, py), (x_hi, ly), (x_lo, ly)],
                                 p,
@@ -1751,24 +1752,28 @@ pub fn draw_layer(
             vec![(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)],
             p,
         );
-        push_polygon_fill(scene, &clipped, ink, 42, p);
-        let w_line = (1.25 * scale).max(1.0) as f32;
-        let mid_x = (ax + bx) * 0.5;
-        let mid_y = (ay + by) * 0.5;
-        if let Some((cx0, cy0, cx1, cy1)) = clip_segment(ax, mid_y, bx, mid_y, p) {
-            push_stroke(scene, cx0, cy0, cx1, cy1, w_line, false, scale, ink, 220, p);
+        push_polygon_fill(scene, &clipped, ink, 6, p);
+        // Feiner Rahmen, darin ein Pfeil vom Start- zum Zielpreis.
+        let thin = scale.max(1.0) as f32;
+        let mut line = |(x0, y0): (f64, f64), (x1, y1): (f64, f64), width: f32, alpha: u8| {
+            if let Some((cx0, cy0, cx1, cy1)) = clip_segment(x0, y0, x1, y1, p) {
+                push_stroke(
+                    scene, cx0, cy0, cx1, cy1, width, false, scale, ink, alpha, p,
+                );
+            }
+        };
+        let corners = [(x_lo, y_lo), (x_hi, y_lo), (x_hi, y_hi), (x_lo, y_hi)];
+        for i in 0..4 {
+            line(corners[i], corners[(i + 1) % 4], thin, 110);
         }
-        if let Some((cx0, cy0, cx1, cy1)) = clip_segment(mid_x, ay, mid_x, by, p) {
-            push_stroke(scene, cx0, cy0, cx1, cy1, w_line, false, scale, ink, 220, p);
-        }
-        for (sx0, sy0, sx1, sy1) in [
-            (x_lo, y_lo, x_hi, y_lo),
-            (x_hi, y_lo, x_hi, y_hi),
-            (x_hi, y_hi, x_lo, y_hi),
-            (x_lo, y_hi, x_lo, y_lo),
-        ] {
-            if let Some((cx0, cy0, cx1, cy1)) = clip_segment(sx0, sy0, sx1, sy1, p) {
-                push_stroke(scene, cx0, cy0, cx1, cy1, w_line, true, scale, ink, 190, p);
+        let mid_x = ((ax + bx) * 0.5).floor() + 0.5;
+        let head = 4.5 * scale;
+        if y_hi - y_lo > 3.0 * head {
+            let w_line = (1.25 * scale).max(1.0) as f32;
+            let back = if by > ay { -head } else { head };
+            line((mid_x, ay), (mid_x, by), w_line, 255);
+            for side in [-head, head] {
+                line((mid_x, by), (mid_x + side, by + back), w_line, 255);
             }
         }
         // Info-Kasten mit Preisdifferenz, Prozent, Kerzenzahl und Zeitspanne.
@@ -1776,7 +1781,7 @@ pub fn draw_layer(
         let sign = if diff >= 0.0 { "+" } else { "-" };
         let pct = if m.a.price.abs() > 1e-12 {
             let pct_val = diff / m.a.price * 100.0;
-            format!(" ({:+.2}%)", pct_val)
+            format!("  {:+.2}%", pct_val)
         } else {
             String::new()
         };
@@ -1785,9 +1790,21 @@ pub fn draw_layer(
         let idx_b = time_to_index(bars, layer.bar_seconds, m.b.time).unwrap_or(0.0);
         let bar_count = (idx_b - idx_a).abs().round() as i64;
         let dur = format_duration(m.b.time - m.a.time);
-        let line2 = format!("{bar_count} Kerzen · {dur}");
-        let w1 = i64::from(metrics.box_width(&line1, scale));
-        let w2 = i64::from(metrics.box_width(&line2, scale));
+        let bars_word = if bar_count == 1 { "Kerze" } else { "Kerzen" };
+        // In einer schmalen Zelle wird die Dauer knapper oder entfällt, damit
+        // Preis und Prozent stehen bleiben.
+        let width = |t: &str| i64::from(metrics.box_width(t, scale));
+        let count = format!("{bar_count} {bars_word}");
+        let line2 = [
+            format!("{count} · {dur}"),
+            format!("{count} · {}", short_duration(&dur)),
+            count,
+        ]
+        .into_iter()
+        .find(|t| width(t) + 2 * pad_x <= pw)
+        .unwrap_or_default();
+        let w1 = width(&line1);
+        let w2 = width(&line2);
         let box_w = w1.max(w2) + 2 * pad_x;
         let box_total_h = 2 * box_h + 2 * pad_y;
         if box_w <= pw && box_total_h <= ph {
@@ -1803,6 +1820,10 @@ pub fn draw_layer(
                 ((y_lo + y_hi) * 0.5).round() as i64 - box_total_h / 2
             }
             .clamp(0, ph - box_total_h);
+            // Die Messung gilt nur kurz: Beschriftungen darunter weichen.
+            out.plot.retain(|((x, y, w, h), _)| {
+                x + w <= left || *x >= left + box_w || y + h <= top || *y >= top + box_total_h
+            });
             if let Some(lab1) = make_label(
                 line1,
                 left + pad_x,
@@ -1846,35 +1867,34 @@ pub struct DrawingBarLayout {
     pub width: i64,
     pub height: i64,
     scale: f64,
-    metrics: TextMetrics,
     /// `(left, top, w, h, hit)` in Fensterkoordinaten (physisch).
     items: Vec<(i64, i64, i64, i64, DrawingBarHit)>,
+    /// x der Haarlinien zwischen Farben, Linie und Löschen.
+    dividers: [i64; 2],
 }
 
 impl DrawingBarLayout {
     /// Baut die Kontextleiste zentriert im oberen Bereich der Zelle `cell`.
     /// `None`, wenn die Fläche zu schmal ist.
-    pub fn new(cell: PlotRect, scale: f64, metrics: TextMetrics) -> Option<DrawingBarLayout> {
+    pub fn new(cell: PlotRect, scale: f64, _metrics: TextMetrics) -> Option<DrawingBarLayout> {
         if !cell.is_drawable() {
             return None;
         }
         let scale = normalize_scale(scale);
-        let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        let swatch = (18.0 * scale).round().max(12.0) as i64;
-        let btn_h = (24.0 * scale).round().max(18.0) as i64;
-        let gap = (4.0 * scale).round().max(2.0) as i64;
-        let sep_w = (9.0 * scale).round().max(5.0) as i64;
-        let style_w = (28.0 * scale).round().max(20.0) as i64;
-        let width_w = (i64::from(metrics.box_width("2px", scale)) + 2 * pad_x)
-            .max((32.0 * scale).round() as i64);
-        let del_w = (24.0 * scale).round().max(18.0) as i64;
+        let px = |logical: f64, least: i64| ((logical * scale).round() as i64).max(least);
+        let pad_x = px(PAD_X_LOGICAL, 0);
+        let pad_y = px(PAD_Y_LOGICAL, 0);
+        let swatch = px(18.0, 12);
+        let gap = px(4.0, 2);
+        let btn = px(26.0, 18);
+        let btn_h = px(24.0, 18);
+        let sep = px(13.0, 7);
 
-        let colors_w =
-            DrawingColor::ALL.len() as i64 * swatch + (DrawingColor::ALL.len() as i64 - 1) * gap;
-        let total_w = pad_x + colors_w + sep_w + style_w + gap + width_w + sep_w + del_w + pad_x;
+        let colors = DrawingColor::ALL.len() as i64;
+        let colors_w = colors * swatch + (colors - 1) * gap;
+        let total_w = 2 * pad_x + colors_w + 2 * sep + 3 * btn + gap;
         let total_h = btn_h + 2 * pad_y;
-        let margin = (8.0 * scale).round() as i64;
+        let margin = px(8.0, 0);
         if total_w + 2 * margin > i64::from(cell.width)
             || total_h + 2 * margin > i64::from(cell.height)
         {
@@ -1891,12 +1911,14 @@ impl DrawingBarLayout {
             items.push((cx, sw_y, swatch, swatch, DrawingBarHit::Color(c)));
             cx += swatch + gap;
         }
-        cx = cx - gap + sep_w;
-        items.push((cx, btn_y, style_w, btn_h, DrawingBarHit::ToggleStyle));
-        cx += style_w + gap;
-        items.push((cx, btn_y, width_w, btn_h, DrawingBarHit::ToggleWidth));
-        cx += width_w + sep_w;
-        items.push((cx, btn_y, del_w, btn_h, DrawingBarHit::Delete));
+        cx = cx - gap + sep;
+        let first_line = cx - sep / 2;
+        items.push((cx, btn_y, btn, btn_h, DrawingBarHit::ToggleStyle));
+        cx += btn + gap;
+        items.push((cx, btn_y, btn, btn_h, DrawingBarHit::ToggleWidth));
+        cx += btn + sep;
+        let second_line = cx - sep / 2;
+        items.push((cx, btn_y, btn, btn_h, DrawingBarHit::Delete));
 
         Some(DrawingBarLayout {
             x0,
@@ -1904,8 +1926,8 @@ impl DrawingBarLayout {
             width: total_w,
             height: total_h,
             scale,
-            metrics,
             items,
+            dividers: [first_line, second_line],
         })
     }
 
@@ -1937,31 +1959,17 @@ impl DrawingBarLayout {
         let text = match hit {
             DrawingBarHit::Color(c) => format!("Farbe: {}", c.label()),
             DrawingBarHit::ToggleStyle => match drawing.style {
-                LineStyle::Solid => "Linie: durchgezogen (Klick: gestrichelt)".into(),
-                LineStyle::Dashed => "Linie: gestrichelt (Klick: durchgezogen)".into(),
+                LineStyle::Solid => "Gestrichelt zeichnen".into(),
+                LineStyle::Dashed => "Durchgezogen zeichnen".into(),
             },
             DrawingBarHit::ToggleWidth => match drawing.width {
-                StrokeWidth::Thin => "Stärke: dünn (Klick: mittel)".into(),
-                StrokeWidth::Medium => "Stärke: mittel (Klick: dünn)".into(),
+                StrokeWidth::Thin => "Dicker zeichnen".into(),
+                StrokeWidth::Medium => "Dünner zeichnen".into(),
             },
             DrawingBarHit::Delete => "Zeichnung löschen (Entf)".into(),
         };
         Some(((ix, iy, iw, ih), text))
     }
-}
-
-fn overlay(x: i64, y: i64, w: i64, h: i64, ink: Ink) -> Option<Overlay> {
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some(Overlay {
-        radius: 0,
-        x: i32::try_from(x).ok()?,
-        y: i32::try_from(y).ok()?,
-        w: u32::try_from(w).ok()?,
-        h: u32::try_from(h).ok()?,
-        ink,
-    })
 }
 
 /// Zeichnet die schwebende Kontextleiste für `drawing` über alles andere.
@@ -1971,147 +1979,94 @@ pub fn drawing_bar_scene(
     hover: Option<DrawingBarHit>,
     scene: &mut Scene,
 ) {
+    /// Helles Grau für gewählte Angaben.
+    const STRONG: Ink = Ink::Drawing(DrawingColor::Gray);
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
     let clip = area(l.x0, l.y0, l.width, l.height);
-    crate::ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
-    let push_ui = |scene: &mut Scene,
-                   x0: f64,
-                   y0: f64,
-                   x1: f64,
-                   y1: f64,
-                   width: f32,
-                   dash: f32,
-                   gap: f32,
-                   ink: Ink| {
-        scene.ui_strokes.push(Stroke {
-            x0: x0 as f32,
-            y0: y0 as f32,
-            x1: x1 as f32,
-            y1: y1 as f32,
-            width,
-            dash,
-            gap,
-            ink,
-            alpha: 255,
-            clip,
-        });
-    };
+    let px = |logical: f64| (logical * l.scale).round() as i64;
+    let hair = l.scale.round().max(1.0) as i64;
+    ui::popup(scene, (l.x0, l.y0, l.width, l.height), l.scale);
+    for x in l.dividers {
+        let line = (x, l.y0 + px(9.0), hair, l.height - 2 * px(9.0));
+        ui::surface(scene, line, l.scale, 0.0, Ink::Axis);
+    }
 
     for &(ix, iy, iw, ih, hit) in &l.items {
         let is_hover = hover == Some(hit);
+        let rect = (ix, iy, iw, ih);
+        let (left, mid) = (ix as f64 + 5.0 * l.scale, iy as f64 + ih as f64 * 0.5);
+        let right = (ix + iw) as f64 - 5.0 * l.scale;
+        if is_hover && !matches!(hit, DrawingBarHit::Color(_)) {
+            ui::surface(scene, rect, l.scale, ui::ROW_RADIUS, Ink::HoverBack);
+        }
         match hit {
             DrawingBarHit::Color(c) => {
                 let chosen = drawing.color == c;
-                let rect = (ix, iy, iw, ih);
+                let mut disc = |diameter: f64, ink: Ink| {
+                    let (x, y) = (ix as f32 + iw as f32 * 0.5, mid as f32);
+                    scene.ui_strokes.push(Stroke {
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                        width: diameter as f32,
+                        dash: 0.0,
+                        gap: 0.0,
+                        ink,
+                        alpha: 255,
+                        clip,
+                    });
+                };
                 if chosen || is_hover {
-                    crate::ui::outlined(
-                        scene,
-                        rect,
-                        l.scale,
-                        10.0,
-                        Ink::PanelBack,
-                        if chosen { Ink::Icon } else { Ink::Accent },
-                    );
+                    let ring = 1.5 * l.scale;
+                    disc(iw as f64, if chosen { STRONG } else { Ink::Edge });
+                    disc(iw as f64 - 2.0 * ring, Ink::PopupBack);
                 }
-                let inset = (3.0 * l.scale).round().max(2.0) as i64;
-                crate::ui::surface(
-                    scene,
-                    crate::ui::inset(rect, inset, inset),
-                    l.scale,
-                    8.0,
-                    Ink::Drawing(c),
-                );
+                disc(12.0 * l.scale, Ink::Drawing(c));
             }
+            // Zeigt die Linie, wie sie jetzt gezeichnet ist.
             DrawingBarHit::ToggleStyle => {
-                if is_hover || drawing.style == LineStyle::Dashed {
-                    scene.overlays.extend(overlay(
-                        ix,
-                        iy,
-                        iw,
-                        ih,
-                        if is_hover {
-                            Ink::HoverBack
-                        } else {
-                            Ink::ActiveCell
-                        },
-                    ));
-                }
-                let pad = (5.0 * l.scale).round();
-                let cy = iy as f64 + ih as f64 * 0.5;
                 let (dash, gap) = match drawing.style {
                     LineStyle::Solid => (0.0, 0.0),
-                    LineStyle::Dashed => ((4.0 * l.scale) as f32, (3.0 * l.scale) as f32),
+                    LineStyle::Dashed => (4.0 * l.scale, 2.0 * l.scale),
                 };
-                push_ui(
-                    scene,
-                    ix as f64 + pad,
-                    cy,
-                    (ix + iw) as f64 - pad,
-                    cy,
-                    (1.75 * l.scale).max(1.0) as f32,
-                    dash,
-                    gap,
-                    Ink::Crosshair,
-                );
+                scene.ui_strokes.push(Stroke {
+                    x0: left as f32,
+                    y0: mid as f32,
+                    x1: right as f32,
+                    y1: mid as f32,
+                    width: (1.5 * l.scale).max(1.0) as f32,
+                    dash: dash as f32,
+                    gap: gap as f32,
+                    ink: STRONG,
+                    alpha: 255,
+                    clip,
+                });
             }
+            // Dünne und dicke Linie untereinander, die gewählte hell.
             DrawingBarHit::ToggleWidth => {
-                if is_hover || drawing.width == StrokeWidth::Medium {
-                    scene.overlays.extend(overlay(
-                        ix,
-                        iy,
-                        iw,
-                        ih,
-                        if is_hover {
-                            Ink::HoverBack
-                        } else {
-                            Ink::ActiveCell
-                        },
-                    ));
-                }
-                let text = match drawing.width {
-                    StrokeWidth::Thin => "1px",
-                    StrokeWidth::Medium => "2px",
-                };
-                let tw = i64::from(l.metrics.box_width(text, l.scale));
-                let th = i64::from(l.metrics.box_height(l.scale));
-                let style = if is_hover || drawing.width == StrokeWidth::Medium {
-                    TextStyle::Crosshair
-                } else {
-                    TextStyle::Strong
-                };
-                if let (Ok(left), Ok(top)) = (
-                    i32::try_from(ix + (iw - tw) / 2),
-                    i32::try_from(iy + (ih - th) / 2),
-                ) {
-                    scene.labels.push(Label {
-                        face: Default::default(),
-                        text: text.to_owned(),
-                        left,
-                        top,
-                        style,
-                        clip: area(ix, iy, iw, ih),
-                    });
+                let (x, w) = (left.round() as i64, (right - left).round() as i64);
+                for (width, y, h) in [
+                    (StrokeWidth::Thin, -5.0, 1.0),
+                    (StrokeWidth::Medium, 1.0, 3.0),
+                ] {
+                    let ink = if drawing.width == width {
+                        STRONG
+                    } else {
+                        Ink::Edge
+                    };
+                    let line = (x, mid.round() as i64 + px(y), w, px(h).max(1));
+                    ui::surface(scene, line, l.scale, 1.5, ink);
                 }
             }
             DrawingBarHit::Delete => {
-                if is_hover {
-                    scene
-                        .overlays
-                        .extend(overlay(ix, iy, iw, ih, Ink::HoverBack));
-                }
-                // Kompaktes Papierkorb-/Kreuz-Symbol in gedimmtem Rot beim Überfahren.
                 let ink = if is_hover {
                     Ink::Drawing(DrawingColor::Red)
                 } else {
-                    Ink::Crosshair
+                    Ink::Icon
                 };
-                let cx = ix as f64 + iw as f64 * 0.5;
-                let cy = iy as f64 + ih as f64 * 0.5;
-                let r = (4.5 * l.scale).max(3.0);
-                let sw = (1.5 * l.scale).max(1.0) as f32;
-                push_ui(scene, cx - r, cy - r, cx + r, cy + r, sw, 0.0, 0.0, ink);
-                push_ui(scene, cx + r, cy - r, cx - r, cy + r, sw, 0.0, 0.0, ink);
+                draw_rail_icon(scene, rect, RailHit::Delete, false, ink, l.scale, clip);
             }
         }
     }
@@ -2464,11 +2419,11 @@ mod tests {
 
     #[test]
     fn duration_formats_cleanly() {
-        assert_eq!(format_duration(45), "45s");
-        assert_eq!(format_duration(900), "15m");
-        assert_eq!(format_duration(8100), "2h 15m");
-        assert_eq!(format_duration(90_000), "1 T 1h");
-        assert_eq!(format_duration(-172_800), "2 T");
+        assert_eq!(format_duration(45), "45 s");
+        assert_eq!(format_duration(900), "15 min");
+        assert_eq!(format_duration(8100), "2 h 15 min");
+        assert_eq!(format_duration(90_000), "1 Tag 1 h");
+        assert_eq!(format_duration(-172_800), "2 Tage");
     }
 
     #[test]
@@ -2574,6 +2529,49 @@ mod tests {
             &layer,
         );
         assert!(!scene.strokes.is_empty());
+    }
+
+    /// In einer schmalen Rasterzelle bleibt das Ergebnis stehen, nur die
+    /// Dauer wird knapper (Codex Gestaltung R2).
+    #[test]
+    fn a_narrow_cell_still_shows_the_measured_change() {
+        let bars = sample_bars(60);
+        let index = TimeIndex::new(&bars, TimeZone::UTC, 300);
+        let shown = |width: u32| -> Vec<String> {
+            let layout = ChartLayout::new(width, 320, 1.0, METRICS, 7);
+            let view = Viewport::start(&bars, layout.plot, 1.0, 0.25);
+            let (a, b) = (&bars[30], &bars[50]);
+            let layer = DrawingLayer {
+                bar_seconds: 300,
+                drawings: &[],
+                draft: None,
+                selected: None,
+                hovered: None,
+                measure: Some(MeasureOverlay {
+                    a: Anchor {
+                        time: a.time,
+                        price: a.close,
+                    },
+                    b: Anchor {
+                        time: b.time,
+                        price: b.close,
+                    },
+                }),
+                magnet_snap: None,
+                hidden: false,
+            };
+            let format = PriceFormat::Decimal(2);
+            let mut scene = Scene::default();
+            let labels = draw_layer(
+                &mut scene, &bars, &view, &layout, &index, METRICS, format, &layer,
+            );
+            labels.plot.into_iter().map(|(_, l)| l.text).collect()
+        };
+        let wide = shown(800);
+        assert_eq!(wide[1], "20 Kerzen · 1 h 40 min");
+        for (width, second) in [(240, "20 Kerzen · 1h 40m"), (200, "20 Kerzen")] {
+            assert_eq!(shown(width), [wide[0].as_str(), second], "{width}");
+        }
     }
 
     #[test]

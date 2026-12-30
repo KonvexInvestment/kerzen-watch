@@ -1,18 +1,19 @@
 //! Notizen eines Tickers im Fenster. Nur eine sichtbare Notiz wird auf
 //! Änderungen geprüft. Der Umbruch bleibt pro Breite und Fassung erhalten.
-use super::panel::{Action, Canvas, Hits, contains};
+use super::panel::{Action, Canvas, Control, Hits, PAD, REACH, box_to, contains};
 use super::*;
 use crate::research::{self, Ticker};
 use kw_core::{Face, Ink, Scene, topbar::UiBox, ui};
 
-/// Kleine Seite mit zwei Textzeilen. Vollständig gezeichnet, kein Systemfont.
+/// Kleine Seite mit zwei Textzeilen, ohne Notiz blasser und mit Plus.
+/// Vollständig gezeichnet, kein Systemfont.
 pub(super) fn note_icon(scene: &mut Scene, rect: UiBox, scale: f64, hover: bool, filled: bool) {
     let (x, y, w, h) = rect;
     let px = |n: f64| (n * scale).round().max(1.) as i64;
-    let ink = if hover || filled {
-        Ink::Accent
-    } else {
-        Ink::Icon
+    let ink = match (hover, filled) {
+        (true, _) => Ink::Crosshair,
+        (false, true) => Ink::Icon,
+        (false, false) => Ink::Edge,
     };
     let (left, top) = (x + (w - px(12.)) / 2, y + (h - px(15.)) / 2);
     if hover {
@@ -20,8 +21,8 @@ pub(super) fn note_icon(scene: &mut Scene, rect: UiBox, scale: f64, hover: bool,
             scene,
             (x, y + (h - px(23.)) / 2, w, px(23.)),
             scale,
-            5.,
-            Ink::ActiveCell,
+            ui::ROW_RADIUS,
+            Ink::HoverBack,
         );
     }
     ui::outlined(
@@ -115,7 +116,7 @@ pub(super) fn sidebar_notes(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Company,
-    Heading(TextStyle),
+    Heading,
     Text,
     Source(usize),
     Gap,
@@ -124,7 +125,7 @@ enum Kind {
 impl Kind {
     fn face(self) -> Face {
         match self {
-            Self::Company | Self::Heading(_) => Face::Title,
+            Self::Company | Self::Heading => Face::Title,
             _ => Face::Body,
         }
     }
@@ -239,18 +240,11 @@ impl Research {
                 if !self.rows.is_empty() {
                     self.rows.push((Kind::Gap, String::new()));
                 }
-                let style = if h.trim().eq_ignore_ascii_case("Bull Case") {
-                    TextStyle::Up
-                } else if h.trim().eq_ignore_ascii_case("Bear Case") {
-                    TextStyle::Down
-                } else {
-                    TextStyle::Strong
-                };
-                (Kind::Heading(style), h)
+                (Kind::Heading, h)
             } else if let Some(h) = line.strip_prefix("# ") {
                 (Kind::Company, h)
             } else if let Some((label, host, _)) = research::source(line) {
-                link = format!("{label}  ·  {host}");
+                link = format!("{label} ({host})");
                 (Kind::Source(index), link.as_str())
             } else {
                 (Kind::Text, line)
@@ -259,7 +253,7 @@ impl Research {
                 &mut fonts,
                 body,
                 kind.face(),
-                (width - 54).max(10) as f32,
+                (width - 2 * PAD - 6).max(10) as f32,
             ) {
                 self.rows.push((kind, part));
             }
@@ -268,51 +262,41 @@ impl Research {
 
     pub fn draw(&mut self, c: &mut Canvas, first: &mut usize) {
         let w = c.width;
-        let compact = w < 510;
-        let title = if compact {
-            self.ticker.name().to_owned()
+        c.button((w - 34, 10, 28, 28), "×", Action::Close, false);
+        let edit = if matches!(self.document, Ok(None)) {
+            "Anlegen"
         } else {
-            format!("Research für {}", self.ticker.name())
+            "Bearbeiten"
         };
-        c.text((18, 6, w - 278, 36), &title, Face::Title, TextStyle::Strong);
-        c.button((w - 43, 10, 30, 26), "×", Action::Close, false);
-        c.button(
-            (w - 148, 10, 96, 26),
-            if matches!(self.document, Ok(None)) {
-                "Anlegen"
-            } else {
-                "Bearbeiten"
-            },
-            Action::EditResearch,
-            true,
-        );
-        c.button(
-            (w - 247, 10, 90, 26),
-            "Neu laden",
-            Action::ReloadResearch,
-            false,
-        );
-        c.area((1, 48, w - 2, 1), Ink::Axis, 0.);
+        let rect = box_to(w - 46 - REACH, 10, 28, edit);
+        c.control(rect, edit, Action::EditResearch, Control::Primary);
+        let rect = box_to(rect.0 - REACH - 4, 10, 28, "Neu laden");
+        c.button(rect, "Neu laden", Action::ReloadResearch, false);
+        let room = rect.0 - PAD - 4;
+        let long = format!("Notiz zu {}", self.ticker.name());
+        let title = if kw_core::ui::ui_width(&long, Face::Title) <= room as f64 {
+            &long
+        } else {
+            self.ticker.name()
+        };
+        c.fitted((PAD, 6, room, 36), title, Face::Title, TextStyle::Strong);
+        c.area((PAD, 48, w - 2 * PAD, 1), Ink::Axis, 0.);
         self.layout(w);
         let empty = matches!(&self.document, Ok(None))
             || matches!(&self.document,Ok(Some(s)) if s.trim().is_empty());
         let banner = self.message.or(if empty {
-            Some("Noch keine Notiz. Im Editor kannst du die Vorlage ausfüllen.")
+            Some("Noch keine Notiz. „Anlegen“ öffnet eine Vorlage im Editor.")
         } else {
             None
         });
         let start = if let Some(text) = banner {
-            c.text(
-                (18, 51, w - 34, 28),
-                text,
-                Face::Caption,
-                if self.message.is_some() {
-                    TextStyle::Down
-                } else {
-                    TextStyle::Accent
-                },
-            );
-            82
+            let style = if self.message.is_some() {
+                TextStyle::Drawing(kw_core::DrawingColor::Amber)
+            } else {
+                TextStyle::Normal
+            };
+            c.fitted((PAD, 52, w - 2 * PAD, 28), text, Face::Caption, style);
+            84
         } else {
             58
         };
@@ -321,45 +305,29 @@ impl Research {
         *first = (*first).min(self.rows.len().saturating_sub(visible));
         for (k, (kind, line)) in self.rows.iter().skip(*first).take(visible).enumerate() {
             let y = start + k as i64 * h;
-            let row = (27, y, w - 48, h);
-            match *kind {
-                Kind::Gap => (),
-                Kind::Company => c.text(row, line, kind.face(), TextStyle::Strong),
-                Kind::Heading(style) => {
-                    let ink = match style {
-                        TextStyle::Up => Ink::LastPrice(kw_core::Direction::Up),
-                        TextStyle::Down => Ink::LastPrice(kw_core::Direction::Down),
-                        _ => Ink::Accent,
-                    };
-                    c.area((15, y + 3, 3, h - 6), ink, 1.);
-                    c.text(row, line, kind.face(), style);
-                }
-                Kind::Text => c.text(row, line, kind.face(), TextStyle::Normal),
+            let row = (PAD, y, w - 2 * PAD, h);
+            let style = match *kind {
+                Kind::Gap => continue,
+                Kind::Company | Kind::Heading => TextStyle::Strong,
+                Kind::Text => TextStyle::Normal,
                 Kind::Source(n) => {
-                    let rect = (16, y, w - 32, h);
-                    let hover = c.target(rect, Action::Source(n));
-                    if hover {
-                        c.area(rect, Ink::HoverBack, 4.);
+                    let rect = (REACH, y, w - 2 * REACH, h);
+                    if c.target(rect, Action::Source(n)) {
+                        c.area(rect, Ink::HoverBack, ui::ROW_RADIUS);
+                        TextStyle::Strong
+                    } else {
+                        TextStyle::Accent
                     }
-                    c.text(
-                        row,
-                        line,
-                        kind.face(),
-                        if hover {
-                            TextStyle::Crosshair
-                        } else {
-                            TextStyle::Accent
-                        },
-                    );
                 }
-            }
+            };
+            c.text(row, line, kind.face(), style);
         }
         let hint = if self.market_first.is_some() {
-            "Esc zur Marktübersicht"
-        } else if compact || (w < 640 && self.rows.len() > visible) {
-            "Esc zum Chart"
+            "Esc führt zur Marktübersicht."
+        } else if w < 600 {
+            "Esc führt zum Chart."
         } else {
-            "Esc zum Chart     Gespeicherte Änderungen erscheinen automatisch."
+            "Esc führt zum Chart. Gespeicherte Änderungen erscheinen von selbst."
         };
         c.footer(*first, visible, self.rows.len(), hint);
     }
@@ -388,12 +356,12 @@ mod tests {
         assert!(
             view.rows
                 .iter()
-                .any(|(k, _)| *k == Kind::Heading(TextStyle::Up))
+                .any(|(k, s)| *k == Kind::Heading && s == "Bull Case")
         );
         assert!(
             view.rows
                 .iter()
-                .any(|(k, _)| *k == Kind::Heading(TextStyle::Down))
+                .any(|(k, s)| *k == Kind::Heading && s == "Bear Case")
         );
     }
 }

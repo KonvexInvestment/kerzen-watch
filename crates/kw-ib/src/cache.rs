@@ -48,12 +48,21 @@ pub const SERIES_DIR: &str = "kerzen";
 /// So lange bleibt eine Reihe ohne neues Speichern liegen.
 pub const SERIES_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
-/// Eine Reihe: Kontrakt, Kerzengröße, nur reguläre Handelszeit.
+/// EARLY hat dieselbe conId und denselben useRTH-Wert wie SMART mit ETH.
+/// Die beiden Sitzungen dürfen weder ein Abo noch eine Cache-Datei teilen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeriesHours {
+    Regular,
+    Full,
+    Early,
+}
+
+/// Eine Reihe aus Kontrakt, Kerzengröße und Handelssitzung.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SeriesKey {
     pub con_id: i64,
     pub bar_size: BarSize,
-    pub use_rth: bool,
+    pub hours: SeriesHours,
     /// Fortlaufender Futures-Chart ([`crate::continuous`]): `con_id` ist der
     /// aktuelle Kontrakt, davor liegen die zurückgerechneten Vormonate. Eine
     /// eigene Reihe neben der rohen desselben Kontrakts; rollt die App auf
@@ -62,13 +71,37 @@ pub struct SeriesKey {
 }
 
 impl SeriesKey {
+    pub fn new(instrument: &Instrument, bar_size: BarSize, use_rth: bool) -> Self {
+        let hours = if instrument.is_early() {
+            SeriesHours::Early
+        } else if use_rth {
+            SeriesHours::Regular
+        } else {
+            SeriesHours::Full
+        };
+        Self {
+            con_id: instrument.con_id,
+            bar_size,
+            hours,
+            continuous: false,
+        }
+    }
+
+    pub fn use_rth(&self) -> bool {
+        self.hours == SeriesHours::Regular
+    }
+
     /// Name der Datei ohne Endung, zugleich Schlüssel im Dateiinhalt.
     pub fn name(&self) -> String {
         format!(
             "{}-{}-{}{}",
             self.con_id,
             self.bar_size.as_str(),
-            if self.use_rth { "rth" } else { "voll" },
+            match self.hours {
+                SeriesHours::Regular => "rth",
+                SeriesHours::Full => "voll",
+                SeriesHours::Early => "early",
+            },
             if self.continuous { "-fort" } else { "" }
         )
     }
@@ -475,7 +508,7 @@ pub(crate) mod tests {
         let key = SeriesKey {
             con_id: 756_733,
             bar_size: BarSize::M5,
-            use_rth: true,
+            hours: SeriesHours::Regular,
             continuous: false,
         };
         assert_eq!(key.name(), "756733-5m-rth");
@@ -498,7 +531,7 @@ pub(crate) mod tests {
         assert_eq!(cache.load_series(&key), Some(series.clone()));
         // Eine Datei unter falschem Namen gilt nicht.
         let other = SeriesKey {
-            use_rth: false,
+            hours: SeriesHours::Full,
             ..key
         };
         std::fs::copy(cache.series_path(&key), cache.series_path(&other)).unwrap();
@@ -572,7 +605,7 @@ pub(crate) mod tests {
         let key = SeriesKey {
             con_id: 1,
             bar_size: BarSize::M1,
-            use_rth: false,
+            hours: SeriesHours::Full,
             continuous: false,
         };
         let bars = vec![Bar {

@@ -23,6 +23,19 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+# Nur der Mac stellt bei eingeschaltetem Fernzugriff eine lokale Leseschnittstelle bereit.
+[target.'cfg(target_os = "macos")'.dependencies]
+flate2 = "1"
+getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+qrcodegen = "1.8"
+ring = "0.17"
+serde_urlencoded = "0.7"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
+
 # Windows: ohne Konsolenfenster gebaut, Ausgabe in die Konsole des Aufrufers.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

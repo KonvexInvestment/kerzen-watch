@@ -72,8 +72,18 @@ pub struct Palette {
     pub hover_back: Srgb8,
     /// Hintergrund gewählter Schaltflächen, aktiver Reiter und Eingabefelder.
     pub active_cell: Srgb8,
-    /// Akzentfarbe für aktive Werkzeuge, Fokusrahmen und Unterstreichungen.
+    /// Grund schwebender Menüs, Dialoge und Hinweise ([`Ink::PopupBack`]).
+    pub popup_back: Srgb8,
+    /// Feine Kante um Menüs, Dialoge und Eingabefelder ([`Ink::Edge`]).
+    pub edge: Srgb8,
+    /// Akzentfarbe: Fokus, eingeschaltete Schalter und die eine
+    /// Hauptaktion eines Dialogs. Auswahl zeigt [`Palette::active_cell`].
     pub accent: Srgb8,
+    /// Zurückgenommener Text: Hinweise, Tastenkürzel, Gesperrtes.
+    pub text_faint: Srgb8,
+    /// Hinterlegte Kursänderung ([`Ink::Change`]), steigend und fallend.
+    pub change_up: Srgb8,
+    pub change_down: Srgb8,
     /// Preislinien: verkaufte Puts, verkaufte Calls, gekaufte Optionen,
     /// Einstand, eigene Linien.
     pub short_put: Srgb8,
@@ -95,22 +105,27 @@ pub struct Palette {
 impl Default for Palette {
     fn default() -> Palette {
         Palette {
-            background: Srgb8::new(0x0c, 0x0f, 0x16),
+            background: Srgb8::new(0x0e, 0x10, 0x14),
             up: Srgb8::new(0x33, 0xd3, 0xaa),
             down: Srgb8::new(0xff, 0x68, 0x7f),
             flat: Srgb8::new(0xb4, 0xbf, 0xd2),
-            text: Srgb8::new(0xa0, 0xac, 0xc1),
-            text_strong: Srgb8::new(0xed, 0xf2, 0xfc),
-            axis: Srgb8::new(0x28, 0x2f, 0x40),
-            crosshair: Srgb8::new(0x84, 0x93, 0xac),
-            label_back: Srgb8::new(0x30, 0x3a, 0x4f),
-            weekend_back: Srgb8::new(0x12, 0x1c, 0x2b),
-            extended_back: Srgb8::new(0x11, 0x18, 0x27),
-            grid: Srgb8::new(0x19, 0x1f, 0x2c),
-            panel_back: Srgb8::new(0x13, 0x18, 0x22),
-            hover_back: Srgb8::new(0x22, 0x2b, 0x3c),
-            active_cell: Srgb8::new(0x23, 0x33, 0x56),
+            text: Srgb8::new(0xa3, 0xa9, 0xb4),
+            text_strong: Srgb8::new(0xf1, 0xf3, 0xf6),
+            text_faint: Srgb8::new(0x72, 0x79, 0x85),
+            axis: Srgb8::new(0x26, 0x2a, 0x31),
+            crosshair: Srgb8::new(0x84, 0x8b, 0x97),
+            label_back: Srgb8::new(0x30, 0x35, 0x3e),
+            weekend_back: Srgb8::new(0x13, 0x1a, 0x25),
+            extended_back: Srgb8::new(0x12, 0x16, 0x1e),
+            grid: Srgb8::new(0x1a, 0x1d, 0x23),
+            panel_back: Srgb8::new(0x13, 0x16, 0x1b),
+            popup_back: Srgb8::new(0x17, 0x1a, 0x20),
+            edge: Srgb8::new(0x35, 0x3b, 0x45),
+            hover_back: Srgb8::new(0x20, 0x24, 0x2b),
+            active_cell: Srgb8::new(0x2b, 0x30, 0x39),
             accent: Srgb8::new(0x8b, 0xb1, 0xff),
+            change_up: Srgb8::new(0x12, 0x2e, 0x29),
+            change_down: Srgb8::new(0x38, 0x1e, 0x26),
             short_put: Srgb8::new(0xff, 0xb7, 0x4d),
             short_call: Srgb8::new(0xb3, 0x9d, 0xdb),
             long_option: Srgb8::new(0x81, 0xd4, 0xfa),
@@ -143,24 +158,33 @@ impl Palette {
         }
     }
 
-    /// Echtes Schwarz für OLED-Bildschirme: Hintergrund `#000000`, Kästen
-    /// und Trennlinien dunkelgrau, damit sie sich vom Grund abheben; Kerzen,
-    /// Texte und Linien wie im Standard, nur die erwartete Bewegung etwas
-    /// heller, damit das ruhige Violett auf Schwarz nicht versinkt.
+    /// Echtes Schwarz für OLED-Bildschirme: Chart, Leisten, Menüs und
+    /// Dialoge liegen alle auf `#000000`; Bereiche trennt nur eine feine
+    /// Kante. Grautöne ohne Farbstich bleiben Auswahl, Hover und Kästen
+    /// vorbehalten. Kerzen und Linien sind wie im Standard, nur die
+    /// erwartete Bewegung ist etwas heller, damit das ruhige Violett auf
+    /// Schwarz nicht versinkt.
     pub fn black() -> Palette {
+        const BLACK: Srgb8 = Srgb8::new(0x00, 0x00, 0x00);
         Palette {
-            background: Srgb8::new(0x00, 0x00, 0x00),
-            axis: Srgb8::new(0x24, 0x29, 0x36),
-            label_back: Srgb8::new(0x22, 0x28, 0x34),
-            weekend_back: Srgb8::new(0x0c, 0x10, 0x18),
-            extended_back: Srgb8::new(0x09, 0x0d, 0x14),
-            grid: Srgb8::new(0x13, 0x16, 0x1d),
-            panel_back: Srgb8::new(0x09, 0x0b, 0x10),
-            hover_back: Srgb8::new(0x19, 0x1f, 0x2b),
-            active_cell: Srgb8::new(0x1c, 0x2b, 0x47),
-            accent: Srgb8::new(0x8b, 0xb1, 0xff),
+            background: BLACK,
+            panel_back: BLACK,
+            popup_back: BLACK,
+            text: Srgb8::new(0x9a, 0xa0, 0xa9),
+            text_strong: Srgb8::new(0xf5, 0xf6, 0xf8),
+            text_faint: Srgb8::new(0x6b, 0x70, 0x79),
+            axis: Srgb8::new(0x1f, 0x21, 0x26),
+            edge: Srgb8::new(0x34, 0x37, 0x3d),
+            crosshair: Srgb8::new(0x7f, 0x85, 0x8f),
+            label_back: Srgb8::new(0x26, 0x29, 0x2e),
+            weekend_back: Srgb8::new(0x0a, 0x0e, 0x15),
+            extended_back: Srgb8::new(0x08, 0x0a, 0x0e),
+            grid: Srgb8::new(0x12, 0x13, 0x16),
+            hover_back: Srgb8::new(0x16, 0x18, 0x1b),
+            active_cell: Srgb8::new(0x24, 0x27, 0x2c),
+            change_up: Srgb8::new(0x08, 0x24, 0x1d),
+            change_down: Srgb8::new(0x2e, 0x13, 0x19),
             expected_move: Srgb8::new(0xa3, 0x93, 0xd6),
-            series_line: Srgb8::new(0x5b, 0x9b, 0xd5),
             ..Palette::default()
         }
     }
@@ -185,9 +209,11 @@ impl Palette {
             Ink::Grid => self.grid,
             Ink::LastPrice(direction) => self.of(direction),
             Ink::PanelBack => self.panel_back,
+            Ink::PopupBack => self.popup_back,
+            Ink::Edge => self.edge,
             Ink::Icon => self.text,
-            Ink::Change(Direction::Up) => Srgb8::new(0x10, 0x33, 0x30),
-            Ink::Change(Direction::Down) => Srgb8::new(0x3d, 0x20, 0x2d),
+            Ink::Change(Direction::Up) => self.change_up,
+            Ink::Change(Direction::Down) => self.change_down,
             Ink::Change(Direction::Flat) => self.hover_back,
             Ink::HoverBack => self.hover_back,
             Ink::ActiveCell => self.active_cell,
@@ -236,6 +262,7 @@ impl Palette {
     pub fn text_of(&self, style: TextStyle) -> Srgb8 {
         match style {
             TextStyle::Normal => self.text,
+            TextStyle::Faint => self.text_faint,
             TextStyle::Strong | TextStyle::Crosshair => self.text_strong,
             TextStyle::Up => self.up,
             TextStyle::Down => self.down,
@@ -263,6 +290,36 @@ mod tests {
     }
 
     #[test]
+    fn text_is_readable_on_every_ground() {
+        // Kontrast nach WCAG 2: Text 4,5:1, zurückgenommener Text 3:1.
+        let luminance = |c: Srgb8| {
+            let [r, g, b, _] = c.linear();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let contrast = |a: Srgb8, b: Srgb8| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for theme in Theme::ALL {
+            let p = Palette::of_theme(theme);
+            for ground in [
+                p.background,
+                p.panel_back,
+                p.popup_back,
+                p.hover_back,
+                p.active_cell,
+            ] {
+                for text in [p.text, p.text_strong, p.up, p.down, p.accent] {
+                    assert!(contrast(text, ground) >= 4.5, "{theme:?} {text:?}");
+                }
+            }
+            for ground in [p.background, p.panel_back, p.popup_back, p.hover_back] {
+                assert!(contrast(p.text_faint, ground) >= 3.0, "{theme:?}");
+            }
+        }
+    }
+
+    #[test]
     fn directions_have_distinct_colours() {
         let p = Palette::default();
         let all = [p.background, p.up, p.down, p.flat];
@@ -283,11 +340,18 @@ mod tests {
         assert_eq!(p.background.linear(), [0.0, 0.0, 0.0, 1.0]);
         let s = Palette::of_theme(Theme::Standard);
         assert_eq!(s, Palette::default());
-        assert_eq!(
-            (p.up, p.down, p.text, p.crosshair),
-            (s.up, s.down, s.text, s.crosshair)
-        );
+        assert_eq!((p.up, p.down, p.accent), (s.up, s.down, s.accent));
         assert_ne!(p.label_back, p.axis);
+        // Auch Leisten, Menüs und Dialoge sind echtes Schwarz.
+        for ink in [Ink::Background, Ink::PanelBack, Ink::PopupBack] {
+            assert_eq!(p.ink(ink).rgba(), [0, 0, 0, 255], "{ink:?}");
+        }
+        // Die verbleibenden Grautöne haben keinen sichtbaren Farbstich.
+        for ink in [Ink::Axis, Ink::Edge, Ink::HoverBack, Ink::ActiveCell] {
+            let c = p.ink(ink);
+            let spread = c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b);
+            assert!(spread <= 10, "{ink:?}");
+        }
     }
 
     #[test]
@@ -355,14 +419,12 @@ mod tests {
         for style in [TextStyle::Normal, TextStyle::Strong, TextStyle::Crosshair] {
             assert!(!candles.contains(&p.text_of(style)), "{style:?}");
         }
-        // Chrom-Ebenen unterscheiden sich vom Chart-Hintergrund und voneinander.
-        let chrome = [
-            p.background,
-            p.panel_back,
-            p.hover_back,
-            p.active_cell,
-            p.accent,
-        ];
+        // Hover, Auswahl, Kante und Akzent heben sich von jedem Grund und
+        // voneinander ab. Im Schwarz sind Chart und Leisten derselbe Grund.
+        assert!(!candles[1..].contains(&p.panel_back));
+        let chrome = [p.panel_back, p.hover_back, p.active_cell, p.edge, p.accent];
+        assert!(!chrome[1..].contains(&p.background));
+        assert!(!chrome[1..].contains(&p.popup_back));
         for (i, a) in chrome.iter().enumerate() {
             for b in &chrome[i + 1..] {
                 assert_ne!(a, b);

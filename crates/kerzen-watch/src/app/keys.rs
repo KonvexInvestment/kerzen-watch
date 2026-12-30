@@ -46,8 +46,8 @@ impl ChartWindow {
             if self.close_context_menu() {
                 return None;
             }
-            if self.close_indicator_menu() {
-                return None;
+            if self.indicators_open {
+                return self.library_key(&event.logical_key, event.repeat);
             }
             if self.close_chart_style_menu() {
                 return None;
@@ -251,7 +251,7 @@ impl ChartWindow {
                         self.hover_search = None;
                         self.want_frame();
                         return self
-                            .toggle_indicator(indicator, true)
+                            .toggle_indicator(indicator)
                             .then_some(ListAction::Indicators);
                     }
                     Some(wish) => {
@@ -338,10 +338,10 @@ pub(super) fn step_menu<T: Copy + PartialEq>(
 }
 
 impl ChartWindow {
-    /// Taste bei offenem Menü der Darstellung oder „Indikatoren“
-    /// ([`step_menu`]). Darstellung: Enter übernimmt die Art für die aktive
-    /// Zelle und schließt. Indikatoren: Enter schaltet die Art um, das Menü
-    /// bleibt offen, weil oft mehrere gewählt werden. `Some`, wenn die
+    /// Im Darstellungsmenü übernimmt Enter die markierte Darstellung und
+    /// schließt das Menü ([`step_menu`]). In der Bibliothek schaltet Enter
+    /// die markierte Variante um und lässt die Liste für weitere Einträge
+    /// offen ([`Self::library_key`]). `Some`, wenn die
     /// Taste verbraucht ist, mit der Folge für die App.
     ///
     /// `repeat`: Die Taste wird gehalten. Ein wiederholtes Enter wird
@@ -373,16 +373,7 @@ impl ChartWindow {
             });
         }
         if self.indicators_open {
-            let mut mark = self.hover_indicator;
-            let used = step_menu(key, &Indicator::MENU, &mut mark, None)?;
-            self.hover_indicator = mark;
-            self.want_frame();
-            return Some(match used {
-                MenuKey::Used => None,
-                MenuKey::Chosen(indicator) => self
-                    .toggle_indicator(indicator, false)
-                    .then_some(ListAction::Indicators),
-            });
+            return Some(self.library_key(key, repeat));
         }
         None
     }
@@ -397,13 +388,15 @@ pub enum Shortcut {
     ToggleList,
     /// Menü der Einstellungen auf oder zu (Befehl bzw. Strg + Komma).
     Settings,
+    /// Indikatorenbibliothek für den aktiven Chart.
+    Indicators,
     /// Letzte Zeichenänderung rückgängig machen (Befehl/Strg + Z).
     Undo,
     /// Rückgängig gemachte Zeichenänderung wiederholen (Befehl+Shift+Z / Strg+Y / Strg+Shift+Z).
     Redo,
 }
 
-/// Befehl + N, W, L, Komma, Z (und Shift+Z) am Mac, sonst Strg + N, W, L,
+/// Befehl + N, W, L, I, Komma, Z (und Shift+Z) am Mac, sonst Strg + N, W, L, I,
 /// Komma, Z, Y (und Shift+Z); ohne Wiederholung.
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
@@ -443,6 +436,7 @@ pub(super) fn shortcut_for(
         Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("l") => Some(Shortcut::ToggleList),
         Key::Character(k) if k == "," => Some(Shortcut::Settings),
+        Key::Character(k) if k.eq_ignore_ascii_case("i") => Some(Shortcut::Indicators),
         Key::Character(k) if k.eq_ignore_ascii_case("z") => Some(Shortcut::Undo),
         Key::Character(k) if !mac && k.eq_ignore_ascii_case("y") => Some(Shortcut::Redo),
         _ => None,

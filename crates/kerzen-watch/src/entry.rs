@@ -28,9 +28,8 @@ use kw_ib::select::InstrumentSpec;
 pub const MAX_LEN: usize = 12;
 /// Zeichen vor einem getippten Indikator.
 pub const INDICATOR_MARK: char = '/';
-/// Längste Eingabe eines Indikators, etwa `/bollinger 200 2.5` (Codex
-/// Indikatoren R1).
-pub const MAX_INDICATOR_LEN: usize = 24;
+/// Platz auch für vier vierstellige Perioden bei StochRSI.
+pub const MAX_INDICATOR_LEN: usize = 32;
 /// Längste Eingabe einer Formel, etwa `(AAPL+MSFT+GOOGL)/3`.
 pub const MAX_FORMULA_LEN: usize = 48;
 /// Höchstens so viele Treffer der Suche unter der Eingabe.
@@ -39,13 +38,14 @@ pub const MAX_CHOICES: usize = 8;
 /// Ein Treffer der Tickersuche.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    /// Eine Zeile wie `AAPL  STK NASDAQ  APPLE INC`.
+    /// Eine Zeile wie `AAPL  Aktie · NASDAQ  APPLE INC`; zwei Leerzeichen
+    /// trennen die Spalten ([`kw_core::SearchDropdownLayout`]).
     pub text: String,
     pub wish: Wish,
 }
 
-/// Höchstens so viele Zeichen je Trefferzeile.
-const CHOICE_WIDTH: usize = 44;
+/// Höchstens so viele Zeichen des Namens je Trefferzeile.
+const NAME_WIDTH: usize = 30;
 
 /// Ein Treffer der Suche als Zeile mit Ziel; `None`, wenn der Chart die Art
 /// nicht zeigt.
@@ -56,7 +56,7 @@ const CHOICE_WIDTH: usize = 44;
 ///   (Codex Paket 2 R1).
 /// - Index, den die App als Symbol kennt (`SPX`), und Index, auf den sie
 ///   den vorderen Future kennt (`ES`): das Symbol; die Zeile nennt dann
-///   `FUT`.
+///   „Future“.
 /// - Sonst der Kontrakt über seine Nummer.
 pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
     let by_number = m.spec()?;
@@ -82,13 +82,78 @@ pub fn choice_of(m: &SymbolMatch) -> Option<Choice> {
             },
         ),
     };
-    let text = format!(
-        "{:<9} {:<3} {:<8} {}",
-        m.symbol, kind, m.primary_exchange, m.description
-    );
     Some(Choice {
-        text: cut_at_word(text.trim_end(), CHOICE_WIDTH),
+        text: choice_text(&m.symbol, kind, &m.primary_exchange, &m.description),
         wish,
+    })
+}
+
+/// Spalten einer Trefferzeile: Symbol, Art mit Börse, Name.
+fn choice_text(symbol: &str, kind: &str, exchange: &str, name: &str) -> String {
+    let kind = kind_name(kind);
+    let exchange = exchange.trim();
+    let kind = if exchange.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind} · {exchange}")
+    };
+    // Zwei Leerzeichen trennen Spalten, im Namen steht deshalb nur eines.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{symbol}  {kind}  {}", cut_at_word(&name, NAME_WIDTH))
+        .trim_end()
+        .to_owned()
+}
+
+/// Art eines Kontrakts in Worten; IB führt auch ETFs als `STK`. Eine
+/// unbekannte Art bleibt, wie IB sie nennt.
+fn kind_name(sec_type: &str) -> &str {
+    match sec_type {
+        "STK" => "Aktie",
+        "IND" => "Index",
+        "FUT" => "Future",
+        other => other,
+    }
+}
+
+/// Bei exaktem US-Aktientreffer eine zweite Zeile für den IB-Wochenendmarkt.
+/// Ob IB dieses Papier dort führt, entscheidet erst die Kontraktabfrage.
+pub fn search_choices(query: &str, matches: &[SymbolMatch]) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    let mut offered = false;
+    for m in matches {
+        let Some(choice) = choice_of(m) else { continue };
+        choices.push(choice);
+        if !offered
+            && m.sec_type == "STK"
+            && m.currency == "USD"
+            && m.symbol.eq_ignore_ascii_case(query)
+            && let Some(wish) = early_stock(query)
+        {
+            choices.push(Choice {
+                text: choice_text(
+                    &format!("{}@EARLY", query.to_ascii_uppercase()),
+                    &m.sec_type,
+                    "EARLY",
+                    "Wochenendhandel bei IBKR",
+                ),
+                wish,
+            });
+            offered = true;
+        }
+    }
+    choices
+}
+
+fn early_stock(symbol: &str) -> Option<Wish> {
+    if !matches!(
+        InstrumentSpec::parse(symbol, None),
+        InstrumentSpec::Stock { .. }
+    ) {
+        return None;
+    }
+    Some(Wish::Listed {
+        symbol: symbol.to_ascii_uppercase(),
+        exchange: Some("EARLY".into()),
     })
 }
 
@@ -181,10 +246,15 @@ pub fn parse(text: &str) -> Option<Wish> {
         return Some(Wish::BarSize(bar_size));
     }
     let symbol_char = |c: char| c.is_ascii_alphanumeric() || c == '.';
-    (first.is_ascii_alphabetic()
-        && text.chars().all(symbol_char)
-        && text.chars().count() <= MAX_LEN)
-        .then(|| Wish::Symbol(text.to_ascii_uppercase()))
+    let early = text.strip_suffix("@early");
+    let symbol = early.unwrap_or(&text);
+    if !first.is_ascii_alphabetic() || !symbol.chars().all(symbol_char) || symbol.len() > MAX_LEN {
+        return None;
+    }
+    if early.is_some() {
+        return early_stock(symbol);
+    }
+    Some(Wish::Symbol(symbol.to_ascii_uppercase()))
 }
 
 /// `#756733/SPY`: eine Formel, die mit einem Kontrakt über seine Nummer
@@ -586,6 +656,35 @@ mod tests {
     }
 
     #[test]
+    fn early_is_an_explicit_second_choice_for_exact_us_stock_hits() {
+        let stock = found("GOOGL", "STK", "NASDAQ");
+        let choices = search_choices("googl", std::slice::from_ref(&stock));
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0], choice_of(&stock).unwrap());
+        let target = Wish::Listed {
+            symbol: "GOOGL".into(),
+            exchange: Some("EARLY".into()),
+        };
+        assert_eq!(choices[1].wish, target);
+        assert!(choices[1].text.contains("GOOGL@EARLY"));
+        let mut entry = Entry::default();
+        entry.type_text("googl@early");
+        assert_eq!(entry.query(), None);
+        assert_eq!(entry.submit(), Some(target));
+        assert_eq!(search_choices("GOO", &[stock]).len(), 1);
+        assert_eq!(
+            search_choices("SPX", &[found("SPX", "IND", "CBOE")]).len(),
+            1
+        );
+        let mut foreign = found("ABC", "STK", "IBIS");
+        foreign.currency = "EUR".into();
+        assert_eq!(search_choices("ABC", &[foreign]).len(), 1);
+        for invalid in ["@EARLY", "SPX@EARLY", "ES@EARLY", "A@B@EARLY", "1m@EARLY"] {
+            assert_eq!(parse(invalid), None);
+        }
+    }
+
+    #[test]
     fn matches_become_choices_that_open_a_chart() {
         let stock = choice_of(&found("AAPL", "STK", "NASDAQ")).unwrap();
         assert_eq!(
@@ -595,16 +694,9 @@ mod tests {
                 exchange: Some("NASDAQ".into())
             }
         );
-        assert!(
-            stock.text.starts_with("AAPL      STK NASDAQ   EIN LANGER"),
-            "{}",
-            stock.text
-        );
-        assert!(stock.text.chars().count() <= CHOICE_WIDTH);
-        assert!(
-            stock.text.ends_with("NAME FÜR"),
-            "an der Wortgrenze: {}",
-            stock.text
+        assert_eq!(
+            stock.text, "AAPL  Aktie · NASDAQ  EIN LANGER NAME FÜR EIN",
+            "Name an der Wortgrenze gekürzt"
         );
         // Eine Aktie, deren Symbol die App als Future liest, über die Nummer.
         let es = choice_of(&found("ES", "STK", "NYSE")).unwrap();
@@ -618,7 +710,15 @@ mod tests {
             }
         );
         let fut = choice_of(&found("ES", "IND", "CME")).unwrap();
-        assert!(fut.text.starts_with("ES        FUT"), "{}", fut.text);
+        assert!(fut.text.starts_with("ES  Future · CME  "), "{}", fut.text);
+        // Ohne Börse und Name bleiben Symbol und Art; Leerzeichen im Namen
+        // erzeugen keine weitere Spalte.
+        assert_eq!(choice_text("SPX", "IND", "", ""), "SPX  Index");
+        assert_eq!(
+            choice_text("A", "STK", "NYSE", "AGILENT   TECH "),
+            "A  Aktie · NYSE  AGILENT TECH"
+        );
+        assert_eq!(choice_text("X", "NEU", "Y", ""), "X  NEU · Y");
         // Unbekannter Index, Future und Leerzeichen im Symbol: Nummer.
         assert_eq!(
             choice_of(&found("XYZ9", "IND", "CBOE")).unwrap().wish,
@@ -756,6 +856,24 @@ mod tests {
             Some(Wish::Indicator(Indicator::Bollinger(20, 25)))
         );
         assert!(!e.is_active());
+    }
+
+    #[test]
+    fn every_library_command_can_be_typed_without_a_symbol_query() {
+        use kw_core::Indicator;
+        for i in Indicator::MENU.into_iter().chain([
+            Indicator::StochRsi(1000, 1000, 1000, 1000),
+            Indicator::Supertrend(35, 18),
+            Indicator::Keltner(800, 900, 45),
+        ]) {
+            let mut entry = Entry::default();
+            let command = i.command();
+            for c in command.chars() {
+                assert!(entry.type_text(&c.to_string()), "{command}");
+                assert_eq!(entry.query(), None, "{command}");
+            }
+            assert_eq!(entry.submit(), Some(Wish::Indicator(i)), "{command}");
+        }
     }
 
     #[test]

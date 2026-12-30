@@ -44,7 +44,9 @@
 //!   [`QUIET`] lang frei war ([`Session::background_turn_when_quiet`]: 30 s
 //!   nach dem Verbinden, dann höchstens alle 2,5 s, geteilt mit Vorladen und
 //!   Positionen; Ruhe und Takt unter einer Sperre). Ein solches Symbol hält
-//!   die Abos der eigenen Gruppen nicht auf ([`next_subscription`]).
+//!   die Abos der eigenen Gruppen nicht auf ([`next_subscription`]). In der
+//!   US-Vorbörse laufen die Abos bereits aufgelöster US-Aktien und ETFs im
+//!   normalen Watchlist-Takt. Die Kontraktsuche bleibt im Hintergrund.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -58,6 +60,8 @@ use ibapi::market_data::MarketDataType;
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
+use jiff::civil::Weekday;
+use jiff::tz::TimeZone;
 use kw_core::Instrument;
 
 use crate::hub::Hub;
@@ -176,6 +180,44 @@ fn delayed_tick(tick: &TickTypes) -> Option<bool> {
     }
 }
 
+/// Beginn der laufenden US-Vorbörse in Unix-Sekunden. Die Uhrzeit allein
+/// ist kein Kursnachweis: erst ein Handel aus diesem Fenster zählt.
+pub fn premarket_start(now: Timestamp) -> Option<i64> {
+    let ny = TimeZone::get("America/New_York").ok()?;
+    let dt = ny.to_datetime(now);
+    let minutes = i32::from(dt.hour()) * 60 + i32::from(dt.minute());
+    if matches!(dt.weekday(), Weekday::Saturday | Weekday::Sunday)
+        || !(4 * 60..9 * 60 + 30).contains(&minutes)
+    {
+        return None;
+    }
+    Some(ny.to_timestamp(dt.date().at(4, 0, 0, 0)).ok()?.as_second())
+}
+
+/// IB liefert den Preis und die Handelszeit (Tick 45) getrennt. Beides
+/// muss aus demselben laufenden Abo kommen, unabhängig von der Reihenfolge.
+#[derive(Default)]
+struct Trade {
+    last: bool,
+    at: Option<i64>,
+    frozen: bool,
+}
+
+impl Trade {
+    fn in_premarket(&self, start: Option<i64>, now: Timestamp) -> bool {
+        self.last
+            && !self.frozen
+            && start
+                .zip(self.at)
+                .is_some_and(|(start, at)| (start..=now.as_second()).contains(&at))
+    }
+
+    fn reset(&mut self) {
+        self.last = false;
+        self.at = None;
+    }
+}
+
 /// Zustand eines Symbols.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuoteStatus {
@@ -205,6 +247,8 @@ pub struct QuoteRow {
     pub stale: bool,
     /// Die TWS liefert verzögerte Kurse.
     pub delayed: bool,
+    /// Bestätigter Echtzeit-Handel in der heutigen US-Vorbörse.
+    pub premarket: bool,
     /// Name des Kontrakts bei IB (`localSymbol`), etwa `ESZ6`; erst nach
     /// dem Auflösen.
     pub name: Option<String>,
@@ -223,6 +267,20 @@ pub struct QuoteRow {
     pub generation: u64,
 }
 
+impl QuoteRow {
+    /// Nur ein bestätigter Echtzeitkurs darf eine Wochenendquelle ablösen.
+    pub fn premarket_price(&self) -> Option<f64> {
+        self.quote.last.filter(|p| {
+            self.premarket
+                && !self.stale
+                && !self.delayed
+                && self.status == QuoteStatus::Live
+                && p.is_finite()
+                && *p > 0.0
+        })
+    }
+}
+
 /// Nächste Nummer eines Abos ([`QuoteRow::generation`]).
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -231,7 +289,8 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub struct Listed {
     pub key: String,
     pub spec: InstrumentSpec,
-    /// Nur für die Gruppe „Depot“: Suche und Abo im Takt des Hintergrunds.
+    /// Depot und reine Alarm-Symbole laufen im Hintergrund. Ausnahme sind
+    /// aufgelöste US-Aktien und ETFs bei der Kursversorgung vorbörslich.
     pub background: bool,
 }
 
@@ -286,15 +345,20 @@ pub fn background_share(
     }
 }
 
-/// Nächstes Symbol für ein Abo: das erste, das eines will; eines nur aus
-/// dem Depot nur mit `background_ok` (Hintergrund kann dran sein, Bremse
+/// Nächstes Symbol für ein Abo: das erste, das eines will; ein Hintergrundabo
+/// nur mit `background_ok` (Hintergrund kann dran sein, Bremse
 /// [`QUIET`] lang frei, das Abo ist im Wechsel mit der Suche an der Reihe).
 /// So wartet kein Abo der eigenen Gruppen hinter einem Depot-Symbol auf
 /// Ruhe.
-fn next_subscription(entries: &[Entry], now: Instant, background_ok: bool) -> Option<usize> {
-    entries
-        .iter()
-        .position(|e| e.wants_subscription(now) && (!e.background || background_ok))
+fn next_subscription(
+    entries: &[Entry],
+    now: Instant,
+    background_ok: bool,
+    premarket: bool,
+) -> Option<usize> {
+    entries.iter().position(|e| {
+        e.wants_subscription(now) && (background_ok || !e.background_subscription(premarket))
+    })
 }
 
 /// Erster Index ab `cursor` (reihum), für den `pick` gilt.
@@ -438,6 +502,7 @@ struct Entry {
     /// Das Abo ist neu zu stellen (nach 1101).
     renew: bool,
     quote: Quote,
+    trade: Trade,
     delayed: bool,
     status: QuoteStatus,
     /// Nach einem Fehler erst ab dann wieder.
@@ -469,6 +534,7 @@ impl Entry {
             sub: None,
             renew: false,
             quote: Quote::default(),
+            trade: Trade::default(),
             delayed: false,
             status: QuoteStatus::Waiting,
             retry_at: None,
@@ -503,6 +569,17 @@ impl Entry {
     }
 
     /// Kontrakt bekannt, aber (noch) kein gültiges Abo.
+    /// Fertig aufgelöste US-Depotwerte sollen zur Vorbörse schon vor
+    /// dem Anklicken einen Kurs erhalten. SUBSCRIBE_GAP gilt weiterhin.
+    fn background_subscription(&self, premarket: bool) -> bool {
+        self.background
+            && !(premarket
+                && self
+                    .instrument
+                    .as_ref()
+                    .is_some_and(Instrument::supports_us_eth))
+    }
+
     fn wants_subscription(&self, now: Instant) -> bool {
         self.instrument.is_some() && (self.sub.is_none() || self.renew) && self.due(now)
     }
@@ -565,7 +642,13 @@ impl Entry {
         }
     }
 
-    fn take_row(&mut self, offline: bool, stale: bool) -> QuoteRow {
+    fn take_row(
+        &mut self,
+        offline: bool,
+        stale: bool,
+        start: Option<i64>,
+        wall: Timestamp,
+    ) -> QuoteRow {
         let failed_offline =
             offline && !self.unknown && matches!(self.status, QuoteStatus::Failed(_));
         if (self.status == QuoteStatus::Waiting || failed_offline)
@@ -580,13 +663,22 @@ impl Entry {
                 status: QuoteStatus::Saved,
                 stale: true,
                 delayed: p.delayed,
+                premarket: false,
                 name: None,
                 unknown: false,
                 last_ticks: Vec::new(),
                 generation: self.generation,
             };
         }
-        let is_stale = offline || stale || self.sub.is_none() || self.renew;
+        let is_stale = offline || stale || self.sub.is_none() || self.renew || self.trade.frozen;
+        let premarket = !is_stale
+            && !self.delayed
+            && self.status == QuoteStatus::Live
+            && self.trade.in_premarket(start, wall)
+            && self
+                .instrument
+                .as_ref()
+                .is_some_and(Instrument::supports_us_eth);
         let last_ticks = if is_stale || self.delayed {
             self.pending_last.clear();
             Vec::new()
@@ -606,6 +698,7 @@ impl Entry {
             // Nach 1101 gilt das alte Abo erst nach der Erneuerung wieder
             // (Codex Review Takt): Depot-Zeilen warten darauf im Takt.
             stale: is_stale,
+            premarket,
             delayed: self.delayed,
             name: self.instrument.as_ref().map(|i| i.local_symbol.clone()),
             unknown: self.unknown && matches!(self.status, QuoteStatus::Failed(_)),
@@ -617,6 +710,15 @@ impl Entry {
     /// Übernimmt einen einzelnen Marktdaten-Tick (auch direkt in Unit-Tests nutzbar).
     fn apply_tick(&mut self, tick: &TickTypes) -> bool {
         let mut changed = self.quote.apply(tick);
+        if let TickTypes::MarketDataType(t) = tick {
+            let frozen = matches!(t, MarketDataType::Frozen | MarketDataType::DelayedFrozen);
+            if frozen != self.trade.frozen {
+                self.trade.frozen = frozen;
+                self.trade.reset();
+                self.pending_last.clear();
+                changed = true;
+            }
+        }
         if let Some(d) = delayed_tick(tick).filter(|d| *d != self.delayed) {
             log::info!(
                 "Kurse {}: {}",
@@ -625,17 +727,26 @@ impl Entry {
             );
             self.delayed = d;
             if d {
+                self.trade.reset();
                 self.pending_last.clear();
             }
             changed = true;
         }
-        if !self.delayed
-            && let Some(p) = realtime_last_price(tick)
-            && self.pending_last.last() != Some(&p)
-            && self.pending_last.len() < 256
-        {
-            self.pending_last.push(p);
-            changed = true;
+        if !self.delayed && !self.trade.frozen {
+            if let TickTypes::String(t) = tick
+                && t.tick_type == TickType::LastTimestamp
+            {
+                let at = t.value.parse().ok();
+                changed |= self.trade.at != at;
+                self.trade.at = at;
+            }
+            if let Some(p) = realtime_last_price(tick) {
+                self.trade.last = true;
+                if self.pending_last.last() != Some(&p) && self.pending_last.len() < 256 {
+                    self.pending_last.push(p);
+                    changed = true;
+                }
+            }
         }
         if self.status != QuoteStatus::Live
             && (self.quote.last.is_some() || self.quote.close.is_some())
@@ -677,6 +788,7 @@ impl Entry {
                         changed = true;
                     } else if n.code == DELAYED_NOTICE && !self.delayed {
                         self.delayed = true;
+                        self.trade.reset();
                         self.pending_last.clear();
                         changed = true;
                     }
@@ -760,6 +872,7 @@ fn run(
     let mut last_bg_lookup = false;
     let mut last_emit: Option<Instant> = None;
     let mut dirty = true;
+    let mut premarket = premarket_start(Timestamp::now());
     'run: loop {
         let mut command = match rx.recv_timeout(TICK) {
             Ok(c) => Some(c),
@@ -911,6 +1024,7 @@ fn run(
             }
             let quiet = session.idle().is_none_or(|d| d >= QUIET);
             let gap_over = last_subscribe.is_none_or(|t| Instant::now() >= t + SUBSCRIBE_GAP);
+            let in_premarket = premarket.is_some();
             let (bg_lookup, bg_subscribe) = background_share(
                 lookup.is_none()
                     && quiet
@@ -919,9 +1033,9 @@ fn run(
                         .any(|e| e.background && e.instrument.is_none() && e.due(now)),
                 gap_over
                     && quiet
-                    && entries
-                        .iter()
-                        .any(|e| e.background && e.wants_subscription(now)),
+                    && entries.iter().any(|e| {
+                        e.wants_subscription(now) && e.background_subscription(in_premarket)
+                    }),
                 last_bg_lookup,
             );
             let ready = session.background_ready();
@@ -955,18 +1069,21 @@ fn run(
             let ready = session.background_ready();
             let quiet = session.idle().is_none_or(|d| d >= QUIET);
             if gap_over
-                && let Some(i) = next_subscription(&entries, now, ready && quiet && bg_subscribe)
-                && (!entries[i].background || session.background_turn_when_quiet(QUIET))
+                && let Some(i) =
+                    next_subscription(&entries, now, ready && quiet && bg_subscribe, in_premarket)
+                && (!entries[i].background_subscription(in_premarket)
+                    || session.background_turn_when_quiet(QUIET))
                 && let Some(instrument) = entries[i].instrument.clone()
             {
                 let e = &mut entries[i];
-                if e.background {
+                if e.background_subscription(in_premarket) {
                     last_bg_lookup = false;
                 }
                 // Erst das alte Abo beenden, dann ohne alte Werte neu.
                 e.sub = None;
                 e.renew = false;
                 e.quote = Quote::default();
+                e.trade = Trade::default();
                 e.delayed = false;
                 e.pending_last.clear();
                 e.status = QuoteStatus::Waiting;
@@ -994,11 +1111,17 @@ fn run(
             }
         }
         saved.flush(false);
+        // Auch ohne Tick zum Sitzungswechsel die Preislinie zurücknehmen.
+        let wall = Timestamp::now();
+        let start = premarket_start(wall);
+        dirty |= start != premarket;
+        premarket = start;
         if dirty && last_emit.is_none_or(|t| now >= t + EMIT_EVERY) {
+            let (offline, stale) = (conn.is_none(), feed.stale());
             if !emit(
                 entries
                     .iter_mut()
-                    .map(|e| e.take_row(conn.is_none(), feed.stale()))
+                    .map(|e| e.take_row(offline, stale, start, wall))
                     .collect(),
             ) {
                 break;
@@ -1124,10 +1247,16 @@ mod tests {
         let mut e = Entry::new(&spy);
         e.preview = saved.preview(&hub, &spy);
         e.set_instrument(instrument);
-        assert_eq!(e.take_row(false, false).status, QuoteStatus::Saved);
+        assert_eq!(
+            e.take_row(false, false, None, Timestamp::now()).status,
+            QuoteStatus::Saved
+        );
         assert_eq!(e.quote, Quote::default());
         e.set_instrument(other);
-        assert_eq!(e.take_row(false, false).status, QuoteStatus::Waiting);
+        assert_eq!(
+            e.take_row(false, false, None, Timestamp::now()).status,
+            QuoteStatus::Waiting
+        );
         e.apply_tick(&price(TickType::Last, 80.0));
         assert_eq!(e.quote.last, Some(80.0));
         assert_eq!(e.quote.change_percent(), None);
@@ -1151,15 +1280,15 @@ mod tests {
         e.set_instrument(instrument);
         e.fail(Instant::now(), Fault::NoPermission, &"Test");
         assert!(matches!(
-            e.take_row(false, false).status,
+            e.take_row(false, false, None, Timestamp::now()).status,
             QuoteStatus::Failed(_)
         ));
-        let offline = e.take_row(true, false);
+        let offline = e.take_row(true, false, None, Timestamp::now());
         assert_eq!(offline.status, QuoteStatus::Saved);
         assert_eq!(offline.quote.last, Some(12.25));
         assert!(offline.stale && offline.last_ticks.is_empty());
         e.fail(Instant::now(), Fault::UnknownContract, &"Test");
-        let unknown = e.take_row(true, false);
+        let unknown = e.take_row(true, false, None, Timestamp::now());
         assert!(unknown.unknown);
         assert!(matches!(unknown.status, QuoteStatus::Failed(_)));
     }
@@ -1208,6 +1337,68 @@ mod tests {
             saved.load();
             assert!(saved.preview(&hub, &listed).is_none());
         }
+    }
+
+    #[test]
+    fn premarket_uses_new_york_hours_in_winter_and_summer() {
+        let start = |s: &str| premarket_start(s.parse().unwrap());
+        for (day, first, last, regular) in [
+            ("2026-12-28", "09:00:00", "14:29:59", "14:30:00"),
+            ("2026-07-07", "08:00:00", "13:29:59", "13:30:00"),
+        ] {
+            let at = |t| format!("{day}T{t}Z");
+            let begin: Timestamp = at(first).parse().unwrap();
+            assert_eq!(start(&at(first)), Some(begin.as_second()));
+            assert_eq!(start(&at(last)), Some(begin.as_second()));
+            assert_eq!(start(&at(regular)), None);
+        }
+        assert_eq!(start("2026-12-28T08:59:59Z"), None);
+        assert_eq!(start("2026-12-27T13:00:00Z"), None);
+        assert_eq!(start("2026-12-26T13:00:00Z"), None);
+    }
+
+    #[test]
+    fn premarket_requires_real_last_and_matching_trade_time_in_either_order() {
+        let now: Timestamp = "2026-12-28T13:00:00Z".parse().unwrap();
+        let start = premarket_start(now);
+        let timestamp = |at: &str| {
+            TickTypes::String(ibapi::market_data::realtime::TickString {
+                tick_type: TickType::LastTimestamp,
+                value: at.parse::<Timestamp>().unwrap().as_second().to_string(),
+            })
+        };
+        let active = |e: &Entry| e.trade.in_premarket(start, now);
+        let last = price(TickType::Last, 105.);
+        let trade = timestamp("2026-12-28T12:59:59Z");
+        let mut e = entry_of("SPY");
+        e.apply_tick(&price(TickType::Close, 100.));
+        e.apply_tick(&trade);
+        assert!(!active(&e));
+        e.apply_tick(&last);
+        assert!(active(&e));
+        for old in [
+            "2026-12-24T18:00:00Z",
+            "2026-12-28T08:59:59Z",
+            "2026-12-28T13:01:00Z",
+        ] {
+            e.apply_tick(&timestamp(old));
+            assert!(!active(&e));
+        }
+        e.apply_tick(&trade);
+        assert!(active(&e));
+        assert!(!e.take_row(false, true, start, now).premarket);
+        e.apply_tick(&price(TickType::DelayedLast, 90.));
+        assert!(!active(&e));
+        e.apply_tick(&last);
+        assert!(!active(&e));
+        e.apply_tick(&trade);
+        assert!(active(&e));
+        e.apply_tick(&TickTypes::MarketDataType(MarketDataType::Frozen));
+        e.apply_tick(&last);
+        e.apply_tick(&trade);
+        assert!(!active(&e));
+        e.apply_tick(&TickTypes::MarketDataType(MarketDataType::Realtime));
+        assert!(!active(&e));
     }
 
     #[test]
@@ -1455,16 +1646,17 @@ mod tests {
         let now = chart + Duration::from_millis(500);
         let quiet = th.idle(now).is_none_or(|d| d >= QUIET);
         assert!(!quiet);
-        assert_eq!(next_subscription(&entries, now, quiet), Some(1));
+        assert_eq!(next_subscription(&entries, now, quiet, false), Some(1));
+        assert_eq!(next_subscription(&entries, now, quiet, true), Some(0));
         assert!(!th.background_turn_when_quiet(now, QUIET));
         // Nach QUIET ist das Depot dran; der Takt ist dann festgehalten.
         let now = chart + QUIET;
         let quiet = th.idle(now).is_none_or(|d| d >= QUIET);
-        assert_eq!(next_subscription(&entries, now, quiet), Some(0));
+        assert_eq!(next_subscription(&entries, now, quiet, false), Some(0));
         assert!(th.background_turn_when_quiet(now, QUIET));
         assert!(!th.background_turn_when_quiet(now, QUIET), "Takt vergeben");
         // Ohne Abo-Wunsch keines.
-        assert_eq!(next_subscription(&[], now, true), None);
+        assert_eq!(next_subscription(&[], now, true, false), None);
     }
 
     #[test]

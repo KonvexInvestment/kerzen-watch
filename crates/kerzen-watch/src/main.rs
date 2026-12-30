@@ -37,6 +37,8 @@ mod input;
 mod lines;
 mod live;
 mod logger;
+#[cfg(target_os = "macos")]
+mod mobile;
 mod notify;
 mod pace;
 mod pane;
@@ -293,6 +295,18 @@ fn live_target(cli: &Cli, last: &Zuletzt) -> Option<Zuletzt> {
 /// Chart von der Kommandozeile: eine Formel wie `SPY/QQQ` (auch mit
 /// Kennzeichen `=`) in ihrer Normalform mit Kennzeichen, sonst das Symbol.
 fn cli_chart(symbol: &str, exchange: Option<&str>, bar_size: BarSize) -> ChartSpec {
+    if exchange.is_none()
+        && let Some(entry::Wish::Listed {
+            symbol,
+            exchange: Some(x),
+        }) = entry::parse(symbol)
+    {
+        return ChartSpec {
+            symbol,
+            exchange: Some(x),
+            bar_size,
+        };
+    }
     match cli_formula(symbol).and_then(Result::ok) {
         Some(f) if exchange.is_none() => ChartSpec {
             symbol: zuletzt::formula_mark(&f),
@@ -484,6 +498,8 @@ fn main() -> ExitCode {
                 .with_watchlist(list)
                 .with_drawings(drawings_store::DrawingStore::load())
                 .with_alerts(alerts_store::AlertStore::load());
+            #[cfg(target_os = "macos")]
+            app.restore_mobile();
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }

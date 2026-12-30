@@ -24,7 +24,7 @@ pub enum LineKind {
     Entry,
     /// Eigene Linie von Hand.
     Manual,
-    /// Automatische Sitzungs-Referenz (PDH, PDL, PDC, PMH/PML, ONH/ONL).
+    /// Automatische Sitzungs-Referenz (Vortag, Vorbörse, Nacht).
     KeyLevel,
     /// Aktiver Preis-Alarm.
     Alert,

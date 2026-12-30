@@ -96,6 +96,7 @@ use kw_core::Formula;
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
 use kw_core::holdings::{belongs_to, depot_targets, held_symbols};
+use kw_core::indicator_menu::{Effect as LibraryEffect, Favorites, Hit as LibraryHit, Library};
 use kw_core::indicators::{self, Indicator};
 use kw_core::price_lines::snap;
 use kw_core::raster::{self, Grid};
@@ -141,7 +142,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::alerts_store::{AlertStore, PriceSource};
 use crate::chart::Chart;
 use crate::drawings_store::DrawingStore;
-use crate::entry::{Entry, INDICATOR_MARK, Wish, choice_of};
+use crate::entry::{Entry, INDICATOR_MARK, Wish, search_choices};
 use crate::formula_chart::{FormulaChart, Starter};
 use crate::frame::{Acquire, FramePolicy};
 use crate::input;
@@ -162,7 +163,10 @@ mod events;
 mod gfx;
 mod handler;
 mod keys;
+mod library;
 mod market;
+#[cfg(target_os = "macos")]
+mod mobile;
 mod panel;
 mod redraw;
 mod research_panel;
@@ -180,6 +184,10 @@ use window::ChartWindow;
 /// Ereignisse von außerhalb der Schleife.
 #[derive(Debug)]
 pub enum UserEvent {
+    #[cfg(target_os = "macos")]
+    Mobile(crate::mobile::server::Event),
+    #[cfg(target_os = "macos")]
+    MobileReady(Result<Box<crate::mobile::tailscale::Ready>, &'static str>),
     /// Das Grafikgerät ist verloren: das gemeinsame (`None`) oder das
     /// eigene des Fensters mit der Nummer `chart`.
     DeviceLost {
@@ -217,6 +225,8 @@ pub enum UserEvent {
 /// gilt für alle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListAction {
+    #[cfg(target_os = "macos")]
+    Mobile,
     Add(Item),
     Remove(Item),
     /// Gruppe aktiv machen, neu, falls es sie nicht gibt (`#Name`).
@@ -248,7 +258,7 @@ enum ListAction {
     Grid(bool),
     /// Sitzungsgrenzen (vertikale gestrichelte Linien) umgeschaltet.
     SessionBreaks(bool),
-    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`) umgeschaltet.
+    /// Kursmarken von Vortag, Vorbörse und Nacht umgeschaltet.
     KeyLevels(bool),
     /// Positionslinien und Options-Teile im Chart umgeschaltet
     /// ([`App::set_positions`]).
@@ -264,6 +274,8 @@ enum ListAction {
     /// Auswahl der Indikatoren einer Zelle geändert: `zuletzt.txt` neu
     /// schreiben.
     Indicators,
+    /// Bibliotheksfavoriten gelten für alle Fenster.
+    IndicatorFavorites(Favorites),
     /// Darstellung einer Zelle geändert: `zuletzt.txt` neu schreiben.
     ChartStyle,
     /// Fortlaufende Futures-Reihe einer Zelle umgeschaltet: `zuletzt.txt`
@@ -331,8 +343,35 @@ pub struct LiveSetup {
     pub port: u16,
 }
 
+/// Lädt pro Takt höchstens einen Block für den am längsten wartenden
+/// Einzelchart. Erst beim Senden auswählen, damit gewechselte und geschlossene
+/// Charts nicht weiterladen. Für Formeln gilt weiter die Auswahl der Teile
+/// mit dem spätesten Beginn beim Scrollen.
+fn schedule_history<'a>(
+    panes: impl Iterator<Item = &'a mut Pane>,
+    after: &mut Option<Instant>,
+    now: Instant,
+    send: impl FnOnce(kw_ib::backfill::OlderRequest),
+) -> Option<Instant> {
+    let (at, id, live) = panes
+        .filter_map(|p| {
+            let live = p.live.as_mut()?;
+            Some((live.auto_older_at()?, p.id, live))
+        })
+        .min_by_key(|&(at, _, _)| at)?;
+    let due = at.max(after.unwrap_or(at));
+    if now < due {
+        return Some(due);
+    }
+    send(live.older_request(id, true)?);
+    *after = Some(now + kw_ib::throttle::BACKGROUND_GAP);
+    *after
+}
+
 /// Alle Fenster des Programms.
 pub struct App {
+    #[cfg(target_os = "macos")]
+    mobile: mobile::Mobile,
     windows: Vec<ChartWindow>,
     proxy: EventLoopProxy<UserEvent>,
     /// Ohne: Testdatei oder künstliche Reihe, nur ein Fenster.
@@ -348,8 +387,10 @@ pub struct App {
     quotes: Option<QuoteWorker>,
     /// Vorladen der Watchlist (Funktion „Schneller“), mit den Kursen.
     prefetch: Option<Prefetcher>,
-    /// Ältere Kerzen beim Verschieben nach links (Funktion „Schneller“).
+    /// Ältere Kerzen beim Verschieben nach links und im Hintergrund.
     backfill: Option<Backfill>,
+    /// Gemeinsamer Mindestabstand der automatischen Abfragen aller Fenster.
+    history_after: Option<Instant>,
     /// Zuletzt ans Vorladen gegebene Kerzengrößen der Fenster.
     prefetch_sizes: Vec<BarSize>,
     /// Kontrakte der Zellen mit Jahreseröffnung und ältestes Jahr ihrer
@@ -391,6 +432,8 @@ pub struct App {
     /// ([`Self::quote_list`]); endet ein Abo, wird seine Alarm-Basis
     /// vergessen.
     quoted_keys: Vec<String>,
+    /// Offene US-Charts brauchen vorbörslich auch ohne Watchlist ein Last-Abo.
+    chart_quotes: Vec<Listed>,
     /// Symbole, die nur wegen eines Alarms ein Kursabo haben.
     alert_quote_keys: Vec<String>,
     /// Alarm-Symbole ohne Kursabo (über [`MAX_ALERT_QUOTES`]); ein neues
@@ -416,6 +459,8 @@ pub struct App {
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>) -> App {
         App {
+            #[cfg(target_os = "macos")]
+            mobile: mobile::Mobile::default(),
             windows: Vec::new(),
             proxy,
             setup: None,
@@ -428,6 +473,7 @@ impl App {
             prefetch_sizes: Vec::new(),
             year_open_targets: Vec::new(),
             backfill: None,
+            history_after: None,
             gpu: None,
             metrics: kw_render::metrics(),
             drawings: DrawingStore::default(),
@@ -444,6 +490,7 @@ impl App {
             weekend_charts: Vec::new(),
             weekend_quotes: Vec::new(),
             quoted_keys: Vec::new(),
+            chart_quotes: Vec::new(),
             alert_quote_keys: Vec::new(),
             uncovered_alerts: Vec::new(),
             alert_quote_problems: Vec::new(),
@@ -508,6 +555,10 @@ impl App {
         }
         if !enabled {
             self.watchlist.set_weekend_quotes(Vec::new());
+            #[cfg(target_os = "macos")]
+            for lease in &mut self.mobile.leases {
+                lease.pane.clear_weekend();
+            }
             self.alerts.clear_source(PriceSource::WeekendQuote);
             for w in &mut self.windows {
                 for p in &w.panes {
@@ -519,7 +570,7 @@ impl App {
                 w.want_frame();
             }
         } else {
-            self.sync_weekend_charts();
+            self.sync_chart_sources();
             self.sync_option_quotes();
             self.sync_weekend_quotes();
             for w in &mut self.windows {
@@ -536,6 +587,10 @@ impl App {
             return;
         }
         self.settings.extended_hours = enabled;
+        #[cfg(target_os = "macos")]
+        for lease in &mut self.mobile.leases {
+            lease.pane.set_extended_hours(enabled);
+        }
         crate::einstellungen::save(&self.settings);
         log::info!(
             "Vor-/Nachbörse (ETH): {}",
@@ -547,7 +602,7 @@ impl App {
         for w in &mut self.windows {
             w.set_extended_hours(enabled);
         }
-        self.sync_weekend_charts();
+        self.sync_chart_sources();
         self.sync_option_quotes();
         self.sync_weekend_quotes();
     }
@@ -587,7 +642,7 @@ impl App {
         self.redraw_after_setting();
     }
 
-    /// Vortages- und Overnight-Levels (`PDH`/`PDL`/`PDC`, `PMH`/`PML`, `ONH`/`ONL`)
+    /// Kursmarken von Vortag, Vorbörse und Nacht
     /// umschalten, gespeichert in `einstellungen.txt`.
     fn set_key_levels(&mut self, enabled: bool) {
         if self.settings.key_levels == enabled {
@@ -776,9 +831,7 @@ impl App {
         }
         self.uncovered_alerts = uncovered;
         self.quoted_keys = keys;
-        if let Some(q) = self.quotes.as_ref() {
-            q.set_list(list);
-        }
+        self.send_quote_list(list);
         if alert_only != self.alert_quote_keys {
             self.alert_quote_keys = alert_only;
             self.sync_weekend_quotes();
@@ -1058,7 +1111,7 @@ impl App {
                 Err(e) => log::warn!("Wochenend-Thread nicht gestartet: {e}"),
             }
         }
-        self.sync_weekend_charts();
+        self.sync_chart_sources();
         self.sync_option_quotes();
         self.sync_weekend_quotes();
         Ok(())
@@ -1092,6 +1145,101 @@ impl App {
         }
     }
 
+    /// Ein einziges Abo je Schlüssel. Für geöffnete Charts gilt der
+    /// Vordergrundtakt, auch wenn sie nur im Depot stehen.
+    fn send_quote_list(&self, mut list: Vec<Listed>) {
+        if let Some(q) = self.quotes.as_ref() {
+            // Beim Start zuerst den sichtbaren Chart abonnieren. Bestehende
+            // Abos bleiben beim Umsortieren im Kurs-Thread erhalten.
+            list.retain(|l| !self.chart_quotes.iter().any(|c| c.key == l.key));
+            list.splice(..0, self.chart_quotes.iter().cloned());
+            q.set_list(list);
+        }
+    }
+
+    /// Die Vorbörse kommt aus demselben IB-Kursabo wie die Watchlist. Vor
+    /// der HL-Vorschau abgleichen, damit ein Wechsel kein altes Bild zeigt.
+    /// Liefert bei einem Quellenwechsel true. Reine Preisänderungen
+    /// brauchen keinen Abgleich mit dem Wochenend-Worker.
+    fn sync_premarket(&mut self) -> bool {
+        let open = kw_ib::quotes::premarket_start(Timestamp::now()).is_some();
+        let mut source_changed = false;
+        #[cfg(target_os = "macos")]
+        for lease in &mut self.mobile.leases {
+            let p = &mut lease.pane;
+            if let Some(live) = &mut p.live {
+                let price = live
+                    .premarket_instrument()
+                    .filter(|_| open)
+                    .and_then(|i| self.watchlist.premarket_price(i.con_id));
+                let applied = live.set_premarket(price, &mut p.chart, &mut p.nav);
+                source_changed |= applied.title;
+                if let Some(c) = applied.data {
+                    p.data_changed(c);
+                }
+            }
+        }
+        if !open && self.chart_quotes.is_empty() {
+            return source_changed;
+        }
+        let mut charts = Vec::new();
+        for w in &mut self.windows {
+            let mut min_size = false;
+            let mut title = false;
+            let mut frame = false;
+            for (index, p) in w.panes.iter_mut().enumerate() {
+                let mut price = None;
+                if open
+                    && let Some(inst) = p.live.as_ref().and_then(Live::premarket_instrument)
+                    && let Some(item) = p.current_item()
+                {
+                    price = self.watchlist.premarket_price(inst.con_id);
+                    let entry = Listed {
+                        key: item.key(),
+                        spec: item.spec(),
+                        background: false,
+                    };
+                    if !charts.contains(&entry) {
+                        charts.push(entry);
+                    }
+                }
+                let Some(live) = p.live.as_mut() else {
+                    continue;
+                };
+                let changed = live.set_premarket(price, &mut p.chart, &mut p.nav);
+                if changed.title {
+                    source_changed = true;
+                    // Chart schließt die Wochenendbeobachtungen derselben Zelle ein.
+                    self.alerts.clear_source(PriceSource::Chart(p.id));
+                }
+                if let Some(change) = changed.data {
+                    min_size |= p.data_changed(change);
+                }
+                title |= changed.title && index == w.active;
+                frame |= changed.frame;
+            }
+            if min_size {
+                w.apply_min_size();
+            }
+            if title {
+                w.show_title();
+            }
+            if frame {
+                w.want_frame();
+            }
+        }
+        if self.chart_quotes != charts {
+            self.chart_quotes = charts;
+            self.send_quote_list(self.quote_list());
+        }
+        source_changed
+    }
+
+    fn sync_chart_sources(&mut self) {
+        self.sync_premarket();
+        self.sync_weekend_charts();
+    }
+
     fn sync_weekend_charts(&mut self) {
         if !self.settings.weekend {
             return;
@@ -1105,13 +1253,40 @@ impl App {
             .flat_map(|w| &w.panes)
             .filter_map(Pane::chart_watch)
             .collect();
+        #[cfg(target_os = "macos")]
+        let charts: Vec<_> = charts
+            .into_iter()
+            .chain(
+                self.mobile
+                    .leases
+                    .iter()
+                    .filter_map(|l| l.pane.chart_watch()),
+            )
+            .collect();
         if charts != self.weekend_charts {
             let contracts_changed = charts
                 .iter()
                 .map(|c| c.instrument.con_id)
                 .ne(self.weekend_charts.iter().map(|c| c.instrument.con_id));
-            worker.set_charts(charts.clone());
+            let previews = worker.set_charts_with_previews(charts.clone(), |watch| {
+                watch.last_ib_bar.is_some()
+                    && !self.weekend_charts.contains(watch)
+                    && self.find_pane(watch.chart).is_some_and(|(i, k)| {
+                        self.windows[i].panes[k]
+                            .live
+                            .as_ref()
+                            .is_some_and(|l| l.weekend_from().is_none())
+                    })
+            });
             self.weekend_charts = charts;
+            for preview in previews {
+                if let WeekendEvent::ChartSnapshot { chart, .. } = preview
+                    && let Some((i, k)) = self.find_pane(chart)
+                {
+                    log::info!("Wochenendkerzen für Chart {chart} vor dem Zeichnen übernommen");
+                    self.windows[i].weekend_event(k, preview);
+                }
+            }
             if contracts_changed {
                 self.sync_weekend_prefetch();
             }
@@ -1131,6 +1306,9 @@ impl App {
         let listed = self.quote_list();
         let mut watches = Vec::with_capacity(listed.len());
         for l in listed {
+            if l.spec.is_early() {
+                continue;
+            }
             // Offener Chart mit genau dieser Anfrage (vorderer Kontrakt, != 1W);
             // kleinste Kerzengröße gewinnt für den genauesten Freitagsanker.
             let open_pane = self
@@ -1338,6 +1516,8 @@ impl App {
     /// Leisten nachziehen.
     fn list_action(&mut self, action: ListAction) {
         let changed = match &action {
+            #[cfg(target_os = "macos")]
+            ListAction::Mobile => return,
             ListAction::Add(item) => self.watchlist.add(item.clone()),
             ListAction::Remove(item) => self.watchlist.remove(item),
             ListAction::Group(name) => self.watchlist.select_group(name),
@@ -1389,6 +1569,7 @@ impl App {
             | ListAction::AlertSound(_)
             | ListAction::FocusToast(_)
             | ListAction::Indicators
+            | ListAction::IndicatorFavorites(_)
             | ListAction::ChartStyle
             | ListAction::Continuous => return,
         };
@@ -1818,7 +1999,7 @@ impl App {
         w.want_frame();
         self.save();
         self.sync_prefetch(false);
-        self.sync_weekend_charts();
+        self.sync_chart_sources();
         self.sync_option_quotes();
         self.sync_weekend_quotes();
     }
@@ -1862,6 +2043,10 @@ impl App {
     /// ohne zu warten und speichert bei `--record` die Reihe; nach dem Ende
     /// der Schleife aufrufen. `Err`, wenn ein Speichern der Reihe scheiterte.
     pub fn close_live(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.mobile = mobile::Mobile::default();
+        }
         self.save();
         if let Some(q) = self.quotes.as_mut() {
             q.close();
@@ -1985,7 +2170,7 @@ impl App {
                 self.open(event_loop, self.windows.len() - 1);
                 self.save();
                 self.sync_prefetch(false);
-                self.sync_weekend_charts();
+                self.sync_chart_sources();
                 self.sync_option_quotes();
                 self.sync_weekend_quotes();
             }
@@ -2013,6 +2198,8 @@ impl App {
             return;
         }
         let mut w = self.windows.remove(i);
+        #[cfg(target_os = "macos")]
+        self.mobile_panel_closed();
         w.gfx = None;
         for p in &mut w.panes {
             self.alerts.clear_source(PriceSource::Chart(p.id));
@@ -2027,7 +2214,7 @@ impl App {
         }
         self.save();
         self.sync_prefetch(false);
-        self.sync_weekend_charts();
+        self.sync_chart_sources();
         self.sync_option_quotes();
         self.sync_weekend_quotes();
     }

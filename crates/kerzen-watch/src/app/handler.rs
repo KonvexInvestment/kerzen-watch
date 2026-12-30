@@ -80,6 +80,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         match event {
+            #[cfg(target_os = "macos")]
+            UserEvent::Mobile(event) => self.mobile_event(event),
+            #[cfg(target_os = "macos")]
+            UserEvent::MobileReady(ready) => self.mobile_ready(ready),
             UserEvent::DeviceLost { chart, reason } => {
                 // Nur, wenn ein Fenster mit diesem Gerät noch zeichnet; ein
                 // schon geschlossenes beendet die anderen nicht (Codex
@@ -105,6 +109,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Live { chart, event } => {
                 let Some((i, k)) = self.find_pane(chart) else {
+                    #[cfg(target_os = "macos")]
+                    if let Some(lease) = self.mobile.leases.iter_mut().find(|l| l.pane.owns(chart))
+                    {
+                        lease.pane.event_from(chart, event);
+                        self.sync_chart_sources();
+                    }
                     return;
                 };
                 let is_switched = matches!(event, LiveEvent::Switched { .. });
@@ -174,7 +184,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sync_option_quotes();
                 }
                 if refresh_weekend {
-                    self.sync_weekend_charts();
+                    self.sync_chart_sources();
                     self.sync_weekend_quotes();
                 }
                 self.ask_older(i);
@@ -193,7 +203,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     .weekend_quotes
                                     .iter()
                                     .any(|w| w.key.eq_ignore_ascii_case(&q.key));
-                                if !q.stale && watched {
+                                if !q.stale && watched && !self.watchlist.has_premarket(&q.key) {
                                     self.evaluate_quote_price(
                                         PriceSource::WeekendQuote,
                                         &q.key,
@@ -239,7 +249,25 @@ impl ApplicationHandler<UserEvent> for App {
                         | WeekendEvent::ChartClear { chart, .. } => *chart,
                         WeekendEvent::Quotes(_) | WeekendEvent::ActiveCoins(_) => return,
                     };
+                    #[cfg(target_os = "macos")]
+                    if let Some(lease) = self.mobile.leases.iter_mut().find(|l| l.pane.id == chart)
+                    {
+                        if lease.pane.live.as_ref().and_then(Live::premarket).is_none() {
+                            lease.pane.weekend_event(other);
+                        }
+                        return;
+                    }
                     if let Some((i, k)) = self.find_pane(chart) {
+                        // Auch ein altes ChartClear darf die IB-Alarmbasis
+                        // nach dem Quellenwechsel nicht mehr löschen.
+                        if self.windows[i].panes[k]
+                            .live
+                            .as_ref()
+                            .and_then(Live::premarket)
+                            .is_some()
+                        {
+                            return;
+                        }
                         self.windows[i].weekend_event(k, other);
                         if self.persist_alerts {
                             if is_clear {
@@ -326,13 +354,20 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.persist_alerts {
                     for row in &rows {
                         self.note_generation(row);
+                        let premarket = row.premarket_price().is_some();
+                        if premarket != self.watchlist.has_premarket(&row.key) {
+                            // Eine Pause der jeweiligen Quelle ist keine Kreuzung.
+                            self.alerts.forget(PriceSource::WeekendQuote, &row.key);
+                            self.alerts.forget(PriceSource::IbQuote, &row.key);
+                        }
                         // Nur frische Echtzeit-Ticks (nie verzögert, nie über
                         // aktivem Wochenendkurs) und in ungebündelter Eingangsfolge!
                         if !row.stale
                             && !row.delayed
                             && row.status == QuoteStatus::Live
-                            && !(self.settings.weekend
-                                && self.watchlist.has_weekend_quote(&row.key))
+                            && (premarket
+                                || !self.settings.weekend
+                                || !self.watchlist.has_weekend_quote(&row.key))
                         {
                             for &price in &row.last_ticks {
                                 if !self.is_quoted(&row.key) {
@@ -351,6 +386,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.check_alert_quotes(&rows);
                 let redraw = self.watchlist.quotes_change_rows(&rows);
                 self.watchlist.set_quotes(rows);
+                if self.sync_premarket() {
+                    self.sync_weekend_charts();
+                }
                 if redraw {
                     for w in &mut self.windows {
                         w.list_changed();
@@ -360,7 +398,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Search(result) => {
                 let (choices, note) = match &result.matches {
                     Ok(m) if m.is_empty() => (Vec::new(), Some("keine Treffer".to_owned())),
-                    Ok(m) => (m.iter().filter_map(choice_of).collect(), None),
+                    Ok(m) => (search_choices(&result.query, m), None),
                     Err(e) => (Vec::new(), Some(e.to_string())),
                 };
                 log::debug!("Suche: {} Treffer", choices.len());
@@ -449,6 +487,10 @@ impl ApplicationHandler<UserEvent> for App {
             } => match shortcut(key, self.windows[i].modifiers) {
                 Some(Shortcut::NewWindow) => return self.new_window(event_loop, i),
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
+                Some(Shortcut::Indicators) => {
+                    self.windows[i].toggle_library(&self.settings);
+                    return;
+                }
                 Some(Shortcut::Settings) => {
                     self.windows[i].toggle_settings(&self.settings);
                     return;
@@ -457,7 +499,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let w = &mut self.windows[i];
                     // Nicht beim Mitschnitt: Dort gibt es keine Leiste, und
                     // der nächste normale Start soll sie zeigen.
-                    if w.can_switch() {
+                    if w.can_switch() && !w.indicators_open {
                         w.close_context_menu();
                         w.list = !w.list;
                         if w.pressed.is_none() {
@@ -474,6 +516,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let w = &self.windows[i];
                     if w.has_chrome()
                         && !w.settings_open
+                        && !w.indicators_open
                         && !w.entry.is_open()
                         && w.drag_drawing.is_none()
                         && self.drawings.undo()
@@ -501,6 +544,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let w = &self.windows[i];
                     if w.has_chrome()
                         && !w.settings_open
+                        && !w.indicators_open
                         && !w.entry.is_open()
                         && w.drag_drawing.is_none()
                         && self.drawings.redo()
@@ -538,6 +582,12 @@ impl ApplicationHandler<UserEvent> for App {
             &self.portfolio,
             self.settings,
         ) {
+            #[cfg(target_os = "macos")]
+            Ok(Some(ListAction::Mobile)) => {
+                if self.windows[i].can_switch() {
+                    self.dashboard_action(i, panel::Action::Open(panel::Page::Mobile));
+                }
+            }
             Ok(Some(ListAction::Raster(grid))) => self.set_grid(i, grid),
             Ok(Some(
                 ListAction::SameSize
@@ -548,6 +598,19 @@ impl ApplicationHandler<UserEvent> for App {
                 | ListAction::ChartStyle
                 | ListAction::Continuous,
             )) => self.save(),
+            Ok(Some(ListAction::IndicatorFavorites(favorites))) => {
+                self.settings.indicator_favorites = favorites;
+                crate::einstellungen::save(&self.settings);
+                for w in &mut self.windows {
+                    if w.indicators_open {
+                        if w.library.favorites != favorites {
+                            w.hover_indicator = None;
+                            w.library.set_favorites(favorites);
+                        }
+                        w.want_frame();
+                    }
+                }
+            }
             Ok(Some(ListAction::Theme(theme))) => self.set_theme(theme),
             Ok(Some(ListAction::Weekend(on))) => self.set_weekend(on),
             Ok(Some(ListAction::ExtendedHours(on))) => self.set_extended_hours(on),
@@ -576,17 +639,16 @@ impl ApplicationHandler<UserEvent> for App {
         if self.windows[i].switch_seq != switched_before {
             self.sync_prefetch(false);
             self.sync_option_quotes();
-            self.sync_weekend_charts();
+            self.sync_chart_sources();
             self.sync_weekend_quotes();
         }
         // Verschieben, Zoomen oder Größe: vielleicht nah am Anfang.
         self.ask_older(i);
     }
 
-    /// Sekundentakt für den Kerzen-Countdown: weckt die Schleife nur dann
-    /// genau zur nächsten vollen Sekunde, wenn mindestens ein sichtbares
-    /// Fenster eine laufende Intraday-Kerze zeigt. Weitere Weckzeiten gibt
-    /// es nur für eine sichtbare Notiz oder eine laufende Benachrichtigung.
+    /// Nur für laufende Countdowns, Meldungen, fällige Historienabfragen und
+    /// eine sichtbare Notiz aufwachen. Ohne diese ruht die Schleife mit
+    /// `ControlFlow::Wait`.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.failure.is_some() {
             return;
@@ -633,10 +695,28 @@ impl ApplicationHandler<UserEvent> for App {
             None
         };
         let toast_deadline = self.toast.as_ref().map(|t| t.shown_at + TOAST_TTL);
-        let next_wake = [countdown_deadline, toast_deadline, note_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+        let history_deadline = self.backfill.as_ref().and_then(|b| {
+            schedule_history(
+                self.windows.iter_mut().flat_map(|w| &mut w.panes),
+                &mut self.history_after,
+                now_instant,
+                |r| b.request(r),
+            )
+        });
+        #[cfg(target_os = "macos")]
+        let mobile_deadline = self.mobile_tick(now_instant);
+        #[cfg(not(target_os = "macos"))]
+        let mobile_deadline = None;
+        let next_wake = [
+            countdown_deadline,
+            toast_deadline,
+            history_deadline,
+            mobile_deadline,
+            note_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match next_wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),

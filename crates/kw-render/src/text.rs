@@ -452,6 +452,85 @@ mod tests {
     }
 
     #[test]
+    fn indicator_library_labels_fit_at_each_layout_breakpoint() {
+        use kw_core::indicator_menu::{Editor, Filter, Library};
+        use kw_core::{Indicator, IndicatorMenuLayout, indicator_menu_scene};
+        use std::collections::BTreeMap;
+
+        let mut fs = font_system();
+        let m = metrics();
+        let mut widths = HashMap::new();
+        let mut overflow = BTreeMap::new();
+        for (lw, lh) in [
+            (340, 228),
+            (360, 240),
+            (430, 450),
+            (460, 450),
+            (494, 800),
+            (506, 800),
+            (582, 530),
+            (600, 700),
+            (760, 500),
+            (820, 720),
+            (1200, 800),
+        ] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let w = (f64::from(lw) * scale).round() as u32;
+                let h = (f64::from(lh) * scale).round() as u32;
+                let mut check = |lib: &Library, chosen: &[Indicator]| {
+                    let menu = IndicatorMenuLayout::new(w, h, scale, m, chosen, lib).unwrap();
+                    let mut scene = Scene::default();
+                    indicator_menu_scene(&menu, None, &mut scene);
+                    for l in scene.all_labels() {
+                        let width = widths.entry((l.face, l.text.clone())).or_insert_with(|| {
+                            let b = shape_face(&mut fs, &l.text, l.face);
+                            assert!(
+                                b.layout_runs()
+                                    .flat_map(|run| run.glyphs)
+                                    .all(|g| g.glyph_id != 0),
+                                "Fehlendes Zeichen in {}",
+                                l.text
+                            );
+                            extent(&b).0
+                        });
+                        let needed = (*width * scale as f32).round() as u32;
+                        if needed > l.clip.width {
+                            overflow.entry(l.text.clone()).or_insert((
+                                lw,
+                                scale,
+                                needed,
+                                l.clip.width,
+                            ));
+                        }
+                    }
+                    menu.capacity
+                };
+                let mut lib = Library::default();
+                let chosen = [Indicator::Sma(50), Indicator::Sma(200)];
+                while lib.first < Indicator::MENU.len() {
+                    lib.first += check(&lib, &chosen);
+                }
+                lib.filter = Filter::Favorites;
+                check(&lib, &chosen);
+                lib.input(&"w".repeat(64), &chosen);
+                check(&lib, &chosen);
+                for study in Indicator::MENU {
+                    if let Some(editor) = Editor::new(study) {
+                        let mut lib = Library {
+                            editor: Some(editor),
+                            ..Library::default()
+                        };
+                        check(&lib, &[study]);
+                        lib.input("10010000", &[study]);
+                        check(&lib, &[study]);
+                    }
+                }
+            }
+        }
+        assert!(overflow.is_empty(), "{overflow:#?}");
+    }
+
+    #[test]
     fn every_axis_character_has_the_measured_advance() {
         // Der Kern rechnet Breiten als Zeichenzahl mal Vorschub; das gilt
         // nur, wenn jedes vorkommende Zeichen genau so breit ist.

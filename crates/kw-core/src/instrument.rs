@@ -54,12 +54,18 @@ impl Instrument {
         crate::tz::exchange_zone(&self.time_zone)
     }
 
+    /// Eigene IB-Sitzung für den Wochenendhandel mit derselben conId wie SMART.
+    pub fn is_early(&self) -> bool {
+        self.kind == InstrumentKind::Stock && self.exchange.eq_ignore_ascii_case("EARLY")
+    }
+
     /// `true`, wenn das Instrument eine US-Aktie bzw. ein US-ETF ist, für die
     /// der Schalter „Vor-/Nachbörse Aktien (ETH)“ gilt (USD, Börsenzeitzone
     /// `America/New_York`). Ausländische Aktien (z. B. über conId in EUR)
     /// bleiben davon unberührt.
     pub fn supports_us_eth(&self) -> bool {
         self.kind == InstrumentKind::Stock
+            && !self.is_early()
             && self.currency.eq_ignore_ascii_case("USD")
             && self
                 .exchange_time_zone()
@@ -75,7 +81,9 @@ impl Instrument {
     pub fn hours_for(&self, extended_hours: bool) -> Option<&MarketHours> {
         match self.kind {
             InstrumentKind::Future => self.trading_hours.as_ref(),
-            InstrumentKind::Stock if extended_hours && self.supports_us_eth() => {
+            InstrumentKind::Stock
+                if self.is_early() || (extended_hours && self.supports_us_eth()) =>
+            {
                 self.trading_hours.as_ref()
             }
             InstrumentKind::Stock => self.liquid_hours.as_ref(),

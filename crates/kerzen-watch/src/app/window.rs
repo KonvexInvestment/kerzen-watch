@@ -37,9 +37,10 @@ pub(super) struct ChartWindow {
     pub(super) occluded: bool,
     /// Im letzten Bild war mindestens ein Kerzen-Countdown gezeichnet.
     pub(super) countdown_drawn: bool,
-    /// Menü „Indikatoren“ unter der Kopfleiste offen; es wirkt auf die
-    /// aktive Zelle.
+    /// Die Indikatorenbibliothek wirkt auf die aktive Zelle.
     pub(super) indicators_open: bool,
+    pub(super) library: Library,
+    pub(super) library_wheel: f64,
     /// Menü der Einstellungen offen ([`kw_core::settings`]).
     pub(super) settings_open: bool,
     /// Rechtsklick-Kontextmenü im Chart offen ([`kw_core::context_menu`]).
@@ -120,7 +121,7 @@ pub(super) struct ChartWindow {
     pub(super) hover_top: Option<TopBarHit>,
     pub(super) hover_rail: Option<RailHit>,
     pub(super) hover_layout: Option<LayoutPopoverHit>,
-    pub(super) hover_indicator: Option<Indicator>,
+    pub(super) hover_indicator: Option<LibraryHit>,
     pub(super) hover_settings: Option<SettingsHit>,
     pub(super) hover_context: Option<usize>,
     pub(super) hover_search: Option<usize>,
@@ -150,6 +151,8 @@ impl ChartWindow {
             active: 0,
             layout_open: false,
             indicators_open: false,
+            library: Library::default(),
+            library_wheel: 0.0,
             same_size: false,
             sync_symbol: false,
             synced_symbol_kept: None,
@@ -470,8 +473,7 @@ impl ChartWindow {
         )
     }
 
-    /// Menü „Indikatoren“ unter dem gleichnamigen Feld der Kopfleiste, mit
-    /// der Auswahl der aktiven Zelle.
+    /// Indikatorenbibliothek für die aktive Zelle.
     pub(super) fn indicator_menu(
         &self,
         topbar: Option<&TopBarLayout>,
@@ -492,13 +494,14 @@ impl ChartWindow {
         if !self.indicators_open {
             return None;
         }
+        topbar?.indicators_box?;
         IndicatorMenuLayout::new(
-            topbar?.indicators_box?,
             width,
             height,
             scale,
             self.panes[0].axes.metrics,
             &self.current().indicators.list(),
+            &self.library,
         )
     }
 
@@ -508,6 +511,8 @@ impl ChartWindow {
         self.indicators_open = false;
         self.hover_indicator = None;
         if was {
+            self.library = Library::default();
+            self.library_wheel = 0.0;
             self.want_frame();
         }
         was
@@ -596,18 +601,15 @@ impl ChartWindow {
         let size = window.inner_size();
         let choices = self.entry.choice_texts();
         let (header, is_err) = if self.entry.is_invalid() {
-            ("Ungültige Eingabe – Esc bricht ab".to_owned(), true)
+            ("Eingabe nicht erkannt, Esc bricht ab".to_owned(), true)
         } else if self.entry.text().is_empty() {
-            (
-                "Symbol, Zeitraum (5, 1h), Raster (2x2), #Gruppe oder /sma 50 tippen".to_owned(),
-                false,
-            )
+            (kw_core::topbar::SEARCH_HELP.to_owned(), false)
         } else if let Some(note) = self.entry.note() {
             (note.to_owned(), false)
         } else if choices.is_empty() {
-            ("Enter öffnet Eingabe – Esc bricht ab".to_owned(), false)
+            ("Enter öffnet, Esc bricht ab".to_owned(), false)
         } else {
-            ("Treffer (Klick oder ↑/↓ + Enter)".to_owned(), false)
+            (kw_core::topbar::SEARCH_KEYS.to_owned(), false)
         };
         let dd = SearchDropdownLayout::new(
             tb.symbol_box,
@@ -665,13 +667,21 @@ impl ChartWindow {
     pub(super) fn settings_layout(&self, settings: &Settings) -> Option<SettingsLayout> {
         let window = &self.gfx.as_ref()?.window;
         let size = window.inner_size();
-        SettingsLayout::new(
+        let layout = SettingsLayout::new(
             size.width,
             size.height,
             window.scale_factor(),
             self.panes[0].axes.metrics,
             settings,
-        )
+        );
+        #[cfg(target_os = "macos")]
+        if self.can_switch() {
+            return layout.map(|mut l| {
+                l.enable_mobile();
+                l
+            });
+        }
+        layout
     }
 
     /// Menü der Einstellungen auf oder zu. Beim Öffnen bleibt es geschlossen,
@@ -839,7 +849,7 @@ impl ChartWindow {
                     ));
                 } else {
                     entries.push(ContextEntry::command(
-                        "Linien-Alarm hinzufügen",
+                        "Linien-Alarm anlegen",
                         ContextAction::AddDrawingAlert(did),
                     ));
                 }
@@ -865,7 +875,7 @@ impl ChartWindow {
                 }
                 entries.push(ContextEntry::command(
                     format!(
-                        "Alarm bei {} (Alt+A)",
+                        "Alarm bei {} anlegen (Alt+A)",
                         self.panes[pane].price_text_exact(price)
                     ),
                     ContextAction::AddPriceAlert(price),
@@ -891,29 +901,29 @@ impl ChartWindow {
             ));
         }
         entries.push(ContextEntry::toggle(
-            "Logarithmische Skala",
+            kw_core::context_menu::LOG_SCALE_LABEL,
             self.panes[pane].log_scale(),
             ContextAction::ToggleLogScale,
         ));
         if self.can_switch() {
             entries.push(ContextEntry::toggle(
-                "Vor-/Nachbörse (ETH)",
+                kw_core::context_menu::EXTENDED_HOURS_LABEL,
                 settings.extended_hours,
                 ContextAction::ToggleExtendedHours,
             ));
         }
         entries.push(ContextEntry::toggle(
-            "Gitterlinien",
+            kw_core::context_menu::GRID_LABEL,
             settings.grid,
             ContextAction::ToggleGrid,
         ));
         entries.push(ContextEntry::toggle(
-            "Sitzungsgrenzen",
+            kw_core::context_menu::SESSION_BREAKS_LABEL,
             settings.session_breaks,
             ContextAction::ToggleSessionBreaks,
         ));
         entries.push(ContextEntry::toggle(
-            "Levels: Vortag, Vorbörse, Nacht",
+            kw_core::context_menu::KEY_LEVELS_LABEL,
             settings.key_levels,
             ContextAction::ToggleKeyLevels,
         ));
@@ -1267,16 +1277,10 @@ impl ChartWindow {
         true
     }
 
-    /// Schaltet einen Indikator der aktiven Zelle um: genau diesen
-    /// (`exact`, getippt) oder seine Art (Menü). `true` bei Änderung.
-    pub(super) fn toggle_indicator(&mut self, indicator: Indicator, exact: bool) -> bool {
+    /// Die getippte Variante unabhängig von anderen Perioden umschalten.
+    pub(super) fn toggle_indicator(&mut self, indicator: Indicator) -> bool {
         let mut list = self.current().indicators.list();
-        if exact {
-            indicators::toggle(&mut list, indicator);
-        } else {
-            indicators::toggle_kind(&mut list, indicator);
-        }
-        self.set_indicators(self.active, &list)
+        indicators::toggle(&mut list, indicator) && self.set_indicators(self.active, &list)
     }
 
     /// Macht die Zelle `i` aktiv: Titel, Watchlist und Rahmen folgen.
@@ -1653,7 +1657,7 @@ impl ChartWindow {
         match wish {
             Wish::BarSize(size) => self.switch_size(self.active, size),
             Wish::Indicator(indicator) => {
-                self.toggle_indicator(indicator, true);
+                self.toggle_indicator(indicator);
             }
             Wish::Symbol(_) | Wish::Listed { .. } => self.switch_symbol(self.active, wish),
             wish => self.switch_pane(self.active, wish),

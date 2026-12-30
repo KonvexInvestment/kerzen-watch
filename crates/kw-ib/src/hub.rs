@@ -249,9 +249,9 @@ struct Inner {
     /// der Platte, weil das Schreiben scheiterte, kommt er nicht zurück
     /// (Codex Leistung R3).
     forgotten: Vec<(String, Option<String>, i64)>,
-    /// Zuletzt versuchte Handelszeiten-Auffrischung je `con_id`, damit
+    /// Zuletzt versuchte Handelszeiten-Auffrischung je Markt, damit
     /// fehlende oder abgelaufene Kalender nicht in Schleifen abgefragt werden.
-    hours_refreshed: Vec<(i64, Instant)>,
+    hours_refreshed: Vec<((i64, bool), Instant)>,
     /// Ketten fortlaufender Futures, je Wurzel eine.
     chains: Vec<ChainEntry>,
     /// Wurzeln, deren Kette gerade jemand fragt, seit wann.
@@ -800,34 +800,41 @@ impl Hub {
         self.remember_at(spec, month, instrument, Timestamp::now());
     }
 
-    /// Reserviert eine einmalige Auffrischung der IB-Handelszeiten für `con_id`
+    // Aktie und EARLY teilen die conId, aber nicht die Öffnungszeiten.
+    fn hours_key(i: &Instrument) -> (i64, bool) {
+        (i.con_id, i.is_early())
+    }
+
+    /// Reserviert eine einmalige Auffrischung der IB-Handelszeiten je Markt
     /// (höchstens einmal je Stunde), ohne den gecachten Kontrakt zu verwerfen.
-    pub fn claim_hours_refresh(&self, con_id: i64) -> bool {
+    pub fn claim_hours_refresh(&self, instrument: &Instrument) -> bool {
+        let key = Self::hours_key(instrument);
         const COOLDOWN: Duration = Duration::from_secs(3600);
         let now = Instant::now();
         let mut inner = self.inner();
         inner
             .hours_refreshed
             .retain(|&(_, at)| now.duration_since(at) < COOLDOWN);
-        if inner.hours_refreshed.iter().any(|&(id, _)| id == con_id) {
+        if inner.hours_refreshed.iter().any(|&(id, _)| id == key) {
             return false;
         }
-        inner.hours_refreshed.push((con_id, now));
+        inner.hours_refreshed.push((key, now));
         true
     }
 
     /// Gibt eine nicht gestartete Handelszeiten-Auffrischung wieder frei (z. B.
     /// bei Abbruch durch Symbolwechsel vor der Anfrage).
-    pub fn release_hours_refresh(&self, con_id: i64) {
-        self.inner().hours_refreshed.retain(|&(id, _)| id != con_id);
+    pub fn release_hours_refresh(&self, instrument: &Instrument) {
+        let key = Self::hours_key(instrument);
+        self.inner().hours_refreshed.retain(|&(id, _)| id != key);
     }
 
     /// Aktualisiert `liquid_hours` und `trading_hours` aller gecachten Einträge
-    /// für `con_id` (Speicher und `kontrakte.json`), ohne Kontrakt-Identität
+    /// dieses Marktes (Speicher und `kontrakte.json`), ohne Kontrakt-Identität
     /// oder Gültigkeitsdauer (`until`) anzutasten.
     pub fn update_hours(
         &self,
-        con_id: i64,
+        instrument: &Instrument,
         liquid_hours: Option<MarketHours>,
         trading_hours: Option<MarketHours>,
     ) {
@@ -838,7 +845,7 @@ impl Hub {
         {
             let mut inner = self.inner();
             for k in &mut inner.instruments {
-                if k.instrument.con_id == con_id
+                if Self::hours_key(&k.instrument) == Self::hours_key(instrument)
                     && (k.instrument.liquid_hours != liquid_hours
                         || k.instrument.trading_hours != trading_hours)
                 {
@@ -854,15 +861,20 @@ impl Hub {
     }
 
     /// Liefert die aktuell im Hub gecachten Handelszeiten (`liquid_hours`,
-    /// `trading_hours`) zu `con_id` rein aus dem Speicher (ohne Platten-I/O),
+    /// `trading_hours`) für diesen Markt aus dem Speicher (ohne Platten-I/O),
     /// sodass alle parallel laufenden Charts aufgefrischte Kalender übernehmen.
-    pub fn cached_hours(&self, con_id: i64) -> Option<(Option<MarketHours>, Option<MarketHours>)> {
+    pub fn cached_hours(
+        &self,
+        instrument: &Instrument,
+    ) -> Option<(Option<MarketHours>, Option<MarketHours>)> {
         let now = Timestamp::now();
         let inner = self.inner();
         inner
             .instruments
             .iter()
-            .find(|k| k.instrument.con_id == con_id && k.until > now)
+            .find(|k| {
+                k.until > now && Self::hours_key(&k.instrument) == Self::hours_key(instrument)
+            })
             .map(|k| {
                 (
                     k.instrument.liquid_hours.clone(),
@@ -1316,12 +1328,11 @@ impl Hub {
         bar_size: BarSize,
         extended_hours: bool,
     ) -> SeriesKey {
-        SeriesKey {
-            con_id: instrument.con_id,
+        SeriesKey::new(
+            instrument,
             bar_size,
-            use_rth: crate::worker::use_rth_for(instrument, bar_size, extended_hours),
-            continuous: false,
-        }
+            crate::worker::use_rth_for(instrument, bar_size, extended_hours),
+        )
     }
 
     /// Stand der Reihe aus dem Cache: aus einem laufenden Stream, aus dem
@@ -2250,7 +2261,7 @@ mod tests {
         let key = |con_id| SeriesKey {
             con_id,
             bar_size: BarSize::M1,
-            use_rth: false,
+            hours: crate::cache::SeriesHours::Full,
             continuous: false,
         };
         let series = CachedSeries::new(
@@ -2616,7 +2627,7 @@ mod tests {
         let raw = Hub::series_key_for(&future, BarSize::H1, false);
         let fort = Hub::continuous_key(&future, BarSize::H1);
         assert_ne!(raw, fort);
-        assert!(fort.continuous && !fort.use_rth);
+        assert!(fort.continuous && !fort.use_rth());
         assert_eq!(raw.name(), "15-1h-voll");
         assert_eq!(fort.name(), "15-1h-voll-fort");
     }
@@ -2627,7 +2638,7 @@ mod tests {
         let key = |con_id| SeriesKey {
             con_id,
             bar_size: BarSize::H1,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let series = CachedSeries::new(
@@ -2679,7 +2690,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 1,
             bar_size: BarSize::H1,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let bar = |time: i64| kw_core::Bar {
@@ -2752,7 +2763,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 7,
             bar_size: BarSize::M5,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let series = |close: f64| {
@@ -2811,7 +2822,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 9,
             bar_size: BarSize::M1,
-            use_rth: false,
+            hours: crate::cache::SeriesHours::Full,
             continuous: false,
         };
         let feed = Arc::new(Feed::new(key, 1));
@@ -3086,7 +3097,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 2,
             bar_size: BarSize::H1,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let bar = |time, close| Bar {
@@ -3145,7 +3156,7 @@ mod tests {
         let key = SeriesKey {
             con_id: 2,
             bar_size: BarSize::H1,
-            use_rth: true,
+            hours: crate::cache::SeriesHours::Regular,
             continuous: false,
         };
         let bar = |time, close| Bar {
@@ -3218,6 +3229,51 @@ mod tests {
     }
 
     #[test]
+    fn early_has_its_own_stream_cache_and_calendar_for_the_same_stock() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_with(dir.path());
+        let mut stock = spy();
+        stock.time_zone = "US/Eastern".into();
+        let early = Instrument {
+            exchange: "EARLY".into(),
+            ..stock.clone()
+        };
+        let rth = Hub::series_key(&stock, BarSize::M5);
+        let eth = Hub::series_key_for(&stock, BarSize::M5, true);
+        let weekend = Hub::series_key(&early, BarSize::M5);
+        assert!(rth.use_rth() && !eth.use_rth() && !weekend.use_rth());
+        assert_ne!(weekend, eth);
+        assert!(weekend.name().ends_with("-early"));
+        assert!(eth.name().ends_with("-voll"));
+        assert_eq!(weekend, Hub::series_key_for(&early, BarSize::M5, true));
+        assert!(!Hub::series_key(&early, BarSize::D1).use_rth());
+        let normal = InstrumentSpec::parse("SPY", None);
+        let routed = InstrumentSpec::parse("SPY", Some("EARLY"));
+        hub.remember(&normal, None, &stock);
+        hub.remember(&routed, None, &early);
+        assert!(hub.claim_hours_refresh(&stock));
+        assert!(hub.claim_hours_refresh(&early));
+        assert!(!hub.claim_hours_refresh(&early));
+        let hours = MarketHours::parse(
+            &["20261218:2000-20261220:2100"],
+            &stock.exchange_time_zone().unwrap(),
+        )
+        .unwrap();
+        hub.update_hours(&early, None, Some(hours.clone()));
+        assert_eq!(hub.cached_hours(&early), Some((None, Some(hours.clone()))));
+        assert_eq!(
+            hub.cached_hours(&stock),
+            Some((stock.liquid_hours.clone(), stock.trading_hours.clone()))
+        );
+        let reloaded = hub_with(dir.path());
+        assert_eq!(reloaded.instrument(&normal, None), Some(stock));
+        assert_eq!(
+            reloaded.instrument(&routed, None).unwrap().trading_hours,
+            Some(hours)
+        );
+    }
+
+    #[test]
     fn update_hours_refreshes_schedule_without_changing_contract_identity() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub_with(dir.path());
@@ -3229,9 +3285,9 @@ mod tests {
         inst.con_id = 900_001;
         inst.trading_hours = Some(old_hours);
         hub.remember(&spec, None, &inst);
-        assert!(hub.claim_hours_refresh(inst.con_id));
-        assert!(!hub.claim_hours_refresh(inst.con_id));
-        hub.update_hours(inst.con_id, None, Some(new_hours.clone()));
+        assert!(hub.claim_hours_refresh(&inst));
+        assert!(!hub.claim_hours_refresh(&inst));
+        hub.update_hours(&inst, None, Some(new_hours.clone()));
 
         let loaded = hub.instrument(&spec, None).unwrap();
         assert_eq!(loaded.con_id, 900_001);

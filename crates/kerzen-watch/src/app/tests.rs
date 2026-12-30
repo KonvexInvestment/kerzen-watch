@@ -254,16 +254,24 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     // Ohne Markierung: Enter tut nichts, ↓ beginnt oben, ↑ unten.
     assert_eq!(w.open_menu_key(&enter, false), Some(None));
     assert_eq!(w.open_menu_key(&up, false), Some(None));
-    assert_eq!(w.hover_indicator, Indicator::MENU.last().copied());
-    w.hover_indicator = None;
+    assert_eq!(w.library.mark, Indicator::MENU.last().copied());
+    w.library.mark = None;
+    w.library.first = 0;
     assert_eq!(w.open_menu_key(&down, false), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[0]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[0]));
     assert_eq!(w.open_menu_key(&down, false), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
-    // Watchlist-Tasten bleiben im Menü.
+    assert_eq!(w.library.mark, Some(Indicator::MENU[1]));
+    // Auch +DI und -DI gehören nur zur Suche der Bibliothek.
     assert_eq!(w.open_menu_key(&key("-"), false), Some(None));
+    assert_eq!(w.open_menu_key(&key("di"), false), Some(None));
+    assert_eq!(w.library.mark, Some(Indicator::Adx(14)));
+    w.library_key(&Key::Named(NamedKey::Delete), false);
     assert_eq!(w.open_menu_key(&key("+"), false), Some(None));
-    assert_eq!(w.open_menu_key(&key("s"), false), None);
+    assert_eq!(w.open_menu_key(&key("DI"), false), Some(None));
+    assert_eq!(w.library.mark, Some(Indicator::Adx(14)));
+    w.library_key(&Key::Named(NamedKey::Delete), false);
+    w.library_key(&down, false);
+    w.library_key(&down, false);
     // Enter schaltet die Art um, das Menü bleibt offen; noch einmal
     // schaltet sie wieder ab.
     let before = w.current().indicators.list();
@@ -273,7 +281,7 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     );
     assert!(w.indicators_open);
     assert_ne!(w.current().indicators.list(), before);
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[1]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[1]));
     assert_eq!(
         w.open_menu_key(&enter, false),
         Some(Some(ListAction::Indicators))
@@ -287,17 +295,142 @@ fn the_open_indicator_menu_takes_arrows_and_enter_and_stays_open() {
     assert_eq!(w.current().indicators.list(), before);
     assert!(w.indicators_open);
     assert_eq!(w.open_menu_key(&down, true), Some(None));
-    assert_eq!(w.hover_indicator, Some(Indicator::MENU[2]));
+    assert_eq!(w.library.mark, Some(Indicator::MENU[2]));
+    // Text gehört nur zur Suche der Bibliothek.
+    assert_eq!(w.open_menu_key(&key("s"), false), Some(None));
+    assert_eq!(w.library.query, "s");
+    assert!(!w.entry.is_open());
     // Nach Escape gehen die Tasten wieder an die Watchlist.
     assert!(w.close_indicator_menu());
     assert_eq!(w.open_menu_key(&down, false), None);
 }
 
 #[test]
+fn keyboard_library_edits_only_the_active_chart_and_keeps_favorites_separate() {
+    use kw_core::indicator_menu::Filter;
+    use winit::keyboard::NamedKey::{ArrowRight, Backspace, End, Enter, Escape, Tab};
+    for (mac, mods) in [
+        (true, ModifiersState::SUPER),
+        (false, ModifiersState::CONTROL),
+    ] {
+        assert_eq!(
+            shortcut_for(&key("I"), true, mods, mac),
+            Some(Shortcut::Indicators)
+        );
+        assert_eq!(shortcut_for(&key("i"), false, mods, mac), None);
+        assert_eq!(
+            shortcut_for(&key("i"), true, mods | ModifiersState::SHIFT, mac),
+            None
+        );
+    }
+    let mut w = ChartWindow::new(109, Pane::new(11, Chart::synthetic(), None, METRICS), None);
+    w.panes
+        .push(Pane::new(12, Chart::synthetic(), None, METRICS));
+    w.grid = Grid::new(2, 1).unwrap();
+    w.active = 1;
+    let initial = w.current().indicators.list();
+    let settings = Settings {
+        indicator_favorites: Favorites::parse("vol"),
+        ..Settings::default()
+    };
+    w.entry.type_text("/mac");
+    w.toggle_library(&settings);
+    assert!(w.indicators_open && !w.entry.is_open());
+    assert_eq!(w.open_menu_key(&Key::Named(Tab), false), Some(None));
+    assert_eq!(w.library.filter, Filter::Favorites);
+    w.modifiers = ModifiersState::SHIFT;
+    w.library_key(&Key::Named(Tab), false);
+    assert_eq!(w.library.filter, Filter::All);
+    w.modifiers = ModifiersState::empty();
+    for c in ["s", "m", "a"] {
+        assert_eq!(w.open_menu_key(&key(c), false), Some(None));
+    }
+    assert_eq!(w.library.mark, Some(Indicator::Sma(20)));
+    w.modifiers = ModifiersState::SHIFT;
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::IndicatorFavorites(Favorites::parse("vol,sma")))
+    );
+    w.modifiers = ModifiersState::empty();
+    assert_eq!(w.current().indicators.list(), initial);
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&key("50"), false);
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&key("200"), false);
+    w.modifiers = ModifiersState::SHIFT;
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    assert_eq!(
+        w.current().indicators.list(),
+        [Indicator::Volume, Indicator::Sma(50), Indicator::Sma(200)]
+    );
+    w.modifiers = ModifiersState::empty();
+    w.library_action(LibraryHit::Filter(Filter::Active), 6);
+    w.library_key(&Key::Named(End), false);
+    assert_eq!(w.library.mark, Some(Indicator::Sma(200)));
+    w.library_key(&Key::Named(ArrowRight), false);
+    w.library_key(&Key::Named(Backspace), false);
+    assert_eq!(w.library_key(&Key::Named(Enter), false), None);
+    assert!(w.library.editor.is_some());
+    w.library_key(&Key::Named(Escape), false);
+    assert!(w.indicators_open && w.library.editor.is_none());
+    assert_eq!(
+        w.library_key(&Key::Named(Enter), false),
+        Some(ListAction::Indicators)
+    );
+    assert_eq!(
+        w.current().indicators.list(),
+        [Indicator::Volume, Indicator::Sma(50)]
+    );
+    assert_eq!(w.panes[0].indicators.list(), initial);
+    w.library_key(&Key::Named(Escape), false);
+    assert!(!w.indicators_open);
+    assert_eq!(w.library, Library::default());
+}
+
+#[test]
+fn library_scroll_accumulates_pixels_and_resets_on_a_filter_change() {
+    use kw_core::indicator_menu::Filter;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta::{LineDelta, PixelDelta};
+    let mut w = ChartWindow::new(110, Pane::new(13, Chart::synthetic(), None, METRICS), None);
+    w.toggle_library(&Settings::default());
+    let layout = IndicatorMenuLayout::new(
+        1600,
+        1000,
+        2.,
+        METRICS,
+        &w.current().indicators.list(),
+        &w.library,
+    )
+    .unwrap();
+    let half = PixelDelta(PhysicalPosition::new(0., -layout.row_pixels() / 2.));
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 0);
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 1);
+    w.library_scroll(&LineDelta(0., -3.), &layout);
+    assert_eq!(w.library.first, 4);
+    w.library_scroll(&LineDelta(1., 0.), &layout);
+    assert_eq!(w.library.first, 4);
+    w.library_scroll(&half, &layout);
+    w.library_action(LibraryHit::Filter(Filter::All), layout.capacity);
+    w.library_scroll(&half, &layout);
+    assert_eq!(w.library.first, 0);
+    assert_eq!(w.current().indicators.list(), [Indicator::Volume]);
+}
+
+#[test]
 fn a_hidden_indicator_menu_closes_when_the_window_shrinks() {
     let mut w = ChartWindow::new(109, Pane::new(11, Chart::synthetic(), None, METRICS), None);
     w.indicators_open = true;
-    w.hover_indicator = Some(Indicator::MENU[2]);
+    w.library.mark = Some(Indicator::MENU[2]);
     assert!(!w.close_hidden_menus(1200, 800, 1.0));
     assert!(w.indicators_open);
     // Ohne Feld „Indikatoren“ (zu schmal) geht das Menü zu.
@@ -310,7 +443,7 @@ fn a_hidden_indicator_menu_closes_when_the_window_shrinks() {
         .unwrap();
     assert!(w.close_hidden_menus(narrow, 800, 1.0));
     assert!(!w.indicators_open);
-    assert_eq!(w.hover_indicator, None);
+    assert_eq!(w.library.mark, None);
     assert!(!w.close_hidden_menus(1200, 800, 1.0));
     assert!(!w.indicators_open);
     // Zu niedrig für das Menü, obwohl das Feld da ist: ebenfalls zu.
@@ -901,7 +1034,7 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
     };
     assert_eq!(
         positions_entry(&w),
-        Some(("Positionen".to_owned(), Some(true)))
+        Some(("Positionen im Chart".to_owned(), Some(true)))
     );
     let off = Settings {
         positions: false,
@@ -910,7 +1043,7 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
     w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, off);
     assert_eq!(
         positions_entry(&w),
-        Some(("Positionen".to_owned(), Some(false)))
+        Some(("Positionen im Chart".to_owned(), Some(false)))
     );
     for (now, want) in [(settings, false), (off, true)] {
         assert_eq!(
@@ -1269,6 +1402,7 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
         delayed,
         name: None,
         unknown: false,
+        premarket: false,
         last_ticks: Vec::new(),
         con_id: None,
         generation: 0,
@@ -1549,7 +1683,7 @@ fn switching_positions_off_hides_their_lines_and_option_parts_only() {
             .all(|l| matches!(l.kind, LineKind::KeyLevel | LineKind::Alert))
     );
 
-    // Jahreseröffnung: nur mit dem Indikator, auch ohne „Levels“, und nur
+    // Jahreseröffnung: nur mit dem Indikator, auch ohne die Kursmarken, und nur
     // für den Kontrakt, den die Zelle zeigt; die neueste über den ganzen
     // Chart, ältere als Stücke.
     let mut pane = pane;
@@ -1813,7 +1947,7 @@ fn alerts_take_a_base_only_from_a_bar_of_the_current_contract() {
                 key: SeriesKey {
                     con_id: 7,
                     bar_size: BarSize::M5,
-                    use_rth: false,
+                    hours: kw_ib::cache::SeriesHours::Full,
                     continuous,
                 },
                 own_from: continuous.then_some(own_from),
@@ -1846,4 +1980,124 @@ fn alerts_take_a_base_only_from_a_bar_of_the_current_contract() {
     use ChartAlert::*;
     assert_eq!(run(false), [Reset, Seed, Evaluate, Keep, Clear]);
     assert_eq!(run(true), [Clear, Keep, Evaluate, Keep, Clear]);
+}
+
+#[test]
+fn history_loads_in_turn_without_panning_and_stops_at_the_first_available_bar() {
+    use kw_core::{Bar, Instrument, InstrumentKind, Span};
+    use kw_ib::backfill::{OlderOutcome, OlderRequest};
+    let bar = |time| Bar {
+        time,
+        open: 10.0,
+        high: 12.0,
+        low: 10.0,
+        close: 11.0,
+        volume: 5.0,
+    };
+    let start = 1_451_883_600; // 04.01.2016, Mitternacht in New York
+    let pane = |id, size: BarSize, kind| {
+        let live = Live::new("TEST", size, None);
+        let mut p = Pane::new(id, live.empty_chart(), Some(live), METRICS);
+        p.live_event(LiveEvent::Instrument(Box::new(Instrument {
+            con_id: 1,
+            kind,
+            symbol: "TEST".into(),
+            local_symbol: "TEST".into(),
+            exchange: "SMART".into(),
+            primary_exchange: None,
+            trading_class: "TEST".into(),
+            currency: "USD".into(),
+            multiplier: None,
+            min_tick: 0.01,
+            time_zone: "US/Eastern".into(),
+            contract_month: None,
+            last_trade_date: None,
+            liquid_hours: None,
+            trading_hours: None,
+        })));
+        let step = size.seconds();
+        let bars = (1..=500).map(|i| bar(start + i * step)).collect();
+        p.live_event(LiveEvent::Snapshot {
+            session: 1,
+            span: Span {
+                from: start + step,
+                to: start + 500 * step,
+            },
+            bars,
+            rejected: 0,
+            epoch: 0,
+        });
+        p.live_event(LiveEvent::Status(LiveStatus::Live));
+        p.nav.layout(
+            &p.chart.bars,
+            PlotRect {
+                x0: 0,
+                y0: 0,
+                width: 800,
+                height: 400,
+            },
+            1.0,
+        );
+        assert!(!p.nav.near_start(&p.chart.bars));
+        p
+    };
+    let now = Instant::now();
+    let mut panes = [
+        pane(1, BarSize::D1, InstrumentKind::Stock),
+        pane(2, BarSize::W1, InstrumentKind::Index),
+        pane(3, BarSize::M1, InstrumentKind::Stock),
+        pane(4, BarSize::D1, InstrumentKind::Future),
+    ];
+    let answer = |r: OlderRequest, outcome| OlderBars {
+        chart: r.chart,
+        generation: r.generation,
+        before: r.before,
+        outcome,
+        rolls: Vec::new(),
+        epoch: r.epoch,
+        took: Duration::ZERO,
+    };
+    let mut after = None;
+    let mut step = |panes: &mut [Pane], now| {
+        let mut sent = None;
+        let wake = schedule_history(panes.iter_mut(), &mut after, now, |r| sent = Some(r));
+        (wake, sent)
+    };
+    let (wake, first) = step(&mut panes, now);
+    assert!(first.is_none(), "Durchklicken abwarten");
+    let due = wake.unwrap();
+    let (next, first) = step(&mut panes, due);
+    let first = first.unwrap();
+    assert_eq!((first.chart, first.before), (1, start + 86400));
+    assert!(step(&mut panes, due).1.is_none(), "gemeinsamer Takt");
+    let (next, second) = step(&mut panes, next.unwrap());
+    let second = second.unwrap();
+    assert_eq!(second.chart, 2);
+    assert_eq!(
+        step(&mut panes, next.unwrap()),
+        (None, None),
+        "beide laufen"
+    );
+    let shown =
+        |p: &Pane| p.chart.bars[p.nav.view().unwrap().drawn_range(p.chart.bars.len())].to_vec();
+    let before = shown(&panes[0]);
+    panes[0].older(answer(first, OlderOutcome::Bars(vec![bar(start)])));
+    assert_eq!(shown(&panes[0]), before);
+    panes[1].older(answer(second, OlderOutcome::End));
+    let (_, last) = step(&mut panes, next.unwrap() + Duration::from_secs(2));
+    let last = last.unwrap();
+    assert_eq!((last.chart, last.before), (1, start));
+    assert!(panes[0].older(answer(last, OlderOutcome::End)).frame);
+    assert_eq!(
+        step(&mut panes, next.unwrap() + Duration::from_secs(60)),
+        (None, None)
+    );
+    let p = &mut panes[0];
+    let l = p.live.as_ref().unwrap();
+    assert!(l.history_hint(&p.chart, &p.nav).is_none());
+    p.nav.pan_px(&p.chart.bars, 100000.0);
+    assert_eq!(
+        l.history_hint(&p.chart, &p.nav).as_deref(),
+        Some("TWS ab 04.01.2016")
+    );
 }

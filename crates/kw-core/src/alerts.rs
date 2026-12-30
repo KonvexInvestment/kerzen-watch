@@ -11,15 +11,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bar::{Bar, BarSize};
-use crate::chart::{PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::crosshair::price_format_exact;
 use crate::decimal::Tick;
 use crate::drawings::{Drawing, DrawingShape, time_to_index};
-use crate::geometry::{Ink, Label, Scene, TextStyle};
+use crate::geometry::{Face, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_lines::{LineKind, PriceLine};
 use crate::text::TextMetrics;
-use crate::view::PlotRect;
+use crate::toolrail::{IconPen, arc};
+use crate::topbar::area;
+use crate::ui;
 
 /// Kerzenindex-Geometrie eines offenen Charts für liniengekoppelte Alarme
 /// (Trendlinie/Strahl). Die Preisskala (`log_scale`) und Ursprungs-Kerzengröße
@@ -324,6 +325,66 @@ pub enum AlertToastHit {
     Dismiss,
 }
 
+/// Inhalt eines Hinweises, aus dem Meldungstext gelesen.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct ToastText {
+    /// Symbol oder, bei anderen Hinweisen, der ganze Text.
+    title: String,
+    /// Kurs und Richtung eines Alarms.
+    price: Option<(bool, String)>,
+    /// Ziel, Notiz oder Erklärung.
+    detail: String,
+}
+
+impl ToastText {
+    /// Liest [`TriggeredAlert::message`] mit oder ohne vorangestellte Quelle
+    /// („IB · Alarm SPY ▲ 506.30 (Ziel 506.25)“) und Hinweise der Form
+    /// „SPY · Erklärung“. Alles andere bleibt als Titel stehen.
+    fn of(text: &str) -> ToastText {
+        ToastText::alarm(text).unwrap_or_else(|| {
+            let (title, detail) = text.split_once(" · ").unwrap_or((text, ""));
+            let mut rest = detail.chars();
+            ToastText {
+                title: title.to_owned(),
+                price: None,
+                detail: rest
+                    .next()
+                    .map(|c| c.to_uppercase().chain(rest).collect())
+                    .unwrap_or_default(),
+            }
+        })
+    }
+
+    fn alarm(text: &str) -> Option<ToastText> {
+        let (origin, rest) = match text.split_once(" · ") {
+            Some((origin, rest)) if rest.starts_with("Alarm ") => (origin, rest),
+            _ => ("", text),
+        };
+        let rest = rest.strip_prefix("Alarm ")?;
+        let (at, up) = [(" ▲ ", true), (" ▼ ", false)]
+            .into_iter()
+            .filter_map(|(mark, up)| Some((rest.find(mark)?, up)))
+            .min()?;
+        let (title, rest) = (&rest[..at], &rest[at + " ▲ ".len()..]);
+        let (price, detail) = rest.split_once(' ').unwrap_or((rest, ""));
+        let mut detail = match detail.strip_prefix('(').and_then(|d| d.split_once(')')) {
+            Some((target, more)) => format!("{target}{more}"),
+            None => detail.strip_prefix("– ").unwrap_or(detail).to_owned(),
+        };
+        // Implizite Kurse tragen wie in der Watchlist ein `~`.
+        let weekend = origin.starts_with("Wochenende");
+        if weekend {
+            let gap = if detail.is_empty() { "" } else { " · " };
+            detail = format!("Wochenendkurs{gap}{detail}");
+        }
+        Some(ToastText {
+            title: title.to_owned(),
+            price: Some((up, format!("{}{price}", if weekend { "~" } else { "" }))),
+            detail,
+        })
+    }
+}
+
 /// Lage des In-App-Alarm-Toasts oben im Fenster (physische Pixel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertToastLayout {
@@ -332,12 +393,13 @@ pub struct AlertToastLayout {
     pub width: i64,
     pub height: i64,
     close_x: i64,
-    pad_x: i64,
-    pad_y: i64,
     scale: f64,
-    metrics: TextMetrics,
-    text: String,
-    sub: String,
+    line_h: i64,
+    text: ToastText,
+    /// Zeilen unter dem Titel, höchstens zwei.
+    detail: Vec<String>,
+    /// Kurze Angabe zu weiteren Alarmen.
+    extra: String,
 }
 
 /// Längster Text im Toast in Zeichen, bevor überhaupt gemessen wird:
@@ -347,7 +409,7 @@ const TOAST_MAX_CHARS: usize = 300;
 /// `text`, gekürzt mit `…`, bis er in `avail` passt; leer, wenn nicht
 /// einmal `…` passt. Die Länge sucht eine Halbierung, also nur wenige
 /// Messungen auch bei langen Notizen.
-fn fit_text(text: &str, avail: i64, width: &impl Fn(&str) -> i64) -> String {
+pub(crate) fn fit_text(text: &str, avail: i64, width: &impl Fn(&str) -> i64) -> String {
     let chars: Vec<char> = text.chars().take(TOAST_MAX_CHARS + 1).collect();
     let cut = |n: usize| -> String {
         chars[..n].iter().collect::<String>().trim_end().to_owned() + "…"
@@ -371,6 +433,41 @@ fn fit_text(text: &str, avail: i64, width: &impl Fn(&str) -> i64) -> String {
     cut(lo)
 }
 
+/// Bricht `text` an Wortgrenzen auf höchstens zwei Zeilen um, die in
+/// `first_room` und `room` passen; der Rest wird gekürzt.
+fn two_lines(text: &str, first_room: i64, room: i64, width: &impl Fn(&str) -> i64) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let first = fit_text(text, first_room, width);
+    let Some(fitting) = first.strip_suffix('…').filter(|_| first != text) else {
+        return vec![first];
+    };
+    // Die Kürzung endet mitten im Wort: bis zum letzten Leerzeichen zurück.
+    let whole_word = text[fitting.len()..].starts_with(' ');
+    let end = if whole_word {
+        Some(fitting.len())
+    } else {
+        fitting.rfind(' ')
+    };
+    match end {
+        Some(end) if end > 0 => vec![
+            text[..end].to_owned(),
+            fit_text(text[end..].trim_start(), room, width),
+        ],
+        _ => vec![first],
+    }
+}
+
+/// Maße des Hinweises in logischen Pixeln.
+const TOAST_PAD: f64 = 12.0;
+/// Glocke samt Abstand zum Text.
+const TOAST_MARK: f64 = 26.0;
+/// Spalte des Kreuzes.
+const TOAST_CLOSE: f64 = 34.0;
+/// Größte Textbreite: Lange Notizen brechen um, statt quer zu laufen.
+const TOAST_MAX_TEXT: f64 = 320.0;
+
 impl AlertToastLayout {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -384,49 +481,59 @@ impl AlertToastLayout {
         extra_count: usize,
     ) -> Option<AlertToastLayout> {
         let scale = normalize_scale(scale);
-        let pad_x = (PAD_X_LOGICAL * scale).round() as i64;
-        let pad_y = (PAD_Y_LOGICAL * scale).round() as i64;
-        let box_h = i64::from(metrics.box_height(scale));
-        let text_w = |t: &str| i64::from(metrics.box_width(t, scale));
-        let sub = if extra_count > 0 {
-            format!("+{extra_count} weitere · Klick öffnet · × schließt")
-        } else {
-            "Klick öffnet Symbol · × schließt".to_owned()
-        };
-        let accent_w = (3.0 * scale).round().max(2.0) as i64;
-        let close_w = text_w("×") + 2 * pad_x;
-        let margin = (10.0 * scale).round() as i64;
+        let px = |logical: f64| (logical * scale).round() as i64;
+        let line_h = i64::from(metrics.box_height(scale));
+        let width = |face| move |t: &str| ui::ui_width_px(t, face, scale);
+        let (title_w, small_w) = (width(Face::Title), width(Face::Caption));
+        let margin = px(10.0);
         // Breite höchstens bis vor `right_edge` (Preisachse), Texte werden
-        // dafür gekürzt (Codex Abschluss R1).
-        let fixed = accent_w + 2 * pad_x + close_w;
-        let avail = (right_edge - 2 * margin).min(i64::from(win_w) - 2 * pad_x);
-        let text = fit_text(text, avail - fixed, &text_w);
-        let sub = fit_text(&sub, avail - fixed, &text_w);
-        let main_w = text_w(&text).max(text_w(&sub));
+        // dafür umgebrochen und gekürzt (Codex Abschluss R1).
+        let fixed = px(TOAST_PAD + TOAST_MARK + TOAST_CLOSE);
+        let avail = ((right_edge - 2 * margin).min(i64::from(win_w) - px(16.0)) - fixed)
+            .min(px(TOAST_MAX_TEXT));
+        if avail < px(40.0) {
+            return None;
+        }
+        let mut text = ToastText::of(text);
+        let price_w = text
+            .price
+            .as_ref()
+            .map_or(0, |(_, p)| px(TOAST_ARROW) + title_w(p));
+        text.title = fit_text(&text.title, avail - price_w, &title_w);
+        let mut extra = match extra_count {
+            0 => String::new(),
+            1 => "1 weiterer".to_owned(),
+            n => format!("{n} weitere"),
+        };
+        let mut extra_w = small_w(&extra) + px(16.0);
+        // Ohne Platz für beides geht das Ziel vor.
+        if extra.is_empty() || avail - extra_w < px(80.0) {
+            (extra, extra_w) = (String::new(), 0);
+        }
+        let detail = two_lines(&text.detail, avail - extra_w, avail, &small_w);
+        let line_w = |i: usize| detail.get(i).map_or(0, |d| small_w(d));
+        let detail_w = (line_w(0) + extra_w).max(line_w(1));
+        let main_w = (title_w(&text.title) + price_w).max(detail_w).min(avail);
         let w = fixed + main_w;
-        let h = 2 * box_h + 3 * pad_y;
-        if main_w <= 0 || w <= close_w + 4 * pad_x || h > i64::from(win_h) - top_y - pad_y {
+        let rows = detail.len().max(usize::from(!extra.is_empty())) as i64;
+        let h = 2 * px(10.0) + line_h + if rows > 0 { px(3.0) + rows * line_h } else { 0 };
+        let my = margin.min((i64::from(win_h) - top_y - h).max(0));
+        if main_w <= 0 || top_y + my + h > i64::from(win_h) {
             return None;
         }
         let mx = margin.min((i64::from(win_w) - w).max(0) / 2);
         let x0 = (right_edge - w - mx).clamp(mx, i64::from(win_w) - w - mx);
-        let my = margin.min((i64::from(win_h) - top_y - h).max(0));
-        let y0 = top_y + my;
-        if y0 + h > i64::from(win_h) {
-            return None;
-        }
         Some(AlertToastLayout {
             x0,
-            y0,
+            y0: top_y + my,
             width: w,
             height: h,
-            close_x: x0 + w - close_w,
-            pad_x,
-            pad_y,
+            close_x: x0 + w - px(TOAST_CLOSE),
             scale,
-            metrics,
+            line_h,
             text,
-            sub,
+            detail,
+            extra,
         })
     }
 
@@ -447,66 +554,63 @@ impl AlertToastLayout {
     }
 }
 
+/// Platz für den Pfeil zwischen Symbol und Kurs, logisch.
+const TOAST_ARROW: f64 = 24.0;
+
 /// Zeichnet den In-App-Alarm-Toast über das Fensterbild.
 pub fn alert_toast_scene(l: &AlertToastLayout, scene: &mut Scene) {
     // Eigene Ebene über allem davor, auch über Text.
     let scene = scene.layer();
-    let accent_w = (3.0 * l.scale).round().max(2.0) as i64;
-    let box_h = i64::from(l.metrics.box_height(l.scale));
-    let clip = PlotRect {
-        x0: i32::try_from(l.x0).unwrap_or(0),
-        y0: i32::try_from(l.y0).unwrap_or(0),
-        width: u32::try_from(l.width.max(0)).unwrap_or(0),
-        height: u32::try_from(l.height.max(0)).unwrap_or(0),
+    let px = |logical: f64| (logical * l.scale).round() as i64;
+    let rect = (l.x0, l.y0, l.width, l.height);
+    ui::popup(scene, rect, l.scale);
+    let clip = area(l.x0, l.y0, l.width, l.height);
+    let left = l.x0 + px(TOAST_PAD + TOAST_MARK);
+    let top = l.y0 + px(10.0);
+
+    // Glocke: in Alarmfarbe nur bei einem ausgelösten Alarm.
+    let ink = if l.text.price.is_some() {
+        Ink::Line(LineKind::Alert)
+    } else {
+        Ink::Icon
     };
-    crate::ui::outlined(
-        scene,
-        (l.x0, l.y0, l.width, l.height),
-        l.scale,
-        9.0,
-        Ink::PanelBack,
-        Ink::Line(LineKind::Alert),
-    );
-    let text_clip = PlotRect {
-        x0: i32::try_from(l.x0 + accent_w).unwrap_or(0),
-        y0: clip.y0,
-        width: u32::try_from((l.close_x - l.x0 - accent_w).max(0)).unwrap_or(0),
-        height: clip.height,
+    let mark = (l.x0 + px(TOAST_PAD), top, px(16.0), l.line_h);
+    let mut pen = IconPen::new(scene, mark, l.scale, ink, clip);
+    let mut bell = vec![(-5.5, 3.5), (-4.0, 1.5)];
+    bell.extend(arc((0.0, -2.0), 4.0, 180.0, 360.0));
+    bell.extend([(4.0, 1.5), (5.5, 3.5), (-5.5, 3.5)]);
+    pen.path(&bell);
+    pen.path(&[(-1.0, 6.0), (1.0, 6.0)]);
+
+    // Zeilen bleiben vor der Spalte des Kreuzes.
+    let mut put = |x: i64, y: i64, text: &str, face, style| {
+        let room = (x, y, l.close_x - x, l.line_h);
+        ui::text(scene, room, l.line_h, text, face, style);
     };
-    if let (Ok(left), Ok(top1), Ok(top2)) = (
-        i32::try_from(l.x0 + accent_w + l.pad_x),
-        i32::try_from(l.y0 + l.pad_y),
-        i32::try_from(l.y0 + 2 * l.pad_y + box_h),
-    ) {
-        scene.labels.push(Label {
-            face: Default::default(),
-            text: l.text.clone(),
-            left,
-            top: top1,
-            style: TextStyle::Line(LineKind::Alert),
-            clip: text_clip,
-        });
-        scene.labels.push(Label {
-            face: crate::Face::Caption,
-            text: l.sub.clone(),
-            left,
-            top: top2,
-            style: TextStyle::Normal,
-            clip: text_clip,
-        });
+    put(left, top, &l.text.title, Face::Title, TextStyle::Strong);
+    if let Some((up, price)) = &l.text.price {
+        let arrow = left + ui::ui_width_px(&l.text.title, Face::Title, l.scale) + px(6.0);
+        let (mark, style) = if *up {
+            ("▲", TextStyle::Up)
+        } else {
+            ("▼", TextStyle::Down)
+        };
+        put(arrow, top, mark, Face::Caption, style);
+        let x = arrow + px(TOAST_ARROW - 6.0);
+        put(x, top, price, Face::Title, TextStyle::Strong);
     }
-    if let (Ok(left), Ok(top)) = (
-        i32::try_from(l.close_x + l.pad_x),
-        i32::try_from(l.y0 + l.pad_y),
-    ) {
-        scene.labels.push(Label {
-            face: Default::default(),
-            text: "×".into(),
-            left,
-            top,
-            style: TextStyle::Strong,
-            clip,
-        });
+    let below = top + l.line_h + px(3.0);
+    for (i, line) in l.detail.iter().enumerate() {
+        let y = below + i as i64 * l.line_h;
+        put(left, y, line, Face::Caption, TextStyle::Normal);
+    }
+    let extra_x = l.close_x - ui::ui_width_px(&l.extra, Face::Caption, l.scale);
+    put(extra_x, below, &l.extra, Face::Caption, TextStyle::Faint);
+
+    let close = (l.close_x, top, px(TOAST_CLOSE), l.line_h);
+    let mut pen = IconPen::new(scene, close, l.scale, Ink::Icon, clip);
+    for d in [-3.5, 3.5] {
+        pen.path(&[(-3.5, -d), (3.5, d)]);
     }
 }
 
@@ -789,13 +893,25 @@ mod tests {
         assert!(narrow.x0 >= 0 && narrow.x0 + narrow.width <= 320);
         assert!(narrow.y0 >= 36 && narrow.y0 + narrow.height <= 300);
 
+        // Ohne Platz für beides geht das Ziel vor den weiteren Alarmen.
+        let msg = "IB · Alarm SPY ▲ 5.10 (Ziel 5.00)";
+        let tight = AlertToastLayout::new(0, 200, 200, 300, 1.0, metrics, msg, 3).unwrap();
+        assert_eq!(
+            (tight.detail.as_slice(), tight.extra.as_str()),
+            (&["Ziel 5.00".to_owned()][..], "")
+        );
+        let wide = AlertToastLayout::new(0, 600, 600, 300, 1.0, metrics, msg, 3).unwrap();
+        assert_eq!(wide.extra, "3 weitere");
+
         // Lange Notiz bei breitem Fenster: Der Toast endet vor `right_edge`
-        // (Preisachse), der Text ist gekürzt.
+        // (Preisachse), die Notiz läuft über zwei Zeilen und ist gekürzt.
         let long = "Alarm SPY ▲ 505.25 (Ziel 505.00) ".to_owned() + &"Notiz ".repeat(40);
         let capped = AlertToastLayout::new(36, 700, 1600, 700, 1.0, metrics, &long, 0).unwrap();
         assert!(capped.x0 + capped.width <= 700, "endet vor der Preisachse");
-        assert!(capped.text.ends_with('…'));
-        assert!(capped.text.starts_with("Alarm SPY"));
+        assert_eq!(capped.text.title, "SPY");
+        assert_eq!(capped.detail.len(), 2);
+        assert!(capped.detail[0].starts_with("Ziel 505.00 Notiz"));
+        assert!(capped.detail[1].ends_with('…'));
         // Sehr lange Notiz: gekürzt, ohne jede Länge einzeln zu messen.
         let huge = "x".repeat(100_000);
         let calls = std::cell::Cell::new(0);
@@ -807,5 +923,67 @@ mod tests {
         assert!(fitted.ends_with('…') && width(&fitted) <= 700);
         assert!(calls.get() < 20, "nur wenige Messungen: {}", calls.get());
         assert_eq!(fit_text("kurz", 700, &width), "kurz");
+    }
+
+    #[test]
+    fn toast_reads_every_message_it_gets() {
+        let parts = |text: &str| {
+            let t = ToastText::of(text);
+            let price = t.price.map(|(up, p)| (up, p.to_owned()));
+            (t.title, price, t.detail)
+        };
+        let is = |title: &str, price: Option<(bool, &str)>, detail: &str| {
+            let price = price.map(|(up, p)| (up, p.to_owned()));
+            (title.to_owned(), price, detail.to_owned())
+        };
+        let mut fired = TriggeredAlert {
+            alert_id: 1,
+            symbol: "BRK B".into(),
+            price: 506.3,
+            target_price: 506.25,
+            crossed_up: true,
+            triggered_at: 0,
+            note: String::new(),
+        };
+        let tick = Tick::of(0.01);
+        assert_eq!(
+            parts(&fired.message(tick)),
+            is("BRK B", Some((true, "506.30")), "Ziel 506.25")
+        );
+        fired.crossed_up = false;
+        fired.note = "Ausbruch (Woche)".into();
+        assert_eq!(
+            parts(&format!("IB · {}", fired.message(tick))),
+            is("BRK B", Some((false, "506.30")), "Ausbruch (Woche)")
+        );
+        assert_eq!(
+            parts(&format!("Wochenende ~ · {}", fired.message(tick))),
+            is(
+                "BRK B",
+                Some((false, "~506.30")),
+                "Wochenendkurs · Ausbruch (Woche)"
+            )
+        );
+        assert_eq!(
+            parts("SPY, QQQ · kein IB-Echtzeitkurs für Alarm"),
+            is("SPY, QQQ", None, "Kein IB-Echtzeitkurs für Alarm")
+        );
+        assert_eq!(parts("Nur Text"), is("Nur Text", None, ""));
+    }
+
+    #[test]
+    fn toast_lines_break_between_words() {
+        let width = |t: &str| t.chars().count() as i64;
+        let lines = |t: &str, avail| two_lines(t, avail, avail, &width);
+        assert_eq!(lines("", 10), Vec::<String>::new());
+        assert_eq!(lines("kurz", 10), ["kurz"]);
+        assert_eq!(lines("eins zwei drei", 10), ["eins zwei", "drei"]);
+        assert_eq!(lines("Übergröße läuft aus", 10), ["Übergröße", "läuft aus"]);
+        assert_eq!(
+            lines("eins zwei drei vier fünf", 10),
+            ["eins zwei", "drei vier…"]
+        );
+        assert_eq!(lines("Wortungetüm", 6), ["Wortu…"]);
+        assert_eq!(lines("endet mit…", 20), ["endet mit…"]);
     }
 }

@@ -19,6 +19,7 @@
 //! - Sobald IB nach dem Wochenende eine neue Kerze liefert oder das Fenster
 //!   endet, sendet er [`WeekendEvent::ChartClear`] und trennt den WebSocket.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -36,6 +37,8 @@ use kw_core::{Bar, BarSize, Instrument, InstrumentKind, Tick};
 use crate::api::{HlError, InfoApi, MarketDataSource, WS_URL};
 use crate::wire::{WsMessage, WsSub};
 use crate::ws::WsConn;
+
+mod preload;
 
 /// Takt im Leerlauf (unter der Woche oder ausgeschaltet).
 const IDLE_TICK: Duration = Duration::from_secs(2);
@@ -214,7 +217,7 @@ impl QuoteCacheLookup for NoCacheLookup {
 
 enum Command {
     Enabled(bool),
-    Charts(Vec<ChartWatch>),
+    Charts(Vec<ChartWatch>, Vec<(u64, u64)>),
     Quotes(Vec<QuoteWatch>),
     RefreshCacheFor { con_id: i64, keys: Vec<String> },
     Close,
@@ -222,6 +225,7 @@ enum Command {
 
 /// Hintergrund-Thread für Hyperliquid-Wochenenddaten.
 pub struct WeekendWorker {
+    preload: preload::Shared,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
 }
@@ -236,10 +240,13 @@ impl WeekendWorker {
         emit: impl FnMut(WeekendEvent) -> bool + Send + 'static,
     ) -> std::io::Result<WeekendWorker> {
         let (commands, rx) = mpsc::channel();
+        let preload = preload::Shared::default();
+        let cache = preload.clone();
         let thread = thread::Builder::new()
             .name("kw-hl-wochenende".into())
-            .spawn(move || run(enabled, rx, lookup_cache, emit))?;
+            .spawn(move || run(enabled, rx, lookup_cache, cache, emit))?;
         Ok(WeekendWorker {
+            preload,
             commands,
             thread: Some(thread),
         })
@@ -247,12 +254,39 @@ impl WeekendWorker {
 
     /// Schaltet den Wochenendhandel ein oder aus.
     pub fn set_enabled(&self, enabled: bool) {
+        if !enabled {
+            *preload::lock(&self.preload) = preload::Cache::default();
+        }
         let _ = self.commands.send(Command::Enabled(enabled));
     }
 
     /// Aktuelle Liste aller offenen Live-Charts.
     pub fn set_charts(&self, charts: Vec<ChartWatch>) {
-        let _ = self.commands.send(Command::Charts(charts));
+        self.set_charts_with_previews(charts, |_| false);
+    }
+
+    /// Bereits laufende Watchlist-Kerzen für das erste Bild, noch vor dem
+    /// nächsten WebSocket-Takt. Die normale Anmeldung bestätigt die Anzeige.
+    pub fn set_charts_with_previews(
+        &self,
+        charts: Vec<ChartWatch>,
+        needs_preview: impl Fn(&ChartWatch) -> bool,
+    ) -> Vec<WeekendEvent> {
+        let wall = Timestamp::now();
+        let mut shown = Vec::new();
+        let mut events = Vec::new();
+        for watch in &charts {
+            if needs_preview(watch)
+                && let Some(event) = preload::preview(&self.preload, watch, wall)
+            {
+                shown.push((watch.chart, watch.generation));
+                events.push(event);
+            }
+        }
+        if self.commands.send(Command::Charts(charts, shown)).is_err() {
+            events.clear();
+        }
+        events
     }
 
     /// Aktuelle Liste der Watchlist-Symbole (mit optionaler offener Chart-Kerze).
@@ -349,6 +383,7 @@ impl ActiveChart {
 /// Kernzustand des Workers, ohne Threads und ohne echte Netzwerkaufrufe testbar.
 pub struct Engine<S: MarketDataSource, C: QuoteCacheLookup = NoCacheLookup> {
     source: S,
+    preload: Option<preload::Shared>,
     cache_lookup: C,
     enabled: bool,
     charts: Vec<ChartWatch>,
@@ -387,6 +422,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
     pub fn with_cache(source: S, cache_lookup: C, enabled: bool) -> Engine<S, C> {
         Engine {
             source,
+            preload: None,
             cache_lookup,
             enabled,
             charts: Vec::new(),
@@ -435,6 +471,9 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             .retain(|id, (g, _, _)| current.get(id) == Some(g));
         let con_ids: HashSet<i64> = charts.iter().map(|c| c.instrument.con_id).collect();
         self.chart_anchor_cache.retain(|id, _| con_ids.contains(id));
+        if self.preload.is_some() {
+            self.quotes_dirty = true;
+        }
         self.charts = charts;
         let _ = events;
     }
@@ -497,6 +536,9 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         let mut subs = BTreeSet::new();
         if !self.enabled {
             return subs;
+        }
+        if let Some(cache) = &self.preload {
+            preload::lock(cache).subscriptions(wall, &mut subs);
         }
         for st in self.chart_states.values() {
             if st.window.contains(wall.as_second()) {
@@ -562,6 +604,9 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
     /// planen.
     pub fn on_ws_disconnected(&mut self, now: Instant, events: &mut Vec<WeekendEvent>) {
         self.ws_connected = false;
+        if let Some(cache) = &self.preload {
+            *preload::lock(cache) = preload::Cache::default();
+        }
         self.ws_subscribed.clear();
         let wait = WS_BACKOFF[self.ws_failures.min(WS_BACKOFF.len() - 1)];
         self.ws_failures = self.ws_failures.saturating_add(1);
@@ -613,6 +658,9 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     return false;
                 }
                 let now_sec = wall.as_second();
+                if let Some(cache) = &self.preload {
+                    preload::lock(cache).update(&coin, &interval, bar);
+                }
                 for (&chart, st) in &mut self.chart_states {
                     if st.matched.coin != coin || st.interval != interval {
                         continue;
@@ -690,6 +738,9 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
     }
 
     fn clear_all(&mut self, events: &mut Vec<WeekendEvent>) {
+        if let Some(cache) = &self.preload {
+            *preload::lock(cache) = preload::Cache::default();
+        }
         if !self.chart_states.is_empty() {
             let mut cleared: Vec<(u64, u64)> = self
                 .chart_states
@@ -847,8 +898,15 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
         let Some((coins, _)) = self.active_coins.clone() else {
             return;
         };
-        let watches = self.charts.clone();
-        for watch in &watches {
+        // Auch beim Blick auf spätere Charts jeden Markt nur einmal suchen,
+        // im laufenden Betrieb weiter erst nach Prüfung des IB-Ankers.
+        let watches: Vec<_> = self
+            .charts
+            .iter()
+            .map(|watch| (watch.clone(), OnceCell::new()))
+            .collect();
+        let mut snapshots = HashMap::<_, Vec<Bar>>::new();
+        for (i, (watch, matched)) in watches.iter().enumerate() {
             let clear = |states: &mut HashMap<u64, ActiveChart>, events: &mut Vec<WeekendEvent>| {
                 if let Some(old) = states.remove(&watch.chart) {
                     events.push(WeekendEvent::ChartClear {
@@ -921,13 +979,14 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     continue;
                 }
             };
-            let Some(matched) = match_instrument(&watch.instrument, &coins) else {
+            let Some(matched) = matched.get_or_init(|| match_instrument(&watch.instrument, &coins))
+            else {
                 clear(&mut self.chart_states, events);
                 continue;
             };
             let sig = ChartSignature::of(watch, anchor_time, ib_close, window);
             let same_identity = self.chart_states.get(&watch.chart).is_some_and(|st| {
-                st.generation == watch.generation && st.signature == sig && st.matched == matched
+                st.generation == watch.generation && st.signature == sig && &st.matched == matched
             });
             // Hat sich Anker, Generation oder zugeordneter Markt geändert,
             // veraltete Überlagerung sofort räumen, bevor der neue Abruf
@@ -938,7 +997,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             if self
                 .rejected_charts
                 .get(&watch.chart)
-                .is_some_and(|(g, s, m)| *g == watch.generation && *s == sig && *m == matched)
+                .is_some_and(|(g, s, m)| *g == watch.generation && *s == sig && m == matched)
             {
                 continue;
             }
@@ -951,6 +1010,26 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             }
 
             let end_sec = wall.as_second().min(window.end);
+            // Nur erfolgreiche Antworten dieses Durchlaufs teilen, nie Anker
+            // oder Wiederholungsfristen. Nur dann eine Kopie behalten, wenn
+            // ein weiterer Chart denselben Perp im selben Rohintervall braucht.
+            let mut fetch = |source: &S, from: i64, to: i64| -> Result<Vec<Bar>, HlError> {
+                let key = (matched.coin.as_str(), interval, from, to);
+                if let Some(bars) = snapshots.get(&key) {
+                    return Ok(bars.clone());
+                }
+                let bars = source.candle_snapshot(&matched.coin, interval, from, to)?;
+                if watches[i + 1..].iter().any(|(other, market)| {
+                    hl_interval(other.bar_size) == Some(interval)
+                        && market
+                            .get_or_init(|| match_instrument(&other.instrument, &coins))
+                            .as_ref()
+                            .is_some_and(|m| m.coin == matched.coin)
+                }) {
+                    snapshots.insert(key, bars.clone());
+                }
+                Ok(bars)
+            };
 
             // Kurzer Lückenabgleich ab dem gesicherten `resync_from` (bleibt
             // bei fehlgeschlagenen Versuchen unverändert, auch wenn der WS
@@ -960,18 +1039,14 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 .flatten()
             {
                 let fetch_end = end_sec.max(gap_start.saturating_add(1)).min(window.end);
-                let delta =
-                    match self
-                        .source
-                        .candle_snapshot(&matched.coin, interval, gap_start, fetch_end)
-                    {
-                        Ok(bars) => bars,
-                        Err(e) => {
-                            log::warn!("Hyperliquid Lückenabgleich {}: {e}", matched.coin);
-                            self.chart_retry.insert(retry_key, now + FETCH_RETRY);
-                            continue;
-                        }
-                    };
+                let delta = match fetch(&self.source, gap_start, fetch_end) {
+                    Ok(bars) => bars,
+                    Err(e) => {
+                        log::warn!("Hyperliquid Lückenabgleich {}: {e}", matched.coin);
+                        self.chart_retry.insert(retry_key, now + FETCH_RETRY);
+                        continue;
+                    }
+                };
                 self.chart_retry.remove(&retry_key);
                 let st = self.chart_states.get_mut(&watch.chart).unwrap();
                 for b in delta {
@@ -1025,17 +1100,20 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                     hl_anchor
                 );
                 self.rejected_charts
-                    .insert(watch.chart, (watch.generation, sig, matched));
+                    .insert(watch.chart, (watch.generation, sig, matched.clone()));
                 clear(&mut self.chart_states, events);
                 continue;
             }
             self.rejected_charts.remove(&watch.chart);
             let start_sec = window.start.max(anchor_time);
+            // Nur beim Erstaufbau. Ein offener Lückenabgleich oben
+            // braucht immer die echte Antwort ab dem Lückenanfang.
+            let warm = self
+                .preload
+                .as_ref()
+                .and_then(|cache| preload::lock(cache).raw(matched, interval, window));
             let mut raw_hl_bars =
-                match self
-                    .source
-                    .candle_snapshot(&matched.coin, interval, start_sec, end_sec)
-                {
+                match warm.map_or_else(|| fetch(&self.source, start_sec, end_sec), Ok) {
                     Ok(bars) => bars,
                     Err(e) => {
                         log::warn!("Hyperliquid Kerzen {}: {e}", matched.coin);
@@ -1086,7 +1164,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 ActiveChart {
                     generation: watch.generation,
                     signature: sig,
-                    matched,
+                    matched: matched.clone(),
                     interval,
                     anchor,
                     window,
@@ -1167,6 +1245,7 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             return;
         }
         let mut out = Vec::new();
+        let mut targets = Vec::new();
         let stale = !self.ws_connected;
         for (key, r, m, window) in matched_quotes {
             let tz = r.instrument.exchange_time_zone().unwrap_or(TimeZone::UTC);
@@ -1193,6 +1272,14 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
             if !anchor.sanity_check(m.kind) {
                 continue;
             }
+            if self.preload.is_some() && !r.instrument.is_early() {
+                targets.push(preload::Target {
+                    con_id: r.instrument.con_id,
+                    market: m.clone(),
+                    window,
+                    anchor,
+                });
+            }
             let Some(&hl_now) = self.mids.get(&m.coin) else {
                 continue;
             };
@@ -1211,6 +1298,13 @@ impl<S: MarketDataSource, C: QuoteCacheLookup> Engine<S, C> {
                 min_tick: r.instrument.min_tick,
                 stale,
             });
+        }
+        if let Some(cache) = &self.preload {
+            let mut cache = preload::lock(cache);
+            cache.plan(&self.charts, targets);
+            for chart in self.chart_states.values() {
+                cache.remember(chart);
+            }
         }
         self.quotes_dirty = false;
         if out != self.last_quotes {
@@ -1236,9 +1330,13 @@ fn run(
     enabled: bool,
     rx: Receiver<Command>,
     lookup_cache: impl QuoteCacheLookup,
+    preload: preload::Shared,
     mut emit: impl FnMut(WeekendEvent) -> bool,
 ) {
     let mut engine = Engine::with_cache(InfoApi::new(), lookup_cache, enabled);
+    engine.preload = Some(preload.clone());
+    let mut previews = Vec::new();
+    let mut loading: Option<JoinHandle<()>> = None;
     let mut ws: Option<WsConn> = None;
     let mut last_ping = Instant::now();
     let mut last_rx = Instant::now();
@@ -1267,7 +1365,10 @@ fn run(
             match c {
                 Command::Close => break 'run,
                 Command::Enabled(on) => engine.set_enabled(on, &mut events),
-                Command::Charts(charts) => engine.set_charts(charts, &mut events),
+                Command::Charts(charts, shown) => {
+                    previews.extend(shown);
+                    engine.set_charts(charts, &mut events);
+                }
                 Command::Quotes(quotes) => engine.set_quotes(quotes),
                 Command::RefreshCacheFor { con_id, keys } => {
                     engine.refresh_cache_for(con_id, &keys);
@@ -1290,6 +1391,17 @@ fn run(
         last_wall = wall;
         engine.step(wall, now, &mut events);
 
+        // Hat sich zwischen erstem Bild und Anmeldung z. B. das Fenster
+        // geschlossen oder die Verbindung getrennt, keine Vorschau stehen lassen.
+        for (chart, generation) in previews.drain(..) {
+            if engine
+                .chart_states
+                .get(&chart)
+                .is_none_or(|s| s.generation != generation)
+            {
+                events.push(WeekendEvent::ChartClear { chart, generation });
+            }
+        }
         let wanted = engine.wanted_subs(wall);
         if wanted.is_empty() {
             if let Some(conn) = ws.take() {
@@ -1370,6 +1482,19 @@ fn run(
             }
         }
 
+        if engine.ws_connected && loading.as_ref().is_none_or(JoinHandle::is_finished) {
+            let job = preload::lock(&preload).poll(
+                &engine.ws_subscribed,
+                Timestamp::now(),
+                Instant::now(),
+            );
+            if let Some(job) = job {
+                match job.spawn(engine.source.clone()) {
+                    Ok(handle) => loading = Some(handle),
+                    Err(e) => log::warn!("Hyperliquid Vorladen konnte nicht starten: {e}"),
+                }
+            }
+        }
         for ev in events.drain(..) {
             if !emit(ev) {
                 break 'run;
@@ -1481,6 +1606,135 @@ mod tests {
             liquid_hours: None,
             trading_hours: None,
         }
+    }
+
+    #[test]
+    fn monday_switch_uses_live_watchlist_candles_before_the_first_frame() {
+        // Freitag ist Feiertag. Donnerstag schließt die Börse um 13 Uhr ET.
+        let close = ts("2026-12-24T18:00:00Z").as_second();
+        let mon = ts("2026-12-28T12:43:00Z");
+        let monday_hour = ts("2026-12-28T12:00:00Z").as_second();
+        let bar = |time, price| Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 0.0,
+        };
+        let src = FakeSource {
+            coins: Mutex::new(vec!["xyz:NVDA".into()]),
+            anchors: Mutex::new(HashMap::from([("xyz:NVDA".into(), 100.0)])),
+            candles: Mutex::new(HashMap::new()),
+            fail_candles: Mutex::new(true),
+            mids: HashMap::from([("xyz:NVDA".into(), 90.0)]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut engine = Engine::new(src, true);
+        let shared = preload::Shared::default();
+        engine.preload = Some(shared.clone());
+        let mut events = Vec::new();
+        let now = Instant::now();
+        let watch = ChartWatch {
+            chart: 1,
+            generation: 2,
+            instrument: stock(123, "NVDA"),
+            bar_size: BarSize::D1,
+            last_ib_bar: Some(bar(ts("2026-12-24T05:00:00Z").as_second(), 105.0)),
+            ib_covered_at: Some(close),
+            ib_live: false,
+            extended_hours: false,
+        };
+        engine.set_charts(
+            vec![ChartWatch {
+                generation: 1,
+                instrument: stock(321, "OTHER"),
+                ..watch.clone()
+            }],
+            &mut events,
+        );
+        engine.set_quotes(vec![QuoteWatch {
+            key: "NVDA".into(),
+            open_pane: Some(QuoteRef {
+                instrument: watch.instrument.clone(),
+                bar: bar(close - 3600, 100.0),
+                bar_size: BarSize::H1,
+                ib_covered_at: Some(close),
+                ib_live: false,
+            }),
+        }]);
+        engine.step(mon, now, &mut events);
+        assert!(preload::preview(&shared, &watch, mon).is_none());
+        assert!(
+            preload::lock(&shared)
+                .poll(&BTreeSet::new(), mon, now)
+                .is_none()
+        );
+        let subs = engine.wanted_subs(mon);
+        engine.on_ws_connected();
+        engine.on_ws_subs_synced(&subs);
+        let job = preload::lock(&shared).poll(&subs, mon, now).unwrap();
+        assert_eq!(job.coin, "xyz:NVDA");
+        assert_eq!(job.interval, "1h");
+        assert_eq!((job.start, job.end), (close, mon.as_second()));
+        let tick = |price| WsMessage::Candle {
+            coin: "xyz:NVDA".into(),
+            interval: "1h".into(),
+            bar: bar(monday_hour, price),
+        };
+        engine.on_ws_message(tick(110.), mon, &mut events);
+        job.reply.send(Ok(vec![bar(monday_hour, 109.)])).unwrap();
+        assert!(preload::lock(&shared).poll(&subs, mon, now).is_none());
+        let preview = preload::preview(&shared, &watch, mon).unwrap();
+        // Tatsächliche Kerze, aktuellerer Socket-Tick und der Schluss des
+        // Tagescharts. Weder der Mid noch der Schluss der Watchlist.
+        assert!(
+            matches!(&preview, WeekendEvent::ChartSnapshot { generation: 2, info, bars, .. }
+            if !info.stale && bars.len() == 1 && bars[0].close == 115.5)
+        );
+        for other in [
+            ChartWatch {
+                ib_covered_at: Some(close - 1),
+                ..watch.clone()
+            },
+            ChartWatch {
+                instrument: stock(124, "NVDA"),
+                ..watch.clone()
+            },
+            ChartWatch {
+                extended_hours: true,
+                ..watch.clone()
+            },
+            ChartWatch {
+                bar_size: BarSize::W1,
+                ..watch.clone()
+            },
+            ChartWatch {
+                last_ib_bar: Some(bar(close - 3600, 500.0)),
+                ..watch.clone()
+            },
+        ] {
+            assert!(preload::preview(&shared, &other, mon).is_none());
+        }
+        assert!(preload::preview(&shared, &watch, ts("2026-12-28T14:30:00Z")).is_none());
+        events.clear();
+        engine.set_charts(vec![watch.clone()], &mut events);
+        engine.step(mon, now + Duration::from_secs(2), &mut events);
+        assert!(events.contains(&preview));
+        assert!(
+            !engine
+                .source
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("candles:"))
+        );
+        engine.on_ws_message(tick(111.), mon, &mut events);
+        assert!(matches!(preload::preview(&shared, &watch, mon),
+            Some(WeekendEvent::ChartSnapshot { bars, .. }) if bars[0].close == 116.55));
+        engine.on_ws_disconnected(now, &mut events);
+        assert!(preload::preview(&shared, &watch, mon).is_none());
     }
 
     #[test]
@@ -1813,6 +2067,122 @@ mod tests {
             calls_after_first,
             "abgelehnte Basis wird nicht auf jedem Takt wiederholt"
         );
+    }
+
+    #[test]
+    fn only_identical_candles_are_shared_and_only_within_one_sync() {
+        let start = ts("2026-12-04T21:00:00Z").as_second();
+        let sat = ts("2026-12-05T12:00:00Z");
+        let bar = |time, price| Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 0.0,
+        };
+        let src = FakeSource {
+            coins: Mutex::new(vec!["xyz:SP500".into(), "xyz:XYZ100".into()]),
+            anchors: Mutex::new(HashMap::from([
+                ("xyz:SP500".into(), 100.0),
+                ("xyz:XYZ100".into(), 100.0),
+            ])),
+            candles: Mutex::new(HashMap::from([(
+                ("xyz:SP500".into(), "1h".into()),
+                vec![bar(start, 100.0), bar(start + 3600, 110.0)],
+            )])),
+            fail_candles: Mutex::new(false),
+            mids: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut engine = Engine::new(src, true);
+        let mut events = Vec::new();
+        let watch = |chart, symbol, bar_size: BarSize, price| ChartWatch {
+            chart,
+            generation: 1,
+            instrument: stock(chart as i64, symbol),
+            bar_size,
+            last_ib_bar: Some(bar(start - bar_size.seconds(), price)),
+            ib_covered_at: Some(start),
+            ib_live: false,
+            extended_hours: false,
+        };
+        engine.set_charts(
+            vec![
+                watch(1, "SPY", BarSize::H1, 200.0),
+                watch(2, "QQQ", BarSize::H1, 250.0),
+                watch(3, "SPY", BarSize::M5, 200.0),
+                watch(4, "VOO", BarSize::H4, 300.0),
+                watch(5, "IVV", BarSize::H1, 400.0),
+            ],
+            &mut events,
+        );
+        let take_requests = |engine: &Engine<FakeSource>| {
+            engine
+                .source
+                .calls
+                .lock()
+                .unwrap()
+                .drain(..)
+                .filter(|s| s.starts_with("candles:"))
+                .count()
+        };
+        let t = Instant::now();
+        engine.step(sat, t, &mut events);
+        // H1 und H4 holen beide 1h. Andere Coins oder Intervalle bleiben getrennt.
+        assert_eq!(take_requests(&engine), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WeekendEvent::ChartSnapshot { .. }))
+                .count(),
+            5
+        );
+        for (chart, close) in [(1, 220.0), (4, 330.0), (5, 440.0)] {
+            assert!(events.iter().any(|e| matches!(e,
+                WeekendEvent::ChartSnapshot { chart: id, info, bars, .. }
+                if *id == chart && info.stale && bars.last().unwrap().close == close)));
+        }
+        let wanted = engine.wanted_subs(sat);
+        engine.on_ws_connected();
+        engine.on_ws_subs_synced(&wanted);
+        // Ein Chart braucht die ganze Lücke, die beiden anderen nur die letzte Stunde.
+        engine.chart_states.get_mut(&1).unwrap().resync_from = Some(start);
+        engine
+            .source
+            .candles
+            .lock()
+            .unwrap()
+            .get_mut(&("xyz:SP500".into(), "1h".into()))
+            .unwrap()[1] = bar(start + 3600, 120.0);
+        events.clear();
+        engine.step(sat, t + Duration::from_secs(1), &mut events);
+        assert_eq!(take_requests(&engine), 4);
+        for (chart, close) in [(1, 240.0), (4, 360.0), (5, 480.0)] {
+            assert!(events.iter().any(|e| matches!(e,
+                WeekendEvent::ChartSnapshot { chart: id, info, bars, .. }
+                if *id == chart && !info.stale && bars.last().unwrap().close == close)));
+        }
+
+        // Bei einem Fehler darf der nächste Chart selbst anfragen. Jeder Chart
+        // behält seinen Lückenanfang und die eigene Frist für den nächsten Versuch.
+        let lost = t + Duration::from_secs(2);
+        engine.on_ws_disconnected(lost, &mut events);
+        engine.on_ws_connected();
+        engine.on_ws_subs_synced(&wanted);
+        *engine.source.fail_candles.lock().unwrap() = true;
+        events.clear();
+        engine.step(sat, lost, &mut events);
+        assert!(events.is_empty());
+        assert_eq!(take_requests(&engine), 5);
+        assert_eq!(engine.chart_retry.len(), 5);
+        *engine.source.fail_candles.lock().unwrap() = false;
+        engine.step(sat, lost + Duration::from_secs(1), &mut events);
+        assert_eq!(take_requests(&engine), 0);
+        engine.step(sat, lost + FETCH_RETRY, &mut events);
+        assert_eq!(take_requests(&engine), 3);
+        assert!(engine.chart_retry.is_empty());
+        assert_eq!(events.len(), 5);
     }
 
     #[test]

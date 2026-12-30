@@ -24,7 +24,7 @@
 //! Delta, Abstand in Standardabweichungen und Gewinn oder Verlust:
 //! `-2 P 540 · 19.12. · 17 T · -4.2% · Δ -0.23 · 1.3σ · GuV +412`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use jiff::civil::Date;
 
@@ -137,14 +137,17 @@ impl Holding {
 /// Strike, conId.
 pub fn aggregate(raw: impl IntoIterator<Item = Holding>) -> Vec<Holding> {
     // Je conId: Position und Summe der Kosten mit Vorzeichen.
+    let raw = raw.into_iter();
+    let mut by_id = HashMap::<i64, usize>::with_capacity(raw.size_hint().0);
     let mut sums: Vec<(Holding, f64)> = Vec::new();
     for h in raw {
         if h.kind == HoldingKind::Other || !h.quantity.is_finite() {
             continue;
         }
         let cost = h.quantity * h.avg_cost;
-        match sums.iter_mut().find(|(o, _)| o.con_id == h.con_id) {
-            Some((o, total)) => {
+        match by_id.entry(h.con_id) {
+            Entry::Occupied(entry) => {
+                let (o, total) = &mut sums[*entry.get()];
                 *total += cost;
                 o.quantity += h.quantity;
                 if o.underlying.is_none() {
@@ -157,7 +160,10 @@ pub fn aggregate(raw: impl IntoIterator<Item = Holding>) -> Vec<Holding> {
                     o.trading_class = h.trading_class;
                 }
             }
-            None => sums.push((h, cost)),
+            Entry::Vacant(entry) => {
+                entry.insert(sums.len());
+                sums.push((h, cost));
+            }
         }
     }
     let mut out: Vec<Holding> = sums
@@ -357,7 +363,14 @@ fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
 /// - [`HoldingKind::Other`], unlesbare Optionen ([`Holding::unreadable`])
 ///   und geschlossene Positionen: keine Zeile.
 pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
-    let mut out: Vec<DepotTarget> = Vec::new();
+    let merge = |first: &mut DepotTarget, next: &DepotTarget| {
+        if first.key != next.key {
+            return false;
+        }
+        first.con_id = first.con_id.or(next.con_id);
+        true
+    };
+    let mut out = Vec::new();
     for h in holdings {
         if h.quantity == 0.0 || !h.quantity.is_finite() {
             continue;
@@ -365,21 +378,21 @@ pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
         let Some((key, label, con_id)) = depot_key(h) else {
             continue;
         };
-        let k = match out.iter().position(|t| t.key == key) {
-            Some(k) => k,
-            None => {
-                out.push(DepotTarget {
-                    key,
-                    label,
-                    con_id: None,
-                });
-                out.len() - 1
-            }
+        let row = DepotTarget {
+            key,
+            label,
+            con_id: con_id.filter(|c| *c > 0),
         };
-        if out[k].con_id.is_none() {
-            out[k].con_id = con_id.filter(|c| *c > 0);
+        // Nach `aggregate` stehen Optionen desselben Symbols oft direkt
+        // nebeneinander. Dann reicht schon hier eine einzige Zeile.
+        if !out.last_mut().is_some_and(|first| merge(first, &row)) {
+            out.push(row);
         }
     }
+    // Stabil nach Schlüssel gruppieren: Die erste Beschriftung und die
+    // erste positive conId zählen, auch wenn sie von anderen Positionen stammen.
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.dedup_by(|next, first| merge(first, next));
     out.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.key.cmp(&b.key)));
     out
 }
@@ -961,6 +974,83 @@ mod tests {
                 500.0,
                 underlying,
             )
+        }
+    }
+
+    #[test]
+    fn interleaved_accounts_keep_first_details_and_add_in_order() {
+        let part = |q, cost, under, class: &str| Holding {
+            trading_class: Some(class.to_owned()),
+            ..option(7, "AAA", Right::Put, 10., TODAY, q, cost, under)
+        };
+        let holdings = aggregate([
+            part(f64::NAN, 1., Some(1), "X"),
+            part(1., 1e16, None, "A"),
+            plain(8, HoldingKind::Stock, "ZZZ", 5.),
+            part(-1., 1e16, Some(9), "B"),
+            plain(8, HoldingKind::Stock, "ZZZ", -5.),
+            part(1., 1., Some(10), "C"),
+        ]);
+        assert_eq!(holdings, [part(1., 1., Some(9), "A")]);
+    }
+
+    #[test]
+    fn repeated_depot_keys_keep_first_label_and_first_positive_id() {
+        let holdings = [
+            option(1, "abc", Right::Call, 10., TODAY, 1., 1., None),
+            fop(2, Right::Put, 10., -1., Some(9)),
+            plain(-1, HoldingKind::Stock, "ABC", 1.),
+            plain(9, HoldingKind::Future, "ANDERS", 1.),
+            plain(3, HoldingKind::Stock, "ABC", f64::INFINITY),
+            plain(4, HoldingKind::Stock, "ABC", 1.),
+            plain(5, HoldingKind::Stock, "ABC", 1.),
+        ];
+        assert_eq!(
+            depot_targets(&holdings),
+            [
+                DepotTarget {
+                    key: DepotKey::Symbol("ABC".into()),
+                    label: "ABC".into(),
+                    con_id: Some(4),
+                },
+                DepotTarget {
+                    key: DepotKey::Contract(9),
+                    label: "ES".into(),
+                    con_id: Some(9),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "Laufzeit pro Depotstand mit künstlichen Positionen im Release-Build"]
+    fn bench_depot_snapshot() {
+        use std::{hint::black_box, time::Instant};
+
+        fn median<T>(n: usize, mut f: impl FnMut() -> T) -> u128 {
+            let runs = (1_000 / n).max(1);
+            drop(black_box(f()));
+            let mut times = [0; 11];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    drop(black_box(f()));
+                }
+                *time = start.elapsed().as_nanos() / runs as u128;
+            }
+            times.sort_unstable();
+            times[5]
+        }
+
+        for n in [3, 50, 500, 2_000, 5_000, 10_000] {
+            let raw: Vec<_> = (1..=n)
+                .map(|i| plain(i, HoldingKind::Stock, &format!("T{i:05}"), 50.))
+                .collect();
+            let holdings = aggregate(raw.iter().cloned());
+            assert_eq!(depot_targets(&holdings).len(), raw.len());
+            let book = median(raw.len(), || aggregate(black_box(&raw).iter().cloned()));
+            let rows = median(raw.len(), || depot_targets(black_box(&holdings)));
+            println!("{n} Positionen, Median aggregate {book} ns, depot_targets {rows} ns");
         }
     }
 

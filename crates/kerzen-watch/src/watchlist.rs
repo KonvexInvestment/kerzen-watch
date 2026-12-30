@@ -27,6 +27,7 @@
 //! - Kurse kommen vom Thread [`kw_ib::quotes::QuoteWorker`] und gehen über
 //!   [`Watchlist::set_quotes`] in die Zeilen ([`Watchlist::rows`]).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use kw_core::holdings::{DepotKey, DepotTarget};
@@ -50,7 +51,7 @@ pub struct AlarmQuote {
 
 pub const FILE: &str = "watchlist.txt";
 /// Name der automatischen Gruppe der Positionen.
-pub const DEPOT: &str = "Depot";
+pub const DEPOT: &str = kw_core::sidebar::DEPOT_TITLE;
 /// Höchstens so viele eigene Gruppen.
 pub const MAX_GROUPS: usize = 12;
 /// Höchstens so viele Zeichen im Namen einer Gruppe.
@@ -63,7 +64,7 @@ pub const MAX_ITEMS: usize = 50;
 /// Kopf der Leiste.
 pub const TITLE: &str = "Watchlist";
 /// Hinweis unten in der Leiste.
-pub const HINT: &str = "Tasten    + Aufnehmen      − Entfernen";
+pub const HINT: &str = "Taste − entfernt das Symbol";
 
 const HEADER: &str = "# kerzen-watch Watchlist: ein Symbol je Zeile, etwa VX oder SPY@ARCA.\n\
                       # [Name] beginnt eine Gruppe; dahinter zu (eingeklappt) und aktiv.\n\
@@ -143,7 +144,7 @@ fn header_line(line: &str) -> Option<(&str, bool, bool)> {
 }
 
 /// Ein Symbol der Watchlist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Item {
     pub symbol: String,
     pub exchange: Option<String>,
@@ -259,6 +260,22 @@ impl Item {
         }
     }
 
+    /// Nimmt die Kurszeilen aller Ticker gemeinsam auf, sofern sie passen.
+    fn try_add_quote_keys(&self, keys: &mut Vec<String>) -> bool {
+        let previous = keys.len();
+        for part in self.quote_items() {
+            let key = part.key();
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                if keys.len() == MAX_ITEMS {
+                    keys.truncate(previous);
+                    return false;
+                }
+                keys.push(key);
+            }
+        }
+        true
+    }
+
     /// Wie in der Leiste und in der Datei; eine Formel ohne Kennzeichen
     /// (in der Datei mit, [`Item::word`]).
     pub fn key(&self) -> String {
@@ -295,6 +312,14 @@ impl Item {
             exchange: self.exchange.clone(),
         }
     }
+}
+
+/// Nur beim Lesen der Datei. Zeilen sind je Gruppe eindeutig, Kursabos
+/// zählen gruppenübergreifend und können sich in vielen Formeln wiederholen.
+#[derive(Default)]
+struct ParsedItems {
+    words: std::collections::HashSet<(usize, String)>,
+    quote_keys: Vec<String>,
 }
 
 /// Die Liste samt letztem Stand der Kurse.
@@ -343,6 +368,7 @@ impl Watchlist {
         // Symbole vor jeder Überschrift gehören zur Gruppe „Watchlist“, nach
         // `[Depot]` zu keiner (Codex Paket 2 R1).
         let mut seen_header = false;
+        let mut parsed = ParsedItems::default();
         let mut active: Option<usize> = None;
         for (n, line) in text.lines().enumerate() {
             let word = line.trim();
@@ -391,7 +417,7 @@ impl Watchlist {
             // Nur die Nummer ins Log: Die Zeile könnte eine Notiz sein.
             match Item::parse(word) {
                 Some(item) => {
-                    if !list.add_to(g, item) {
+                    if !list.add_to(g, item, Some(&mut parsed)) {
                         log::info!("Watchlist: Zeile {} doppelt oder zu viele", n + 1);
                     }
                 }
@@ -521,14 +547,18 @@ impl Watchlist {
     /// Alle Symbole ohne Doppelte, in der Reihenfolge der Leiste: Depot,
     /// dann die eigenen Gruppen.
     pub fn items(&self) -> Vec<&Item> {
-        let mut out: Vec<&Item> = Vec::new();
+        // Das Depot kann weit mehr Positionen als Kursabos enthalten.
+        // Die Menge prüft nur auf Duplikate, die erste Fundstelle zählt.
+        let len = self.depot.len() + self.groups.iter().map(|g| g.items.len()).sum::<usize>();
+        let mut seen = HashSet::with_capacity(len);
+        let mut out = Vec::with_capacity(len);
         for item in self
             .depot
             .iter()
             .map(|d| &d.item)
             .chain(self.groups.iter().flat_map(|g| &g.items))
         {
-            if !out.contains(&item) {
+            if seen.insert(item) {
                 out.push(item);
             }
         }
@@ -541,35 +571,38 @@ impl Watchlist {
             .position(|g| g.name.to_lowercase() == name.to_lowercase())
     }
 
-    /// Zahl der verschiedenen Kurszeilen der eigenen Gruppen, mit `extra`;
-    /// eine Formel belegt die ihrer Ticker ([`Item::quote_items`]).
-    fn distinct_with(&self, extra: Option<&Item>) -> usize {
-        let mut seen: Vec<String> = Vec::new();
-        for item in self.groups.iter().flat_map(|g| &g.items).chain(extra) {
-            for part in item.quote_items() {
-                let key = part.key();
-                if !seen.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-                    seen.push(key);
-                }
-            }
-        }
-        seen.len()
-    }
-
-    fn add_to(&mut self, g: usize, item: Item) -> bool {
+    fn add_to(&mut self, g: usize, item: Item, parsed: Option<&mut ParsedItems>) -> bool {
         // Ein Kontrakt über seine Nummer gehört nur ins Depot: In der Datei
         // stünde `#756733`, ohne lesbaren Namen, und ein Futures-Monat läuft
         // ab.
-        let readable = Item::parse(&item.word()).as_ref() == Some(&item) && !item.has_contract();
-        let new = !self.groups.iter().any(|x| x.items.contains(&item));
+        let word = item.word();
+        if Item::parse(&word).as_ref() != Some(&item) || item.has_contract() {
+            return false;
+        }
         let Some(group) = self.groups.get(g) else {
             return false;
         };
-        if !readable
-            || group.items.contains(&item)
-            || (new && self.distinct_with(Some(&item)) > MAX_ITEMS)
-        {
+        if let Some(seen) = parsed {
+            let row = (g, word);
+            if seen.words.contains(&row) || !item.try_add_quote_keys(&mut seen.quote_keys) {
+                return false;
+            }
+            seen.words.insert(row);
+        } else if group.items.contains(&item) {
             return false;
+        } else if !self.groups.iter().any(|other| other.items.contains(&item)) {
+            // Bei „+“ nur für eine neue Zeile die aktuellen Abos zählen.
+            let mut keys = Vec::new();
+            for row in self
+                .groups
+                .iter()
+                .flat_map(|group| &group.items)
+                .chain([&item])
+            {
+                if !row.try_add_quote_keys(&mut keys) {
+                    return false;
+                }
+            }
         }
         self.groups[g].items.push(item);
         true
@@ -583,7 +616,7 @@ impl Watchlist {
             self.groups.push(Group::new(TITLE));
         }
         let g = self.active.min(self.groups.len() - 1);
-        self.add_to(g, item)
+        self.add_to(g, item, None)
     }
 
     /// Entfernt `item` aus der aktiven Gruppe, steht es dort nicht, aus der
@@ -685,7 +718,7 @@ impl Watchlist {
     /// ausgelaufenes Bezugsrecht); sie hätten weder Kurs noch Chart
     /// (Wunsch nach dem Live-Test). Der Kurs-Thread behält sie, damit sie
     /// nicht nach jedem Versuch wieder auftauchen.
-    fn depot_shown(&self) -> Vec<usize> {
+    pub(crate) fn depot_shown(&self) -> Vec<usize> {
         (0..self.depot.len())
             .filter(|&k| {
                 let key = self.depot[k].item.key();
@@ -850,20 +883,36 @@ impl Watchlist {
         self.weekend_quotes = rows;
     }
 
-    /// `true`, wenn für `key` gerade ein frischer Wochenendkurs aktiv ist.
-    pub fn has_weekend_quote(&self, key: &str) -> bool {
+    pub fn has_premarket(&self, key: &str) -> bool {
+        self.quotes
+            .iter()
+            .any(|q| q.key.eq_ignore_ascii_case(key) && q.premarket_price().is_some())
+    }
+
+    /// Charts und Depot können denselben Kontrakt unter verschiedenen
+    /// Schlüsseln führen. Nur der aufgelöste Kontrakt zählt.
+    pub fn premarket_price(&self, con_id: i64) -> Option<f64> {
+        self.quotes
+            .iter()
+            .filter(|q| q.con_id == Some(con_id))
+            .find_map(QuoteRow::premarket_price)
+    }
+
+    /// Den letzten HL-Stand für einen Ausfall behalten. Auch ein später
+    /// eintreffender HL-Batch darf IB nicht wieder verdrängen.
+    fn weekend_quote(&self, key: &str) -> Option<&WeekendQuote> {
         self.weekend_quotes
             .iter()
-            .any(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
+            .find(|q| q.key.eq_ignore_ascii_case(key))
+            .filter(|_| !self.has_premarket(key))
+    }
+
+    pub fn has_weekend_quote(&self, key: &str) -> bool {
+        self.weekend_quote(key).is_some_and(|q| !q.stale)
     }
 
     pub fn alarm_quote(&self, key: &str, weekend: bool) -> AlarmQuote {
-        if weekend
-            && let Some(q) = self
-                .weekend_quotes
-                .iter()
-                .find(|q| !q.stale && q.key.eq_ignore_ascii_case(key))
-        {
+        if weekend && let Some(q) = self.weekend_quote(key).filter(|q| !q.stale) {
             return AlarmQuote {
                 price: Some(q.price),
                 tick: Some(q.min_tick),
@@ -874,7 +923,7 @@ impl Watchlist {
         let q = self.quotes.iter().find(|q| q.key.eq_ignore_ascii_case(key));
         let problem = match q {
             Some(q) if q.stale => "Kurs veraltet",
-            Some(q) if q.delayed => "Nur verzögert",
+            Some(q) if q.delayed => "Nur verzögerter Kurs",
             Some(q) if q.status == QuoteStatus::Live && q.quote.last.is_some() => "",
             Some(QuoteRow {
                 status: QuoteStatus::Failed(reason),
@@ -980,7 +1029,7 @@ impl Watchlist {
                 held: false,
             };
         }
-        if let Some(wq) = self.weekend_quotes.iter().find(|q| q.key == key) {
+        if let Some(wq) = self.weekend_quote(&key) {
             let (price, change, direction) = weekend_quote_texts(wq);
             return SidebarRow {
                 symbol: key,
@@ -1125,6 +1174,7 @@ fn formula_quote(formula: &Formula, rows: &[QuoteRow]) -> Option<QuoteRow> {
         delayed: parts.iter().any(|q| q.delayed),
         name: None,
         unknown: false,
+        premarket: false,
         last_ticks: Vec::new(),
         con_id: None,
         generation: 0,
@@ -1257,6 +1307,7 @@ mod tests {
             delayed: false,
             name: None,
             unknown: false,
+            premarket: false,
             last_ticks: Vec::new(),
             con_id: None,
             generation: 0,
@@ -1349,6 +1400,68 @@ mod tests {
         let r = rows(&list);
         assert!(r[0].stale);
         assert_eq!(r[1].price, "kein Abo");
+    }
+
+    #[test]
+    fn loading_reuses_only_accepted_quote_keys_across_groups() {
+        let mut text = (0..MAX_ITEMS - 1)
+            .map(|i| format!("S{i}\n"))
+            .collect::<String>();
+        // Noch eine Kurszeile frei. Die erste Formel braucht zwei,
+        // der Kontrakt ist unzulässig. Nur X@ARCA darf dazukommen.
+        text.push_str(
+            "[Ideen] zu\n=X/Y\n=#756733/S1\n=s0/x@arca\n=S0/X@ARCA\nX\n\
+             [Andere] aktiv\n=S0/X@ARCA\n[ideen]\n=S1/S0\n=S0/X@ARCA\n=Y/S0\n",
+        );
+        let list = Watchlist::parse(&text);
+        assert!(list.groups[1].collapsed);
+        assert_eq!(list.active, 2);
+        let ratio = item("=S0/X@ARCA");
+        assert_eq!(list.groups[1].items, [ratio.clone(), item("=S1/S0")]);
+        assert_eq!(list.groups[2].items, [ratio]);
+        let listed = list.listed();
+        assert_eq!(listed.len(), MAX_ITEMS);
+        assert_eq!(listed.last().unwrap().key, "X@ARCA");
+        assert_eq!(Watchlist::parse(&list.to_text()), list);
+    }
+
+    #[test]
+    #[ignore = "Laufzeitmessung mit künstlicher Watchlist im Release-Build"]
+    fn bench_watchlist_load() {
+        use std::{hint::black_box, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in [3, 50, 100, 250, 500, 1000] {
+            for formulas in [false, true] {
+                if !formulas && n > MAX_ITEMS {
+                    continue;
+                }
+                let text = (0..n)
+                    .map(|i| {
+                        if formulas {
+                            format!("=AAA{:02}/BBB{:02}\n", i % 25, i / 25)
+                        } else {
+                            format!("AAA{i:02}\n")
+                        }
+                    })
+                    .collect::<String>();
+                std::fs::write(dir.path().join(FILE), text).unwrap();
+                // 25 × 25 Verhältnisse belegen alle 50 Kurszeilen.
+                let list = Watchlist::load_from(dir.path());
+                assert_eq!(list.groups[0].items.len(), n.min(625));
+                let mut samples = [0; 11];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    black_box(Watchlist::load_from(dir.path()));
+                    *sample = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                println!(
+                    "{n} Zeilen, Formeln {formulas}, Median {} ns, p90 {} ns",
+                    samples[5], samples[9]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1565,6 +1678,7 @@ mod tests {
                 delayed: false,
                 name: None,
                 unknown: false,
+                premarket: false,
                 last_ticks: Vec::new(),
                 con_id: None,
                 generation: 0,
@@ -1652,6 +1766,75 @@ mod tests {
             key: DepotKey::Symbol(symbol.into()),
             label: symbol.into(),
             con_id: Some(4242),
+        }
+    }
+
+    #[test]
+    fn large_depot_keeps_first_match_and_all_quote_dependencies() {
+        let mut list = Watchlist::parse(
+            "[Depot] zu\n[Eigene] zu\nT1\nT1@ARCA\n=T2/XYZ\n[Mehr]\nT1\n=T2/XYZ\n",
+        );
+        let mut targets: Vec<_> = (0..100).map(|k| target(&format!("T{k}"))).collect();
+        targets.insert(2, target("T0"));
+        list.set_depot(&targets);
+        let items = list.items();
+        assert_eq!(items.len(), 102);
+        assert!(std::ptr::eq(items[0], &list.depot()[0].item));
+        for (k, item) in items[..100].iter().enumerate() {
+            assert_eq!(item.key(), format!("T{k}"));
+        }
+        assert_eq!(items[100].key(), "T1@ARCA");
+        assert_eq!(items[101].key(), "T2/XYZ");
+        let subscriptions = list.listed();
+        assert_eq!(subscriptions.len(), MAX_ITEMS);
+        for (k, sub) in subscriptions.iter().enumerate() {
+            assert_eq!(sub.key, format!("T{k}"));
+            assert_eq!(sub.background, k != 1 && k != 2);
+        }
+        // Auch jenseits der Abogrenze und in zugeklappten Gruppen zählen
+        // Kurse für die Leiste. Ein reines Alarmsymbol zählt nicht.
+        for key in ["t99", "T1@ARCA", "xyz", "NURALARM"] {
+            let row = quote(key, Some(99.), Some(100.), 0.01);
+            assert_eq!(list.quotes_change_rows(&[row]), key != "NURALARM");
+        }
+    }
+
+    #[test]
+    #[ignore = "Laufzeitmessung mit künstlichen Depotdaten im Release-Build"]
+    fn bench_depot_quote_updates() {
+        use std::{hint::black_box, time::Instant};
+
+        for n in [3, 50, 500, 2_000, 5_000, 10_000] {
+            let targets: Vec<_> = (0..n).map(|k| target(&format!("T{k:05}"))).collect();
+            let mut list = Watchlist::standard();
+            list.set_depot(&targets);
+            let mut rows: Vec<_> = list
+                .listed()
+                .iter()
+                .map(|l| quote(&l.key, Some(99.), Some(100.), 0.01))
+                .collect();
+            assert_eq!(rows.len(), MAX_ITEMS.min(n + DEFAULT.len()));
+            list.set_quotes(rows.clone());
+            assert!(!list.quotes_change_rows(&rows));
+            rows[0].quote.last = Some(101.);
+            assert!(list.quotes_change_rows(&rows));
+
+            let mut samples = [0; 11];
+            let runs = if n <= MAX_ITEMS { 100 } else { 1 };
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    black_box(list.quotes_change_rows(black_box(&rows)));
+                }
+                *sample = start.elapsed().as_nanos() / runs;
+            }
+            samples.sort_unstable();
+            println!(
+                "{n} Positionen, {} Kurse, Median {} ns, p90 {} ns",
+                rows.len(),
+                samples[5],
+                samples[9]
+            );
         }
     }
 
@@ -1949,6 +2132,70 @@ mod tests {
             std::fs::read(&path).unwrap(),
             [0xff, 0xfe, b'V', 0, b'X', 0]
         );
+    }
+
+    #[test]
+    fn ib_premarket_wins_per_symbol_for_sidebar_market_and_alerts() {
+        let mut list = Watchlist::parse("SPY\nQQQ\n");
+        let mut ib = quote("SPY", Some(102.), Some(100.), 0.01);
+        ib.con_id = Some(42);
+        let weekend = |key: &str| WeekendQuote {
+            key: key.into(),
+            coin: "xyz:SP500".into(),
+            price: 99.,
+            change_percent: -1.,
+            min_tick: 0.01,
+            stale: false,
+        };
+        list.set_weekend_quotes(vec![weekend("SPY"), weekend("QQQ")]);
+        list.set_quotes(vec![ib.clone()]);
+        assert!(list.has_weekend_quote("SPY"));
+        ib.premarket = true;
+        assert!(list.quotes_change_rows(&[ib.clone()]));
+        list.set_quotes(vec![ib.clone()]);
+        // Ein neuer HL-Stand kommt nach dem IB-Stand an.
+        list.set_weekend_quotes(vec![weekend("SPY"), weekend("QQQ")]);
+        assert!(!list.has_weekend_quote("SPY"));
+        assert!(list.has_weekend_quote("QQQ"));
+        assert_eq!(list.premarket_price(42), Some(102.));
+        assert_eq!(list.premarket_price(43), None);
+        let spy = list.market_row(list.slots()[1]).unwrap();
+        assert_eq!(spy.label.price, "102.00");
+        assert_eq!(spy.label.change, "+2.00%");
+        assert_eq!(spy.price, Some(102.));
+        assert_eq!(spy.day, Some(2.));
+        assert_eq!(list.alarm_quote("SPY", true).price, Some(102.));
+        assert!(!list.alarm_quote("SPY", true).weekend);
+        for bad in [
+            QuoteRow {
+                stale: true,
+                ..ib.clone()
+            },
+            QuoteRow {
+                delayed: true,
+                ..ib.clone()
+            },
+            QuoteRow {
+                status: QuoteStatus::Waiting,
+                ..ib.clone()
+            },
+            QuoteRow {
+                quote: Quote {
+                    last: None,
+                    close: Some(100.),
+                },
+                ..ib
+            },
+        ] {
+            list.set_quotes(vec![bad]);
+            assert_eq!(list.premarket_price(42), None);
+            assert!(list.has_weekend_quote("SPY"));
+            assert_eq!(list.alarm_quote("SPY", true).price, Some(99.));
+            assert_eq!(
+                list.market_row(list.slots()[1]).unwrap().label.price,
+                "~99.00"
+            );
+        }
     }
 
     #[test]

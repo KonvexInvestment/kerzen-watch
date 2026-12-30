@@ -247,9 +247,14 @@ pub enum Ink {
     PanelBack,
     /// Dezente Hervorhebung beim Überfahren von Schaltflächen und Zeilen.
     HoverBack,
-    /// Hintergrund gewählter Schaltflächen, aktiver Reiter und Eingabefelder.
+    /// Fläche der Auswahl: gewählte Schaltfläche, aktiver Reiter, aktive Zeile.
     ActiveCell,
-    /// Akzentfarbe für aktive Werkzeuge, Fokusrahmen und Unterstreichungen.
+    /// Grund schwebender Menüs, Dialoge und Hinweise.
+    PopupBack,
+    /// Feine Kante um Menüs, Dialoge und Eingabefelder.
+    Edge,
+    /// Akzentfarbe: Fokus, eingeschaltete Schalter und die eine Hauptaktion
+    /// eines Dialogs. Auswahl zeigt [`Ink::ActiveCell`], nicht der Akzent.
     Accent,
     /// Hintergrundfarbe des Charts (z. B. innere Füllung von Ankerpunkten).
     Background,
@@ -316,6 +321,8 @@ pub struct Stroke {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextStyle {
     Normal,
+    /// Zurückgenommen: Hinweise, Tastenkürzel, Gesperrtes.
+    Faint,
     /// Betonte Beschriftung (Wechsel der nächstgrößeren Einheit).
     Strong,
     /// Text des Fadenkreuzes auf seinem Kasten.

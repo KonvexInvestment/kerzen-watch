@@ -23,7 +23,13 @@ impl ChartWindow {
         let area = self.area();
         let cells = self.cells();
         let layout_pop = self.layout_popover(topbar.as_ref());
-        let ind_menu = self.indicator_menu(topbar.as_ref());
+        let ind_menu = self.indicator_menu(topbar.as_ref()).map(|menu| {
+            let chart = self.current();
+            let panes = cells
+                .get(self.active)
+                .map_or(0, |cell| chart.layout(*cell, scale).panes);
+            menu.with_chart(panes, chart.bar_size_effective(), chart.live.is_some())
+        });
         let style_menu = self.chart_style_menu(topbar.as_ref());
         let search_dd = self.search_dropdown(topbar.as_ref());
         let draw_bar = self.drawing_bar(&cells, drawings);
@@ -82,11 +88,20 @@ impl ChartWindow {
                 let eth_active = p.is_stock_eth_active();
                 let name = if has_chrome {
                     let suffix = if eth_active { " · ETH" } else { "" };
-                    Some(format!(
+                    let mut name = format!(
                         "{} · {}{suffix}",
                         p.display_name(),
                         p.bar_size_effective().label()
-                    ))
+                    );
+                    if let Some(hint) = p
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.history_hint(&p.chart, &p.nav))
+                    {
+                        name.push_str(" · ");
+                        name.push_str(&hint);
+                    }
+                    Some(name)
                 } else {
                     (several && (p.live.is_some() || p.formula.is_some())).then(|| {
                         if eth_active {
@@ -618,7 +633,7 @@ impl ChartWindow {
 /// Verfallsmarken und Auszahlungsprofil ([`Pane::position_lines`]); Levels
 /// (bei `settings.key_levels`) und Alarme bleiben, ebenso Zeichnungen, die
 /// eigene Wege gehen ([`PaneDrawings`]). Im Raster (`several`) werden nur
-/// Positions- und Breakeven-Linien vereinfacht; Levels (`PDH`/`PDC`) und
+/// Positions- und Breakeven-Linien vereinfacht; Levels (`Vortag Hoch`) und
 /// Alarme behalten ihre Beschriftung, verzögerte Bänder der erwarteten
 /// Bewegung fehlen dort.
 pub(super) fn pane_lines(
@@ -641,7 +656,7 @@ pub(super) fn pane_lines(
     if settings.key_levels {
         lines.extend(p.key_levels());
     }
-    // Ein gewählter Indikator, unabhängig vom Schalter „Levels“.
+    // Ein gewählter Indikator, unabhängig vom Schalter der Kursmarken.
     lines.extend(p.year_open_line());
     if let Some(ak) = p.alert_key() {
         let eval_time = p
@@ -728,4 +743,52 @@ fn label_hidden(
         return false;
     };
     scene.layer_covers(x, y, bw, bh)
+}
+
+#[cfg(test)]
+mod tests {
+    use kw_core::{ChartLayout, Decor, Navigator, TimeIndex, chart_scene};
+    use kw_ib::live::Status;
+
+    /// Der Kern erkennt Warnungen am Text des Zustands
+    /// (`chart/plot_text.rs`). Ein neuer oder umbenannter Zustand fällt hier
+    /// auf, statt still wie eine ruhige Angabe auszusehen.
+    #[test]
+    fn every_state_without_live_prices_warns_in_the_chart() {
+        let metrics = kw_render::metrics();
+        let layout = ChartLayout::new(1200, 700, 1.0, metrics, 7);
+        let view = Navigator::new(0.25).layout(&[], layout.plot, 1.0);
+        let index = TimeIndex::new(&[], jiff::tz::TimeZone::UTC, 300);
+        let warn = kw_core::TextStyle::Drawing(kw_core::DrawingColor::Amber);
+        let states = [
+            (Status::Loading, "Lädt …"),
+            (Status::Delayed, "Kurse verzögert"),
+            (Status::Stale, "Kurse veraltet"),
+            (
+                Status::Disconnected { retry_in: 5 },
+                "TWS getrennt, neuer Versuch in 5 s",
+            ),
+            (Status::NoData, "Keine Daten"),
+            (Status::NoPermission, "Keine Berechtigung"),
+            (
+                Status::CompetingSession { retry_in: 5 },
+                "Andere Sitzung aktiv, neuer Versuch in 5 s",
+            ),
+            (Status::UnknownContract, "Kontrakt unbekannt"),
+            (Status::ClientIdInUse, "Client-ID belegt"),
+            (
+                Status::ClientIdWait { retry_in: 5 },
+                "Client-ID belegt, neuer Versuch in 5 s",
+            ),
+        ];
+        for (state, shown) in states {
+            let text = state.text();
+            let mut decor = Decor::minimal(&index, None, metrics);
+            decor.status = Some(&text);
+            let scene = chart_scene(&[], &view, &layout, decor, None);
+            let label = scene.labels.iter().find(|l| l.text == shown);
+            let style = label.unwrap_or_else(|| panic!("{shown} fehlt")).style;
+            assert_eq!(style == warn, state != Status::Loading, "{shown}");
+        }
+    }
 }

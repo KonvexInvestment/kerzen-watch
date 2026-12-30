@@ -26,6 +26,7 @@
 
 use std::rc::Rc;
 
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use kw_core::price_lines::snap;
 use kw_core::{
@@ -81,6 +82,9 @@ pub struct FormulaChart {
     /// seinen Tick gerundet. Damit rundet ein neuer Kurs nur die Kerzen ab
     /// der ersten geänderten ([`Self::recombine`]).
     raw: Vec<Bar>,
+    /// Für die binäre Suche nach Handelstagen müssen die lokalen Daten
+    /// aller Teile eindeutig und aufsteigend sein.
+    ordered_days: bool,
 }
 
 impl FormulaChart {
@@ -109,6 +113,7 @@ impl FormulaChart {
             kept: None,
             kept_continuous: false,
             raw: Vec::new(),
+            ordered_days: false,
         })
     }
 
@@ -277,12 +282,37 @@ impl FormulaChart {
         out
     }
 
+    /// Die Reihen sind nach Zeit sortiert, aber zwei Zeitstempel können
+    /// zum selben lokalen Tag gehören. Dann bleibt es beim vollen Abgleich.
+    fn tail_start(&mut self, hint: Option<(usize, Change)>) -> Option<TailStart> {
+        let Some((k, Change::LastBar | Change::Appended)) = hint else {
+            self.ordered_days = self.bar_size.is_dated()
+                && self
+                    .parts
+                    .iter()
+                    .all(|p| days_in_order(&p.chart.bars, &p.chart.time_zone));
+            return None;
+        };
+        let part = &self.parts.get(k)?.chart;
+        let bars = &part.bars;
+        let last_two = &bars[bars.len().saturating_sub(2)..];
+        if !self.bar_size.is_dated() {
+            return Some(TailStart::Time(last_two.first()?.time));
+        }
+        // Nur eine neue Kerze kann die Reihenfolge am Ende ändern.
+        self.ordered_days &= days_in_order(last_two, &part.time_zone);
+        if !self.ordered_days {
+            return None;
+        }
+        Some(TailStart::Day(day_of(bars.last()?.time, &part.time_zone)?))
+    }
+
     /// Rechnet die Formelreihe aus den Teilen neu; die Art der Änderung,
     /// `None` ohne Änderung.
     ///
     /// - Ein neuer Kurs oder eine neue Kerze eines Teils (`hint`) rechnet
-    ///   unter einem Tag nur das Ende ab der vorletzten Kerze dieses Teils:
-    ///   Gemeinsame Kerzen davor bleiben, die Zeiten sind genau.
+    ///   intraday ab der vorletzten Kerze dieses Teils, bei Tages- und
+    ///   Wochenkerzen ab dem betroffenen Handelstag in jeder Börsenzeitzone.
     /// - Der Tick folgt jedes Mal aus der ganzen Reihe (Median in linearer
     ///   Zeit), damit dieselben Kerzen immer gleich aussehen.
     /// - Gerundet und verglichen wird nur das neu gerechnete Ende; ändert
@@ -298,20 +328,14 @@ impl FormulaChart {
         // Der Chart zeigt genau die letzte Rechnung.
         let shown =
             chart.bars.len() == self.raw.len() && zone == chart.time_zone && kind == chart.kind;
-        let from = match hint {
-            Some((k, Change::LastBar | Change::Appended))
-                if shown && !self.raw.is_empty() && !self.bar_size.is_dated() =>
-            {
-                let bars = &self.parts.get(k)?.chart.bars;
-                bars.get(bars.len().saturating_sub(2)).map(|b| b.time)
-            }
-            _ => None,
-        };
+        let from = self
+            .tail_start(hint)
+            .filter(|_| shown && !self.raw.is_empty());
         let parts: Vec<PartBars<'_>> = self
             .parts
             .iter()
             .map(|p| {
-                let skip = from.map_or(0, |t| p.chart.bars.partition_point(|b| b.time < t));
+                let skip = from.map_or(0, |t| t.skip(&p.chart.bars, &p.chart.time_zone));
                 PartBars {
                     bars: &p.chart.bars[skip..],
                     zone: &p.chart.time_zone,
@@ -319,7 +343,7 @@ impl FormulaChart {
             })
             .collect();
         let tail = combine(&self.formula, &parts, self.bar_size, &zone);
-        let cut = from.map_or(0, |t| self.raw.partition_point(|b| b.time < t));
+        let cut = from.map_or(0, |t| t.skip(&self.raw, &zone));
         self.raw.truncate(cut);
         self.raw.extend(tail);
         let ticks: Vec<f64> = self
@@ -472,6 +496,36 @@ fn snap_bar(b: &Bar, tick: f64) -> Bar {
     }
 }
 
+/// Dieselbe Schnittstelle für die Eingabereihen und die bisherige Rechnung.
+#[derive(Clone, Copy)]
+enum TailStart {
+    Time(i64),
+    Day(Date),
+}
+
+impl TailStart {
+    fn skip(self, bars: &[Bar], zone: &TimeZone) -> usize {
+        match self {
+            Self::Time(t) => bars.partition_point(|b| b.time < t),
+            Self::Day(d) => bars.partition_point(|b| day_of(b.time, zone) < Some(d)),
+        }
+    }
+}
+
+fn days_in_order(bars: &[Bar], zone: &TimeZone) -> bool {
+    let mut previous = None;
+    for b in bars {
+        let Some(day) = day_of(b.time, zone) else {
+            return false;
+        };
+        if previous.is_some_and(|prev| prev >= day) {
+            return false;
+        }
+        previous = Some(day);
+    }
+    true
+}
+
 /// Datum einer Zeit in `zone`.
 fn day_of(time: i64, zone: &TimeZone) -> Option<jiff::civil::Date> {
     let at = jiff::Timestamp::from_second(time).ok()?;
@@ -536,6 +590,7 @@ pub fn offline(formula: Formula, bar_size: BarSize, first_id: u64) -> FormulaCha
         kept: None,
         kept_continuous: false,
         raw: Vec::new(),
+        ordered_days: false,
     }
 }
 
@@ -611,6 +666,182 @@ mod tests {
         let mut pane = Pane::new(1, f.empty_chart(), None, metrics());
         pane.formula = Some(f);
         pane
+    }
+
+    fn dated_pane(text: &str, size: BarSize) -> Pane {
+        let f = offline(Formula::parse(text).unwrap(), size, 10);
+        let mut pane = Pane::new(1, f.empty_chart(), None, metrics());
+        pane.formula = Some(f);
+        pane.event_from(10, stock(1, "AAA"));
+        let LiveEvent::Instrument(mut b) = stock(2, "BBB") else {
+            unreachable!()
+        };
+        b.time_zone = "Europe/Berlin".into();
+        pane.event_from(11, LiveEvent::Instrument(b));
+        pane
+    }
+
+    fn dated_bar(id: u64, day: jiff::civil::Date, price: f64) -> Bar {
+        let zone = if id == 10 {
+            "US/Eastern"
+        } else {
+            "Europe/Berlin"
+        };
+        let time = kw_core::tz::exchange_zone(zone)
+            .unwrap()
+            .to_timestamp(day.at(0, 0, 0, 0))
+            .unwrap()
+            .as_second();
+        Bar {
+            time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 100.0,
+        }
+    }
+
+    fn dated_snapshot(bars: Vec<Bar>, session: u64) -> LiveEvent {
+        LiveEvent::Snapshot {
+            session,
+            span: Span {
+                from: bars[0].time,
+                to: bars.last().unwrap().time + 1,
+            },
+            bars,
+            rejected: 0,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn dated_updates_follow_local_days_across_dst_and_gaps() {
+        // Montags in New York und Berlin. Im März wechseln beide Börsen
+        // an verschiedenen Wochenenden auf Sommerzeit.
+        let at = |id, day, value| dated_bar(id, jiff::civil::date(2026, 3, day), value);
+        for size in [BarSize::D1, BarSize::W1] {
+            let mut pane = dated_pane("AAA/BBB", size);
+            for (id, price) in [(10, 125.0), (11, 100.0)] {
+                let bars = vec![at(id, 2, price), at(id, 9, price)];
+                pane.event_from(id, dated_snapshot(bars, 1));
+            }
+            for (id, day, value, len) in [
+                (10, 9, 126., 2),
+                (11, 9, 105., 2),
+                (10, 16, 130., 2),
+                (10, 23, 135., 2),
+                (11, 23, 110., 3),
+                (11, 16, 107., 4), // nachgereicht
+                (10, 2, 123., 4),  // ältere Korrektur
+                (11, 30, 115., 4),
+                (10, 30, 137., 5),
+                (11, 30, 116., 5),
+            ] {
+                let bar = at(id, day, value);
+                pane.event_from(id, LiveEvent::Update { session: 1, bar });
+                assert_eq!(pane.chart.bars.len(), len);
+                assert_eq!(pane.chart.bars, full_recombine(&pane));
+            }
+            assert_eq!(pane.chart.bars[4].time, at(10, 30, 137.).time);
+        }
+    }
+
+    #[test]
+    fn dated_updates_recompute_tick_and_omit_undefined_values() {
+        let mut pane = dated_pane("AAA/(BBB-100)", BarSize::D1);
+        let at = |id, day, value| dated_bar(id, jiff::civil::date(2026, 3, day), value);
+        for (id, price) in [(10, 1.23456), (11, 101.)] {
+            let bars = vec![at(id, 2, price), at(id, 3, price)];
+            pane.event_from(id, dated_snapshot(bars, 1));
+        }
+        let first = pane.chart.bars[0];
+        for (price, len, tick) in [(100.05, 2, 0.001), (100., 1, 0.0001), (101., 2, 0.0001)] {
+            let bar = at(11, 3, price);
+            pane.event_from(11, LiveEvent::Update { session: 1, bar });
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+            assert_eq!(pane.chart.bars.len(), len);
+            assert_eq!(pane.chart.min_tick, tick);
+            assert_eq!(pane.chart.bars[0] == first, tick == 0.0001);
+        }
+
+        // Zweite Uhrzeit am selben Datum, neuer Snapshot, verspätetes
+        // Update aus der alten Sitzung, danach die neue laufende Kerze.
+        let mut duplicate = at(11, 3, 110.);
+        duplicate.time += 3600;
+        for event in [
+            LiveEvent::Update {
+                session: 1,
+                bar: duplicate,
+            },
+            dated_snapshot(vec![at(11, 2, 103.), at(11, 3, 102.)], 2),
+            LiveEvent::Update {
+                session: 1,
+                bar: at(11, 3, 109.),
+            },
+            LiveEvent::Update {
+                session: 2,
+                bar: at(11, 3, 104.),
+            },
+        ] {
+            pane.event_from(11, event);
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+        }
+    }
+
+    /// Optimiert, ohne Netzwerk. Zeit pro Update inklusive Achsen und Indikatoren.
+    #[test]
+    #[ignore = "Laufzeitmessung mit --release --ignored --nocapture"]
+    fn bench_10wh_live_formula() {
+        use std::{hint::black_box, time::Instant};
+        for (size, n) in [
+            (BarSize::D1, 252),
+            (BarSize::D1, 1260),
+            (BarSize::D1, 5040),
+            (BarSize::D1, 12_600),
+            (BarSize::W1, 1040),
+        ] {
+            let mut pane = dated_pane("AAA/BBB", size);
+            let mut day = jiff::civil::date(2026, 12, 21);
+            let mut days = Vec::with_capacity(n);
+            while days.len() < n {
+                let weekday = day.weekday().to_monday_zero_offset();
+                if weekday == 0 || (size == BarSize::D1 && weekday < 5) {
+                    days.push(day);
+                }
+                day = day.yesterday().unwrap();
+            }
+            for (id, start) in [(10, 125.), (11, 100.)] {
+                let bars = days
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, &d)| dated_bar(id, d, start + (i as f64 * 0.073).sin() * 3.))
+                    .collect();
+                pane.event_from(id, dated_snapshot(bars, 1));
+            }
+            assert_eq!(pane.chart.bars.len(), n);
+            let mut samples = Vec::with_capacity(61);
+            for i in 0..68 {
+                let bar = dated_bar(10, days[0], 125.0 + f64::from(i % 2) * 0.1);
+                let update = LiveEvent::Update { session: 1, bar };
+                let start = Instant::now();
+                let changed = black_box(pane.event_from(10, black_box(update)));
+                let ns = start.elapsed().as_nanos();
+                assert!(changed.frame);
+                if i >= 7 {
+                    samples.push(ns);
+                }
+            }
+            assert_eq!(pane.chart.bars, full_recombine(&pane));
+            samples.sort_unstable();
+            println!(
+                "{} {n} Kerzen: Median {} ns, p90 {} ns",
+                size.as_str(),
+                samples[30],
+                samples[54]
+            );
+        }
     }
 
     #[test]
@@ -692,6 +923,7 @@ mod tests {
             })
             .collect();
         let raw = combine(&f.formula, &parts, f.bar_size, &pane.chart.time_zone);
+        assert_eq!(f.raw, raw, "Ungerundete Rechnung");
         let ticks: Vec<f64> = f
             .parts
             .iter()

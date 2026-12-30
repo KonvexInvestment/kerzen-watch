@@ -61,6 +61,7 @@ mod tests {
             key_levels: true,
             positions: false,
             alert_sound: false,
+            indicator_favorites: kw_core::indicator_menu::Favorites::parse("stoch,ema,st"),
         };
         let sub = dir.path().join("neu");
         save_to(&black, &sub).unwrap();

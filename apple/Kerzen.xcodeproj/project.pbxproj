@@ -1,0 +1,1291 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		003092DB2DAAAE65D09FEA84 /* Window.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E53BBBD0F6AEB37402D7601 /* Window.swift */; };
+		0295FE4FC4C2B88F80239529 /* ChartGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FAB05536506D379931CF5C0 /* ChartGrid.swift */; };
+		037E1E4BA5715282364C7C2E /* DriveShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49430554DAE616DEEB686921 /* DriveShortcuts.swift */; };
+		06A054B1AA8976B4E8C0A4FB /* CourseCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FBED67D66349718B679CCC6 /* CourseCard.swift */; };
+		07ABB475D9931D4D5CAD88B9 /* InteractivePlot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5320550076933AEC291B7B08 /* InteractivePlot.swift */; };
+		0B22F65BB624392307306AEA /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */; };
+		0E0AD203D0979F9689C6B7D5 /* Market.swift in Sources */ = {isa = PBXBuildFile; fileRef = 339C5DE0FC90F7F6FDE97A6F /* Market.swift */; };
+		145C3FF70EFF96A3D92E5FEA /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D71EC23A219464B68F51D39 /* Connection.swift */; };
+		16D9EC1166824C7F69AD5FAA /* MarketViewData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BD7F122452A15483F1002C2 /* MarketViewData.swift */; };
+		1C463EEC891273322DC6E95E /* Design.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1729BE00B0024EF3B8D8FB68 /* Design.swift */; };
+		1CFDAE05944E124ACC411BF1 /* DrivePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50A330408C832CF09E16E5B5 /* DrivePlayer.swift */; };
+		1D8DA8F3FABFD1333181BC65 /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BED09295C18C7CF1A6BC6A71 /* PairView.swift */; };
+		26E015127D3EC9F09FF3E253 /* ChartHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */; };
+		2BD8A07D013101F7AD96FFCF /* Market.swift in Sources */ = {isa = PBXBuildFile; fileRef = 339C5DE0FC90F7F6FDE97A6F /* Market.swift */; };
+		2CFBCB7D6F85ED24C18396CF /* TVInspection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B80BB98C916CF8BD4C7EEF /* TVInspection.swift */; };
+		3381527B0DBE13A7FC28995F /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */; };
+		345C665E37600F28C4B1315F /* DriveQuote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */; };
+		3BFFE49109F599180E504C57 /* PriceChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F384D6CCC04E2AE7E2268D5 /* PriceChart.swift */; };
+		4270731A485B56F765B69272 /* ChartDrawingTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C7FB1D759EC8845C586A79 /* ChartDrawingTools.swift */; };
+		4598221E7C6ABA0A306FACBB /* PhoneBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC6DDCE698000AB7CE3249B /* PhoneBridge.swift */; };
+		45DB21BEE9D130A2F0AD334B /* MarketViewData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BD7F122452A15483F1002C2 /* MarketViewData.swift */; };
+		4780560B239CE61C48B4CBA0 /* DriveQuote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */; };
+		487549D160A77ED55451509F /* MarketPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE9A64A021ACAE91DA771AEB /* MarketPanel.swift */; };
+		520C4FC1AB1C89B01FEF0917 /* PhoneDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = B24281A9E380D9582514C89B /* PhoneDesign.swift */; };
+		5529AFF802D67ABD9EAD2AA2 /* DrivePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4491D9ADE2717C44F07EB6CD /* DrivePanel.swift */; };
+		5D8AD8A4BADB2778E397CB15 /* MarketViewData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BD7F122452A15483F1002C2 /* MarketViewData.swift */; };
+		600E101143CFB99332B1221D /* PhoneBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC6DDCE698000AB7CE3249B /* PhoneBridge.swift */; };
+		6078E551ED95AE147D85CFE1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CD6BF6887486CDB9720DACE7 /* Assets.xcassets */; };
+		61C901D6F1A695CD083C33E0 /* Reader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B868BBFB6FEA3392D37E696A /* Reader.swift */; };
+		629F4548D6AE711615A94ADF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D5C285A9ADA1DA5D063DC56 /* Assets.xcassets */; };
+		642814E57B80A48D10FAA529 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D71EC23A219464B68F51D39 /* Connection.swift */; };
+		657E5F0F9691EDF2B64F10A8 /* Window.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E53BBBD0F6AEB37402D7601 /* Window.swift */; };
+		6641C3B162D50B0D4E37B884 /* ChartHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */; };
+		67DCFF24ECBC3040A49AD7C1 /* DriveSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85062B69A147A93C9C7CD98D /* DriveSelection.swift */; };
+		6C15B69EEB8E939B060B7E91 /* SymbolRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */; };
+		6C46EABF41FB896AD5429DAA /* CourseCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FBED67D66349718B679CCC6 /* CourseCard.swift */; };
+		6C62C6054D753BB19B31B499 /* Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F943A45E4673752008B6821E /* Storage.swift */; };
+		6D191E3B8653F22E676FBB2B /* DriveAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = D70DEC05ECEA13EF75977185 /* DriveAccess.swift */; };
+		6D1D9C656D8132EC8AA39FEE /* DriveSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85062B69A147A93C9C7CD98D /* DriveSelection.swift */; };
+		6E9C1A9603C7581C4F2AB4C2 /* RemoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70804EF2D0597FA88CAE2FAA /* RemoteTests.swift */; };
+		6F099591DDE4BA97FAF237F9 /* TVBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3768CE88960B7E51E460C361 /* TVBoard.swift */; };
+		71EE24CBC1B42E07D9ABE546 /* DriveSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85062B69A147A93C9C7CD98D /* DriveSelection.swift */; };
+		73673346735C2985123EE084 /* TVWall.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9428F34829E3B9190046ECC6 /* TVWall.swift */; };
+		73C05A0E192F06A5F58FEAD3 /* Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F943A45E4673752008B6821E /* Storage.swift */; };
+		794ED758947CF38C1CC7C7D6 /* KerzenWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = E9CAD058A39285ABFBEAD5F7 /* KerzenWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		7A19292D6ABE7557C92ECCD5 /* ChartTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95764DB651FDF26CC17B5A24 /* ChartTools.swift */; };
+		7AD369F881B1953C4D0582AA /* Window.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E53BBBD0F6AEB37402D7601 /* Window.swift */; };
+		7B55BA8C44BE74D56A0E0188 /* DriveQuote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */; };
+		7C74D6F4DB7012CE99EE68BB /* WatchPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12DD3412F5A7759BB468C2BB /* WatchPicker.swift */; };
+		7FC0AA253BAFDB1E97C6B152 /* DriveQuote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */; };
+		80EE755662D59434C34B9D63 /* Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F943A45E4673752008B6821E /* Storage.swift */; };
+		829B7A6E96B97B08B34F66AC /* Market.swift in Sources */ = {isa = PBXBuildFile; fileRef = 339C5DE0FC90F7F6FDE97A6F /* Market.swift */; };
+		83C47DF737E70FDCB4F769AE /* PriceChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F384D6CCC04E2AE7E2268D5 /* PriceChart.swift */; };
+		87352151D31FF2B1CDB852BA /* PhonePairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 920A967BE9975596B9ACD39B /* PhonePairing.swift */; };
+		8973B3EB433E3BAEF05A9949 /* SymbolRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */; };
+		8A9BAAC745D298E7DC5622F6 /* ChartDrawing.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */; };
+		8D8769069627786F9E3E02E4 /* PhoneBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E832242732C56E1DC417044 /* PhoneBoard.swift */; };
+		8E229D9CC62EB2BC3A28F935 /* LibraryPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D36E2695CCBF7E4CC5A851F /* LibraryPanel.swift */; };
+		8EC39481109223CFD086580D /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D71EC23A219464B68F51D39 /* Connection.swift */; };
+		9057B1DA68860673C78DF365 /* PhoneTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79841259AEEE88ACD5F979AC /* PhoneTests.swift */; };
+		9344E81D3CD9F2F61922E93F /* TVControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0EC729DCB099CFA61D75A5E /* TVControls.swift */; };
+		9478F32210219088E815B525 /* Design.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1729BE00B0024EF3B8D8FB68 /* Design.swift */; };
+		951B1F138E4097BB96D8222A /* Reader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B868BBFB6FEA3392D37E696A /* Reader.swift */; };
+		9A0DE76AB7DA07D34DDB0AA6 /* ChartGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FAB05536506D379931CF5C0 /* ChartGrid.swift */; };
+		9DCEC63ACC49FC5DEA02F785 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D71EC23A219464B68F51D39 /* Connection.swift */; };
+		9EC0427757FDE9DEB5C33DAB /* Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F943A45E4673752008B6821E /* Storage.swift */; };
+		A1A767231FB6EE9CEF9F689D /* Details.swift in Sources */ = {isa = PBXBuildFile; fileRef = 032D3E60BCCBD2F85A63C15A /* Details.swift */; };
+		A6EBAC972343D67C6127EECA /* ChartDrawing.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */; };
+		A874161C0C9472BFDFD5988A /* ChartTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95764DB651FDF26CC17B5A24 /* ChartTools.swift */; };
+		A9B26752745BB7729AAE58D3 /* KursWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52188D97DF95C382BB987D84 /* KursWidget.swift */; };
+		AA311D38C0D67189E10BD1AA /* KursWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = CBA9812602DD0FA34BCA1598 /* KursWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AC24BD345C818E5B76EC78A2 /* PriceChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F384D6CCC04E2AE7E2268D5 /* PriceChart.swift */; };
+		AC954240FD7B052D705EBD9F /* PhoneChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0C13C93C155AF34FCC91BA /* PhoneChart.swift */; };
+		AC9D1B67A550684C0C2177CF /* DriveSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85062B69A147A93C9C7CD98D /* DriveSelection.swift */; };
+		AEF4997E5869DACDB35B60B4 /* ChartTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95764DB651FDF26CC17B5A24 /* ChartTools.swift */; };
+		B2259005FDB9CB1B3F0636E2 /* ChartGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FAB05536506D379931CF5C0 /* ChartGrid.swift */; };
+		B331F83769A475E29F5BB928 /* ChartHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */; };
+		B3389427285671593D73F8E6 /* SymbolRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */; };
+		B3EB0C23342568E034077EED /* QuoteButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD1CFF57B76A1B3A7CF66B1E /* QuoteButton.swift */; };
+		B7049810034C47F194886CCA /* TVBrowse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22486CD1FCE72E4CC9E49F65 /* TVBrowse.swift */; };
+		B8227902D9A921A946410358 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A304DB6B0A257535D5208C2A /* Assets.xcassets */; };
+		BA3E5BEED2763D9F1FC9AB97 /* Reader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B868BBFB6FEA3392D37E696A /* Reader.swift */; };
+		BC35FD578D8261B8BDC854CB /* WatchFullChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E5D4B39E174E41142BA9BCE /* WatchFullChart.swift */; };
+		BD895ACE9B9FEFCCE24AA82A /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BED09295C18C7CF1A6BC6A71 /* PairView.swift */; };
+		C23A67D43F4E33E450CFFB69 /* Window.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E53BBBD0F6AEB37402D7601 /* Window.swift */; };
+		C568B3275AEB08B335A297A1 /* PhoneWall.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8703D9B5A403E4946867FD1 /* PhoneWall.swift */; };
+		C7081655CBD509219A57653A /* ChartGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FAB05536506D379931CF5C0 /* ChartGrid.swift */; };
+		CA805644EDF72B2BAB9956B6 /* WatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFDF4A623F3BD52A4AE5FA59 /* WatchTests.swift */; };
+		CE8451540FDCBC26CBF207DA /* SymbolRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */; };
+		D1D21293AC0E7F4DF2AF26A7 /* WatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8792D158C04E03B2102C7BEE /* WatchApp.swift */; };
+		D602AAB38572E26CBC357D02 /* KerzenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F3C3EF4CFD4C28233F59B6C /* KerzenApp.swift */; };
+		D67336E894AE7F52E5ECA5D3 /* Details.swift in Sources */ = {isa = PBXBuildFile; fileRef = 032D3E60BCCBD2F85A63C15A /* Details.swift */; };
+		D7ED6FD10325E247E90FCB9C /* Market.swift in Sources */ = {isa = PBXBuildFile; fileRef = 339C5DE0FC90F7F6FDE97A6F /* Market.swift */; };
+		DB9C51F2A8137AE0BA2A1208 /* ChartTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95764DB651FDF26CC17B5A24 /* ChartTools.swift */; };
+		DBC8DA62EF2189AB8A1301D8 /* DriveAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = D70DEC05ECEA13EF75977185 /* DriveAccess.swift */; };
+		DD27BC54DE42A0F2BEDCEC69 /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */; };
+		DE2EF3F173C2D6518E663699 /* ChartHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */; };
+		E21C6450D57C4F959EE5721A /* WatchPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF6854AC937BC18401A989BF /* WatchPreview.swift */; };
+		E561FD0C78A57F7054B44C58 /* Design.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1729BE00B0024EF3B8D8FB68 /* Design.swift */; };
+		E6B429CD25A5641C5EEE4981 /* MarketViewData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BD7F122452A15483F1002C2 /* MarketViewData.swift */; };
+		EA9109460FAA61A0F9914368 /* KerzenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F3C3EF4CFD4C28233F59B6C /* KerzenApp.swift */; };
+		EDE4A4991B8F1C0C1F0633D8 /* ChartReadings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F78ADA4204AB20780A9F0671 /* ChartReadings.swift */; };
+		F3ADA4937FC2DAE8CAD88281 /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */; };
+		F6A7C2E7588E555960AED74B /* ChartDrawing.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */; };
+		F6F17F0CD0F4ECDA37AEC445 /* PhoneSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC3BFA29DB3DF12D8581F256 /* PhoneSettings.swift */; };
+		F76B45D837BB3C25F7A8734F /* ChartNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C874393288DE93D6201138EB /* ChartNavigation.swift */; };
+		F841AC1F64D6B701B4CAD54B /* ChartDrawing.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */; };
+		F85E99E072708CBF162E403F /* DriveEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E882EE0ECAE2B59264B6255 /* DriveEditor.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		16691392118B9E187C0C0BFE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D35804D18DF40024F291A0D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 40CA909E1840811D158748CE;
+			remoteInfo = Kerzen;
+		};
+		6B9525B1AEF90A806DA0965F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D35804D18DF40024F291A0D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 741C5830BD94599BBE003948;
+			remoteInfo = KerzenWatch;
+		};
+		8D1CC425CF3233D46BF7129A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D35804D18DF40024F291A0D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F0086D7B705B36EAB9C8FC04;
+			remoteInfo = KerzenTV;
+		};
+		F15BAF40E8480D12663B2C37 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D35804D18DF40024F291A0D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 741C5830BD94599BBE003948;
+			remoteInfo = KerzenWatch;
+		};
+		FA1CDE6CFD3B5652221F4D1A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1D35804D18DF40024F291A0D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F6D67828773E5EF94A34844C;
+			remoteInfo = KursWidget;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		66F0B5B49364F46C08B13416 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				AA311D38C0D67189E10BD1AA /* KursWidget.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		894E55CCE91DF0E3335B5E89 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				794ED758947CF38C1CC7C7D6 /* KerzenWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		032D3E60BCCBD2F85A63C15A /* Details.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Details.swift; sourceTree = "<group>"; };
+		12DD3412F5A7759BB468C2BB /* WatchPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPicker.swift; sourceTree = "<group>"; };
+		1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveQuote.swift; sourceTree = "<group>"; };
+		1729BE00B0024EF3B8D8FB68 /* Design.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Design.swift; sourceTree = "<group>"; };
+		1BD7F122452A15483F1002C2 /* MarketViewData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarketViewData.swift; sourceTree = "<group>"; };
+		1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPacket.swift; sourceTree = "<group>"; };
+		22486CD1FCE72E4CC9E49F65 /* TVBrowse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVBrowse.swift; sourceTree = "<group>"; };
+		2CC6DDCE698000AB7CE3249B /* PhoneBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBridge.swift; sourceTree = "<group>"; };
+		2E53BBBD0F6AEB37402D7601 /* Window.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Window.swift; sourceTree = "<group>"; };
+		339C5DE0FC90F7F6FDE97A6F /* Market.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Market.swift; sourceTree = "<group>"; };
+		3768CE88960B7E51E460C361 /* TVBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVBoard.swift; sourceTree = "<group>"; };
+		37ED9122D9D1BDB85C04E84C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		3E832242732C56E1DC417044 /* PhoneBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBoard.swift; sourceTree = "<group>"; };
+		3F384D6CCC04E2AE7E2268D5 /* PriceChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriceChart.swift; sourceTree = "<group>"; };
+		3FAB05536506D379931CF5C0 /* ChartGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartGrid.swift; sourceTree = "<group>"; };
+		4491D9ADE2717C44F07EB6CD /* DrivePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrivePanel.swift; sourceTree = "<group>"; };
+		49430554DAE616DEEB686921 /* DriveShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveShortcuts.swift; sourceTree = "<group>"; };
+		50A330408C832CF09E16E5B5 /* DrivePlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrivePlayer.swift; sourceTree = "<group>"; };
+		52188D97DF95C382BB987D84 /* KursWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KursWidget.swift; sourceTree = "<group>"; };
+		5320550076933AEC291B7B08 /* InteractivePlot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractivePlot.swift; sourceTree = "<group>"; };
+		570C0D35EC448137DA7E4A40 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		6E5D4B39E174E41142BA9BCE /* WatchFullChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFullChart.swift; sourceTree = "<group>"; };
+		70804EF2D0597FA88CAE2FAA /* RemoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTests.swift; sourceTree = "<group>"; };
+		774ECCC7BD69DFCF8357D19E /* KerzenTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KerzenTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		79841259AEEE88ACD5F979AC /* PhoneTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneTests.swift; sourceTree = "<group>"; };
+		7D36E2695CCBF7E4CC5A851F /* LibraryPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPanel.swift; sourceTree = "<group>"; };
+		7FBED67D66349718B679CCC6 /* CourseCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourseCard.swift; sourceTree = "<group>"; };
+		85062B69A147A93C9C7CD98D /* DriveSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSelection.swift; sourceTree = "<group>"; };
+		8792D158C04E03B2102C7BEE /* WatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchApp.swift; sourceTree = "<group>"; };
+		8D5C285A9ADA1DA5D063DC56 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		8D71EC23A219464B68F51D39 /* Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connection.swift; sourceTree = "<group>"; };
+		8E882EE0ECAE2B59264B6255 /* DriveEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveEditor.swift; sourceTree = "<group>"; };
+		8F3C3EF4CFD4C28233F59B6C /* KerzenApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KerzenApp.swift; sourceTree = "<group>"; };
+		920A967BE9975596B9ACD39B /* PhonePairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhonePairing.swift; sourceTree = "<group>"; };
+		9428F34829E3B9190046ECC6 /* TVWall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVWall.swift; sourceTree = "<group>"; };
+		95764DB651FDF26CC17B5A24 /* ChartTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartTools.swift; sourceTree = "<group>"; };
+		A1C7FB1D759EC8845C586A79 /* ChartDrawingTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartDrawingTools.swift; sourceTree = "<group>"; };
+		A304DB6B0A257535D5208C2A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AB8927D07B7547BEA50E4527 /* WatchTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WatchTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AE9A64A021ACAE91DA771AEB /* MarketPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarketPanel.swift; sourceTree = "<group>"; };
+		B24281A9E380D9582514C89B /* PhoneDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneDesign.swift; sourceTree = "<group>"; };
+		B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SymbolRoute.swift; sourceTree = "<group>"; };
+		B868BBFB6FEA3392D37E696A /* Reader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reader.swift; sourceTree = "<group>"; };
+		BAF6C9C3337E17E782B326BE /* KursWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = KursWidget.entitlements; sourceTree = "<group>"; };
+		BED09295C18C7CF1A6BC6A71 /* PairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairView.swift; sourceTree = "<group>"; };
+		BFDF4A623F3BD52A4AE5FA59 /* WatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTests.swift; sourceTree = "<group>"; };
+		C8703D9B5A403E4946867FD1 /* PhoneWall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneWall.swift; sourceTree = "<group>"; };
+		C874393288DE93D6201138EB /* ChartNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartNavigation.swift; sourceTree = "<group>"; };
+		C93C268783CB589F6966BA76 /* Kerzen.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kerzen.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CBA9812602DD0FA34BCA1598 /* KursWidget.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = KursWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		CC3BFA29DB3DF12D8581F256 /* PhoneSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSettings.swift; sourceTree = "<group>"; };
+		CD1CFF57B76A1B3A7CF66B1E /* QuoteButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuoteButton.swift; sourceTree = "<group>"; };
+		CD6BF6887486CDB9720DACE7 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartHistory.swift; sourceTree = "<group>"; };
+		D70DEC05ECEA13EF75977185 /* DriveAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveAccess.swift; sourceTree = "<group>"; };
+		D9B80BB98C916CF8BD4C7EEF /* TVInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVInspection.swift; sourceTree = "<group>"; };
+		DC31EA5770F10C7DAB5C1202 /* RemoteTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = RemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DDF7170253F6512CDD3B5E80 /* PhoneTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PhoneTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartDrawing.swift; sourceTree = "<group>"; };
+		DF6854AC937BC18401A989BF /* WatchPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPreview.swift; sourceTree = "<group>"; };
+		E9CAD058A39285ABFBEAD5F7 /* KerzenWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KerzenWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F0EC729DCB099CFA61D75A5E /* TVControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVControls.swift; sourceTree = "<group>"; };
+		F78ADA4204AB20780A9F0671 /* ChartReadings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChartReadings.swift; sourceTree = "<group>"; };
+		F943A45E4673752008B6821E /* Storage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Storage.swift; sourceTree = "<group>"; };
+		FB0C13C93C155AF34FCC91BA /* PhoneChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneChart.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0B551ECBE3A986E82FE88716 /* PhoneTests */ = {
+			isa = PBXGroup;
+			children = (
+				79841259AEEE88ACD5F979AC /* PhoneTests.swift */,
+			);
+			path = PhoneTests;
+			sourceTree = "<group>";
+		};
+		15C176B8B41FD60FEF646C19 = {
+			isa = PBXGroup;
+			children = (
+				FE97E565929C09D89B8D3424 /* App */,
+				E885D64DAB27DA7CF6EF3932 /* Companion */,
+				3E252984D068B9CDEB070726 /* Drive */,
+				594A2D4C99B8C159EC96CC62 /* Phone */,
+				0B551ECBE3A986E82FE88716 /* PhoneTests */,
+				6C5622A9FF102AE73D4EB1BA /* RemoteTests */,
+				2F3B7DC0EFFBC9EFB557E882 /* Shared */,
+				58F43B47488E40B5E54B714F /* TV */,
+				8573E494C207613E2E19CABC /* Viewer */,
+				2BB8C65A68FC26A179B29396 /* Watch */,
+				DD66D1148D0F14CD0DF869FB /* WatchTests */,
+				5FECE4AD188E2C92B6BE6904 /* Widget */,
+				E4CC37A7CBEA5EDBD8B224D0 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		2BB8C65A68FC26A179B29396 /* Watch */ = {
+			isa = PBXGroup;
+			children = (
+				A304DB6B0A257535D5208C2A /* Assets.xcassets */,
+				8792D158C04E03B2102C7BEE /* WatchApp.swift */,
+				6E5D4B39E174E41142BA9BCE /* WatchFullChart.swift */,
+				12DD3412F5A7759BB468C2BB /* WatchPicker.swift */,
+				DF6854AC937BC18401A989BF /* WatchPreview.swift */,
+			);
+			path = Watch;
+			sourceTree = "<group>";
+		};
+		2F3B7DC0EFFBC9EFB557E882 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				DE928C85D3875AE4967D1F29 /* ChartDrawing.swift */,
+				3FAB05536506D379931CF5C0 /* ChartGrid.swift */,
+				D5C5DC1DCC9811F7CD845C38 /* ChartHistory.swift */,
+				95764DB651FDF26CC17B5A24 /* ChartTools.swift */,
+				8D71EC23A219464B68F51D39 /* Connection.swift */,
+				1583D9EBBDEBB8718C8674BE /* DriveQuote.swift */,
+				85062B69A147A93C9C7CD98D /* DriveSelection.swift */,
+				339C5DE0FC90F7F6FDE97A6F /* Market.swift */,
+				1BD7F122452A15483F1002C2 /* MarketViewData.swift */,
+				F943A45E4673752008B6821E /* Storage.swift */,
+				B853B57EBFE1BEEAE16C7937 /* SymbolRoute.swift */,
+				1CDABB6BF28A5C4433827EFE /* WatchPacket.swift */,
+				2E53BBBD0F6AEB37402D7601 /* Window.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		3E252984D068B9CDEB070726 /* Drive */ = {
+			isa = PBXGroup;
+			children = (
+				7FBED67D66349718B679CCC6 /* CourseCard.swift */,
+				D70DEC05ECEA13EF75977185 /* DriveAccess.swift */,
+			);
+			path = Drive;
+			sourceTree = "<group>";
+		};
+		58F43B47488E40B5E54B714F /* TV */ = {
+			isa = PBXGroup;
+			children = (
+				CD6BF6887486CDB9720DACE7 /* Assets.xcassets */,
+				3768CE88960B7E51E460C361 /* TVBoard.swift */,
+				22486CD1FCE72E4CC9E49F65 /* TVBrowse.swift */,
+				F0EC729DCB099CFA61D75A5E /* TVControls.swift */,
+				D9B80BB98C916CF8BD4C7EEF /* TVInspection.swift */,
+				9428F34829E3B9190046ECC6 /* TVWall.swift */,
+			);
+			path = TV;
+			sourceTree = "<group>";
+		};
+		594A2D4C99B8C159EC96CC62 /* Phone */ = {
+			isa = PBXGroup;
+			children = (
+				8D5C285A9ADA1DA5D063DC56 /* Assets.xcassets */,
+				A1C7FB1D759EC8845C586A79 /* ChartDrawingTools.swift */,
+				C874393288DE93D6201138EB /* ChartNavigation.swift */,
+				F78ADA4204AB20780A9F0671 /* ChartReadings.swift */,
+				8E882EE0ECAE2B59264B6255 /* DriveEditor.swift */,
+				4491D9ADE2717C44F07EB6CD /* DrivePanel.swift */,
+				50A330408C832CF09E16E5B5 /* DrivePlayer.swift */,
+				49430554DAE616DEEB686921 /* DriveShortcuts.swift */,
+				570C0D35EC448137DA7E4A40 /* Info.plist */,
+				5320550076933AEC291B7B08 /* InteractivePlot.swift */,
+				7D36E2695CCBF7E4CC5A851F /* LibraryPanel.swift */,
+				AE9A64A021ACAE91DA771AEB /* MarketPanel.swift */,
+				3E832242732C56E1DC417044 /* PhoneBoard.swift */,
+				FB0C13C93C155AF34FCC91BA /* PhoneChart.swift */,
+				B24281A9E380D9582514C89B /* PhoneDesign.swift */,
+				920A967BE9975596B9ACD39B /* PhonePairing.swift */,
+				CC3BFA29DB3DF12D8581F256 /* PhoneSettings.swift */,
+				C8703D9B5A403E4946867FD1 /* PhoneWall.swift */,
+				CD1CFF57B76A1B3A7CF66B1E /* QuoteButton.swift */,
+			);
+			path = Phone;
+			sourceTree = "<group>";
+		};
+		5FECE4AD188E2C92B6BE6904 /* Widget */ = {
+			isa = PBXGroup;
+			children = (
+				37ED9122D9D1BDB85C04E84C /* Info.plist */,
+				BAF6C9C3337E17E782B326BE /* KursWidget.entitlements */,
+				52188D97DF95C382BB987D84 /* KursWidget.swift */,
+			);
+			path = Widget;
+			sourceTree = "<group>";
+		};
+		6C5622A9FF102AE73D4EB1BA /* RemoteTests */ = {
+			isa = PBXGroup;
+			children = (
+				70804EF2D0597FA88CAE2FAA /* RemoteTests.swift */,
+			);
+			path = RemoteTests;
+			sourceTree = "<group>";
+		};
+		8573E494C207613E2E19CABC /* Viewer */ = {
+			isa = PBXGroup;
+			children = (
+				1729BE00B0024EF3B8D8FB68 /* Design.swift */,
+				3F384D6CCC04E2AE7E2268D5 /* PriceChart.swift */,
+				B868BBFB6FEA3392D37E696A /* Reader.swift */,
+			);
+			path = Viewer;
+			sourceTree = "<group>";
+		};
+		DD66D1148D0F14CD0DF869FB /* WatchTests */ = {
+			isa = PBXGroup;
+			children = (
+				BFDF4A623F3BD52A4AE5FA59 /* WatchTests.swift */,
+			);
+			path = WatchTests;
+			sourceTree = "<group>";
+		};
+		E4CC37A7CBEA5EDBD8B224D0 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C93C268783CB589F6966BA76 /* Kerzen.app */,
+				774ECCC7BD69DFCF8357D19E /* KerzenTV.app */,
+				E9CAD058A39285ABFBEAD5F7 /* KerzenWatch.app */,
+				CBA9812602DD0FA34BCA1598 /* KursWidget.appex */,
+				DDF7170253F6512CDD3B5E80 /* PhoneTests.xctest */,
+				DC31EA5770F10C7DAB5C1202 /* RemoteTests.xctest */,
+				AB8927D07B7547BEA50E4527 /* WatchTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		E885D64DAB27DA7CF6EF3932 /* Companion */ = {
+			isa = PBXGroup;
+			children = (
+				2CC6DDCE698000AB7CE3249B /* PhoneBridge.swift */,
+			);
+			path = Companion;
+			sourceTree = "<group>";
+		};
+		FE97E565929C09D89B8D3424 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				032D3E60BCCBD2F85A63C15A /* Details.swift */,
+				8F3C3EF4CFD4C28233F59B6C /* KerzenApp.swift */,
+				BED09295C18C7CF1A6BC6A71 /* PairView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		1C10828FE37264B5F7D1DA8C /* PhoneTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E1A96E9E71F3642D504C2D2C /* Build configuration list for PBXNativeTarget "PhoneTests" */;
+			buildPhases = (
+				E92233B56DB7409CAA0FD260 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B81A212867A6A3ECE66F6072 /* PBXTargetDependency */,
+			);
+			name = PhoneTests;
+			packageProductDependencies = (
+			);
+			productName = PhoneTests;
+			productReference = DDF7170253F6512CDD3B5E80 /* PhoneTests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		40CA909E1840811D158748CE /* Kerzen */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 939D14A464A975FE492B048F /* Build configuration list for PBXNativeTarget "Kerzen" */;
+			buildPhases = (
+				20C3F0DA2B660BF554644242 /* Sources */,
+				5E2AAB1FBFCA57892E1FEAE8 /* Resources */,
+				66F0B5B49364F46C08B13416 /* Embed Foundation Extensions */,
+				894E55CCE91DF0E3335B5E89 /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				3591C619937BB97092A3392D /* PBXTargetDependency */,
+				424351638BEBC0D96DC338F1 /* PBXTargetDependency */,
+			);
+			name = Kerzen;
+			packageProductDependencies = (
+			);
+			productName = Kerzen;
+			productReference = C93C268783CB589F6966BA76 /* Kerzen.app */;
+			productType = "com.apple.product-type.application";
+		};
+		741C5830BD94599BBE003948 /* KerzenWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 25CBC42F03823763B5892755 /* Build configuration list for PBXNativeTarget "KerzenWatch" */;
+			buildPhases = (
+				A43876AF55E313D64CB467E9 /* Sources */,
+				393EF05EAC8D727D2B5A6414 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KerzenWatch;
+			packageProductDependencies = (
+			);
+			productName = KerzenWatch;
+			productReference = E9CAD058A39285ABFBEAD5F7 /* KerzenWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		CF397F1B34E98AE4748F5401 /* RemoteTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 29722AAFFBEB34F8D88FFDD0 /* Build configuration list for PBXNativeTarget "RemoteTests" */;
+			buildPhases = (
+				78097CDCB5FDDCA9714F679B /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				EC12EE1D836EB3D6BEB6E0F9 /* PBXTargetDependency */,
+			);
+			name = RemoteTests;
+			packageProductDependencies = (
+			);
+			productName = RemoteTests;
+			productReference = DC31EA5770F10C7DAB5C1202 /* RemoteTests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		ED87E9B629FAEA70E14660A5 /* WatchTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 20B2B9E5D97C446E43A066FD /* Build configuration list for PBXNativeTarget "WatchTests" */;
+			buildPhases = (
+				85006F4FE8AC0C49CE4618F6 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C2050890079C7F586EE99C76 /* PBXTargetDependency */,
+			);
+			name = WatchTests;
+			packageProductDependencies = (
+			);
+			productName = WatchTests;
+			productReference = AB8927D07B7547BEA50E4527 /* WatchTests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		F0086D7B705B36EAB9C8FC04 /* KerzenTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 415B73A741179E1423765D65 /* Build configuration list for PBXNativeTarget "KerzenTV" */;
+			buildPhases = (
+				B488FD54F34B1EFD2B215085 /* Sources */,
+				875F9F6607CE7386CF908B7E /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KerzenTV;
+			packageProductDependencies = (
+			);
+			productName = KerzenTV;
+			productReference = 774ECCC7BD69DFCF8357D19E /* KerzenTV.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F6D67828773E5EF94A34844C /* KursWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C7FA6AD379200C525F76B407 /* Build configuration list for PBXNativeTarget "KursWidget" */;
+			buildPhases = (
+				80ACEC21401A4816EC530697 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KursWidget;
+			packageProductDependencies = (
+			);
+			productName = KursWidget;
+			productReference = CBA9812602DD0FA34BCA1598 /* KursWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1D35804D18DF40024F291A0D /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					1C10828FE37264B5F7D1DA8C = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 40CA909E1840811D158748CE;
+					};
+					40CA909E1840811D158748CE = {
+						ProvisioningStyle = Automatic;
+					};
+					741C5830BD94599BBE003948 = {
+						ProvisioningStyle = Automatic;
+					};
+					CF397F1B34E98AE4748F5401 = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = F0086D7B705B36EAB9C8FC04;
+					};
+					ED87E9B629FAEA70E14660A5 = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 741C5830BD94599BBE003948;
+					};
+					F0086D7B705B36EAB9C8FC04 = {
+						ProvisioningStyle = Automatic;
+					};
+					F6D67828773E5EF94A34844C = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = CBA52D479AF0C4F0CE3DBABB /* Build configuration list for PBXProject "Kerzen" */;
+			developmentRegion = de;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				de,
+			);
+			mainGroup = 15C176B8B41FD60FEF646C19;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = E4CC37A7CBEA5EDBD8B224D0 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				40CA909E1840811D158748CE /* Kerzen */,
+				F0086D7B705B36EAB9C8FC04 /* KerzenTV */,
+				741C5830BD94599BBE003948 /* KerzenWatch */,
+				F6D67828773E5EF94A34844C /* KursWidget */,
+				1C10828FE37264B5F7D1DA8C /* PhoneTests */,
+				CF397F1B34E98AE4748F5401 /* RemoteTests */,
+				ED87E9B629FAEA70E14660A5 /* WatchTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		393EF05EAC8D727D2B5A6414 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B8227902D9A921A946410358 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		5E2AAB1FBFCA57892E1FEAE8 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				629F4548D6AE711615A94ADF /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		875F9F6607CE7386CF908B7E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6078E551ED95AE147D85CFE1 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		20C3F0DA2B660BF554644242 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F6A7C2E7588E555960AED74B /* ChartDrawing.swift in Sources */,
+				4270731A485B56F765B69272 /* ChartDrawingTools.swift in Sources */,
+				9A0DE76AB7DA07D34DDB0AA6 /* ChartGrid.swift in Sources */,
+				6641C3B162D50B0D4E37B884 /* ChartHistory.swift in Sources */,
+				F76B45D837BB3C25F7A8734F /* ChartNavigation.swift in Sources */,
+				EDE4A4991B8F1C0C1F0633D8 /* ChartReadings.swift in Sources */,
+				7A19292D6ABE7557C92ECCD5 /* ChartTools.swift in Sources */,
+				145C3FF70EFF96A3D92E5FEA /* Connection.swift in Sources */,
+				06A054B1AA8976B4E8C0A4FB /* CourseCard.swift in Sources */,
+				9478F32210219088E815B525 /* Design.swift in Sources */,
+				A1A767231FB6EE9CEF9F689D /* Details.swift in Sources */,
+				6D191E3B8653F22E676FBB2B /* DriveAccess.swift in Sources */,
+				F85E99E072708CBF162E403F /* DriveEditor.swift in Sources */,
+				5529AFF802D67ABD9EAD2AA2 /* DrivePanel.swift in Sources */,
+				1CFDAE05944E124ACC411BF1 /* DrivePlayer.swift in Sources */,
+				7B55BA8C44BE74D56A0E0188 /* DriveQuote.swift in Sources */,
+				71EE24CBC1B42E07D9ABE546 /* DriveSelection.swift in Sources */,
+				037E1E4BA5715282364C7C2E /* DriveShortcuts.swift in Sources */,
+				07ABB475D9931D4D5CAD88B9 /* InteractivePlot.swift in Sources */,
+				EA9109460FAA61A0F9914368 /* KerzenApp.swift in Sources */,
+				8E229D9CC62EB2BC3A28F935 /* LibraryPanel.swift in Sources */,
+				829B7A6E96B97B08B34F66AC /* Market.swift in Sources */,
+				487549D160A77ED55451509F /* MarketPanel.swift in Sources */,
+				45DB21BEE9D130A2F0AD334B /* MarketViewData.swift in Sources */,
+				1D8DA8F3FABFD1333181BC65 /* PairView.swift in Sources */,
+				8D8769069627786F9E3E02E4 /* PhoneBoard.swift in Sources */,
+				4598221E7C6ABA0A306FACBB /* PhoneBridge.swift in Sources */,
+				AC954240FD7B052D705EBD9F /* PhoneChart.swift in Sources */,
+				520C4FC1AB1C89B01FEF0917 /* PhoneDesign.swift in Sources */,
+				87352151D31FF2B1CDB852BA /* PhonePairing.swift in Sources */,
+				F6F17F0CD0F4ECDA37AEC445 /* PhoneSettings.swift in Sources */,
+				C568B3275AEB08B335A297A1 /* PhoneWall.swift in Sources */,
+				AC24BD345C818E5B76EC78A2 /* PriceChart.swift in Sources */,
+				B3EB0C23342568E034077EED /* QuoteButton.swift in Sources */,
+				951B1F138E4097BB96D8222A /* Reader.swift in Sources */,
+				80EE755662D59434C34B9D63 /* Storage.swift in Sources */,
+				6C15B69EEB8E939B060B7E91 /* SymbolRoute.swift in Sources */,
+				F3ADA4937FC2DAE8CAD88281 /* WatchPacket.swift in Sources */,
+				657E5F0F9691EDF2B64F10A8 /* Window.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78097CDCB5FDDCA9714F679B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6E9C1A9603C7581C4F2AB4C2 /* RemoteTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		80ACEC21401A4816EC530697 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8A9BAAC745D298E7DC5622F6 /* ChartDrawing.swift in Sources */,
+				C7081655CBD509219A57653A /* ChartGrid.swift in Sources */,
+				B331F83769A475E29F5BB928 /* ChartHistory.swift in Sources */,
+				AEF4997E5869DACDB35B60B4 /* ChartTools.swift in Sources */,
+				8EC39481109223CFD086580D /* Connection.swift in Sources */,
+				6C46EABF41FB896AD5429DAA /* CourseCard.swift in Sources */,
+				DBC8DA62EF2189AB8A1301D8 /* DriveAccess.swift in Sources */,
+				4780560B239CE61C48B4CBA0 /* DriveQuote.swift in Sources */,
+				67DCFF24ECBC3040A49AD7C1 /* DriveSelection.swift in Sources */,
+				A9B26752745BB7729AAE58D3 /* KursWidget.swift in Sources */,
+				2BD8A07D013101F7AD96FFCF /* Market.swift in Sources */,
+				16D9EC1166824C7F69AD5FAA /* MarketViewData.swift in Sources */,
+				9EC0427757FDE9DEB5C33DAB /* Storage.swift in Sources */,
+				8973B3EB433E3BAEF05A9949 /* SymbolRoute.swift in Sources */,
+				0B22F65BB624392307306AEA /* WatchPacket.swift in Sources */,
+				C23A67D43F4E33E450CFFB69 /* Window.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		85006F4FE8AC0C49CE4618F6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA805644EDF72B2BAB9956B6 /* WatchTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A43876AF55E313D64CB467E9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A6EBAC972343D67C6127EECA /* ChartDrawing.swift in Sources */,
+				B2259005FDB9CB1B3F0636E2 /* ChartGrid.swift in Sources */,
+				DE2EF3F173C2D6518E663699 /* ChartHistory.swift in Sources */,
+				DB9C51F2A8137AE0BA2A1208 /* ChartTools.swift in Sources */,
+				642814E57B80A48D10FAA529 /* Connection.swift in Sources */,
+				E561FD0C78A57F7054B44C58 /* Design.swift in Sources */,
+				7FC0AA253BAFDB1E97C6B152 /* DriveQuote.swift in Sources */,
+				6D1D9C656D8132EC8AA39FEE /* DriveSelection.swift in Sources */,
+				D7ED6FD10325E247E90FCB9C /* Market.swift in Sources */,
+				E6B429CD25A5641C5EEE4981 /* MarketViewData.swift in Sources */,
+				600E101143CFB99332B1221D /* PhoneBridge.swift in Sources */,
+				3BFFE49109F599180E504C57 /* PriceChart.swift in Sources */,
+				BA3E5BEED2763D9F1FC9AB97 /* Reader.swift in Sources */,
+				6C62C6054D753BB19B31B499 /* Storage.swift in Sources */,
+				B3389427285671593D73F8E6 /* SymbolRoute.swift in Sources */,
+				D1D21293AC0E7F4DF2AF26A7 /* WatchApp.swift in Sources */,
+				BC35FD578D8261B8BDC854CB /* WatchFullChart.swift in Sources */,
+				3381527B0DBE13A7FC28995F /* WatchPacket.swift in Sources */,
+				7C74D6F4DB7012CE99EE68BB /* WatchPicker.swift in Sources */,
+				E21C6450D57C4F959EE5721A /* WatchPreview.swift in Sources */,
+				003092DB2DAAAE65D09FEA84 /* Window.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B488FD54F34B1EFD2B215085 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F841AC1F64D6B701B4CAD54B /* ChartDrawing.swift in Sources */,
+				0295FE4FC4C2B88F80239529 /* ChartGrid.swift in Sources */,
+				26E015127D3EC9F09FF3E253 /* ChartHistory.swift in Sources */,
+				A874161C0C9472BFDFD5988A /* ChartTools.swift in Sources */,
+				9DCEC63ACC49FC5DEA02F785 /* Connection.swift in Sources */,
+				1C463EEC891273322DC6E95E /* Design.swift in Sources */,
+				D67336E894AE7F52E5ECA5D3 /* Details.swift in Sources */,
+				345C665E37600F28C4B1315F /* DriveQuote.swift in Sources */,
+				AC9D1B67A550684C0C2177CF /* DriveSelection.swift in Sources */,
+				D602AAB38572E26CBC357D02 /* KerzenApp.swift in Sources */,
+				0E0AD203D0979F9689C6B7D5 /* Market.swift in Sources */,
+				5D8AD8A4BADB2778E397CB15 /* MarketViewData.swift in Sources */,
+				BD895ACE9B9FEFCCE24AA82A /* PairView.swift in Sources */,
+				83C47DF737E70FDCB4F769AE /* PriceChart.swift in Sources */,
+				61C901D6F1A695CD083C33E0 /* Reader.swift in Sources */,
+				73C05A0E192F06A5F58FEAD3 /* Storage.swift in Sources */,
+				CE8451540FDCBC26CBF207DA /* SymbolRoute.swift in Sources */,
+				6F099591DDE4BA97FAF237F9 /* TVBoard.swift in Sources */,
+				B7049810034C47F194886CCA /* TVBrowse.swift in Sources */,
+				9344E81D3CD9F2F61922E93F /* TVControls.swift in Sources */,
+				2CFBCB7D6F85ED24C18396CF /* TVInspection.swift in Sources */,
+				73673346735C2985123EE084 /* TVWall.swift in Sources */,
+				DD27BC54DE42A0F2BEDCEC69 /* WatchPacket.swift in Sources */,
+				7AD369F881B1953C4D0582AA /* Window.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E92233B56DB7409CAA0FD260 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9057B1DA68860673C78DF365 /* PhoneTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		3591C619937BB97092A3392D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 741C5830BD94599BBE003948 /* KerzenWatch */;
+			targetProxy = 6B9525B1AEF90A806DA0965F /* PBXContainerItemProxy */;
+		};
+		424351638BEBC0D96DC338F1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F6D67828773E5EF94A34844C /* KursWidget */;
+			targetProxy = FA1CDE6CFD3B5652221F4D1A /* PBXContainerItemProxy */;
+		};
+		B81A212867A6A3ECE66F6072 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 40CA909E1840811D158748CE /* Kerzen */;
+			targetProxy = 16691392118B9E187C0C0BFE /* PBXContainerItemProxy */;
+		};
+		C2050890079C7F586EE99C76 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 741C5830BD94599BBE003948 /* KerzenWatch */;
+			targetProxy = F15BAF40E8480D12663B2C37 /* PBXContainerItemProxy */;
+		};
+		EC12EE1D836EB3D6BEB6E0F9 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F0086D7B705B36EAB9C8FC04 /* KerzenTV */;
+			targetProxy = 8D1CC425CF3233D46BF7129A /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		00D320B00F95E2D5122E3A0E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 10;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "kerzen-watch";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				KW_BUNDLE_ID = de.konvex.kerzenwatch;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		06FBA8E80FF29612DD70BADB /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = "";
+				CURRENT_PROJECT_VERSION = 8;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).tv";
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Debug;
+		};
+		3F1FE628FE7653D2F7FEE945 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).tv.tests";
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_TARGET_NAME = KerzenTV;
+			};
+			name = Debug;
+		};
+		422C857DEC2D85060F940765 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).phone.tests";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Kerzen;
+			};
+			name = Release;
+		};
+		662563C6D90DEC08720BA9ED /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = "";
+				CURRENT_PROJECT_VERSION = 8;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).tv";
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+			};
+			name = Release;
+		};
+		815C9A31F41C77F3049950C7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Phone/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		92CCCF2346BFDE2063C6AFD8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				CODE_SIGN_ENTITLEMENTS = Widget/KursWidget.entitlements;
+				INFOPLIST_FILE = Widget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).widget";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KW_WIDGET";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		9629B52690A30C0BDEF355FD /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).tv.tests";
+				SDKROOT = appletvos;
+				TARGETED_DEVICE_FAMILY = 3;
+				TEST_TARGET_NAME = KerzenTV;
+			};
+			name = Release;
+		};
+		A87EC681C4FB989A05093AFC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_KEY_WKApplication = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "$(KW_BUNDLE_ID)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).watchkitapp";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Release;
+		};
+		AAAAE565CABB1479100363A8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).watch.tests";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				TEST_TARGET_NAME = KerzenWatch;
+			};
+			name = Release;
+		};
+		C12E9E2855E8C7CC9538CBC0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 10;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "kerzen-watch";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				KW_BUNDLE_ID = de.konvex.kerzenwatch;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		DD2A6DFCA3AE78122268BC91 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).phone.tests";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Kerzen;
+			};
+			name = Debug;
+		};
+		DE1BD40A830E10C0D194CB64 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = Phone/Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F23461D15086EC5FD41D023F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).watch.tests";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				TEST_TARGET_NAME = KerzenWatch;
+			};
+			name = Debug;
+		};
+		F72A752336B7E39676C8BB0E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				CODE_SIGN_ENTITLEMENTS = Widget/KursWidget.entitlements;
+				INFOPLIST_FILE = Widget/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).widget";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KW_WIDGET";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F9F8BE9DF801033056E8B144 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				INFOPLIST_KEY_WKApplication = YES;
+				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "$(KW_BUNDLE_ID)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(KW_BUNDLE_ID).watchkitapp";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		20B2B9E5D97C446E43A066FD /* Build configuration list for PBXNativeTarget "WatchTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F23461D15086EC5FD41D023F /* Debug */,
+				AAAAE565CABB1479100363A8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		25CBC42F03823763B5892755 /* Build configuration list for PBXNativeTarget "KerzenWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F9F8BE9DF801033056E8B144 /* Debug */,
+				A87EC681C4FB989A05093AFC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		29722AAFFBEB34F8D88FFDD0 /* Build configuration list for PBXNativeTarget "RemoteTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3F1FE628FE7653D2F7FEE945 /* Debug */,
+				9629B52690A30C0BDEF355FD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		415B73A741179E1423765D65 /* Build configuration list for PBXNativeTarget "KerzenTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				06FBA8E80FF29612DD70BADB /* Debug */,
+				662563C6D90DEC08720BA9ED /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		939D14A464A975FE492B048F /* Build configuration list for PBXNativeTarget "Kerzen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				815C9A31F41C77F3049950C7 /* Debug */,
+				DE1BD40A830E10C0D194CB64 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C7FA6AD379200C525F76B407 /* Build configuration list for PBXNativeTarget "KursWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F72A752336B7E39676C8BB0E /* Debug */,
+				92CCCF2346BFDE2063C6AFD8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		CBA52D479AF0C4F0CE3DBABB /* Build configuration list for PBXProject "Kerzen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C12E9E2855E8C7CC9538CBC0 /* Debug */,
+				00D320B00F95E2D5122E3A0E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E1A96E9E71F3642D504C2D2C /* Build configuration list for PBXNativeTarget "PhoneTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				DD2A6DFCA3AE78122268BC91 /* Debug */,
+				422C857DEC2D85060F940765 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1D35804D18DF40024F291A0D /* Project object */;
+}
