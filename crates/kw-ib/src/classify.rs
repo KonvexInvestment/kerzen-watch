@@ -26,6 +26,8 @@ pub enum ErrorClass {
     Permission,
     /// Abfragegrenze verletzt (162 mit Pacing-Text).
     Pacing,
+    /// Alle Datenlinien des Benutzers sind belegt (101).
+    LineLimit,
     /// Abfrage liefert keine Daten (162 mit „keine Daten“).
     NoData,
     /// Abfrage abgebrochen (162 mit „abgebrochen“).
@@ -70,6 +72,7 @@ pub fn classify(code: i32, text: &str) -> ErrorClass {
         502 | 504 | 1100 | 1101 | 1102 | 10182 => ErrorClass::Connection,
         10197 => ErrorClass::CompetingSession,
         354 => ErrorClass::Permission,
+        101 => ErrorClass::LineLimit,
         162 => hmds_kind(text),
         200 | 321 => ErrorClass::Contract,
         326 => ErrorClass::ClientIdInUse,
@@ -91,6 +94,7 @@ mod tests {
             (&[502, 504, 1100, 1101, 1102, 10182], ErrorClass::Connection),
             (&[10197], ErrorClass::CompetingSession),
             (&[354], ErrorClass::Permission),
+            (&[101], ErrorClass::LineLimit),
             (&[200, 321], ErrorClass::Contract),
             (&[326], ErrorClass::ClientIdInUse),
             (&[0, 165, 300, 2100, 10089, 10167], ErrorClass::Other),

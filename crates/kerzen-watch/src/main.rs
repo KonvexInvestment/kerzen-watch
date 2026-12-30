@@ -28,6 +28,7 @@ mod bench_switch;
 #[cfg(test)]
 mod beweis9;
 mod chart;
+mod datenlinien;
 mod drawings_store;
 mod einstellungen;
 mod entry;
@@ -392,6 +393,8 @@ fn main() -> ExitCode {
     event_loop.set_control_flow(ControlFlow::Wait);
     let loaded_settings = einstellungen::load();
     let mut app = App::new(event_loop.create_proxy()).with_settings(loaded_settings);
+    // Lebt bis zum Programmende und schreibt dann den letzten Stand.
+    let mut line_journal = None;
     if let Some(mut t) = target {
         let endpoint = Endpoint {
             host: t.host.clone(),
@@ -500,6 +503,12 @@ fn main() -> ExitCode {
                 .with_alerts(alerts_store::AlertStore::load());
             #[cfg(target_os = "macos")]
             app.restore_mobile();
+            if let Some(dir) = zuletzt::dir() {
+                match datenlinien::Journal::start(&dir) {
+                    Ok(j) => line_journal = Some(j),
+                    Err(e) => log::warn!("Datenlinien ohne Tagesbuch: {e}"),
+                }
+            }
             if let Err(e) = app.start_quotes() {
                 log::error!("{e}");
             }
@@ -525,6 +534,7 @@ fn main() -> ExitCode {
     let ran = event_loop.run_app(&mut app);
     // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
     let saved = app.close_live();
+    drop(line_journal);
     if let Err(e) = ran {
         eprintln!("{}", error_line(&format!("Ereignisschleife: {e}")));
         return ExitCode::FAILURE;

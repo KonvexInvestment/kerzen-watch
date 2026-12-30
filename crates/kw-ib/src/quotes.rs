@@ -66,6 +66,7 @@ use kw_core::Instrument;
 
 use crate::hub::Hub;
 use crate::ib::{IbError, ResolveError, Session};
+use crate::lines::{Line, METER};
 use crate::live::{Fault, Notice};
 use crate::select::{InstrumentSpec, SelectError};
 
@@ -297,12 +298,16 @@ pub struct Listed {
 /// Kurzer Grund für einen Kontrakt, den die TWS nicht kennt.
 pub const UNKNOWN: &str = "unbekannt";
 
+/// Kurzer Grund, wenn alle Datenlinien belegt sind; die Leiste erklärt ihn.
+pub const LINES_FULL: &str = kw_core::sidebar::LINES_FULL;
+
 /// Kurzer Grund für die Liste.
 pub fn failure_text(fault: Fault) -> &'static str {
     match fault {
         Fault::NoPermission => "kein Abo",
         Fault::UnknownContract => UNKNOWN,
         Fault::NoData => "keine Daten",
+        Fault::LineLimit => LINES_FULL,
         _ => "Fehler",
     }
 }
@@ -498,7 +503,7 @@ struct Entry {
     instrument: Option<Instrument>,
     /// Handelsende bei Futures.
     expires: Option<Timestamp>,
-    sub: Option<Subscription<TickTypes>>,
+    sub: Option<Line<Subscription<TickTypes>>>,
     /// Das Abo ist neu zu stellen (nach 1101).
     renew: bool,
     quote: Quote,
@@ -600,6 +605,9 @@ impl Entry {
 
     fn fail(&mut self, now: Instant, fault: Fault, why: &dyn std::fmt::Display) {
         log::warn!("Kurse {}: {why}", self.key);
+        if fault == Fault::LineLimit {
+            METER.refused();
+        }
         self.sub = None;
         self.renew = false;
         self.pending_last.clear();
@@ -1804,6 +1812,7 @@ mod tests {
     fn failures_read_short() {
         assert_eq!(failure_text(Fault::NoPermission), "kein Abo");
         assert_eq!(failure_text(Fault::UnknownContract), "unbekannt");
+        assert_eq!(failure_text(Fault::LineLimit), "Linien voll");
         assert_eq!(failure_text(Fault::Other), "Fehler");
     }
 }

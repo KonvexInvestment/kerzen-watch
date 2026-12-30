@@ -160,6 +160,8 @@ pub enum Fault {
     UnknownContract,
     ClientIdInUse,
     CompetingSession,
+    /// Alle Datenlinien sind belegt (101).
+    LineLimit,
     /// Abfrage abgebrochen (162 „abgebrochen“), ohne dass wir es wollten.
     Cancelled,
     /// Verbindungsversuch ohne Antwort binnen Frist: Die TWS kann die
@@ -180,6 +182,7 @@ impl Fault {
             Some(ErrorClass::ClientIdInUse) => Fault::ClientIdInUse,
             Some(ErrorClass::CompetingSession) => Fault::CompetingSession,
             Some(ErrorClass::Cancelled) => Fault::Cancelled,
+            Some(ErrorClass::LineLimit) => Fault::LineLimit,
             _ => Fault::Other,
         }
     }
@@ -562,7 +565,7 @@ impl Supervisor {
             }
             Fault::ClientIdInUse => Status::ClientIdInUse,
             Fault::CompetingSession => return self.restart(now, Why::Competing),
-            Fault::Cancelled | Fault::Timeout | Fault::Other => {
+            Fault::LineLimit | Fault::Cancelled | Fault::Timeout | Fault::Other => {
                 return self.restart(now, Why::Backoff);
             }
         };

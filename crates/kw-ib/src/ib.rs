@@ -32,6 +32,7 @@ use kw_core::{
 };
 
 use crate::classify::{ErrorClass, classify};
+use crate::lines::{Kind, Line, METER};
 use crate::select::{
     Candidate, ContractQuery, InstrumentSpec, SelectError, select_contract, select_future,
     select_index, select_stock,
@@ -546,6 +547,7 @@ impl Session {
         let contract = con_id_contract(&request.instrument, request.end.is_some())?;
         self.pace(&request.key());
         self.count(|s| s.historical += 1);
+        METER.history();
         let mut builder = self
             .link
             .client
@@ -624,6 +626,7 @@ impl Session {
             instrument.con_id
         ));
         self.count(|s| s.historical += 1);
+        METER.history();
         let mut builder = self
             .link
             .client
@@ -681,7 +684,7 @@ impl Session {
         bar_size: BarSize,
         use_rth: bool,
         duration: IbDuration,
-    ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
+    ) -> Result<Line<Subscription<HistoricalBarUpdate>>, IbError> {
         con_id_contract(instrument, false)?;
         self.pace(&Self::stream_key(instrument, bar_size, use_rth, duration));
         self.stream_reserved(instrument, bar_size, use_rth, duration)
@@ -717,9 +720,10 @@ impl Session {
         bar_size: BarSize,
         use_rth: bool,
         duration: IbDuration,
-    ) -> Result<Subscription<HistoricalBarUpdate>, IbError> {
+    ) -> Result<Line<Subscription<HistoricalBarUpdate>>, IbError> {
         let contract = con_id_contract(instrument, false)?;
         self.count(|s| s.historical += 1);
+        METER.history();
         self.link
             .client
             .historical_data(&contract, ib_bar_size(bar_size))
@@ -727,6 +731,7 @@ impl Session {
             .trading_hours(TradingHours::from_use_rth(use_rth))
             .duration(duration)
             .stream()
+            .map(|sub| METER.line(Kind::Bars, sub))
             .map_err(|e| IbError::from_api(e, "Stream"))
     }
 
@@ -738,13 +743,14 @@ impl Session {
     pub fn market_data(
         &mut self,
         instrument: &Instrument,
-    ) -> Result<Subscription<TickTypes>, IbError> {
+    ) -> Result<Line<Subscription<TickTypes>>, IbError> {
         let contract = con_id_contract(instrument, false)?;
         self.count(|s| s.market_data += 1);
         self.link
             .client
             .market_data(&contract)
             .subscribe()
+            .map(|sub| METER.line(Kind::Quote, sub))
             .map_err(|e| IbError::from_api(e, "Kurse"))
     }
 
@@ -763,13 +769,14 @@ impl Session {
         con_id: i64,
         kind: HoldingKind,
         exchange: &str,
-    ) -> Result<Subscription<TickTypes>, IbError> {
+    ) -> Result<Line<Subscription<TickTypes>>, IbError> {
         let contract = option_contract(con_id, kind, exchange)?;
         self.count(|s| s.market_data += 1);
         self.link
             .client
             .market_data(&contract)
             .subscribe()
+            .map(|sub| METER.line(Kind::Option, sub))
             .map_err(|e| IbError::from_api(e, "Optionskurse"))
     }
 

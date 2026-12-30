@@ -59,6 +59,7 @@ use crate::classify::ErrorClass;
 use crate::continuous;
 use crate::hub::Hub;
 use crate::ib::{IbError, Session, default_duration, map_bars};
+use crate::lines::{Line, METER};
 
 /// So lange liest der Thread am Stück; danach schaut er nach Abonnenten.
 const SLICE: Duration = Duration::from_millis(100);
@@ -515,7 +516,7 @@ pub(crate) fn spawn(start: Start) -> std::io::Result<()> {
 }
 
 /// Bricht das Abo ab, in einem abgelösten Thread.
-fn cancel(sub: Subscription<HistoricalBarUpdate>) {
+fn cancel(sub: Line<Subscription<HistoricalBarUpdate>>) {
     let spawned = thread::Builder::new()
         .name("kw-ib-cancel".into())
         .spawn(move || {
@@ -621,7 +622,7 @@ fn run(mut s: Start) {
 /// Abonnenten.
 fn read(
     s: &mut Start,
-    sub: Subscription<HistoricalBarUpdate>,
+    sub: Line<Subscription<HistoricalBarUpdate>>,
     fetch: Fetch,
     epoch: &mut u64,
     fell_back: &mut bool,
@@ -822,6 +823,9 @@ fn read(
                     return Next::Again;
                 }
                 log::warn!("Reihe {key}: {e}");
+                if e.class() == Some(ErrorClass::LineLimit) {
+                    METER.refused();
+                }
                 s.feed.finish(Tapped::Error(e));
                 cancel(sub);
                 return Next::Stop;

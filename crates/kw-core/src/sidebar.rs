@@ -18,6 +18,8 @@ pub const SIDEBAR_CHARS: usize = 28;
 const SIDE_PAD: f64 = 16.0;
 /// Eigene Klickfläche vor dem Ticker, unabhängig von Kurs und Depotpunkt.
 pub const NOTE_WIDTH: f64 = 22.0;
+/// Statt des Kurses, wenn die TWS wegen belegter Datenlinien ablehnt.
+pub const LINES_FULL: &str = "Linien voll";
 /// Breite der Spalte der Änderung in Zeichen, etwa `+12.34%`.
 pub const CHANGE_CHARS: usize = 7;
 /// Titel der Gruppe mit den Positionen; eigene Gruppen heißen nie so.
@@ -420,6 +422,9 @@ pub fn sidebar_scene_hover(
             Some(SidebarEntry::Header(h)) if h.collapsed => "Gruppe ausklappen",
             Some(SidebarEntry::Header(_)) => "Gruppe einklappen",
             Some(SidebarEntry::Row(row)) if row.price == "..." => "Kurs wird geladen",
+            Some(SidebarEntry::Row(row)) if row.price == LINES_FULL => {
+                "Alle Datenlinien bei IBKR sind belegt"
+            }
             Some(SidebarEntry::Row(row)) if row.price == "kein Kurs" => "Kein Kurs gespeichert",
             Some(SidebarEntry::Row(row)) if row.change == "Schluss" => "Gespeicherter Schlusskurs",
             Some(SidebarEntry::Row(row)) if row.change == "gesp." => "Zuletzt gespeicherter Kurs",
@@ -1252,5 +1257,30 @@ mod tests {
         let width = |t: &str| 7.8 * t.chars().count() as f64;
         assert_eq!(shortened("GLD*10+5", 63.2, width), "GLD*10+5");
         assert_eq!(shortened("GLD*10+5", 62.0, width), "GLD*10…");
+    }
+
+    #[test]
+    fn a_refused_quote_explains_itself_within_the_bar() {
+        for scale in [1.0, 1.5, 2.0] {
+            let l = SidebarLayout::new(2400, 1400, scale, METRICS).unwrap();
+            let entry = SidebarEntry::Row(SidebarRow {
+                symbol: "GOOGL".into(),
+                price: LINES_FULL.into(),
+                change: String::new(),
+                direction: Direction::Flat,
+                current: false,
+                stale: false,
+                held: false,
+            });
+            let mut scene = Scene::default();
+            sidebar_scene_hover(&l, "", &[entry], 0, Some("Hinweis"), Some(0), &mut scene);
+            let hint = scene
+                .labels
+                .iter()
+                .find(|t| t.text.starts_with("Alle Datenlinien"))
+                .expect("Hinweis zur Zeile");
+            assert!(l.ui_width(&hint.text, Face::Caption) <= l.inner_w() - 2 * l.pad_x);
+            assert!(scene.labels.iter().any(|t| t.text == "GOOGL"));
+        }
     }
 }

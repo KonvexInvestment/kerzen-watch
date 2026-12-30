@@ -68,6 +68,7 @@ use kw_core::{Holding, HoldingKind};
 
 use crate::hub::Hub;
 use crate::ib::{IbError, Session};
+use crate::lines::{Line, METER};
 use crate::live::{Fault, Notice};
 use crate::quotes::{
     DELAYED_NOTICE, Feed, NO_ENTITLEMENT, QUIET, QuoteStatus, RECONNECT, RETRY, SUBSCRIBE_GAP,
@@ -555,6 +556,9 @@ impl<S> Entry<S> {
 
     fn fail(&mut self, now: Instant, fault: Fault, why: &IbError) {
         log::warn!("Optionskurse: Abo gescheitert ({})", brief(why));
+        if fault == Fault::LineLimit {
+            METER.refused();
+        }
         self.sub = None;
         self.renew = false;
         self.tried = true;
@@ -755,7 +759,7 @@ impl Drop for OptionQuoteWorker {
 
 /// Liest alles Eingegangene eines Abos; `true`, wenn sich der Stand
 /// geändert hat.
-fn read(e: &mut Entry<Subscription<TickTypes>>, now: Instant) -> bool {
+fn read(e: &mut Entry<Line<Subscription<TickTypes>>>, now: Instant) -> bool {
     let Some(sub) = e.sub.take() else {
         return false;
     };
@@ -818,7 +822,7 @@ fn run(
     rx: Receiver<Command>,
     mut emit: impl FnMut(Vec<OptionQuote>) -> bool,
 ) {
-    let mut board: Board<Subscription<TickTypes>> = Board::new();
+    let mut board: Board<Line<Subscription<TickTypes>>> = Board::new();
     board.set_list(&list);
     let mut counts = log_counts(&board, None);
     let mut conn: Option<Session> = None;

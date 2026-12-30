@@ -3,6 +3,7 @@
 //! - [`select`]: Kontraktauflösung, rein und mit eingesetzter Uhr.
 //! - [`classify`]: Fehlerklassen der TWS-Meldungen.
 //! - [`throttle`]: Bremse für Abfragen.
+//! - [`lines`]: Zähler der belegten Datenlinien.
 //! - [`ib`]: Adapter zu `ibapi` mit Fristen.
 //! - [`recording`]: Auswertung des Mitschnitts.
 //! - [`stream_check`]: Prüfung der Folge `Historical → End → Update` in der Probe.
@@ -30,6 +31,7 @@ pub mod greeks;
 pub mod hub;
 pub mod ib;
 pub mod ibtime;
+pub mod lines;
 pub mod live;
 pub mod local;
 pub mod positions;

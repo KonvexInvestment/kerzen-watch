@@ -72,6 +72,7 @@ use kw_ib::ib::{
     SentRequests, Session, SymbolMatch, candidate_from_details, default_duration,
     resolve_candidates,
 };
+use kw_ib::lines::Line;
 use kw_ib::live::Notice as FeedNotice;
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
 use kw_ib::quotes::{Feed, QuoteStatus};
@@ -479,7 +480,7 @@ fn expiry_agrees(ib_text: &str, last_day: Option<Date>, table_end: Option<Timest
 
 struct ProbeStream {
     label: String,
-    sub: Subscription<HistoricalBarUpdate>,
+    sub: Line<Subscription<HistoricalBarUpdate>>,
     /// Handelszeiten des Instruments, für den Börsenstatus beim Lesen.
     hours: MarketHours,
     check: StreamCheck,
