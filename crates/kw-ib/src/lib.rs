@@ -1,4 +1,4 @@
-//! Nur lesende Anbindung an die TWS über `ibapi` 5.8 (sync).
+//! Nur lesende Anbindung an die TWS über `ibapi` 6.3 (sync).
 //!
 //! - [`select`]: Kontraktauflösung, rein und mit eingesetzter Uhr.
 //! - [`classify`]: Fehlerklassen der TWS-Meldungen.

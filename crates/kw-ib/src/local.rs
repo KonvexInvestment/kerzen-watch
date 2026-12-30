@@ -27,7 +27,7 @@ pub fn repo_root() -> Result<PathBuf, String> {
 
 /// `canonicalize` liefert unter Windows `\\?\C:\…`. In solchen Pfaden
 /// wandelt Windows `/` nicht in `\` um, `ibapi` hängt die Dateinamen des
-/// Mitschnitts aber mit `/` an (`transport/recorder.rs:55`); ohne den Vorsatz
+/// Mitschnitts aber mit `/` an (`transport/recorder.rs`); ohne den Vorsatz
 /// klappt das. Andere Pfade bleiben unverändert.
 pub fn plain_path(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(strip_verbatim) {
@@ -105,8 +105,8 @@ pub fn redact(text: &str) -> String {
 }
 
 /// Text einer Logzeile für die Ausgabe: `ibapi` hängt an manche Warnungen
-/// die rohe Antwort an (`{message:?}`, etwa `notice.rs:279`,
-/// `transport/sync.rs:757`). Deren Protobuf-Bytes stehen als Zahlenliste da,
+/// die rohe Antwort an (`{message:?}`, etwa `notice.rs`,
+/// `transport/sync.rs`). Deren Protobuf-Bytes stehen als Zahlenliste da,
 /// an der [`redact`] eine Kontonummer nicht erkennt. Ab der rohen Antwort
 /// fällt der Text deshalb weg; der Rest läuft durch [`redact`] (Codex S5
 /// R2).

@@ -1,10 +1,9 @@
-//! Zeitangaben aus `HistoricalDataEnd` genau wie `ibapi` 5.8.0 lesen, für
+//! Zeitangaben aus `HistoricalDataEnd` genau wie `ibapi` 6.3.1 lesen, für
 //! den Nachbau in [`crate::replay`] (Codex S5 R2).
 //!
 //! `ibapi` hält diese Teile crate-intern; hier stehen sie nachgebaut mit
 //! denselben Bibliotheken (`time`, `time-tz`) und derselben Reihenfolge:
-//! `market_data/historical/common/decoders.rs:54–98` und
-//! `common/timezone.rs:15–58, 106–215`. Die Tabelle der Zonennamen ist aus
+//! `market_data/historical/common/decoders.rs` und `common/timezone.rs`. Die Tabelle der Zonennamen ist aus
 //! `ibapi` übernommen (MIT-Lizenz).
 //!
 //! Eigene Namen über `register_timezone_alias` setzt kerzen-watch nicht;
@@ -24,7 +23,7 @@ use time_tz::{
 
 const ENV_VAR: &str = "IBAPI_TIMEZONE_ALIASES";
 
-/// `ibapi` `common/timezone.rs:16–58`.
+/// `ibapi` `common/timezone.rs`.
 const TIMEZONE_ALIASES: &[(&str, &str)] = &[
     ("中国标准时间", "Asia/Shanghai"),
     ("北京时间", "Asia/Shanghai"),
@@ -66,7 +65,8 @@ fn parse_env_aliases(raw: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let (name, iana) = entry.trim().split_once('=')?;
             let (name, iana) = (name.trim(), iana.trim());
-            (!name.is_empty() && !iana.is_empty()).then(|| (name.to_string(), iana.to_string()))
+            (!name.is_empty() && timezones::get_by_name(iana).is_some())
+                .then(|| (name.to_string(), iana.to_string()))
         })
         .collect()
 }
@@ -110,6 +110,20 @@ pub fn end_timestamp(text: &str) -> Result<i64, String> {
 
 fn end_timestamp_with(registry: &HashMap<String, String>, text: &str) -> Result<i64, String> {
     let text = text.trim();
+    // So meldet TWS 10.54 den Zeitraum: Unix-Sekunden, bei Tages- und
+    // Wochenkerzen nur das Datum (Mitternacht UTC).
+    if text.len() >= 8 && text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.len() == 8 {
+            return Date::parse(text, format_description!("[year][month][day]"))
+                .map(|d| d.midnight().assume_utc().unix_timestamp())
+                .map_err(|e| format!("Datum {text:?}: {e}"));
+        }
+        return text
+            .parse::<i64>()
+            .ok()
+            .filter(|&t| OffsetDateTime::from_unix_timestamp(t).is_ok())
+            .ok_or_else(|| format!("Zeit {text:?} außerhalb des Bereichs"));
+    }
     if let Ok(utc) = PrimitiveDateTime::parse(text, DASHED_DATE_TIME) {
         return Ok(utc.assume_utc().unix_timestamp());
     }
@@ -158,10 +172,19 @@ mod tests {
     }
 
     #[test]
+    fn digits_are_a_date_or_unix_seconds() {
+        // 1. Dezember 2026, Mitternacht UTC.
+        assert_eq!(read("20261201"), Ok(1_796_083_200));
+        assert_eq!(read("1796135400"), Ok(1_796_135_400));
+        assert!(read("20261301").is_err());
+        assert!(read("99999999999999999999").is_err());
+    }
+
+    #[test]
     fn what_ibapi_rejects_fails_here_too() {
         for text in [
             "",
-            "20261201",
+            "2026120",
             "20261201 09:30:00",
             "20261301 09:30:00 US/Eastern",
             "20261201 9:30:00 US/Eastern",
@@ -185,7 +208,7 @@ mod tests {
     #[test]
     fn env_aliases_take_precedence() {
         let registry: HashMap<String, String> =
-            parse_env_aliases(" CST = Asia/Shanghai ; kaputt ; =x")
+            parse_env_aliases(" CST = Asia/Shanghai ; kaputt ; =x ; EST = Mars/Olympus")
                 .into_iter()
                 .collect();
         assert_eq!(registry.len(), 1);

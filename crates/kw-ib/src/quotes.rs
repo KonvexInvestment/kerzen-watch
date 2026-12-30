@@ -104,11 +104,40 @@ pub const EMIT_EVERY: Duration = Duration::from_millis(250);
 pub const RECONNECT: Duration = Duration::from_secs(1);
 /// Takt des Threads ohne Ereignisse.
 const TICK: Duration = Duration::from_millis(100);
-/// Hinweise der TWS zu einem Abo ohne Kursrechte (`ibapi`: Hinweise, kein
-/// Abbruch des Abos).
+/// Meldungen der TWS zu einem Abo ohne Kursrechte. 10090 und 10091 sind
+/// Hinweise, das Abo bleibt. Mit 10089 endet es als Fehler
+/// ([`crate::classify`]); `ibapi` bricht es dann selbst ab.
 pub(crate) const NO_ENTITLEMENT: [i32; 3] = [10089, 10090, 10091];
+/// Hinweis der TWS: Eine andere Sitzung desselben Nutzers bekommt die Kurse.
+const COMPETING_SESSION: i32 = 10197;
 /// Hinweis der TWS: Es kommen verzögerte Kurse.
 pub(crate) const DELAYED_NOTICE: i32 = 10167;
+
+/// Was ein Kursabo liefert, solange es gilt.
+pub enum QuoteItem {
+    Tick(TickTypes),
+    Notice(ibapi::notices::Notice),
+}
+
+/// Ordnet ein Ereignis eines Kursabos ein. Ein Fehler heißt: Das Abo endet
+/// und kommt nach [`RETRY`] neu. Dazu zählen auch eine Lücke und
+/// [`COMPETING_SESSION`], bei denen `ibapi` das Abo offen lässt: So bleibt
+/// kein alter Kurs als laufender stehen, und Alarme vergleichen nicht über
+/// die Lücke hinweg.
+pub fn quote_item(
+    item: Result<SubscriptionItem<TickTypes>, ibapi::Error>,
+    what: &'static str,
+) -> Result<QuoteItem, IbError> {
+    match item {
+        Ok(SubscriptionItem::Data(tick)) => Ok(QuoteItem::Tick(tick)),
+        Ok(SubscriptionItem::Notice(n)) if n.code == COMPETING_SESSION => {
+            Err(IbError::from_notice(n))
+        }
+        Ok(SubscriptionItem::Notice(n)) => Ok(QuoteItem::Notice(n)),
+        Ok(SubscriptionItem::Gap(gap)) => Err(IbError::from_gap(gap)),
+        Err(e) => Err(IbError::from_api(e, what)),
+    }
+}
 
 /// Letzter Kurs und Schluss des Vortags.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -350,7 +379,10 @@ pub fn background_share(
     }
 }
 
-/// Nächstes Symbol für ein Abo: das erste, das eines will; ein Hintergrundabo
+/// Nächstes Symbol für ein Abo: von denen, die eines wollen, das am längsten
+/// nicht versuchte, bei Gleichstand das erste. Sonst hielten Symbole, deren
+/// Abo gleich wieder scheitert (kein Marktdaten-Abo, 10089), im
+/// Hintergrund-Takt alle hinter ihnen auf. Ein Hintergrundabo
 /// nur mit `background_ok` (Hintergrund kann dran sein, Bremse
 /// [`QUIET`] lang frei, das Abo ist im Wechsel mit der Suche an der Reihe).
 /// So wartet kein Abo der eigenen Gruppen hinter einem Depot-Symbol auf
@@ -361,9 +393,12 @@ fn next_subscription(
     background_ok: bool,
     premarket: bool,
 ) -> Option<usize> {
-    entries.iter().position(|e| {
-        e.wants_subscription(now) && (background_ok || !e.background_subscription(premarket))
-    })
+    (0..entries.len())
+        .filter(|&i| {
+            let e = &entries[i];
+            e.wants_subscription(now) && (background_ok || !e.background_subscription(premarket))
+        })
+        .min_by_key(|&i| (entries[i].tried_at, i))
 }
 
 /// Erster Index ab `cursor` (reihum), für den `pick` gilt.
@@ -512,6 +547,8 @@ struct Entry {
     status: QuoteStatus,
     /// Nach einem Fehler erst ab dann wieder.
     retry_at: Option<Instant>,
+    /// Letzter Versuch eines Abos ([`next_subscription`]).
+    tried_at: Option<Instant>,
     /// Die TWS kennt den Kontrakt mit dieser conId nicht (mehr): im Hub
     /// vergessen und neu suchen (Codex Leistung R1).
     forget: Option<i64>,
@@ -543,6 +580,7 @@ impl Entry {
             delayed: false,
             status: QuoteStatus::Waiting,
             retry_at: None,
+            tried_at: None,
             forget: None,
             background: l.background,
             unknown: false,
@@ -775,8 +813,8 @@ impl Entry {
         let mut received = false;
         let mut failed: Option<IbError> = None;
         while let Some(item) = sub.try_next() {
-            match item {
-                Ok(SubscriptionItem::Data(tick)) => {
+            match quote_item(item, "Kurse") {
+                Ok(QuoteItem::Tick(tick)) => {
                     // Eine neue Meldung zum Vortagsschluss frischt den
                     // Zeitstempel eines älteren Handels nicht auf.
                     received |= match price_tick(&tick) {
@@ -788,7 +826,7 @@ impl Entry {
                     };
                     changed |= self.apply_tick(&tick);
                 }
-                Ok(SubscriptionItem::Notice(n)) => {
+                Ok(QuoteItem::Notice(n)) => {
                     log::info!("Kurse {}: TWS {} {}", self.key, n.code, n.message);
                     if NO_ENTITLEMENT.contains(&n.code) && self.status != QuoteStatus::Live {
                         // Das Abo bleibt; kommen doch Kurse, gelten sie.
@@ -802,7 +840,7 @@ impl Entry {
                     }
                 }
                 Err(e) => {
-                    failed = Some(IbError::from_api(e, "Kurse"));
+                    failed = Some(e);
                     break;
                 }
             }
@@ -1090,6 +1128,7 @@ fn run(
                 // Erst das alte Abo beenden, dann ohne alte Werte neu.
                 e.sub = None;
                 e.renew = false;
+                e.tried_at = Some(now);
                 e.quote = Quote::default();
                 e.trade = Trade::default();
                 e.delayed = false;
@@ -1147,6 +1186,42 @@ mod tests {
     use super::*;
     use crate::classify::ErrorClass;
     use ibapi::market_data::realtime::{TickAttribute, TickPrice, TickPriceSize, TickSize};
+    use ibapi::subscriptions::Gap;
+
+    #[test]
+    fn a_subscription_ends_where_no_quotes_follow() {
+        let notice = |code: i32| ibapi::notices::Notice {
+            request_id: Some(9000),
+            code,
+            message: "Text der TWS".into(),
+            error_time: None,
+            advanced_order_reject_json: None,
+        };
+        let tick = price(TickType::Last, 10.0);
+        assert!(matches!(
+            quote_item(Ok(SubscriptionItem::Data(tick)), "Kurse"),
+            Ok(QuoteItem::Tick(_))
+        ));
+        // Hinweise, nach denen das Abo weiterläuft.
+        for code in [10090, 10091, DELAYED_NOTICE] {
+            assert!(matches!(
+                quote_item(Ok(SubscriptionItem::Notice(notice(code))), "Kurse"),
+                Ok(QuoteItem::Notice(n)) if n.code == code
+            ));
+        }
+        // `ibapi` ließe diese offen; der alte Kurs bliebe als laufender stehen.
+        let competing = quote_item(Ok(SubscriptionItem::Notice(notice(10197))), "Kurse");
+        assert_eq!(
+            competing.err().and_then(|e| e.class()),
+            Some(ErrorClass::CompetingSession)
+        );
+        assert!(quote_item(Ok(SubscriptionItem::Gap(Gap::Reconnected)), "Kurse").is_err());
+        // 10089 kommt als Fehler und heißt „kein Abo“, nicht „Fehler“.
+        let denied = quote_item(Err(ibapi::Error::Notice(notice(10089))), "Kurse")
+            .err()
+            .unwrap();
+        assert_eq!(failure_text(Fault::of(denied.class())), "kein Abo");
+    }
 
     fn price(tick_type: TickType, price: f64) -> TickTypes {
         TickTypes::Price(TickPrice {
@@ -1665,6 +1740,19 @@ mod tests {
         assert!(!th.background_turn_when_quiet(now, QUIET), "Takt vergeben");
         // Ohne Abo-Wunsch keines.
         assert_eq!(next_subscription(&[], now, true, false), None);
+        // Scheitert jedes Abo gleich wieder, kommen trotzdem alle dran, auch
+        // wenn die Wartezeit der ersten vor dem letzten Platz endet.
+        let mut entries: Vec<Entry> = (0..40).map(|k| entry(&format!("S{k}"), true)).collect();
+        let mut order = Vec::new();
+        for k in 0..80 {
+            let now = now + crate::throttle::BACKGROUND_GAP * k;
+            let i = next_subscription(&entries, now, true, false).unwrap();
+            entries[i].tried_at = Some(now);
+            entries[i].retry_at = Some(now + RETRY);
+            order.push(i);
+        }
+        let all: Vec<usize> = (0..40).collect();
+        assert_eq!((&order[..40], &order[40..]), (&all[..], &all[..]));
     }
 
     #[test]

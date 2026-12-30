@@ -683,10 +683,9 @@ pub fn select_future(
 /// Handelsende eines Futures-Kontrakts mit letztem Handelstag `date`: mit
 /// bekannter Wurzel deren Schlusszeit ([`expires_at`]), sonst das Ende
 /// dieses Tages (Mitternacht danach) in der Börsenzeitzone `time_zone`
-/// (Name wie von IB). Die Schlusszeit eines anderen Futures liefert `ibapi`
-/// 5.8 nicht: `last_trade_time` füllt es nur bei Anleihen
-/// (`contracts/common/decoders.rs:243`). Das Ende des Tages liegt nie vor
-/// ihr; ein solcher Kontrakt gilt so am letzten Handelstag bis Mitternacht
+/// (Name wie von IB). Die Schlusszeit eines anderen Futures steht seit `ibapi`
+/// 6 in `ContractDetails::last_trade_time`, ist hier aber noch nicht genutzt.
+/// Das Ende des Tages liegt nie vor ihr; ein solcher Kontrakt gilt so am letzten Handelstag bis Mitternacht
 /// Börsenzeit, auch wenn sein Handel schon früher endete.
 pub fn contract_end(
     date: Date,

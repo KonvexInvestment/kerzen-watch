@@ -20,8 +20,8 @@
 //! dazu eine eigene Grenze von IB ein. Die TWS-API-Dokumentation zu
 //! `reqMatchingSymbols` (Abschnitt „Stock Contract Search“): „There must be
 //! an interval of at least 1 second between successive calls to
-//! reqMatchingSymbols“. Die Quellen von `ibapi` 5.8 nennen keine Grenze
-//! (`contracts/sync.rs:185–216`); also gilt [`SEARCH_GAP`] zwischen zwei
+//! reqMatchingSymbols“. Die Quellen von `ibapi` nennen keine Grenze
+//! (`contracts/sync.rs`); also gilt [`SEARCH_GAP`] zwischen zwei
 //! Suchen, über alle Sessions einer Verbindung.
 //!
 //! Hintergrund (Paket „Ticker und Watchlist“, nach dem Live-Test): Vorladen,

@@ -2,11 +2,11 @@
 //!
 //! `IBAPI_RECORDING_DIR` schreibt je Verbindung einen Ordner
 //! `<DIR>/<JJJJ-MM-TT-HH-MM>-<n>/` mit Dateien `NNNN-request.msg` und
-//! `NNNN-response.msg` (`ibapi` `transport/recorder.rs:51–120`). Eine
+//! `NNNN-response.msg` (`ibapi` `transport/recorder.rs`). Eine
 //! Anfrage beginnt mit 4 Byte Nachrichtenkennung (Big-Endian); bei
-//! Protobuf-Nachrichten ist das die Kennung plus 200 (`messages.rs:24`,
+//! Protobuf-Nachrichten ist das die Kennung plus 200 (`messages.rs`,
 //! `:820–824`). Handshake und StartApi umgehen den Mitschnitt
-//! (`connection/sync.rs:270`).
+//! (`connection/sync.rs`).
 //!
 //! Achtung: Die Antwortdateien enthalten `ManagedAccounts`, also die
 //! Kontonummer. Mitschnitte bleiben deshalb auf dem Rechner, der sie
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub const PROTOBUF_OFFSET: i32 = 200;
 
 /// Ausgehende Nachrichten, die kerzen-watch senden darf
-/// (`OutgoingMessages`, `ibapi` `messages.rs:408–579`).
+/// (`OutgoingMessages`, `ibapi` `messages.rs`).
 pub const ALLOWED_OUTGOING: [(i32, &str); 6] = [
     (9, "RequestContractData"),
     (106, "CancelContractData"),

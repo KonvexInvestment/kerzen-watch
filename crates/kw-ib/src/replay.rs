@@ -5,22 +5,22 @@
 //! eigenen Ordner `recordings/<lauf>/<JJJJ-MM-TT-HH-MM>-<n>/` mit und legt
 //! beim Schließen die Reihe des Charts als `chart.json` daneben. Die
 //! Dateinummern zählen über alle Sitzungen eines Prozesses hoch (`ibapi`
-//! `transport/recorder.rs:20–21`) und geben so die Reihenfolge.
+//! `transport/recorder.rs`) und geben so die Reihenfolge.
 //!
 //! Gelesen werden nur die Antworten der Historie, alle als Protobuf:
 //! `HistoricalData` (17 + 200), `HistoricalDataUpdate` (90 + 200) und
 //! `HistoricalDataEnd` (108 + 200). Dekodiert wird ohne `ibapi`, mit
-//! eigenen `prost`-Nachrichten nach `ibapi` `proto/protobuf.rs:984–1295`,
+//! eigenen `prost`-Nachrichten nach `ibapi` `proto/protobuf.rs`,
 //! und mit denselben Fehlern wie `ibapi`
-//! (`market_data/historical/common/decoders.rs:71–131, 192–238`): Fehlt
+//! (`market_data/historical/common/decoders.rs`): Fehlt
 //! das Datum einer Kerze oder ist es kaputt, ist Volumen oder WAP keine
 //! Zahl, fehlt die Kerze eines Updates oder ist der Zeitraum von `End`
 //! nicht lesbar ([`crate::ibtime`]), scheitert die ganze Nachricht
 //! ([`Message::Broken`]). Im Worker endet das Abo dann mit einem Fehler und
 //! die Sitzung neu; der Nachbau übergeht deshalb alles Weitere dieser
 //! Sitzung (Codex S5 R1). Eine Nachricht ohne lesbare Abfrage-Kennung
-//! leitet `ibapi` gar nicht an das Abo (`messages.rs:1092`,
-//! `transport/routing.rs:107`); der Nachbau übergeht sie
+//! leitet `ibapi` gar nicht an das Abo (`messages.rs`,
+//! `transport/routing.rs`); der Nachbau übergeht sie
 //! ([`Message::Unrouted`], Codex S5 R2).
 //!
 //! Zusammengeführt wird nach denselben Regeln wie im Fenster: Prüfregeln je
@@ -33,7 +33,7 @@
 //!
 //! Fehlt eine Dateinummer zwischen 0 und der höchsten, ist der Mitschnitt
 //! unvollständig ([`Run::missing`]): `ibapi` zählt weiter, auch wenn eine
-//! Datei nicht geschrieben werden konnte (`transport/recorder.rs:78–88`).
+//! Datei nicht geschrieben werden konnte (`transport/recorder.rs`).
 //!
 //! Stimmt die Reihe des Charts nicht mit dem Endstand überein, aber mit dem
 //! Stand nach einer früheren Nachricht, waren die übrigen Nachrichten beim
@@ -93,7 +93,7 @@ pub const IN_FLIGHT_SECS: f64 = 6.0;
 const PLAUSIBLE_AFTER_CLOSE_SECS: f64 = 15.0;
 
 /// Nur Feld 1 (Abfrage-Kennung), wie `ibapi` `ProtoIdEnvelope`
-/// (`messages.rs:893`); andere Felder werden übersprungen.
+/// (`messages.rs`); andere Felder werden übersprungen.
 #[derive(Clone, Copy, PartialEq, prost::Message)]
 struct ProtoIdEnvelope {
     #[prost(int32, optional, tag = "1")]
@@ -101,7 +101,7 @@ struct ProtoIdEnvelope {
 }
 
 /// Die Felder von `HistoricalDataRequest`, die das Abo bestimmen
-/// (`ibapi` `proto/protobuf.rs:2867–2898`).
+/// (`ibapi` `proto/protobuf.rs`).
 #[derive(Clone, PartialEq, prost::Message)]
 struct ProtoRequest {
     #[prost(int32, optional, tag = "1")]
@@ -187,6 +187,14 @@ fn decimal(text: Option<&str>, what: &str) -> Result<(), String> {
 /// ist ein echter Wert.
 const UNSET_DECIMAL_WIRE: [&str; 3] = ["9223372036854775807", "2147483647", "-9223372036854775808"];
 
+/// Trägt die Kerze ein Volumen? `-1` heißt „kein Handel gemeldet“, 0 ist ein
+/// Wert.
+fn has_volume(text: Option<&str>) -> bool {
+    text.filter(|t| !t.is_empty() && !UNSET_DECIMAL_WIRE.contains(t))
+        .and_then(|t| t.parse::<f64>().ok())
+        .is_some_and(|v| v != -1.0 && v.is_finite() && v != f64::MAX)
+}
+
 /// Volumen einer Kerze aus dem Mitschnitt, wie `ibapi` es liest: leer,
 /// Platzhalter, `f64::MAX` oder nicht endlich ergibt 0 (Codex Indikatoren
 /// R1), danach wie in der App ([`clean_volume`]).
@@ -253,7 +261,10 @@ fn bar_of(p: &ProtoBar) -> Result<Option<Bar>, String> {
         Some(t)
     };
     decimal(p.volume.as_deref(), "Volumen")?;
-    decimal(p.wap.as_deref(), "WAP")?;
+    // Ohne Volumen liest `ibapi` das WAP nicht.
+    if has_volume(p.volume.as_deref()) {
+        decimal(p.wap.as_deref(), "WAP")?;
+    }
     let Some(time) = time else { return Ok(None) };
     let bar = Bar {
         time,
@@ -374,7 +385,7 @@ pub struct Recorded {
     /// Sitzung, ab 1, in der Reihenfolge der Ordner.
     pub session: u64,
     /// Ankunft: Änderungszeit der Datei in Unix-Sekunden; `ibapi` schreibt
-    /// sie beim Empfang (`connection/sync.rs:240`).
+    /// sie beim Empfang (`connection/sync.rs`).
     pub at: Option<f64>,
     pub message: Message,
 }
@@ -1103,6 +1114,15 @@ mod tests {
         ] {
             let m = decode_data(vec![pbar(0, 10.0), bad.clone()]);
             assert!(broken(m.clone()), "{bad:?} → {m:?}");
+        }
+        // Ohne Volumen liest `ibapi` das WAP nicht; mit Volumen 0 schon.
+        for (volume, fails) in [(None, false), (Some("-1"), false), (Some("0"), true)] {
+            let bar = ProtoBar {
+                volume: volume.map(str::to_owned),
+                wap: Some("1,5".into()),
+                ..pbar(300, 10.0)
+            };
+            assert_eq!(broken(decode_data(vec![bar])), fails, "{volume:?}");
         }
         let update = ProtoUpdate {
             req_id: Some(7),

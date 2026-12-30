@@ -1056,7 +1056,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     }
 
     /// Gibt Meldungen der TWS an den Supervisor.
-    fn notices(&mut self, session: u64, notices: Vec<ibapi::Notice>) {
+    fn notices(&mut self, session: u64, notices: Vec<ibapi::notices::Notice>) {
         for n in notices {
             log::info!(
                 "Sitzung {session}: Meldung [{}] {:?}: {}",
@@ -1487,7 +1487,7 @@ fn run(
                     Some(Ok(())) => Input::HeartbeatOk,
                     // Eine Meldung der TWS ohne Abfrage-Bezug lässt in
                     // `ibapi` auch wartende Einmalabfragen scheitern
-                    // (`transport/sync.rs:686`). Die TWS hat damit
+                    // (`transport/sync.rs`). Die TWS hat damit
                     // geantwortet (Codex S5 R2). Die Meldung selbst steht
                     // dann schon im Meldungsstrom (`ibapi` sendet sie vor
                     // dem Fehler) und wird sofort bewertet, damit keine

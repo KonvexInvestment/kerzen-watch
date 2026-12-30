@@ -4,7 +4,7 @@
 //! `EST`, `EST5EDT` oder als Windows-Namen wie `Eastern Standard Time`. In der
 //! tz-Datenbank ist `EST` aber eine feste Zone UTC−5 ohne Sommerzeit; Kerzen im
 //! Sommer stünden dann eine Stunde daneben. `ibapi` bildet die Kürzel deshalb
-//! selbst auf Regionen ab (`common/timezone.rs:30–60`); hier gilt dieselbe
+//! selbst auf Regionen ab (`common/timezone.rs`); hier gilt dieselbe
 //! Tabelle für die US-Kürzel, dazu die Windows-Namen. Alles andere muss in der
 //! mitgelieferten Datenbank stehen, sonst ergibt sich `None` statt eines
 //! stillen Rückfalls auf UTC.

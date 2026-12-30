@@ -49,7 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use ibapi::market_data::historical::{Duration as IbDuration, HistoricalBarUpdate};
+use ibapi::market_data::historical::{Duration as IbDuration, HistoricalDataFrame};
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use kw_core::cache::{self, CachedSeries, Fetch, Lookback};
 use kw_core::{Bar, Instrument, LiveSeries, Series, Span};
@@ -111,7 +111,7 @@ pub enum Tapped {
     /// Ein Update verletzte eine Prüfregel.
     Rejected,
     /// Meldung auf dem Abo, die es nicht beendet.
-    Notice(ibapi::Notice),
+    Notice(ibapi::notices::Notice),
     /// Die Abfrage des Streams scheiterte.
     Failed(IbError),
     /// Fehler, der das Abo beendet.
@@ -145,7 +145,7 @@ struct State {
     /// Meldungen auf der laufenden Abfrage, je Code die letzte, etwa
     /// „verzögerte Daten“: Ein Chart, der später dazukommt, bekommt sie
     /// auch (Codex Leistung R1, R2).
-    notices: Vec<ibapi::Notice>,
+    notices: Vec<ibapi::notices::Notice>,
     ready: Option<Ready>,
 }
 
@@ -284,7 +284,7 @@ impl Feed {
 
     /// Meldung auf dem Abo: verteilen und für spätere Charts merken, je
     /// Code die letzte.
-    fn notice(&self, n: ibapi::Notice) {
+    fn notice(&self, n: ibapi::notices::Notice) {
         let mut st = self.lock();
         st.notices.retain(|k| k.code != n.code);
         if st.notices.len() < KEPT_NOTICES {
@@ -516,7 +516,7 @@ pub(crate) fn spawn(start: Start) -> std::io::Result<()> {
 }
 
 /// Bricht das Abo ab, in einem abgelösten Thread.
-fn cancel(sub: Line<Subscription<HistoricalBarUpdate>>) {
+fn cancel(sub: Line<Subscription<HistoricalDataFrame>>) {
     let spawned = thread::Builder::new()
         .name("kw-ib-cancel".into())
         .spawn(move || {
@@ -622,7 +622,7 @@ fn run(mut s: Start) {
 /// Abonnenten.
 fn read(
     s: &mut Start,
-    sub: Line<Subscription<HistoricalBarUpdate>>,
+    sub: Line<Subscription<HistoricalDataFrame>>,
     fetch: Fetch,
     epoch: &mut u64,
     fell_back: &mut bool,
@@ -656,12 +656,12 @@ fn read(
             }
         };
         match item {
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
-                let mapped = map_bars(&h.bars, key.bar_size, zone.as_ref());
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(bars))) => {
+                let mapped = map_bars(&bars, key.bar_size, zone.as_ref());
                 rejected += mapped.rejected;
                 chunk.extend(mapped.bars);
             }
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { start, end })) => {
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::End { start, end })) => {
                 let span = Span {
                     from: start.unix_timestamp(),
                     to: end.unix_timestamp(),
@@ -774,7 +774,7 @@ fn read(
                 save(s);
                 saved = Instant::now();
             }
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(b))) => {
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::Update(b))) => {
                 let mapped = map_bars(&[b], key.bar_size, zone.as_ref());
                 match mapped.bars.first() {
                     // Fortlaufend: Eine Kerze vor der Grenze gehört dem
@@ -791,6 +791,13 @@ fn read(
                 }
             }
             Ok(SubscriptionItem::Notice(n)) => s.feed.notice(n),
+            Ok(SubscriptionItem::Gap(gap)) => {
+                let e = IbError::from_gap(gap);
+                log::warn!("Reihe {key}: {e}");
+                s.feed.finish(Tapped::Error(e));
+                cancel(sub);
+                return Next::Stop;
+            }
             Err(e) => {
                 let e = IbError::from_api(e, "Stream");
                 // Die TWS lehnt die kurze Abfrage ab (ungültig, 321) oder
@@ -925,13 +932,13 @@ mod tests {
         assert!(feed.subscribe().is_none());
     }
 
-    fn notice(code: i32) -> ibapi::Notice {
-        ibapi::Notice {
+    fn notice(code: i32) -> ibapi::notices::Notice {
+        ibapi::notices::Notice {
             request_id: None,
             code,
             message: "test".into(),
             error_time: None,
-            advanced_order_reject_json: String::new(),
+            advanced_order_reject_json: None,
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Quelle der Kennungen: offizielle IB-Liste „Understanding Message Codes“,
 //! <https://www.interactivebrokers.com/docs/tws-api/doc/error/codes>, sowie
-//! die Konstanten in `ibapi` 5.8.0 (`messages/notice.rs:51–218`: 162 HMDS,
+//! die Konstanten in `ibapi` 6.3.1 (`messages/notice.rs`: 162 HMDS,
 //! 200 keine Sicherheitsdefinition, 321 Prüffehler der Anfrage, 1100–1102
 //! Verbindung, 2103/2105/2157 Farm gestört, 2104/2106/2158 Farm in Ordnung,
 //! 2107/2108 Farm inaktiv, 326 Client-ID belegt).
@@ -22,7 +22,7 @@ pub enum ErrorClass {
     Connection,
     /// Eine andere Sitzung desselben Nutzers ist aktiv (10197).
     CompetingSession,
-    /// Keine Marktdaten-Berechtigung (354; 162 mit Berechtigungstext).
+    /// Keine Marktdaten-Berechtigung (354, 10089; 162 mit Berechtigungstext).
     Permission,
     /// Abfragegrenze verletzt (162 mit Pacing-Text).
     Pacing,
@@ -71,7 +71,8 @@ pub fn classify(code: i32, text: &str) -> ErrorClass {
         2103 | 2105 | 2157 => ErrorClass::FarmBroken,
         502 | 504 | 1100 | 1101 | 1102 | 10182 => ErrorClass::Connection,
         10197 => ErrorClass::CompetingSession,
-        354 => ErrorClass::Permission,
+        // 10089: Die TWS schickt danach nichts mehr, `ibapi` beendet das Abo.
+        354 | 10089 => ErrorClass::Permission,
         101 => ErrorClass::LineLimit,
         162 => hmds_kind(text),
         200 | 321 => ErrorClass::Contract,
@@ -93,11 +94,11 @@ mod tests {
             (&[2103, 2105, 2157], ErrorClass::FarmBroken),
             (&[502, 504, 1100, 1101, 1102, 10182], ErrorClass::Connection),
             (&[10197], ErrorClass::CompetingSession),
-            (&[354], ErrorClass::Permission),
+            (&[354, 10089], ErrorClass::Permission),
             (&[101], ErrorClass::LineLimit),
             (&[200, 321], ErrorClass::Contract),
             (&[326], ErrorClass::ClientIdInUse),
-            (&[0, 165, 300, 2100, 10089, 10167], ErrorClass::Other),
+            (&[0, 165, 300, 2100, 10090, 10167], ErrorClass::Other),
         ];
         for (codes, class) in table {
             for &code in *codes {

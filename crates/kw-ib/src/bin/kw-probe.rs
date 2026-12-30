@@ -50,9 +50,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use ibapi::Notice;
-use ibapi::market_data::historical::{Duration as IbDuration, HistoricalBarUpdate};
+use ibapi::WireTime;
+use ibapi::contracts::{ContractDetails, ContractDetailsWithLastTrade};
+use ibapi::market_data::historical::{Duration as IbDuration, HistoricalDataFrame};
 use ibapi::market_data::realtime::TickTypes;
+use ibapi::notices::Notice;
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
@@ -75,7 +77,7 @@ use kw_ib::ib::{
 use kw_ib::lines::Line;
 use kw_ib::live::Notice as FeedNotice;
 use kw_ib::local::{configure_recording, host_label, repo_root, write_atomic};
-use kw_ib::quotes::{Feed, QuoteStatus};
+use kw_ib::quotes::{Feed, QuoteItem, QuoteStatus, quote_item};
 use kw_ib::recording::{ALLOWED_OUTGOING, recorded_requests};
 use kw_ib::replay::{
     CLOSING_FILE, Closing, Deviation, Message, Outcome, Stream, compare_with, deviations_with,
@@ -386,7 +388,7 @@ fn endpoint(conn: &Conn) -> Endpoint {
 /// Anfragen mit Kennung 9 und 20 gleich der Zahl, die die Sitzung gesendet
 /// hat, die Zahl der Abbrüche (25) gleich `cancels`, den Streams, die wir
 /// selbst beendet haben. So fällt ein Mitschnitt auf, dem Dateien fehlen
-/// (ibapi meldet einen Schreibfehler nur im Log, `transport/recorder.rs:73`).
+/// (ibapi meldet einen Schreibfehler nur im Log, `transport/recorder.rs`).
 fn report_recording(report: &mut Report, rec: &Path, sent: SentRequests, cancels: usize) {
     report.heading("Mitschnitt der Anfragen (Beweis 12)");
     match recorded_requests(rec) {
@@ -430,7 +432,7 @@ fn report_recording(report: &mut Report, rec: &Path, sent: SentRequests, cancels
                 }
             ));
             report.line(
-                "- Handshake und StartApi stehen nicht im Mitschnitt (ibapi connection/sync.rs:270).",
+                "- Handshake und StartApi stehen nicht im Mitschnitt (ibapi connection/sync.rs).",
             );
         }
         Err(e) => report.fail(format!("Mitschnitt nicht lesbar: {e}")),
@@ -460,6 +462,32 @@ fn parse_ib_expiry(text: &str) -> Option<Timestamp> {
         .map(|z| z.timestamp())
 }
 
+/// Ende eines Kontrakts laut IB als Text: `JJJJMMTT HH:MM:SS Zone` mit der
+/// Zone, die die TWS nennt, ohne gemeldete Uhrzeit nur der Tag.
+fn ib_expiry_text(row: &ContractDetailsWithLastTrade) -> String {
+    let clock = |date: time::Date, t: time::Time, zone: &str| {
+        let (h, m, s) = t.as_hms();
+        format!(
+            "{:04}{:02}{:02} {h:02}:{m:02}:{s:02} {zone}",
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        )
+    };
+    match &row.last_trade {
+        Some(WireTime::Zoned { local, zone }) => clock(local.date(), local.time(), zone),
+        Some(WireTime::Utc(t)) => clock(t.date(), t.time(), "UTC"),
+        Some(WireTime::Other(text)) => text.clone(),
+        None => row
+            .details
+            .contract
+            .last_trade_date_or_contract_month
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    }
+}
+
 /// Stimmt die Schlusszeit, die IB meldet, mit der Tabelle überein? IB meldet
 /// `JJJJMMTT HH:MM:SS Zone` oder nur `JJJJMMTT`; im zweiten Fall zählt der Tag.
 fn expiry_agrees(ib_text: &str, last_day: Option<Date>, table_end: Option<Timestamp>) -> bool {
@@ -480,7 +508,7 @@ fn expiry_agrees(ib_text: &str, last_day: Option<Date>, table_end: Option<Timest
 
 struct ProbeStream {
     label: String,
-    sub: Line<Subscription<HistoricalBarUpdate>>,
+    sub: Line<Subscription<HistoricalDataFrame>>,
     /// Handelszeiten des Instruments, für den Börsenstatus beim Lesen.
     hours: MarketHours,
     check: StreamCheck,
@@ -507,6 +535,13 @@ fn watch_notices(session: &Session, seen: &mut Vec<Notice>, streams: &mut [Probe
     }
 }
 
+fn stream_error(e: &IbError) -> StreamEvent {
+    StreamEvent::Error {
+        class: e.class(),
+        text: e.to_string(),
+    }
+}
+
 /// Liest alle Ereignisse, die gerade anliegen, und prüft die Fristen.
 fn poll(p: &mut ProbeStream) {
     if p.check.is_done() {
@@ -523,22 +558,17 @@ fn poll(p: &mut ProbeStream) {
     while let Some(item) = p.sub.try_next() {
         let now = Instant::now();
         let event = match item {
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(h))) => {
-                StreamEvent::Historical { bars: h.bars.len() }
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(bars))) => {
+                StreamEvent::Historical { bars: bars.len() }
             }
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { .. })) => StreamEvent::End,
-            Ok(SubscriptionItem::Data(HistoricalBarUpdate::Update(_))) => StreamEvent::Update,
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::End { .. })) => StreamEvent::End,
+            Ok(SubscriptionItem::Data(HistoricalDataFrame::Update(_))) => StreamEvent::Update,
             Ok(SubscriptionItem::Notice(n)) => StreamEvent::Notice {
                 code: n.code,
                 text: n.message,
             },
-            Err(e) => {
-                let e = IbError::from_api(e, "Stream");
-                StreamEvent::Error {
-                    class: e.class(),
-                    text: e.to_string(),
-                }
-            }
+            Ok(SubscriptionItem::Gap(gap)) => stream_error(&IbError::from_gap(gap)),
+            Err(e) => stream_error(&IbError::from_api(e, "Stream")),
         };
         p.check.on_event(now, event);
         if p.check.is_done() {
@@ -594,7 +624,7 @@ fn run_check(
         }
     };
     report.line(format!(
-        "- verbunden in {:.1} s, Serverversion {} (ibapi 5.8 verlangt ≥ 213)",
+        "- verbunden in {:.1} s, Serverversion {} (ibapi 6.3 verlangt ≥ 213)",
         t0.elapsed().as_secs_f64(),
         session.server_version()
     ));
@@ -692,7 +722,7 @@ fn check_futures(
             "Kandidaten {} FUT {}",
             rules.query_symbol, rules.exchange
         ));
-        let details = match session.contract_details(&spec) {
+        let rows = match session.contract_details_with_last_trade(&spec) {
             Ok(d) => d,
             Err(e) => {
                 report.fail(format!("{label}: Kontraktsuche: {e}"));
@@ -704,17 +734,14 @@ fn check_futures(
         let proof_ref: Timestamp = PROOF_SCHEDULE_END.parse().expect("fester Zeitpunkt");
         report.line("| lokales Symbol | conId | Klasse | Mult | contract_month | Ende laut IB | Ende laut Tabelle | minTick | Zone | Filter |");
         report.line("|---|---|---|---|---|---|---|---|---|---|");
-        let mut sorted = details.clone();
-        sorted.sort_by(|a, b| {
-            a.contract
-                .last_trade_date_or_contract_month
-                .cmp(&b.contract.last_trade_date_or_contract_month)
-        });
+        let mut sorted: Vec<_> = rows.iter().map(|r| (ib_expiry_text(r), r)).collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let details: Vec<ContractDetails> = rows.iter().map(|r| r.details.clone()).collect();
         let mut hidden = 0;
-        for d in &sorted {
+        for (ib_text, row) in &sorted {
+            let d = &row.details;
             let c = candidate_from_details(d);
             let passes = future_filter(root_kind, &c);
-            let ib_text = &d.contract.last_trade_date_or_contract_month;
             let table_end = c
                 .last_trade_date
                 .and_then(|day| expires_at(day, rules.close).ok());
@@ -729,7 +756,7 @@ fn check_futures(
                 c.trading_class,
                 c.multiplier,
                 c.contract_month,
-                d.contract.last_trade_date_or_contract_month,
+                ib_text,
                 table_end
                     .map(|t| t.to_string())
                     .unwrap_or_else(|| "-".into()),
@@ -1942,7 +1969,7 @@ impl OptionWatch {
         self.vol_basis = Some(c.tick_attribute);
         Some(format!(
             "IV-Konvention ({:?}): {}",
-            c.field,
+            c.tick_type,
             vol_basis_text(c.tick_attribute)
         ))
     }
@@ -2050,18 +2077,21 @@ fn run_option_quote(contract: &str, secs: u64, conn: &Conn) -> ExitCode {
         if now >= end {
             break;
         }
-        match sub.next_timeout(next.min(end).saturating_duration_since(now)) {
-            Some(Ok(SubscriptionItem::Data(tick))) => {
+        let item = sub
+            .next_timeout(next.min(end).saturating_duration_since(now))
+            .map(|item| quote_item(item, "Optionskurse"));
+        match item {
+            Some(Ok(QuoteItem::Tick(tick))) => {
                 if let Some(line) = watch.tick(&tick) {
                     say(line);
                 }
             }
-            Some(Ok(SubscriptionItem::Notice(n))) => {
+            Some(Ok(QuoteItem::Notice(n))) => {
                 say(format!("TWS {}: {}", n.code, n.message));
                 watch.state.notice(n.code);
             }
             Some(Err(e)) => {
-                warn(format!("Kursabo: {}", IbError::from_api(e, "Optionskurse")));
+                warn(format!("Kursabo: {e}"));
                 failed = true;
                 break;
             }
@@ -3133,6 +3163,33 @@ mod tests {
     }
 
     #[test]
+    fn the_expiry_keeps_the_time_zone_of_the_tws() {
+        // Je nach Einstellung der TWS: Zone des Kontrakts, des Nutzers, UTC.
+        let row = |text: &str| ContractDetailsWithLastTrade {
+            details: ContractDetails {
+                time_zone_id: "US/Central".into(),
+                ..Default::default()
+            },
+            last_trade: WireTime::parse(text),
+        };
+        let end: Timestamp = "2026-12-18T14:30:00Z".parse().unwrap();
+        for text in [
+            "20261218 08:30:00 US/Central",
+            "20261218 09:30:00 America/New_York",
+            "20261218-14:30:00",
+        ] {
+            assert!(
+                expiry_agrees(
+                    &ib_expiry_text(&row(text)),
+                    Some(date(2026, 12, 18)),
+                    Some(end)
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn lan_hosts_are_not_printed() {
         assert_eq!(host_label("127.0.0.1"), "localhost");
         assert_eq!(host_label("<Mac-IP>"), "<LAN>");
@@ -3771,7 +3828,7 @@ mod tests {
         // Konvention der IV: gemeldet beim ersten Mal und bei Wechsel.
         let computation = |basis: Option<i32>, iv: Option<f64>| {
             TickTypes::OptionComputation(OptionComputation {
-                field: TickType::ModelOption,
+                tick_type: TickType::ModelOption,
                 tick_attribute: basis,
                 implied_volatility: iv,
                 delta: Some(0.3),

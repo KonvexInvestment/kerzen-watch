@@ -63,7 +63,7 @@ use ibapi::contracts::OptionComputation;
 use ibapi::contracts::tick_types::TickType;
 use ibapi::market_data::MarketDataType;
 use ibapi::market_data::realtime::TickTypes;
-use ibapi::subscriptions::{Subscription, SubscriptionItem};
+use ibapi::subscriptions::Subscription;
 use kw_core::{Holding, HoldingKind};
 
 use crate::hub::Hub;
@@ -71,8 +71,8 @@ use crate::ib::{IbError, Session};
 use crate::lines::{Line, METER};
 use crate::live::{Fault, Notice};
 use crate::quotes::{
-    DELAYED_NOTICE, Feed, NO_ENTITLEMENT, QUIET, QuoteStatus, RECONNECT, RETRY, SUBSCRIBE_GAP,
-    failure_text, rotate,
+    DELAYED_NOTICE, Feed, NO_ENTITLEMENT, QUIET, QuoteItem, QuoteStatus, RECONNECT, RETRY,
+    SUBSCRIBE_GAP, failure_text, quote_item, rotate,
 };
 
 /// Konvention der Volatilität einer Berechnung (`tick_attribute` der TWS):
@@ -356,7 +356,7 @@ impl OptionState {
     ///   ([`Self::switch`]).
     pub fn apply(&mut self, tick: &TickTypes) -> bool {
         let mut changed = match tick {
-            TickTypes::OptionComputation(c) => match computation_source(c.field) {
+            TickTypes::OptionComputation(c) => match computation_source(c.tick_type) {
                 Some((source, delayed)) => {
                     let switched = self.switch(self.kind_of_tick(delayed));
                     let slot = match source {
@@ -766,15 +766,15 @@ fn read(e: &mut Entry<Line<Subscription<TickTypes>>>, now: Instant) -> bool {
     let mut changed = false;
     let mut failed: Option<IbError> = None;
     while let Some(item) = sub.try_next() {
-        match item {
-            Ok(SubscriptionItem::Data(tick)) => changed |= e.state.apply(&tick),
-            Ok(SubscriptionItem::Notice(n)) => {
+        match quote_item(item, "Optionskurse") {
+            Ok(QuoteItem::Tick(tick)) => changed |= e.state.apply(&tick),
+            Ok(QuoteItem::Notice(n)) => {
                 // Nur die Kennung: Der Text kann den Kontrakt nennen.
                 log::info!("Optionskurse: TWS {}", n.code);
                 changed |= e.state.notice(n.code);
             }
             Err(err) => {
-                failed = Some(IbError::from_api(err, "Optionskurse"));
+                failed = Some(err);
                 break;
             }
         }
@@ -942,14 +942,14 @@ mod tests {
     /// Berechnung der TWS mit erfundenen Werten, renditebasiert; `None` wie
     /// „nicht berechnet“.
     fn computation(
-        field: TickType,
+        tick_type: TickType,
         iv: Option<f64>,
         delta: Option<f64>,
         option_price: Option<f64>,
         underlying: Option<f64>,
     ) -> TickTypes {
         with_basis(
-            computation_raw(field, iv, delta, option_price, underlying),
+            computation_raw(tick_type, iv, delta, option_price, underlying),
             Some(RETURN_BASED),
         )
     }
@@ -966,14 +966,14 @@ mod tests {
     }
 
     fn computation_raw(
-        field: TickType,
+        tick_type: TickType,
         iv: Option<f64>,
         delta: Option<f64>,
         option_price: Option<f64>,
         underlying: Option<f64>,
     ) -> TickTypes {
         TickTypes::OptionComputation(OptionComputation {
-            field,
+            tick_type,
             tick_attribute: None,
             implied_volatility: iv,
             delta,

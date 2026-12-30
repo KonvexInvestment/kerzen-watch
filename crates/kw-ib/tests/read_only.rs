@@ -39,6 +39,16 @@ fn forbidden() -> Vec<(String, Regex)> {
         ["handshake_managed", "_accounts"].concat(),
         ["managed", "_accounts"].concat(),
         ["auto_open", "_orders"].concat(),
+        // Dazu in `ibapi` 6.
+        ["submit", "_orders"].concat(),
+        ["cancel", "_order_with"].concat(),
+        ["global", "_cancel_with"].concat(),
+        ["analyze", "_order"].concat(),
+        ["find", "_order"].concat(),
+        ["find", "_order_by_perm_id"].concat(),
+        ["peek_next", "_order_id"].concat(),
+        ["fa", "_config"].concat(),
+        ["display", "_group_events"].concat(),
     ];
     let mut out: Vec<(String, Regex)> = words
         .into_iter()
@@ -59,9 +69,9 @@ fn forbidden() -> Vec<(String, Regex)> {
 /// Methoden des `ibapi`-Clients, die `ib.rs` aufrufen darf.
 const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "server_version",
-    "contract_details_stream",
+    "contract_details",
     "historical_data",
-    "historical_schedules",
+    "historical_schedule",
     "disconnect",
     // Lebenszeichen der Live-Sitzung (Plan S5.1), nur lesend.
     "server_time",
