@@ -1649,6 +1649,7 @@ mod tests {
     #[test]
     fn positions_become_listed_options_with_a_known_exchange() {
         let put = Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id: 11,
             kind: HoldingKind::Option,

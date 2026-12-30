@@ -311,6 +311,7 @@ mod tests {
             if let Event::Read(query, reply) = event {
                 let mut list = crate::watchlist::Watchlist::standard();
                 list.set_depot(&[kw_core::holdings::DepotTarget {
+                    currency: None,
                     label: "ALFA".into(),
                     key: kw_core::holdings::DepotKey::Symbol("ALFA".into()),
                     con_id: Some(12),

@@ -20,7 +20,7 @@ use kw_core::raster;
 use kw_core::studies::{self, StudyLayer};
 use kw_core::view::Viewport;
 use kw_core::{
-    AlertGeom, AutoButton, BarContext, BarSize, ChartLayout, Decor, DrawAnchor, Drawing,
+    AlertGeom, AutoButton, BarClock, BarContext, BarSize, ChartLayout, Decor, DrawAnchor, Drawing,
     DrawingLayer, Holding, Input, JumpButton, LastPrice, LogButton, MeasureOverlay, Navigator,
     PlotRect, PriceLine, Scene, SyncPoint, Target, TargetTag, TextMetrics, TextStyle, Tick,
     bar_countdown_session, countdown_min_chars, crosshair, sync_column_at,
@@ -590,8 +590,8 @@ impl Pane {
 
     /// Automatische Kursmarken von Vortag, Vorbörse und Nacht,
     /// strikt aus der maßgeblichen IB-Reihe ohne synthetische Wochenendkerzen.
-    pub fn key_levels(&self) -> Vec<PriceLine> {
-        let bars = match self.live.as_ref().and_then(Live::weekend_from) {
+    pub fn key_levels(&self, now_secs: i64) -> Vec<PriceLine> {
+        let bars = match self.weekend_from() {
             Some(from) => {
                 let cut = self.chart.bars.partition_point(|b| b.time < from);
                 &self.chart.bars[..cut]
@@ -604,7 +604,27 @@ impl Pane {
             self.chart.kind,
             &self.chart.time_zone,
             self.is_stock_eth_active(),
+            // Eine geöffnete Datei hat kein „heute“.
+            self.is_streaming().then_some(now_secs),
+            match (&self.live, &self.formula) {
+                (Some(live), _) => live.covered_until(now_secs),
+                (_, Some(formula)) => formula.covered_until(now_secs),
+                _ => None,
+            },
         )
+    }
+
+    /// Chart von der TWS (auch Formel), keine geöffnete Datei.
+    fn is_streaming(&self) -> bool {
+        self.live.is_some() || self.formula.is_some()
+    }
+
+    /// Wann der „Vortag“ dieser Zelle als Nächstes wechselt.
+    pub fn next_key_levels(&self, now_secs: i64) -> Option<i64> {
+        if !self.is_streaming() || self.bar_size_effective() == BarSize::W1 {
+            return None;
+        }
+        kw_core::next_session_start(self.chart.kind, &self.chart.time_zone, now_secs)
     }
 
     /// Kontrakt, dessen Jahreseröffnungen diese Zelle braucht, mit dem
@@ -683,7 +703,27 @@ impl Pane {
         AlertGeom {
             bars: &self.chart.bars,
             bar_seconds: self.bar_size_effective().seconds(),
+            zone: &self.chart.time_zone,
+            weekend: self.weekend(),
         }
+    }
+
+    /// Zeitachse dieser Zelle für Zeichnungen, auch vor und hinter den
+    /// geladenen Kerzen.
+    pub fn clock(&self) -> BarClock<'_> {
+        self.alert_geom().clock()
+    }
+
+    /// Beginn der Wochenendkerzen in der Reihe, solange welche gezeigt werden.
+    pub fn weekend_from(&self) -> Option<i64> {
+        self.live.as_ref().and_then(Live::weekend_from)
+    }
+
+    /// Beginn und Ende des gezeigten Wochenendhandels.
+    pub fn weekend(&self) -> Option<(i64, i64)> {
+        let live = self.live.as_ref()?;
+        let from = live.weekend_from()?;
+        Some((from, live.weekend_end().unwrap_or(from)))
     }
 
     /// Eindeutige Datenquelle dieser Zelle für die Alarm-Auswertung.
@@ -708,7 +748,7 @@ impl Pane {
             currency,
             zone: &self.chart.time_zone,
             extended_hours: eth,
-            weekend_from: self.live.as_ref().and_then(Live::weekend_from),
+            weekend_from: self.weekend_from(),
             weekend_end: self.live.as_ref().and_then(Live::weekend_end),
             hours: inst.and_then(|i| i.hours_for(eth)),
         }
@@ -1307,7 +1347,7 @@ impl Pane {
             status: extra.status.as_deref(),
             gaps: self.live.as_ref().map_or(&[], |l| l.gaps()),
             session_breaks,
-            weekend_from: self.live.as_ref().and_then(Live::weekend_from),
+            weekend_from: self.weekend_from(),
             top: 0,
             lines: &extra.lines,
             name: extra.name.as_deref(),
@@ -1358,6 +1398,7 @@ impl Pane {
 #[derive(Debug, Clone, Default)]
 pub struct PaneDrawings {
     pub bar_seconds: i64,
+    pub weekend: Option<(i64, i64)>,
     pub drawings: Vec<Drawing>,
     pub draft: Option<Drawing>,
     pub selected: Option<u64>,
@@ -1371,6 +1412,7 @@ impl PaneDrawings {
     pub fn as_layer(&self) -> DrawingLayer<'_> {
         DrawingLayer {
             bar_seconds: self.bar_seconds,
+            weekend: self.weekend,
             drawings: &self.drawings,
             draft: self.draft.as_ref(),
             selected: self.selected,

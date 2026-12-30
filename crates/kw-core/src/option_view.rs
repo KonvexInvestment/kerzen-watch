@@ -1106,6 +1106,7 @@ mod tests {
         avg_cost: f64,
     ) -> Holding {
         Holding {
+            currency: "USD".into(),
             trading_class: Some("SPY".into()),
             con_id,
             kind: HoldingKind::Option,

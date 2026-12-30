@@ -51,16 +51,9 @@ impl ChartWindow {
                     {
                         let local = pane::local_point(mouse, cell);
                         let p = &mut self.panes[pi];
-                        let bar_secs = p.bar_size_effective().seconds();
                         if let Some(view) = p.view(cell, scale)
-                            && let Some((raw_b, snapped)) = anchor_at(
-                                &p.chart.bars,
-                                bar_secs,
-                                &view,
-                                local,
-                                p.chart.min_tick,
-                                magnet,
-                            )
+                            && let Some((raw_b, snapped)) =
+                                anchor_at(&p.clock(), &view, local, p.chart.min_tick, magnet)
                         {
                             if snapped {
                                 magnet_snap = Some((pi, raw_b));
@@ -68,8 +61,7 @@ impl ChartWindow {
                             let b = match tool {
                                 DrawTool::Trendline | DrawTool::Ray | DrawTool::Channel => {
                                     constrain_anchor(
-                                        &p.chart.bars,
-                                        bar_secs,
+                                        &p.clock(),
                                         &view,
                                         a,
                                         raw_b,
@@ -103,17 +95,9 @@ impl ChartWindow {
                     {
                         let local = pane::local_point(mouse, cell);
                         let p = &mut self.panes[pi];
-                        let bar_secs = p.bar_size_effective().seconds();
                         if let Some(view) = p.view(cell, scale) {
-                            let offset = channel_offset_at(
-                                a,
-                                b,
-                                &p.chart.bars,
-                                bar_secs,
-                                &view,
-                                local,
-                                p.chart.min_tick,
-                            );
+                            let offset =
+                                channel_offset_at(a, b, &p.clock(), &view, local, p.chart.min_tick);
                             preview_draw = Some((
                                 pi,
                                 Drawing {
@@ -142,17 +126,12 @@ impl ChartWindow {
         // 2. Vorschau vor dem ersten Klick für aktive Zeichentools.
         if self.tool != DrawTool::Crosshair
             && let Some((pi, _)) = self.under_mouse(cells)
-            && let Some((local, view, bar_secs, _)) = self.plot_cursor_in(pi, cells, scale)
+            && let Some((local, view, _)) = self.plot_cursor_in(pi, cells, scale)
         {
             let p = &self.panes[pi];
-            if let Some((a, snapped)) = anchor_at(
-                &p.chart.bars,
-                bar_secs,
-                &view,
-                local,
-                p.chart.min_tick,
-                magnet,
-            ) {
+            if let Some((a, snapped)) =
+                anchor_at(&p.clock(), &view, local, p.chart.min_tick, magnet)
+            {
                 if snapped {
                     magnet_snap = Some((pi, a));
                 }
@@ -217,20 +196,11 @@ impl ChartWindow {
         let magnet = self.magnet;
         let pane = &mut self.panes[pane_idx];
         let key = pane.drawing_key()?;
-        let bar_secs = pane.bar_size_effective().seconds();
         let view = pane.view(cell, scale)?;
-        let (raw_b, _) = anchor_at(
-            &pane.chart.bars,
-            bar_secs,
-            &view,
-            local,
-            pane.chart.min_tick,
-            magnet,
-        )?;
+        let (raw_b, _) = anchor_at(&pane.clock(), &view, local, pane.chart.min_tick, magnet)?;
         let b = match tool {
             DrawTool::Trendline | DrawTool::Ray | DrawTool::Channel => constrain_anchor(
-                &pane.chart.bars,
-                bar_secs,
+                &pane.clock(),
                 &view,
                 a,
                 raw_b,
@@ -324,7 +294,7 @@ impl ChartWindow {
                 ..
             } => {
                 let (i, cell) = self.under_mouse(cells)?;
-                let (local, view, bar_secs, key) = self.plot_cursor_in(i, cells, scale)?;
+                let (local, view, key) = self.plot_cursor_in(i, cells, scale)?;
 
                 // 1. Laufender Entwurf (Klick 2 oder 3).
                 if let Some(draft) = self.draft.clone() {
@@ -341,8 +311,7 @@ impl ChartWindow {
                             let offset = channel_offset_at(
                                 a,
                                 b,
-                                &pane.chart.bars,
-                                bar_secs,
+                                &pane.clock(),
                                 &view,
                                 local,
                                 pane.chart.min_tick,
@@ -386,16 +355,9 @@ impl ChartWindow {
                     let min_tick = pane.chart.min_tick;
                     match self.tool {
                         DrawTool::HorizontalLine => {
-                            let price = anchor_at(
-                                &pane.chart.bars,
-                                bar_secs,
-                                &view,
-                                local,
-                                min_tick,
-                                magnet,
-                            )
-                            .map(|(a, _)| a.price)
-                            .unwrap_or_else(|| snap(view.y_to_price(local.1), min_tick));
+                            let price = anchor_at(&pane.clock(), &view, local, min_tick, magnet)
+                                .map(|(a, _)| a.price)
+                                .unwrap_or_else(|| snap(view.y_to_price(local.1), min_tick));
                             let action = drawings
                                 .add(
                                     &key,
@@ -417,7 +379,7 @@ impl ChartWindow {
                         }
                         DrawTool::VerticalLine => {
                             if let Some((a, _)) =
-                                anchor_at(&pane.chart.bars, bar_secs, &view, local, min_tick, false)
+                                anchor_at(&pane.clock(), &view, local, min_tick, false)
                             {
                                 let action = drawings
                                     .add(
@@ -446,14 +408,9 @@ impl ChartWindow {
                         | DrawTool::Channel
                         | DrawTool::FibRetracement
                         | DrawTool::Measure) => {
-                            if let Some((a, _)) = anchor_at(
-                                &pane.chart.bars,
-                                bar_secs,
-                                &view,
-                                local,
-                                min_tick,
-                                magnet,
-                            ) {
+                            if let Some((a, _)) =
+                                anchor_at(&pane.clock(), &view, local, min_tick, magnet)
+                            {
                                 self.selected_drawing = None;
                                 self.draft = Some(DraftState::TwoPoint {
                                     pane: i,
@@ -475,8 +432,7 @@ impl ChartWindow {
                 if self.modifiers.alt_key() && !self.drawings_hidden {
                     let hit = hit_test(
                         drawings.get(&key),
-                        &self.panes[i].chart.bars,
-                        bar_secs,
+                        &self.panes[i].clock(),
                         &view,
                         local,
                         None,
@@ -527,8 +483,7 @@ impl ChartWindow {
                         .map(|(_, id)| *id);
                     if let Some(hit) = hit_test(
                         drawings.get(&key),
-                        &self.panes[i].chart.bars,
-                        bar_secs,
+                        &self.panes[i].clock(),
                         &view,
                         local,
                         selected,
@@ -574,12 +529,10 @@ impl ChartWindow {
                     let shift = self.modifiers.shift_key();
                     let magnet = self.magnet;
                     let pane = &mut self.panes[pi];
-                    let bar_secs = pane.bar_size_effective().seconds();
                     if let Some(view) = pane.view(cell, scale) {
                         let next = apply_drag(
                             &drag,
-                            &pane.chart.bars,
-                            bar_secs,
+                            &pane.clock(),
                             &view,
                             local,
                             pane.chart.min_tick,

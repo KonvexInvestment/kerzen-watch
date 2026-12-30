@@ -1196,12 +1196,10 @@ impl ChartWindow {
                         let shift = self.modifiers.shift_key();
                         let magnet = self.magnet;
                         let pane = &mut self.panes[pi];
-                        let bar_secs = pane.bar_size_effective().seconds();
                         if let Some(view) = pane.view(cell, scale) {
                             let next = apply_drag(
                                 &drag,
-                                &pane.chart.bars,
-                                bar_secs,
+                                &pane.clock(),
                                 &view,
                                 local,
                                 pane.chart.min_tick,

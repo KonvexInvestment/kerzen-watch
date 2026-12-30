@@ -386,6 +386,7 @@ mod tests {
 
     fn put(con_id: i64, quantity: f64) -> Holding {
         Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id,
             kind: HoldingKind::Option,

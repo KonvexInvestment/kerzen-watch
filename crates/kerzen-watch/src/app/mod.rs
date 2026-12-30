@@ -93,6 +93,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use kw_core::Formula;
+use kw_core::alerts::{AlertTarget, extended_right, line_ended};
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
 use kw_core::holdings::{belongs_to, depot_targets, held_symbols};
@@ -237,6 +238,8 @@ enum ListAction {
     Search(String),
     /// Zeichnungen geändert: speichern (bei Live) und alle Fenster neu zeichnen.
     Drawings,
+    /// Linie verlängert und Alarm daran angelegt: beides speichern.
+    LineAlert,
     /// Raster des Fensters ändern (Paket 3); braucht die App für neue
     /// Worker, die Grenze und die Watchlist.
     Raster(Grid),
@@ -409,6 +412,8 @@ pub struct App {
     persist_alerts: bool,
     /// Aktiver In-App-Alarm-Toast (blendet sich nach [`TOAST_TTL`] aus).
     toast: Option<ActiveToast>,
+    /// Alarm-Meldungen für das System ([`App::send_notifications`]).
+    outbox: notify::Outbox,
     /// Einstellungen aller Fenster ([`crate::einstellungen`]).
     settings: Settings,
     /// Offene Positionen und Kennzahlen ihrer Optionen, zuletzt gemeldet.
@@ -454,6 +459,9 @@ pub struct App {
     /// Zuletzt gezeichnete Wanduhr-Sekunde für den Kerzen-Countdown (`None`
     /// im Leerlauf, sodass kein unnötiger Timer läuft).
     countdown_sec: Option<i64>,
+    /// Wann der „Vortag“ eines Charts als Nächstes wechselt; dann einmal neu
+    /// zeichnen, auch ohne neue Kerze.
+    levels_due: Option<i64>,
 }
 
 impl App {
@@ -480,6 +488,7 @@ impl App {
             alerts: AlertStore::default(),
             persist_alerts: false,
             toast: None,
+            outbox: notify::Outbox::default(),
             settings: Settings::default(),
             portfolio: Portfolio::default(),
             positions: None,
@@ -498,6 +507,7 @@ impl App {
             notices: std::collections::VecDeque::new(),
             weekend_active_coins: Vec::new(),
             countdown_sec: None,
+            levels_due: None,
         }
     }
 
@@ -859,6 +869,11 @@ impl App {
             "IB"
         };
         let text = format!("{origin} · {}", first.message(tick));
+        self.outbox.push(
+            fired
+                .iter()
+                .map(|a| format!("{origin} · {}", a.message(tick))),
+        );
         for a in &fired {
             // Freitext aus der Alarmzentrale gehört nicht ins Log.
             log::info!("{origin} · Alarm {} ausgelöst", a.alert_id);
@@ -878,11 +893,7 @@ impl App {
             self.notices.truncate(MAX_QUEUED_NOTICES);
         }
         let extra_count = extra_prev + fired.len().saturating_sub(1);
-        notify::send_alert(
-            "kerzen-watch",
-            &text,
-            self.persist_alerts && self.settings.alert_sound,
-        );
+        self.send_notifications(now);
         self.toast = Some(ActiveToast {
             symbol: first.symbol.clone(),
             text,
@@ -892,6 +903,16 @@ impl App {
         });
         for w in &mut self.windows {
             w.want_frame();
+        }
+    }
+
+    /// Schickt gesammelte Alarm-Meldungen ans System, sobald der Abstand zur
+    /// letzten Mitteilung es zulässt ([`notify::Outbox`]).
+    fn send_notifications(&mut self, now: Instant) {
+        if !(self.persist_alerts && self.settings.alert_sound) {
+            self.outbox.clear();
+        } else if let Some(text) = self.outbox.take(now) {
+            notify::send_alert("kerzen-watch", &text);
         }
     }
 
@@ -1529,11 +1550,13 @@ impl App {
                 self.watchlist.toggle(*group);
                 true
             }
-            ListAction::Drawings => {
+            ListAction::Drawings | ListAction::LineAlert => {
                 if self.setup.is_some() {
                     self.drawings.save();
                 }
-                if self.alerts.sync_drawings(&self.drawings) {
+                if self.alerts.sync_drawings(&self.drawings)
+                    || matches!(action, ListAction::LineAlert)
+                {
                     self.save_alerts();
                 }
                 for w in &mut self.windows {

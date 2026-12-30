@@ -8,12 +8,14 @@
 //! vorher beobachteten und dem neuen Kurs, damit historische Kerzenspitzen
 //! oder Erst-Snapshots beim Start keine Fehlalarme erzeugen.
 
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::bar::{Bar, BarSize};
+use crate::bar_clock::BarClock;
 use crate::crosshair::price_format_exact;
 use crate::decimal::Tick;
-use crate::drawings::{Drawing, DrawingShape, time_to_index};
+use crate::drawings::{Anchor, Drawing, DrawingShape};
 use crate::geometry::{Face, Ink, Scene, TextStyle};
 use crate::nav::normalize_scale;
 use crate::price_lines::{LineKind, PriceLine};
@@ -30,6 +32,20 @@ use crate::ui;
 pub struct AlertGeom<'a> {
     pub bars: &'a [Bar],
     pub bar_seconds: i64,
+    /// Zeitzone der Börse.
+    pub zone: &'a TimeZone,
+    /// Beginn und Ende des Wochenendhandels in `bars`.
+    pub weekend: Option<(i64, i64)>,
+}
+
+impl<'a> AlertGeom<'a> {
+    /// Zeitachse wie im Chart: Nächte und Wochenenden haben keine Kerzen,
+    /// ein Strahl steht dort still.
+    pub fn clock(&self) -> BarClock<'a> {
+        BarClock::new(self.bars, self.bar_seconds)
+            .zone(self.zone)
+            .weekend(self.weekend)
+    }
 }
 
 /// Mindestabstand zwischen zwei Auslösungen eines wiederholenden Alarms.
@@ -150,6 +166,29 @@ pub fn supports_drawing_alert(shape: &DrawingShape) -> bool {
     )
 }
 
+/// Lage der Zeit `at_secs` auf der Linie von `a` nach `b`: 0 bei `a`, 1 bei
+/// `b`, gezählt in Kerzen des Charts, an den der Alarm gebunden ist. `None`
+/// ohne offenen Chart dieser Kerzengröße und bei senkrechten Linien.
+fn along(
+    a: Anchor,
+    b: Anchor,
+    bar_size: Option<BarSize>,
+    at_secs: i64,
+    geoms: &[AlertGeom<'_>],
+) -> Option<f64> {
+    let clock = geoms
+        .iter()
+        .find(|g| !g.bars.is_empty() && bar_size.is_none_or(|bs| g.bar_seconds == bs.seconds()))?
+        .clock();
+    let (xa, xb, xt) = (
+        clock.index(a.time)?,
+        clock.index(b.time)?,
+        clock.index(at_secs)?,
+    );
+    let dx = xb - xa;
+    (dx.abs() > 1e-9).then(|| (xt - xa) / dx)
+}
+
 /// Löst den Zielpreis eines Alarms zum Zeitpunkt `at_secs` auf.
 ///
 /// - [`AlertTarget::Price`] und [`DrawingShape::HorizontalLine`]: unabhängig
@@ -158,7 +197,8 @@ pub fn supports_drawing_alert(shape: &DrawingShape) -> bool {
 ///   Anlegen gespeicherte Geometrie (`log_scale`, `bar_size`) gebunden. Fehlt
 ///   in `geoms` eine offene Reihe mit passender Kerzengröße, wird `None`
 ///   zurückgegeben (Auswertung pausiert, statt still auf Sekunden-Interpolation
-///   oder eine andere Skala umzuschalten).
+///   oder eine andere Skala umzuschalten). Ebenso `None` außerhalb der
+///   gezeichneten Linie ([`line_ended`]).
 pub fn resolve_target_price(
     target: &AlertTarget,
     drawings: &[Drawing],
@@ -176,24 +216,12 @@ pub fn resolve_target_price(
             match d.shape {
                 DrawingShape::HorizontalLine { price } => price.is_finite().then_some(price),
                 DrawingShape::Trendline { a, b } | DrawingShape::Ray { a, b } => {
-                    let is_ray = matches!(d.shape, DrawingShape::Ray { .. });
-                    let geom = geoms.iter().find(|g| {
-                        !g.bars.is_empty()
-                            && bar_size.is_none_or(|bs| g.bar_seconds == bs.seconds())
-                    })?;
-                    let xa = time_to_index(geom.bars, geom.bar_seconds, a.time)?;
-                    let xb = time_to_index(geom.bars, geom.bar_seconds, b.time)?;
-                    let xt = time_to_index(geom.bars, geom.bar_seconds, at_secs)?;
-                    let dx = xb - xa;
-                    if dx.abs() <= 1e-9 {
-                        return None;
-                    }
-                    let t = (xt - xa) / dx;
-                    if is_ray {
-                        if t < 0.0 {
-                            return None;
-                        }
-                    } else if !(0.0..=1.0).contains(&t) {
+                    let end = match d.shape {
+                        DrawingShape::Ray { .. } => f64::INFINITY,
+                        _ => 1.0,
+                    };
+                    let t = along(a, b, bar_size, at_secs, geoms)?;
+                    if !(0.0..=end).contains(&t) {
                         return None;
                     }
                     let p = if log_scale && a.price > 0.0 && b.price > 0.0 {
@@ -206,6 +234,50 @@ pub fn resolve_target_price(
                 _ => None,
             }
         }
+    }
+}
+
+/// `true`, wenn die Linie eines Alarms links von `at_secs` endet: Sie
+/// erreicht keinen Kurs mehr, der Alarm kann nicht auslösen. Das gilt für
+/// Trendlinien rechts ihres Endes und für nach links gezogene Strahlen.
+pub fn line_ended(
+    target: &AlertTarget,
+    drawings: &[Drawing],
+    at_secs: i64,
+    geoms: &[AlertGeom<'_>],
+) -> bool {
+    let AlertTarget::Drawing {
+        drawing_id,
+        bar_size,
+        ..
+    } = *target
+    else {
+        return false;
+    };
+    let Some(d) = drawings.iter().find(|d| d.id == drawing_id) else {
+        return false;
+    };
+    let (a, b, ray) = match d.shape {
+        DrawingShape::Trendline { a, b } => (a, b, false),
+        DrawingShape::Ray { a, b } => (a, b, true),
+        _ => return false,
+    };
+    along(a, b, bar_size, at_secs, geoms).is_some_and(|t| {
+        if a.time <= b.time {
+            !ray && t > 1.0
+        } else {
+            t < 0.0
+        }
+    })
+}
+
+/// Trendlinie als Strahl, der über ihr rechtes Ende hinausläuft; `None` bei
+/// anderen Formen.
+pub fn extended_right(shape: &DrawingShape) -> Option<DrawingShape> {
+    match *shape {
+        DrawingShape::Trendline { a, b } if a.time <= b.time => Some(DrawingShape::Ray { a, b }),
+        DrawingShape::Trendline { a, b } => Some(DrawingShape::Ray { a: b, b: a }),
+        _ => None,
     }
 }
 
@@ -732,6 +804,8 @@ mod tests {
         let ray_geom = AlertGeom {
             bars: &ray_bars,
             bar_seconds: 200,
+            zone: &TimeZone::UTC,
+            weekend: None,
         };
         let ray_target = AlertTarget::Drawing {
             drawing_id: 10,
@@ -803,10 +877,14 @@ mod tests {
         let geom_m5 = AlertGeom {
             bars: &gap_bars,
             bar_seconds: BarSize::M5.seconds(),
+            zone: &TimeZone::UTC,
+            weekend: None,
         };
         let geom_h1 = AlertGeom {
             bars: &gap_bars,
             bar_seconds: BarSize::H1.seconds(),
+            zone: &TimeZone::UTC,
+            weekend: None,
         };
         let bound_log = AlertTarget::Drawing {
             drawing_id: 11,
@@ -985,5 +1063,153 @@ mod tests {
         );
         assert_eq!(lines("Wortungetüm", 6), ["Wortu…"]);
         assert_eq!(lines("endet mit…", 20), ["endet mit…"]);
+    }
+
+    /// Linie von `a` nach `b` (Kerze, Preis) auf Kerzen von 200 s ab 1000.
+    fn line(a: (i64, f64), b: (i64, f64), ray: bool) -> Drawing {
+        let at = |(i, price): (i64, f64)| Anchor {
+            time: 1000 + 200 * i,
+            price,
+        };
+        let (a, b) = (at(a), at(b));
+        Drawing {
+            id: 1,
+            shape: if ray {
+                DrawingShape::Ray { a, b }
+            } else {
+                DrawingShape::Trendline { a, b }
+            },
+            color: Default::default(),
+            style: Default::default(),
+            width: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_line_that_ends_before_now_is_reported_and_can_be_extended() {
+        let bars: Vec<Bar> = (0..20)
+            .map(|i| Bar {
+                time: 1000 + 200 * i,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+            })
+            .collect();
+        let geoms = [AlertGeom {
+            bars: &bars,
+            bar_seconds: 200,
+            zone: &TimeZone::UTC,
+            weekend: None,
+        }];
+        let target = AlertTarget::Drawing {
+            drawing_id: 1,
+            log_scale: false,
+            bar_size: None,
+        };
+        let now = 1000 + 200 * 15;
+        let ended = |d: &Drawing| line_ended(&target, std::slice::from_ref(d), now, &geoms);
+        let price =
+            |d: &Drawing| resolve_target_price(&target, std::slice::from_ref(d), now, &geoms);
+        // Beide Zeichenrichtungen enden bei Kerze 10.
+        for (a, b) in [((0, 100.0), (10, 110.0)), ((10, 110.0), (0, 100.0))] {
+            let d = line(a, b, false);
+            assert!(ended(&d));
+            assert_eq!(price(&d), None);
+            let longer = Drawing {
+                shape: extended_right(&d.shape).unwrap(),
+                ..d
+            };
+            assert!(!ended(&longer));
+            assert!((price(&longer).unwrap() - 115.0).abs() < 1e-9);
+        }
+        // Reicht bis Kerze 18 oder beginnt erst dort: nicht zu Ende.
+        assert!(!ended(&line((0, 100.0), (18, 110.0), false)));
+        let later = line((17, 100.0), (18, 110.0), false);
+        assert!(!ended(&later));
+        assert_eq!(price(&later), None);
+        // Ein nach links gezogener Strahl endet an seinem Anfang.
+        let left = line((10, 110.0), (0, 100.0), true);
+        assert!(ended(&left));
+        assert_eq!(extended_right(&left.shape), None);
+    }
+
+    #[test]
+    fn a_ray_alarm_rests_after_the_close() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let at = |day: i8, h: i8, m: i8, s: i8| {
+            let t = jiff::civil::date(2026, 11, day).at(h, m, s, 0);
+            zone.to_timestamp(t).unwrap().as_second()
+        };
+        // Zehn Handelstage in 5m, nur regulärer Handel, zuletzt Dienstag.
+        let bars: Vec<Bar> = [4, 5, 6, 9, 10, 11, 12, 13, 16, 17]
+            .into_iter()
+            .flat_map(|d| (0..78).map(move |i| (d, i)))
+            .map(|(d, i)| Bar {
+                time: at(d, 9, 30, 0) + 300 * i,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+            })
+            .collect();
+        let geoms = [AlertGeom {
+            bars: &bars,
+            bar_seconds: 300,
+            zone: &zone,
+            weekend: None,
+        }];
+        // Steigt je Kerze um 1 und liegt um 15:55 bei 100, zum Schluss bei 101.
+        let ray = |price| Anchor {
+            time: at(17, 15, 55, 0),
+            price,
+        };
+        let shape = DrawingShape::Ray {
+            a: Anchor {
+                time: at(17, 15, 50, 0),
+                price: 99.0,
+            },
+            b: ray(100.0),
+        };
+        let drawings = [Drawing {
+            shape,
+            ..line((0, 0.0), (1, 1.0), true)
+        }];
+        let target = AlertTarget::Drawing {
+            drawing_id: 1,
+            log_scale: false,
+            bar_size: None,
+        };
+        let fired = |from: (i64, f64), to: (i64, f64)| {
+            let mut alerts = [mk_alert(
+                1,
+                "SPY",
+                target.clone(),
+                AlertCondition::Crossing,
+                false,
+            )];
+            evaluate_alerts(
+                &mut alerts,
+                "SPY",
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                &drawings,
+                &geoms,
+            )
+            .len()
+        };
+        // Nachbörse knapp über und knapp unter der Linie, kaum bewegt.
+        for p in [101.05, 100.95] {
+            let evening = (at(17, 17, 0, 0), p);
+            assert_eq!(fired(evening, (at(17, 19, 0, 0), p + 0.01)), 0);
+            assert_eq!(fired(evening, (at(18, 9, 29, 0), p - 0.01)), 0);
+        }
+        // In der letzten Kerze steigt die Linie dagegen über den Kurs.
+        let last = (at(17, 15, 55, 1), 100.5);
+        assert_eq!(fired(last, (at(17, 15, 59, 0), 100.5)), 1);
     }
 }

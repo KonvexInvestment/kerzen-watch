@@ -4027,6 +4027,7 @@ mod tests {
         ];
         let layer = crate::DrawingLayer {
             bar_seconds: 300,
+            weekend: None,
             drawings: &drawn,
             draft: None,
             selected: None,

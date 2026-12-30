@@ -12,6 +12,7 @@
 
 pub mod alerts;
 pub mod bar;
+pub mod bar_clock;
 pub mod cache;
 pub mod chart;
 pub mod context_menu;
@@ -58,9 +59,11 @@ pub mod chart_style_menu;
 
 pub use alerts::{
     Alert, AlertCondition, AlertGeom, AlertTarget, AlertToastHit, AlertToastLayout, TriggeredAlert,
-    alert_lines, alert_toast_scene, evaluate_alerts, resolve_target_price, supports_drawing_alert,
+    alert_lines, alert_toast_scene, evaluate_alerts, extended_right, line_ended,
+    resolve_target_price, supports_drawing_alert,
 };
 pub use bar::{Bar, BarError, BarSize, Change, Series, SeriesError};
+pub use bar_clock::BarClock;
 pub use cache::{CachedSeries, Fetch, Lookback};
 pub use chart::{
     AutoButton, BarContext, ChartLayout, Decor, JumpButton, LastPrice, LogButton, ScaleButtons,
@@ -92,7 +95,7 @@ pub use indicators::yearly_open::{
 };
 pub use indicators::{Indicator, IndicatorSet, Output, Place, SessionRule};
 pub use instrument::{Instrument, InstrumentKind};
-pub use levels::{key_levels, session_break_times};
+pub use levels::{key_levels, next_session_start, session_break_times};
 pub use live::{Edit, LiveSeries, Refused, Span};
 pub use nav::{Input, Navigator, Pointer, ViewMark};
 pub use option_view::{

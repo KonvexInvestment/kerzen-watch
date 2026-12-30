@@ -113,6 +113,7 @@ impl ChartWindow {
                 };
                 let pane_drawings = p.drawing_key().map(|key| PaneDrawings {
                     bar_seconds: p.bar_size_effective().seconds(),
+                    weekend: p.weekend(),
                     drawings: drawings.get(&key).to_vec(),
                     draft: draft_preview
                         .as_ref()
@@ -654,7 +655,7 @@ pub(super) fn pane_lines(
         kw_core::plain_lines(&mut lines);
     }
     if settings.key_levels {
-        lines.extend(p.key_levels());
+        lines.extend(p.key_levels(now_secs));
     }
     // Ein gewählter Indikator, unabhängig vom Schalter der Kursmarken.
     lines.extend(p.year_open_line());

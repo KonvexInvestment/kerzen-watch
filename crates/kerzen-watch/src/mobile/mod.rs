@@ -442,11 +442,13 @@ mod tests {
         let mut list = Watchlist::parse("[Depot] zu\n[Test]\nALFA\nBETA\n");
         list.set_depot(&[
             DepotTarget {
+                currency: None,
                 key: DepotKey::Symbol("ALFA".into()),
                 label: "ALFA".into(),
                 con_id: None,
             },
             DepotTarget {
+                currency: None,
                 key: DepotKey::Contract(12345678),
                 label: "ES".into(),
                 con_id: Some(12345678),
@@ -524,6 +526,7 @@ mod tests {
         };
         let mut list = Watchlist::parse("[Index] zu\nSPY\n=SPY/QQQ\n[Test]\nBETA\nSPY\nDELTA\n");
         list.set_depot(&[kw_core::holdings::DepotTarget {
+            currency: None,
             key: kw_core::holdings::DepotKey::Symbol("PRIVATE".into()),
             label: "PRIVATE".into(),
             con_id: Some(12345),

@@ -694,6 +694,24 @@ impl ApplicationHandler<UserEvent> for App {
             self.countdown_sec = None;
             None
         };
+        if self.levels_due.is_some_and(|due| now_secs >= due) {
+            for w in &mut self.windows {
+                w.want_frame();
+            }
+        }
+        self.levels_due = self
+            .windows
+            .iter()
+            .flat_map(|w| &w.panes)
+            .filter(|_| self.settings.key_levels)
+            .filter_map(|p| p.next_key_levels(now_secs))
+            .min();
+        let levels_deadline = self.levels_due.map(|due| {
+            let wait = u64::try_from(due - now_secs).unwrap_or(0);
+            now_instant + Duration::from_secs(wait)
+        });
+        self.send_notifications(now_instant);
+        let notify_deadline = self.outbox.deadline();
         let toast_deadline = self.toast.as_ref().map(|t| t.shown_at + TOAST_TTL);
         let history_deadline = self.backfill.as_ref().and_then(|b| {
             schedule_history(
@@ -710,6 +728,8 @@ impl ApplicationHandler<UserEvent> for App {
         let next_wake = [
             countdown_deadline,
             toast_deadline,
+            notify_deadline,
+            levels_deadline,
             history_deadline,
             mobile_deadline,
             note_deadline,

@@ -94,6 +94,8 @@ pub struct DepotRow {
     pub item: Item,
     /// Text der Zeile, auch bei einem Kontrakt über seine Nummer das Symbol.
     pub label: String,
+    /// Währung, wenn es nicht US-Dollar ist ([`DepotTarget::currency`]).
+    pub currency: Option<String>,
 }
 
 /// Welche Gruppe.
@@ -535,6 +537,7 @@ impl Watchlist {
                 Some(DepotRow {
                     item: depot_item(t)?,
                     label: t.label.clone(),
+                    currency: t.currency.clone(),
                 })
             })
             .collect();
@@ -1003,15 +1006,21 @@ impl Watchlist {
     /// Beschriftung einer Zeile der Gruppe „Depot“: bei einem Kontrakt über
     /// seine Nummer der Name bei IB mit Monat, etwa `ESZ6` und `ESH7` statt
     /// zweimal `ES`, sobald der Kurs-Thread ihn kennt; sonst das Symbol.
+    /// Eine andere Währung als US-Dollar steht dahinter (`SAP EUR`).
     fn depot_label(&self, d: &DepotRow) -> String {
         let key = d.item.key();
-        d.item
+        let name = d
+            .item
             .is_contract()
             .then(|| self.quotes.iter().find(|q| q.key == key))
             .flatten()
             .and_then(|q| q.name.clone())
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| d.label.clone())
+            .unwrap_or_else(|| d.label.clone());
+        match &d.currency {
+            Some(currency) => format!("{name} {currency}"),
+            None => name,
+        }
     }
 
     fn row(&self, item: &Item, current: Option<&Item>, depot: bool) -> SidebarRow {
@@ -1763,6 +1772,7 @@ mod tests {
 
     fn target(symbol: &str) -> DepotTarget {
         DepotTarget {
+            currency: None,
             key: DepotKey::Symbol(symbol.into()),
             label: symbol.into(),
             con_id: Some(4242),
@@ -1858,6 +1868,7 @@ mod tests {
         assert!(!list.add(c.clone()), "nicht in eigene Gruppen");
         assert_eq!(group_name("123"), None);
         let target = DepotTarget {
+            currency: None,
             key: DepotKey::Contract(123456789),
             label: "ZB".into(),
             con_id: Some(123456789),

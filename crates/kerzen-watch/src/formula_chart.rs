@@ -161,6 +161,13 @@ impl FormulaChart {
             .any(|p| p.live.is_stock_eth_active() && p.chart.time_zone == *zone)
     }
 
+    /// Bis wann die Kerzen aller Ticker den Handel abdecken
+    /// ([`Live::covered_until`]).
+    pub fn covered_until(&self, now: i64) -> Option<i64> {
+        let parts = self.parts.iter().map(|p| p.live.covered_until(now));
+        parts.min().flatten()
+    }
+
     /// `true`, wenn die Ereignisse des Workers `id` hierher gehören.
     pub fn owns(&self, id: u64) -> bool {
         self.parts.iter().any(|p| p.id == id)

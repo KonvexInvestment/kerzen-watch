@@ -1841,6 +1841,7 @@ fn run_positions(conn: &Conn) -> ExitCode {
 fn option_details_for(session: &mut Session, con_id: i64) -> Option<(HoldingKind, OptionDetails)> {
     for kind in [HoldingKind::Option, HoldingKind::FutureOption] {
         let probe = Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id,
             kind,

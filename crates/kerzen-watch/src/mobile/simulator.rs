@@ -105,6 +105,7 @@ pub(super) fn example(query: &Query) -> Snapshot {
     list.set_quotes(rows);
     list.set_depot(
         &["ALFA", "GAMMA"].map(|name| kw_core::holdings::DepotTarget {
+            currency: None,
             label: name.to_owned(),
             key: kw_core::holdings::DepotKey::Symbol(name.into()),
             con_id: None,

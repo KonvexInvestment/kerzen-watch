@@ -68,6 +68,16 @@ impl App {
                         } if !geoms.iter().any(|g| g.bar_seconds == b.seconds()) => {
                             format!("Chart {b} nicht offen")
                         }
+                        AlertTarget::Drawing { drawing_id, .. }
+                            if self.drawings.find(symbol, drawing_id).is_some() =>
+                        {
+                            let list = self.drawings.get(symbol);
+                            if line_ended(&a.target, list, now, &geoms) {
+                                "Linie endet vor jetzt".into()
+                            } else {
+                                "Linie gilt jetzt nicht".into()
+                            }
+                        }
                         _ => "Zeichnung fehlt".into(),
                     }
                 } else if price.is_none() {

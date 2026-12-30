@@ -665,6 +665,16 @@ impl Live {
         }
     }
 
+    /// Bis wann die Kerzen von IB den Handel sicher abdecken: bei stehender
+    /// Verbindung bis `now`, sonst bis zu den letzten Daten; `None` ohne
+    /// Kerzen.
+    pub fn covered_until(&self, now: i64) -> Option<i64> {
+        if self.status == Status::Live && self.series.session() > 0 {
+            return Some(now);
+        }
+        self.ib_covered_at
+    }
+
     /// Beschreibung dieses Charts für den Wochenend-Worker.
     pub fn chart_watch(&self, chart: u64) -> Option<ChartWatch> {
         if self.premarket.is_some() {

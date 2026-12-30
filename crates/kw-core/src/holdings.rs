@@ -71,6 +71,8 @@ pub struct Holding {
     pub kind: HoldingKind,
     /// Symbol wie bei IB; bei Optionen das des Basiswerts (`SPX`, `ES`).
     pub symbol: String,
+    /// Währung wie bei IB (`USD`, `EUR`).
+    pub currency: String,
     /// Stückzahl, negativ = verkauft.
     pub quantity: f64,
     /// Einstand je Stück, wie IB ihn meldet: bei Optionen und Futures mal
@@ -102,6 +104,13 @@ impl Holding {
     pub fn unreadable(&self) -> bool {
         matches!(self.kind, HoldingKind::Option | HoldingKind::FutureOption)
             && self.option.is_none()
+    }
+
+    /// Position in anderer Währung als US-Dollar. Ein Symbol allein meint
+    /// überall den US-Kontrakt: `SAP` ist die Aktie in New York, nicht die in
+    /// Frankfurt. Solche Positionen gelten nur über ihre conId.
+    pub fn is_foreign(&self) -> bool {
+        !self.currency.is_empty() && !self.currency.eq_ignore_ascii_case("USD")
     }
 
     /// Option, deren Basiswert noch nicht bekannt ist (lesbare Bedingungen,
@@ -155,6 +164,9 @@ pub fn aggregate(raw: impl IntoIterator<Item = Holding>) -> Vec<Holding> {
                 }
                 if o.exchange.is_none() {
                     o.exchange = h.exchange;
+                }
+                if o.currency.is_empty() {
+                    o.currency = h.currency;
                 }
                 if o.trading_class.is_none() {
                     o.trading_class = h.trading_class;
@@ -283,11 +295,12 @@ fn has_long_leg(o: OptionTerms, holdings: &[Holding], chart: &Instrument) -> boo
 /// auch `VX` (ihre Linien stehen im VX-Future mit demselben Verfall,
 /// [`belongs_to`]). Den VX-Future meldet IB mit dem Symbol `VIX`; sein
 /// Chart heißt `VX` (Codex Optionen R1). Unlesbare Optionen
-/// ([`Holding::unreadable`]) nicht.
+/// ([`Holding::unreadable`]) nicht, Positionen in anderer Währung auch
+/// nicht ([`Holding::is_foreign`]): Das Symbol meint den US-Kontrakt.
 pub fn held_symbols(holdings: &[Holding]) -> Vec<String> {
     let mut out: Vec<String> = holdings
         .iter()
-        .filter(|h| h.kind != HoldingKind::Other && !h.unreadable())
+        .filter(|h| h.kind != HoldingKind::Other && !h.unreadable() && !h.is_foreign())
         .flat_map(|h| {
             let symbol = h.symbol.to_ascii_uppercase();
             let vix = symbol == "VIX";
@@ -327,6 +340,9 @@ pub struct DepotTarget {
     /// genauen Kontrakt, wenn das Symbol allein etwas anderes träfe (eine
     /// Aktie `ES` statt des Futures; Codex Paket 2 R1).
     pub con_id: Option<i64>,
+    /// Währung, wenn es nicht US-Dollar ist: `SAP` in Euro und `SAP` in
+    /// New York wären sonst nicht zu unterscheiden.
+    pub currency: Option<String>,
 }
 
 /// Ziel und Beschriftung einer Position; `None` für Positionen ohne Zeile
@@ -338,6 +354,15 @@ fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
     let symbol = h.symbol.to_ascii_uppercase();
     let chart_name = |s: String| if s == "VIX" { "VX".to_owned() } else { s };
     match h.kind {
+        HoldingKind::Stock | HoldingKind::Index | HoldingKind::Option if h.is_foreign() => {
+            let id = match h.kind {
+                HoldingKind::Option => h.underlying,
+                _ => Some(h.con_id),
+            };
+            // Ohne conId gäbe es keinen Kontrakt zu öffnen.
+            id.filter(|id| *id > 0)
+                .map(|id| (DepotKey::Contract(id), symbol, Some(id)))
+        }
         HoldingKind::Stock | HoldingKind::Index => {
             Some((DepotKey::Symbol(symbol.clone()), symbol, Some(h.con_id)))
         }
@@ -360,6 +385,8 @@ fn depot_key(h: &Holding) -> Option<(DepotKey, String, Option<i64>)> {
 /// - Futures: [`DepotKey::Contract`] mit ihrer conId.
 /// - Optionen auf Futures: [`DepotKey::Contract`] mit der conId des
 ///   Futures darunter; solange die fehlt, keine Zeile.
+/// - Alles in anderer Währung ([`Holding::is_foreign`]) ebenso über die
+///   conId, auch Aktien und Optionen darauf.
 /// - [`HoldingKind::Other`], unlesbare Optionen ([`Holding::unreadable`])
 ///   und geschlossene Positionen: keine Zeile.
 pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
@@ -382,6 +409,7 @@ pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
             key,
             label,
             con_id: con_id.filter(|c| *c > 0),
+            currency: h.is_foreign().then(|| h.currency.to_ascii_uppercase()),
         };
         // Nach `aggregate` stehen Optionen desselben Symbols oft direkt
         // nebeneinander. Dann reicht schon hier eine einzige Zeile.
@@ -606,6 +634,7 @@ mod tests {
         underlying: Option<i64>,
     ) -> Holding {
         Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id,
             kind: HoldingKind::Option,
@@ -781,6 +810,7 @@ mod tests {
         let mut es = instrument(700, InstrumentKind::Future, "ES");
         es.multiplier = Some(50.0);
         let fut = Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id: 700,
             kind: HoldingKind::Future,
@@ -941,6 +971,7 @@ mod tests {
 
     fn plain(con_id: i64, kind: HoldingKind, symbol: &str, quantity: f64) -> Holding {
         Holding {
+            currency: "USD".into(),
             trading_class: None,
             con_id,
             kind,
@@ -1009,11 +1040,13 @@ mod tests {
             depot_targets(&holdings),
             [
                 DepotTarget {
+                    currency: None,
                     key: DepotKey::Symbol("ABC".into()),
                     label: "ABC".into(),
                     con_id: Some(4),
                 },
                 DepotTarget {
+                    currency: None,
                     key: DepotKey::Contract(9),
                     label: "ES".into(),
                     con_id: Some(9),
@@ -1055,6 +1088,58 @@ mod tests {
     }
 
     #[test]
+    fn positions_in_other_currencies_open_only_by_contract() {
+        let euro = |mut h: Holding| {
+            h.currency = "EUR".into();
+            h
+        };
+        let e = date(2026, 12, 18);
+        let put = |id, under| option(id, "SAP", Right::Put, 200.0, e, -1.0, 300.0, under);
+        let holdings = [
+            euro(plain(14_204, HoldingKind::Stock, "SAP", 10.0)),
+            euro(put(1, Some(14_204))),
+            // Basiswert noch unbekannt: lieber keine Zeile als die falsche.
+            euro(put(2, None)),
+        ];
+        let german = DepotTarget {
+            key: DepotKey::Contract(14_204),
+            label: "SAP".into(),
+            con_id: Some(14_204),
+            currency: Some("EUR".into()),
+        };
+        assert_eq!(depot_targets(&holdings), vec![german.clone()]);
+        assert!(held_symbols(&holdings).is_empty());
+        // Das US-Papier desselben Namens bleibt eine eigene Zeile.
+        let us = plain(99, HoldingKind::Stock, "SAP", 5.0);
+        let both = [holdings[0].clone(), us.clone()];
+        let targets = depot_targets(&both);
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&german));
+        assert_eq!(held_symbols(&both), vec!["SAP".to_owned()]);
+        // Zwei Konten, eines ohne Währung: Die bekannte zählt.
+        for order in [[0, 1], [1, 0]] {
+            let blank = Holding {
+                currency: String::new(),
+                ..holdings[0].clone()
+            };
+            let pair = [holdings[0].clone(), blank];
+            let raw = order.map(|i: usize| pair[i].clone());
+            assert_eq!(depot_targets(&aggregate(raw)), vec![german.clone()]);
+        }
+        // Ohne conId gibt es nichts zu öffnen.
+        assert!(depot_targets(&[euro(plain(0, HoldingKind::Stock, "SAP", 1.0))]).is_empty());
+        // Ohne Angabe gilt wie bisher das Symbol.
+        let blank = Holding {
+            currency: String::new(),
+            ..us
+        };
+        assert_eq!(
+            depot_targets(&[blank])[0].key,
+            DepotKey::Symbol("SAP".into())
+        );
+    }
+
+    #[test]
     fn depot_targets_open_the_symbol_or_the_exact_contract() {
         let e = date(2026, 12, 19);
         let holdings = [
@@ -1080,6 +1165,7 @@ mod tests {
             plain(901, HoldingKind::Stock, "IWM", 0.0),
         ];
         let target = |key: DepotKey, label: &str, con_id: Option<i64>| DepotTarget {
+            currency: None,
             key,
             label: label.into(),
             con_id,

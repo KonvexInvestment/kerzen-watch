@@ -1123,20 +1123,87 @@ fn context_menu_creates_price_and_drawing_alerts_and_prunes_on_delete() {
     assert_eq!(alerts.find_drawing_alert("_OFFLINE", did), Some(2));
     assert_eq!(alerts.active_count("_OFFLINE"), 2);
 
-    // ClearSymbolAlerts räumt verbleibende Alarme auf.
+    // Eine Trendlinie, die vor jetzt endet: Das Menü bietet statt eines
+    // stummen Alarms an, sie zu verlängern.
+    let (t0, t1) = {
+        let b = &w.panes[0].chart.bars;
+        (b[0].time, b[1].time)
+    };
+    let anchor = |time| DrawAnchor { time, price: 100.0 };
+    let ended = drawings
+        .add(
+            "_OFFLINE",
+            DrawingShape::Trendline {
+                a: anchor(t0),
+                b: anchor(t1),
+            },
+            w.draw_color,
+            w.draw_style,
+            w.draw_width,
+        )
+        .unwrap();
+    let run = |w: &mut ChartWindow, action, drawings: &mut _, alerts: &mut _| {
+        w.execute_context_action(0, action, &cells, 1.0, drawings, alerts, settings)
+    };
     assert_eq!(
-        w.execute_context_action(
-            0,
-            ContextAction::ClearSymbolAlerts,
-            &cells,
-            1.0,
+        run(
+            &mut w,
+            ContextAction::ExtendLineAlert(ended),
             &mut drawings,
-            &mut alerts,
-            settings,
+            &mut alerts
         ),
+        Some(ListAction::LineAlert)
+    );
+    assert!(matches!(
+        drawings.find("_OFFLINE", ended).unwrap().shape,
+        DrawingShape::Ray { .. }
+    ));
+    let aid = alerts.find_drawing_alert("_OFFLINE", ended).unwrap();
+    // Rückgängig nimmt nur die Verlängerung zurück.
+    assert!(drawings.undo());
+    assert!(matches!(
+        drawings.find("_OFFLINE", ended).unwrap().shape,
+        DrawingShape::Trendline { .. }
+    ));
+
+    // „Alle Alarme löschen“ zählt auch pausierte und fragt erst nach.
+    let old = alerts.all().iter().find(|a| a.id == aid).unwrap().clone();
+    let paused = kw_core::Alert {
+        enabled: false,
+        ..old.clone()
+    };
+    assert!(alerts.replace(&old, paused));
+    assert_eq!(alerts.active_count("_OFFLINE"), 2);
+    w.open_context_menu(0, anchor_hi, &cells, 1.0, &drawings, &alerts, settings);
+    let last_entry = |w: &ChartWindow| match w.context_menu.as_ref().unwrap().entries.last() {
+        Some(ContextEntry::Item { label, action, .. }) => (label.clone(), action.clone()),
+        other => panic!("{other:?}"),
+    };
+    let (label, ask) = last_entry(&w);
+    assert_eq!(label, "Alle Alarme löschen (3)");
+    assert_eq!(run(&mut w, ask, &mut drawings, &mut alerts), None);
+    let ids = alerts.symbol_ids("_OFFLINE");
+    assert_eq!(ids.len(), 3);
+    let (label, clear) = last_entry(&w);
+    assert_eq!(label, "Wirklich löschen? (3)");
+    assert_eq!(clear, ContextAction::ClearSymbolAlerts(ids));
+    // Kommt vor der Bestätigung einer dazu, bleibt er.
+    let late = alerts
+        .add_price_alert(
+            "_OFFLINE",
+            500.0,
+            AlertCondition::Crossing,
+            false,
+            String::new(),
+        )
+        .unwrap();
+
+    // ClearSymbolAlerts räumt die bestätigten Alarme auf.
+    assert_eq!(
+        run(&mut w, clear, &mut drawings, &mut alerts),
         Some(ListAction::AlertsChanged)
     );
-    assert_eq!(alerts.active_count("_OFFLINE"), 0);
+    assert_eq!(alerts.symbol_ids("_OFFLINE"), vec![late]);
 }
 
 #[test]
@@ -1439,6 +1506,7 @@ fn hidden_alert_quotes_without_realtime_are_reported_once() {
 fn option_quotes_only_for_options_of_shown_charts() {
     use kw_core::holdings::{Holding, HoldingKind, OptionTerms, Right};
     let option = |con_id: i64, underlying: Option<i64>| Holding {
+        currency: "USD".into(),
         con_id,
         kind: HoldingKind::Option,
         symbol: "DEMO".into(),
@@ -1590,6 +1658,7 @@ fn switching_positions_off_hides_their_lines_and_option_parts_only() {
         expiry = expiry.tomorrow().unwrap();
     }
     let put = Holding {
+        currency: "USD".into(),
         con_id: 11,
         kind: HoldingKind::Option,
         symbol: "DEMO".into(),

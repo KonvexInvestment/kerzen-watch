@@ -825,13 +825,12 @@ impl ChartWindow {
         let draw_key = self.panes[pane].drawing_key();
         let alert_key = self.panes[pane].alert_key();
         let now_secs = Timestamp::now().as_second();
-        let eval_time = self.panes[pane]
-            .live
-            .as_ref()
-            .is_some_and(Live::is_live_or_weekend)
-            .then_some(now_secs)
-            .or_else(|| self.panes[pane].chart.bars.last().map(|b| b.time))
-            .unwrap_or(now_secs);
+        // Alarme laufen nach der Uhr, auch wenn der Chart gerade verzögert
+        // oder getrennt ist; nur eine geöffnete Datei endet mit ihrer Kerze.
+        let eval_time = match (&self.panes[pane].live, self.panes[pane].chart.bars.last()) {
+            (None, Some(last)) => last.time,
+            _ => now_secs,
+        };
         let geom = self.panes[pane].alert_geom();
         let geoms = [geom];
 
@@ -842,12 +841,35 @@ impl ChartWindow {
             if supports_drawing_alert(&d.shape)
                 && let Some(ak) = alert_key.as_deref()
             {
-                if let Some(aid) = alerts.find_drawing_alert(ak, did) {
+                let existing = alerts.find_drawing_alert(ak, did);
+                // Eine Trendlinie, die vor jetzt endet, erreicht kein Kurs
+                // mehr: Ihr Alarm bliebe stumm.
+                let ended = line_ended(
+                    &AlertTarget::Drawing {
+                        drawing_id: did,
+                        log_scale: false,
+                        bar_size: Some(self.panes[pane].bar_size_effective()),
+                    },
+                    drawings.get(dk),
+                    eval_time,
+                    &geoms,
+                );
+                if ended && extended_right(&d.shape).is_some() {
+                    entries.push(ContextEntry::command(
+                        if existing.is_some() {
+                            "Linie für den Alarm verlängern"
+                        } else {
+                            "Linie verlängern und Alarm anlegen"
+                        },
+                        ContextAction::ExtendLineAlert(did),
+                    ));
+                }
+                if let Some(aid) = existing {
                     entries.push(ContextEntry::command(
                         "Linien-Alarm entfernen",
                         ContextAction::RemoveAlert(aid),
                     ));
-                } else {
+                } else if !ended {
                     entries.push(ContextEntry::command(
                         "Linien-Alarm anlegen",
                         ContextAction::AddDrawingAlert(did),
@@ -933,12 +955,12 @@ impl ChartWindow {
             ContextAction::TogglePositions,
         ));
         if let Some(ak) = alert_key.as_deref() {
-            let count = alerts.active_count(ak);
+            let count = alerts.symbol_ids(ak).len();
             if count > 0 {
                 entries.push(ContextEntry::Separator);
                 entries.push(ContextEntry::command(
                     format!("Alle Alarme löschen ({count})"),
-                    ContextAction::ClearSymbolAlerts,
+                    ContextAction::AskClearSymbolAlerts,
                 ));
             }
         }
@@ -973,6 +995,24 @@ impl ChartWindow {
         alerts: &mut AlertStore,
         settings: Settings,
     ) -> Option<ListAction> {
+        if action == ContextAction::AskClearSymbolAlerts {
+            let ids = alerts.symbol_ids(&self.panes.get(pane)?.alert_key()?);
+            let entry = self.context_menu.as_mut()?.entries.iter_mut().find(|e| {
+                matches!(
+                    e,
+                    ContextEntry::Item {
+                        action: ContextAction::AskClearSymbolAlerts,
+                        ..
+                    }
+                )
+            })?;
+            *entry = ContextEntry::command(
+                format!("Wirklich löschen? ({})", ids.len()),
+                ContextAction::ClearSymbolAlerts(ids),
+            );
+            self.want_frame();
+            return None;
+        }
         self.close_context_menu();
         if pane >= self.panes.len() {
             return None;
@@ -1037,7 +1077,36 @@ impl ChartWindow {
                         false,
                         String::new(),
                     )
-                    .map(|_| ListAction::AlertsChanged)
+                    .map(|id| {
+                        alerts.rebase(id, Timestamp::now().as_second());
+                        ListAction::AlertsChanged
+                    })
+            }
+            ContextAction::ExtendLineAlert(did) => {
+                let key = draw_key?;
+                let shape = extended_right(&drawings.find(&key, did)?.shape)?;
+                let existing = alerts.find_drawing_alert(&alert_key?, did);
+                if let Some(id) = existing {
+                    alerts.rebase(id, Timestamp::now().as_second());
+                } else {
+                    // Legt den Alarm an wie an jeder Linie; ist kein Platz
+                    // mehr, bleibt auch die Linie, wie sie ist.
+                    self.execute_context_action(
+                        pane,
+                        ContextAction::AddDrawingAlert(did),
+                        cells,
+                        scale,
+                        drawings,
+                        alerts,
+                        settings,
+                    )?;
+                }
+                let before = drawings.snapshot();
+                if drawings.update_shape_live(&key, did, shape) {
+                    drawings.push_undo(before);
+                }
+                self.want_frame();
+                Some(ListAction::LineAlert)
             }
             ContextAction::RemoveDrawing(did) => {
                 let key = draw_key?;
@@ -1094,9 +1163,11 @@ impl ChartWindow {
             }
             ContextAction::ToggleKeyLevels => Some(ListAction::KeyLevels(!settings.key_levels)),
             ContextAction::TogglePositions => Some(ListAction::Positions(!settings.positions)),
-            ContextAction::ClearSymbolAlerts => {
+            // Oben behandelt.
+            ContextAction::AskClearSymbolAlerts => None,
+            ContextAction::ClearSymbolAlerts(ids) => {
                 let key = alert_key?;
-                (alerts.clear_symbol(&key) > 0).then_some(ListAction::AlertsChanged)
+                (alerts.clear_symbol(&key, &ids) > 0).then_some(ListAction::AlertsChanged)
             }
         }
     }
@@ -1317,25 +1388,24 @@ impl ChartWindow {
     }
 
     /// Prüft, ob die Maus in Zelle `i` innerhalb der Kerzenfläche liegt, und
-    /// liefert `(local_x, local_y, view, bar_seconds, key)`.
+    /// liefert `((local_x, local_y), view, key)`.
     pub(super) fn plot_cursor_in(
         &mut self,
         i: usize,
         cells: &[PlotRect],
         scale: f64,
-    ) -> Option<((f64, f64), kw_core::Viewport, i64, String)> {
+    ) -> Option<((f64, f64), kw_core::Viewport, String)> {
         let cell = *cells.get(i)?;
         let (x, y) = pane::local_point(self.mouse?, cell);
         let pane = &mut self.panes[i];
         let key = pane.drawing_key()?;
-        let bar_seconds = pane.bar_size_effective().seconds();
         let view = pane.view(cell, scale)?;
         let plot = view.plot;
         let inside = x >= f64::from(plot.x0)
             && x < f64::from(plot.x0) + f64::from(plot.width)
             && y >= f64::from(plot.y0)
             && y < f64::from(plot.y0) + f64::from(plot.height);
-        inside.then_some(((x, y), view, bar_seconds, key))
+        inside.then_some(((x, y), view, key))
     }
 
     /// Zeichnung unter der Maus (Zelle und Treffer).
@@ -1352,21 +1422,13 @@ impl ChartWindow {
         let (x, y) = pane::local_point(self.mouse?, cell);
         let pane = &mut self.panes[i];
         let key = pane.drawing_key()?;
-        let bar_seconds = pane.bar_size_effective().seconds();
         let view = pane.view(cell, scale)?;
         let selected = self
             .selected_drawing
             .as_ref()
             .filter(|(k, _)| k == &key)
             .map(|(_, id)| *id);
-        let hit = hit_test(
-            drawings.get(&key),
-            &pane.chart.bars,
-            bar_seconds,
-            &view,
-            (x, y),
-            selected,
-        )?;
+        let hit = hit_test(drawings.get(&key), &pane.clock(), &view, (x, y), selected)?;
         Some((i, hit))
     }
 

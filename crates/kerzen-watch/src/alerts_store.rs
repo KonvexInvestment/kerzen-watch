@@ -96,6 +96,9 @@ pub struct AlertStore {
     suspended_drawing_alerts: Vec<Alert>,
     next_id: u64,
     last_obs: BTreeMap<(PriceSource, String), (i64, f64)>,
+    /// Ab wann der Alarm (nach ID) an seiner heutigen Linie hängt
+    /// ([`Self::rebase`]).
+    since: BTreeMap<u64, i64>,
     keep_file: bool,
 }
 
@@ -356,11 +359,17 @@ impl AlertStore {
         self.alerts.len() != before
     }
 
-    pub fn clear_symbol(&mut self, symbol: &str) -> usize {
+    /// Löscht die bestätigten Alarme `ids` von `symbol`. Seit der Rückfrage
+    /// angelegte bleiben; ist keiner mehr übrig, verfallen auch die mit
+    /// ihrer Zeichnung geparkten.
+    pub fn clear_symbol(&mut self, symbol: &str, ids: &[u64]) -> usize {
         let key = normalize_key(symbol);
-        self.suspended_drawing_alerts.retain(|a| a.symbol != key);
         let before = self.alerts.len();
-        self.alerts.retain(|a| a.symbol != key);
+        self.alerts
+            .retain(|a| a.symbol != key || !ids.contains(&a.id));
+        if !self.alerts.iter().any(|a| a.symbol == key) {
+            self.suspended_drawing_alerts.retain(|a| a.symbol != key);
+        }
         before - self.alerts.len()
     }
 
@@ -455,7 +464,15 @@ impl AlertStore {
             .map(|a| a.id)
     }
 
+    /// Kennungen aller Alarme für `symbol`, auch der pausierten.
+    pub fn symbol_ids(&self, symbol: &str) -> Vec<u64> {
+        let key = normalize_key(symbol);
+        let own = self.alerts.iter().filter(|a| a.symbol == key);
+        own.map(|a| a.id).collect()
+    }
+
     /// Zahl der aktiven Alarme für `symbol`.
+    #[cfg(test)]
     pub fn active_count(&self, symbol: &str) -> usize {
         let key = normalize_key(symbol);
         self.alerts
@@ -530,6 +547,16 @@ impl AlertStore {
         self.last_obs.insert((source, key), (at_secs, price));
     }
 
+    /// Der Alarm vergleicht erst ab `at_secs`: Lag der letzte Kurs davor,
+    /// zählt er so, als stünde er zu dieser Zeit noch. Sonst löste eine
+    /// eben angelegte oder verlängerte Linie aus, weil sie den Kurs schon
+    /// vorher überquert hätte.
+    pub fn rebase(&mut self, id: u64, at_secs: i64) {
+        let alerts = &self.alerts;
+        self.since.retain(|i, _| alerts.iter().any(|a| a.id == *i));
+        self.since.insert(id, at_secs);
+    }
+
     /// Löscht alle gemerkten Beobachtungen einer Quelle (z. B. geschlossene
     /// Zelle, gewechselter Chart oder Ende des Wochenendfensters).
     pub fn clear_source(&mut self, source: PriceSource) {
@@ -583,10 +610,11 @@ impl AlertStore {
             if !a.enabled || a.symbol != key || (source.weekend() && !a.weekend) {
                 return true;
             }
+            let since = self.since.get(&a.id).copied().unwrap_or(prev_time);
             fired.extend(evaluate_alerts(
                 std::slice::from_mut(a),
                 &key,
-                prev_time,
+                prev_time.max(since).min(next_time),
                 prev_price,
                 next_time,
                 cur_price,
@@ -715,7 +743,7 @@ mod tests {
 
         // Ersatz-Snapshot nach Reconnect (99 -> Lücke -> Snapshot 110 -> Update 109)
         // darf einen Aufwärts-Alarm bei 100 nicht bei fallendem Update auslösen!
-        store.clear_symbol("AAPL");
+        store.clear_symbol("AAPL", &store.symbol_ids("AAPL"));
         store.add_price_alert(
             "AAPL",
             100.0,
@@ -783,6 +811,7 @@ mod tests {
 #[cfg(test)]
 mod center_tests {
     use super::*;
+    use kw_core::{DrawingColor, DrawingShape, LineStyle, StrokeWidth};
     fn cross(store: &mut AlertStore, src: PriceSource) -> Vec<TriggeredAlert> {
         store.reset_source(src, "ABC", 50, 90.);
         store.on_observation(src, "ABC", 55, 110., false, &DrawingStore::default(), &[])
@@ -838,5 +867,67 @@ mod center_tests {
         assert_eq!(store.history().len(), HISTORY_LIMIT);
         assert_eq!(store.history()[0].event.note, "Notiz");
         assert!(!store.history()[0].weekend);
+    }
+
+    #[test]
+    fn a_line_extended_past_the_price_does_not_fire_afterwards() {
+        let bars: Vec<kw_core::Bar> = (0..10)
+            .map(|i| kw_core::Bar {
+                time: 1000 + 200 * i,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+            })
+            .collect();
+        let geoms = [AlertGeom {
+            bars: &bars,
+            bar_seconds: 200,
+            zone: &jiff::tz::TimeZone::UTC,
+            weekend: None,
+        }];
+        let at = |time, price| kw_core::DrawAnchor { time, price };
+        let mut drawings = DrawingStore::default();
+        let shape = DrawingShape::Ray {
+            a: at(1000, 98.0),
+            b: at(1200, 99.0),
+        };
+        let style = (
+            DrawingColor::default(),
+            LineStyle::default(),
+            StrokeWidth::default(),
+        );
+        let did = drawings
+            .add("SPY", shape, style.0, style.1, style.2)
+            .unwrap();
+        // Letzter Kurs 100 bei t = 1200 (Linie 99); um 1800 liegt sie bei 102.
+        for (rebased, fires) in [(false, 1), (true, 0)] {
+            let mut alerts = AlertStore::default();
+            alerts.reset_source(PriceSource::IbQuote, "SPY", 1200, 100.0);
+            let id = alerts
+                .add_drawing_alert(
+                    "SPY",
+                    did,
+                    false,
+                    None,
+                    AlertCondition::Crossing,
+                    false,
+                    String::new(),
+                )
+                .unwrap();
+            if rebased {
+                alerts.rebase(id, 1800);
+            }
+            let mut see = |t, p| {
+                let source = PriceSource::IbQuote;
+                alerts.on_observation(source, "SPY", t, p, false, &drawings, &geoms)
+            };
+            assert_eq!(see(1810, 100.01).len(), fires);
+            // Eine echte Kreuzung danach löst aus.
+            if rebased {
+                assert_eq!(see(1820, 103.0).len(), 1);
+            }
+        }
     }
 }

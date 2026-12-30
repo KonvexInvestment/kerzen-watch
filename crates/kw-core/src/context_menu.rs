@@ -27,6 +27,9 @@ pub enum ContextAction {
     RemoveAlert(u64),
     /// Hängt einen Linien-Alarm an die angeklickte Zeichnung (nach ID).
     AddDrawingAlert(u64),
+    /// Verlängert eine schon beendete Trendlinie (nach ID) als Strahl in die
+    /// Zukunft und hängt einen Linien-Alarm daran.
+    ExtendLineAlert(u64),
     /// Entfernt die angeklickte Zeichnung (nach ID).
     RemoveDrawing(u64),
     /// Legt eine horizontale Linie am angeklickten Kurs an.
@@ -46,8 +49,11 @@ pub enum ContextAction {
     /// Schaltet Positionslinien und Options-Teile (Kennzahlen, ±1σ,
     /// Verfallsmarken, Auszahlungsprofil) in allen Charts um.
     TogglePositions,
-    /// Löscht alle Alarme des aktuellen Symbols.
-    ClearSymbolAlerts,
+    /// Fragt nach, bevor alle Alarme des Symbols gelöscht werden: Das Menü
+    /// bleibt offen, erst der zweite Klick löscht.
+    AskClearSymbolAlerts,
+    /// Löscht die bestätigten Alarme (nach ID) des aktuellen Symbols.
+    ClearSymbolAlerts(Vec<u64>),
 }
 
 impl ContextAction {
@@ -57,7 +63,8 @@ impl ContextAction {
             self,
             ContextAction::RemoveAlert(_)
                 | ContextAction::RemoveDrawing(_)
-                | ContextAction::ClearSymbolAlerts
+                | ContextAction::AskClearSymbolAlerts
+                | ContextAction::ClearSymbolAlerts(_)
         )
     }
 }

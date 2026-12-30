@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bar::Bar;
+use crate::bar_clock::BarClock;
 use crate::chart::{ChartLayout, PAD_X_LOGICAL, PAD_Y_LOGICAL};
 use crate::geometry::{DrawingColor, Fill, Ink, Label, Scene, Stroke, TextStyle};
 use crate::nav::normalize_scale;
@@ -276,6 +277,9 @@ pub struct MeasureOverlay {
 #[derive(Debug, Clone, Copy)]
 pub struct DrawingLayer<'a> {
     pub bar_seconds: i64,
+    /// Beginn und Ende des gezeigten Wochenendhandels
+    /// ([`BarClock::weekend`]).
+    pub weekend: Option<(i64, i64)>,
     pub drawings: &'a [Drawing],
     /// Zeichnung in Arbeit (Gummiband-Vorschau beim Setzen).
     pub draft: Option<&'a Drawing>,
@@ -302,128 +306,24 @@ pub struct DrawingLabels {
     pub plot: Vec<((i64, i64, i64, i64), Label)>,
 }
 
-/// Rechnet einen Zeitstempel (`i64`, Unix-Sekunden) in den gebrochenen
-/// Kerzenindex um (Mitte von Kerze `i` ist `i + 0,5`).
-///
-/// Zwischen zwei Kerzen wird linear interpoliert (wichtig beim Wechsel der
-/// Kerzengröße); links vor Kerze 0 und rechts nach der letzten Kerze wird in
-/// Schritten von `bar_seconds` fortgeschrieben.
-pub fn time_to_index(bars: &[Bar], bar_seconds: i64, time: i64) -> Option<f64> {
-    if bars.is_empty() {
-        return None;
-    }
-    let step = bar_seconds.max(1) as f64;
-    let first = bars[0].time;
-    if time <= first {
-        let diff = (i128::from(first) - i128::from(time)) as f64;
-        return Some(0.5 - diff / step);
-    }
-    let last_idx = bars.len() - 1;
-    let last = bars[last_idx].time;
-    if time >= last {
-        let diff = (i128::from(time) - i128::from(last)) as f64;
-        return Some(last_idx as f64 + 0.5 + diff / step);
-    }
-    let i = bars.partition_point(|b| b.time < time);
-    if i < bars.len() && bars[i].time == time {
-        return Some(i as f64 + 0.5);
-    }
-    // `first < time < last` garantiert `0 < i < bars.len()` und `bars[i-1].time < time < bars[i].time`.
-    let t0 = bars[i - 1].time;
-    let t1 = bars[i].time;
-    let span = (i128::from(t1) - i128::from(t0)).max(1) as f64;
-    let frac = (i128::from(time) - i128::from(t0)) as f64 / span;
-    Some((i - 1) as f64 + 0.5 + frac)
-}
-
-/// Physische x-Position eines Zeitstempels (relativ zu `view.plot`, also im
-/// Koordinatensystem der Zelle).
-pub fn time_to_x(bars: &[Bar], bar_seconds: i64, view: &Viewport, time: i64) -> Option<f64> {
-    let idx = time_to_index(bars, bar_seconds, time)?;
-    Some(view.index_to_x(idx))
-}
-
-/// Zeitstempel an der physischen x-Position: innerhalb der Reihe auf die
-/// nächste Kerze gerastet, außerhalb im Raster von `bar_seconds`.
-pub fn x_to_time(bars: &[Bar], bar_seconds: i64, view: &Viewport, x: f64) -> Option<i64> {
-    if bars.is_empty() || !x.is_finite() {
-        return None;
-    }
-    let step = bar_seconds.max(1) as f64;
-    let bar_f = view.x_to_index(x) - 0.5;
-    if !bar_f.is_finite() {
-        return None;
-    }
-    if bar_f <= 0.0 {
-        let slots = bar_f.round().clamp(-1e9, 0.0);
-        return Some(bars[0].time.saturating_add((slots * step).round() as i64));
-    }
-    let last_idx = bars.len() - 1;
-    if bar_f >= last_idx as f64 {
-        let extra = (bar_f - last_idx as f64).round().clamp(0.0, 1e9);
-        return Some(
-            bars[last_idx]
-                .time
-                .saturating_add((extra * step).round() as i64),
-        );
-    }
-    let i = (bar_f.round() as usize).min(last_idx);
-    Some(bars[i].time)
-}
-
-/// Verschiebt einen Zeitstempel um `delta_bars` Kerzenplätze und bewahrt
-/// gebrochene Teil-Offsets zwischen zwei Kerzen (wichtig, wenn z. B. eine
-/// 5m-Zeichnung auf einem 1h-Chart verschoben wird).
-pub fn shift_time(bars: &[Bar], bar_seconds: i64, time: i64, delta_bars: i64) -> i64 {
-    if bars.is_empty() || delta_bars == 0 {
-        return time;
-    }
-    let step = bar_seconds.max(1);
-    let Some(idx) = time_to_index(bars, step, time) else {
-        return time.saturating_add(delta_bars.saturating_mul(step));
-    };
-    let target = idx - 0.5 + delta_bars as f64;
-    if target <= 0.0 {
-        let secs = (target.clamp(-1e9, 0.0) * step as f64).round() as i64;
-        return bars[0].time.saturating_add(secs);
-    }
-    let last_idx = bars.len() - 1;
-    if target >= last_idx as f64 {
-        let secs = ((target - last_idx as f64).clamp(0.0, 1e9) * step as f64).round() as i64;
-        return bars[last_idx].time.saturating_add(secs);
-    }
-    let lo = (target.floor() as usize).min(last_idx);
-    let frac = target - lo as f64;
-    if frac <= 1e-9 || lo == last_idx {
-        return bars[lo].time;
-    }
-    if frac >= 1.0 - 1e-9 {
-        return bars[lo + 1].time;
-    }
-    let t0 = bars[lo].time;
-    let t1 = bars[lo + 1].time;
-    let offset = ((i128::from(t1) - i128::from(t0)) as f64 * frac).round() as i64;
-    t0.saturating_add(offset)
-}
-
 /// Ankerpunkt unter der Maus `(x, y)` (physisch, lokal in der Zelle).
 /// Mit `magnet = true` rastet der Preis im Fangradius auf den nächsten
 /// angezeigten OHLC-Wert der Spalte an `x` ein (inkl. aggregierter Spalten
 /// bei stark herausgezoomtem Chart); der Rückgabewert meldet außerdem, ob
 /// der Magnet gegriffen hat.
 pub fn anchor_at(
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
     (x, y): (f64, f64),
     min_tick: f64,
     magnet: bool,
 ) -> Option<(Anchor, bool)> {
-    let time = x_to_time(bars, bar_seconds, view, x)?;
+    let time = clock.time(view, x)?;
     let raw_price = snap(view.y_to_price(y), min_tick);
     if !raw_price.is_finite() {
         return None;
     }
+    let bars = clock.bars();
     if magnet && let Some((first, last)) = crate::crosshair::hit_range(bars, view, x) {
         let slice = &bars[first..=last];
         let mut high_bar = &slice[0];
@@ -467,8 +367,7 @@ pub fn anchor_at(
 /// dessen Breite als Preisversatz gespeichert wird) bleiben nur 0° und ±45°.
 #[allow(clippy::too_many_arguments)]
 pub fn constrain_anchor(
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
     a: Anchor,
     b: Anchor,
@@ -479,10 +378,10 @@ pub fn constrain_anchor(
     if !shift {
         return b;
     }
-    let Some(ax) = time_to_x(bars, bar_seconds, view, a.time) else {
+    let Some(ax) = clock.x(view, a.time) else {
         return b;
     };
-    let Some(bx) = time_to_x(bars, bar_seconds, view, b.time) else {
+    let Some(bx) = clock.x(view, b.time) else {
         return b;
     };
     let ay = view.price_to_y(a.price);
@@ -516,10 +415,10 @@ pub fn constrain_anchor(
             let (ux, uy) = (angle.cos(), angle.sin());
             let proj = dx * ux + dy * uy;
             let tx = ax + proj * ux;
-            let time = x_to_time(bars, bar_seconds, view, tx).unwrap_or(b.time);
+            let time = clock.time(view, tx).unwrap_or(b.time);
             // Y-Koordinate aus dem tatsächlich gerasteten X bestimmen, damit die
             // Diagonale auch bei hohem Zoom exakt 45° bleibt.
-            let snapped_x = time_to_x(bars, bar_seconds, view, time).unwrap_or(tx);
+            let snapped_x = clock.x(view, time).unwrap_or(tx);
             let slope = if (ux >= 0.0) == (uy >= 0.0) {
                 1.0
             } else {
@@ -730,12 +629,11 @@ fn channel_handle_pos(
 /// Alle Ankerpunkte (physische Koordinaten + Griffart) einer Zeichnung.
 fn handles_of(
     shape: &DrawingShape,
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
 ) -> Vec<(HandleKind, f64, f64)> {
     let pt = |a: Anchor| -> Option<(f64, f64)> {
-        let x = time_to_x(bars, bar_seconds, view, a.time)?;
+        let x = clock.x(view, a.time)?;
         let y = view.price_to_y(a.price);
         (x.is_finite() && y.is_finite()).then_some((x, y))
     };
@@ -811,8 +709,7 @@ fn handles_of(
 /// Überlappung gewinnt die zuletzt gezeichnete Zeichnung.
 pub fn hit_test(
     drawings: &[Drawing],
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
     (x, y): (f64, f64),
     selected: Option<u64>,
@@ -833,7 +730,7 @@ pub fn hit_test(
     // 1. Ankerpunkte der aktuell markierten Zeichnung immer zuerst.
     if let Some(sel_id) = selected
         && let Some(d) = drawings.iter().find(|d| d.id == sel_id)
-        && let Some((kind, _)) = handles_of(&d.shape, bars, bar_seconds, view)
+        && let Some((kind, _)) = handles_of(&d.shape, clock, view)
             .into_iter()
             .map(|(k, hx, hy)| (k, (hx - x).hypot(hy - y)))
             .filter(|&(_, dist)| dist <= handle_tol)
@@ -848,7 +745,7 @@ pub fn hit_test(
     // 2. Zeichnungen von oben (zuletzt angelegt) nach unten.
     for d in drawings.iter().rev() {
         // Griffe direkt an Endpunkten vor dem Körper.
-        if let Some((kind, _)) = handles_of(&d.shape, bars, bar_seconds, view)
+        if let Some((kind, _)) = handles_of(&d.shape, clock, view)
             .into_iter()
             .map(|(k, hx, hy)| (k, (hx - x).hypot(hy - y)))
             .filter(|&(_, dist)| dist <= handle_tol)
@@ -864,13 +761,11 @@ pub fn hit_test(
                 let row = py0 + view.local_row(price) as f64 + 0.5;
                 (row - y).abs() <= body_tol
             }
-            DrawingShape::VerticalLine { time } => time_to_x(bars, bar_seconds, view, time)
+            DrawingShape::VerticalLine { time } => clock
+                .x(view, time)
                 .is_some_and(|vx| (vx - x).abs() <= body_tol),
             DrawingShape::Trendline { a, b } => {
-                match (
-                    time_to_x(bars, bar_seconds, view, a.time),
-                    time_to_x(bars, bar_seconds, view, b.time),
-                ) {
+                match (clock.x(view, a.time), clock.x(view, b.time)) {
                     (Some(ax), Some(bx)) => {
                         let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                         dist_to_segment(x, y, ax, ay, bx, by) <= body_tol
@@ -878,23 +773,15 @@ pub fn hit_test(
                     _ => false,
                 }
             }
-            DrawingShape::Ray { a, b } => {
-                match (
-                    time_to_x(bars, bar_seconds, view, a.time),
-                    time_to_x(bars, bar_seconds, view, b.time),
-                ) {
-                    (Some(ax), Some(bx)) => {
-                        let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
-                        dist_to_ray(x, y, ax, ay, bx, by) <= body_tol
-                    }
-                    _ => false,
+            DrawingShape::Ray { a, b } => match (clock.x(view, a.time), clock.x(view, b.time)) {
+                (Some(ax), Some(bx)) => {
+                    let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
+                    dist_to_ray(x, y, ax, ay, bx, by) <= body_tol
                 }
-            }
+                _ => false,
+            },
             DrawingShape::Rectangle { a, b } => {
-                match (
-                    time_to_x(bars, bar_seconds, view, a.time),
-                    time_to_x(bars, bar_seconds, view, b.time),
-                ) {
+                match (clock.x(view, a.time), clock.x(view, b.time)) {
                     (Some(ax), Some(bx)) => {
                         let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                         let (x_lo, x_hi) = (ax.min(bx), ax.max(bx));
@@ -911,10 +798,7 @@ pub fn hit_test(
                 }
             }
             DrawingShape::Channel { a, b, price_offset } => {
-                match (
-                    time_to_x(bars, bar_seconds, view, a.time),
-                    time_to_x(bars, bar_seconds, view, b.time),
-                ) {
+                match (clock.x(view, a.time), clock.x(view, b.time)) {
                     (Some(ax), Some(bx)) => {
                         let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                         let (ay2, by2) = (
@@ -930,10 +814,7 @@ pub fn hit_test(
                 }
             }
             DrawingShape::FibRetracement { a, b } => {
-                match (
-                    time_to_x(bars, bar_seconds, view, a.time),
-                    time_to_x(bars, bar_seconds, view, b.time),
-                ) {
+                match (clock.x(view, a.time), clock.x(view, b.time)) {
                     (Some(ax), Some(bx)) => {
                         let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                         let (x_lo, x_hi) = (ax.min(bx), ax.max(bx));
@@ -962,8 +843,7 @@ pub fn hit_test(
 pub fn channel_offset_at(
     a: Anchor,
     b: Anchor,
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
     (x, y): (f64, f64),
     min_tick: f64,
@@ -985,10 +865,7 @@ pub fn channel_offset_at(
                 clamped
             }
         };
-        let (Some(ax), Some(bx)) = (
-            time_to_x(bars, bar_seconds, view, a.time),
-            time_to_x(bars, bar_seconds, view, b.time),
-        ) else {
+        let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) else {
             return clamp_positive(cur_price - a.price);
         };
         let dx = bx - ax;
@@ -1032,10 +909,10 @@ pub fn channel_offset_at(
         }
         return clamp_positive(cur_price - a.price);
     }
-    let Some(ax) = time_to_x(bars, bar_seconds, view, a.time) else {
+    let Some(ax) = clock.x(view, a.time) else {
         return cur_price - a.price;
     };
-    let Some(bx) = time_to_x(bars, bar_seconds, view, b.time) else {
+    let Some(bx) = clock.x(view, b.time) else {
         return cur_price - a.price;
     };
     let dx = bx - ax;
@@ -1061,8 +938,7 @@ pub struct DrawingDrag {
 #[allow(clippy::too_many_arguments)]
 pub fn apply_drag(
     drag: &DrawingDrag,
-    bars: &[Bar],
-    bar_seconds: i64,
+    clock: &BarClock<'_>,
     view: &Viewport,
     cur_px: (f64, f64),
     min_tick: f64,
@@ -1094,11 +970,10 @@ pub fn apply_drag(
         }
     };
     let move_anchor = |a: Anchor| Anchor {
-        time: shift_time(bars, bar_seconds, a.time, delta_bars),
+        time: clock.shift(a.time, delta_bars),
         price: move_price(a.price),
     };
-    let cur_anchor =
-        || anchor_at(bars, bar_seconds, view, cur_px, min_tick, magnet).map(|(a, _)| a);
+    let cur_anchor = || anchor_at(clock, view, cur_px, min_tick, magnet).map(|(a, _)| a);
 
     match (&drag.origin, drag.handle) {
         (DrawingShape::HorizontalLine { .. }, _) => {
@@ -1108,18 +983,18 @@ pub fn apply_drag(
             DrawingShape::HorizontalLine { price: p }
         }
         (DrawingShape::VerticalLine { time }, _) => {
-            let t = x_to_time(bars, bar_seconds, view, cur_x).unwrap_or(*time);
+            let t = clock.time(view, cur_x).unwrap_or(*time);
             DrawingShape::VerticalLine { time: t }
         }
         (DrawingShape::Trendline { a, b }, HandleKind::AnchorA) => {
             let new_a = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *b, p, min_tick, shift, true))
+                .map(|p| constrain_anchor(clock, view, *b, p, min_tick, shift, true))
                 .unwrap_or(*a);
             DrawingShape::Trendline { a: new_a, b: *b }
         }
         (DrawingShape::Trendline { a, b }, HandleKind::AnchorB) => {
             let new_b = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *a, p, min_tick, shift, true))
+                .map(|p| constrain_anchor(clock, view, *a, p, min_tick, shift, true))
                 .unwrap_or(*b);
             DrawingShape::Trendline { a: *a, b: new_b }
         }
@@ -1129,13 +1004,13 @@ pub fn apply_drag(
         },
         (DrawingShape::Ray { a, b }, HandleKind::AnchorA) => {
             let new_a = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *b, p, min_tick, shift, true))
+                .map(|p| constrain_anchor(clock, view, *b, p, min_tick, shift, true))
                 .unwrap_or(*a);
             DrawingShape::Ray { a: new_a, b: *b }
         }
         (DrawingShape::Ray { a, b }, HandleKind::AnchorB) => {
             let new_b = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *a, p, min_tick, shift, true))
+                .map(|p| constrain_anchor(clock, view, *a, p, min_tick, shift, true))
                 .unwrap_or(*b);
             DrawingShape::Ray { a: *a, b: new_b }
         }
@@ -1166,7 +1041,7 @@ pub fn apply_drag(
         },
         (DrawingShape::Channel { a, b, price_offset }, HandleKind::AnchorA) => {
             let mut new_a = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *b, p, min_tick, shift, false))
+                .map(|p| constrain_anchor(clock, view, *b, p, min_tick, shift, false))
                 .unwrap_or(*a);
             if new_a.time == b.time {
                 new_a.time = a.time;
@@ -1179,7 +1054,7 @@ pub fn apply_drag(
         }
         (DrawingShape::Channel { a, b, price_offset }, HandleKind::AnchorB) => {
             let mut new_b = cur_anchor()
-                .map(|p| constrain_anchor(bars, bar_seconds, view, *a, p, min_tick, shift, false))
+                .map(|p| constrain_anchor(clock, view, *a, p, min_tick, shift, false))
                 .unwrap_or(*b);
             if new_b.time == a.time {
                 new_b.time = b.time;
@@ -1191,7 +1066,7 @@ pub fn apply_drag(
             }
         }
         (DrawingShape::Channel { a, b, .. }, HandleKind::ChannelOffset) => {
-            let offset = channel_offset_at(*a, *b, bars, bar_seconds, view, cur_px, min_tick);
+            let offset = channel_offset_at(*a, *b, clock, view, cur_px, min_tick);
             DrawingShape::Channel {
                 a: *a,
                 b: *b,
@@ -1407,6 +1282,9 @@ pub fn draw_layer(
     if !p.is_drawable() {
         return out;
     }
+    let clock = &BarClock::new(bars, layer.bar_seconds)
+        .zone(time_index.zone())
+        .weekend(layer.weekend);
     let (pw, ph) = (i64::from(p.width), i64::from(p.height));
     let (w, h) = (i64::from(layout.width), i64::from(layout.height));
     let (pad_x, pad_y) = (i64::from(layout.pad_x), i64::from(layout.pad_y));
@@ -1484,7 +1362,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::VerticalLine { time } => {
-                if let Some(vx) = time_to_x(bars, layer.bar_seconds, view, time)
+                if let Some(vx) = clock.x(view, time)
                     && vx >= 0.0
                     && vx < pw as f64
                 {
@@ -1512,10 +1390,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::Trendline { a, b } => {
-                if let (Some(ax), Some(bx)) = (
-                    time_to_x(bars, layer.bar_seconds, view, a.time),
-                    time_to_x(bars, layer.bar_seconds, view, b.time),
-                ) {
+                if let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) {
                     let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                     if let Some((x0, y0, x1, y1)) = clip_segment(ax, ay, bx, by, p) {
                         push_stroke(
@@ -1529,10 +1404,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::Ray { a, b } => {
-                if let (Some(ax), Some(bx)) = (
-                    time_to_x(bars, layer.bar_seconds, view, a.time),
-                    time_to_x(bars, layer.bar_seconds, view, b.time),
-                ) {
+                if let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) {
                     let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                     if let Some((x0, y0, x1, y1)) = clip_ray(ax, ay, bx, by, p) {
                         push_stroke(
@@ -1546,10 +1418,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::Rectangle { a, b } => {
-                if let (Some(ax), Some(bx)) = (
-                    time_to_x(bars, layer.bar_seconds, view, a.time),
-                    time_to_x(bars, layer.bar_seconds, view, b.time),
-                ) {
+                if let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) {
                     let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                     let (x_lo, x_hi) = (ax.min(bx), ax.max(bx));
                     let (y_lo, y_hi) = (ay.min(by), ay.max(by));
@@ -1578,10 +1447,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::Channel { a, b, price_offset } => {
-                if let (Some(ax), Some(bx)) = (
-                    time_to_x(bars, layer.bar_seconds, view, a.time),
-                    time_to_x(bars, layer.bar_seconds, view, b.time),
-                ) {
+                if let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) {
                     let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                     let (ay2, by2) = (
                         view.price_to_y(a.price + price_offset),
@@ -1624,10 +1490,7 @@ pub fn draw_layer(
                 }
             }
             DrawingShape::FibRetracement { a, b } => {
-                if let (Some(ax), Some(bx)) = (
-                    time_to_x(bars, layer.bar_seconds, view, a.time),
-                    time_to_x(bars, layer.bar_seconds, view, b.time),
-                ) {
+                if let (Some(ax), Some(bx)) = (clock.x(view, a.time), clock.x(view, b.time)) {
                     let (ay, by) = (view.price_to_y(a.price), view.price_to_y(b.price));
                     let (x_lo, x_hi) = (ax.min(bx), ax.max(bx));
                     // Dezente gestrichelte Ankerdiagonale.
@@ -1724,7 +1587,7 @@ pub fn draw_layer(
 
     // Magnet-Fangpunkt als kleiner Akzent-Ring.
     if let Some(snap_a) = layer.magnet_snap
-        && let Some(sx) = time_to_x(bars, layer.bar_seconds, view, snap_a.time)
+        && let Some(sx) = clock.x(view, snap_a.time)
     {
         let sy = view.price_to_y(snap_a.price);
         if (0.0..pw as f64).contains(&sx) && (0.0..ph as f64).contains(&sy) {
@@ -1734,10 +1597,7 @@ pub fn draw_layer(
 
     // Flüchtiges Messwerkzeug.
     if let Some(m) = layer.measure
-        && let (Some(ax), Some(bx)) = (
-            time_to_x(bars, layer.bar_seconds, view, m.a.time),
-            time_to_x(bars, layer.bar_seconds, view, m.b.time),
-        )
+        && let (Some(ax), Some(bx)) = (clock.x(view, m.a.time), clock.x(view, m.b.time))
     {
         let (ay, by) = (view.price_to_y(m.a.price), view.price_to_y(m.b.price));
         let color = if m.b.price >= m.a.price {
@@ -1786,8 +1646,8 @@ pub fn draw_layer(
             String::new()
         };
         let line1 = format!("{sign}{}{pct}", format.exact_text(diff.abs()));
-        let idx_a = time_to_index(bars, layer.bar_seconds, m.a.time).unwrap_or(0.0);
-        let idx_b = time_to_index(bars, layer.bar_seconds, m.b.time).unwrap_or(0.0);
+        let idx_a = clock.index(m.a.time).unwrap_or(0.0);
+        let idx_b = clock.index(m.b.time).unwrap_or(0.0);
         let bar_count = (idx_b - idx_a).abs().round() as i64;
         let dur = format_duration(m.b.time - m.a.time);
         let bars_word = if bar_count == 1 { "Kerze" } else { "Kerzen" };
@@ -2106,40 +1966,33 @@ mod tests {
     }
 
     #[test]
-    fn time_index_round_trips_inside_between_and_outside_bars() {
-        let bars = sample_bars(50);
-        // Exakte Kerze.
-        assert_eq!(time_to_index(&bars, 300, bars[10].time), Some(10.5));
-        // Zwischen Kerze 10 und 11 (halber Schritt): 11.0.
-        assert_eq!(time_to_index(&bars, 300, bars[10].time + 150), Some(11.0));
-        // Rechts nach der letzten Kerze (+2 Schritte).
-        assert_eq!(time_to_index(&bars, 300, bars[49].time + 600), Some(51.5));
-        // Links vor Kerze 0 (-3 Schritte).
-        assert_eq!(time_to_index(&bars, 300, bars[0].time - 900), Some(-2.5));
-        assert_eq!(time_to_index(&[], 300, 0), None);
-
-        let view = sample_view(&bars);
-        for i in [10, 25, 49] {
-            let x = time_to_x(&bars, 300, &view, bars[i].time).unwrap();
-            assert_eq!(x_to_time(&bars, 300, &view, x), Some(bars[i].time));
-        }
-    }
-
-    #[test]
     fn magnet_snaps_to_nearest_ohlc_within_radius() {
         let bars = sample_bars(50);
         let view = sample_view(&bars);
         let i = 45;
-        let x = time_to_x(&bars, 300, &view, bars[i].time).unwrap();
+        let x = BarClock::new(&bars, 300).x(&view, bars[i].time).unwrap();
         let y_high = view.price_to_y(bars[i].high);
-        let (a, snapped) = anchor_at(&bars, 300, &view, (x, y_high + 3.0), 0.01, true).unwrap();
+        let (a, snapped) = anchor_at(
+            &BarClock::new(&bars, 300),
+            &view,
+            (x, y_high + 3.0),
+            0.01,
+            true,
+        )
+        .unwrap();
         assert!(snapped);
         assert_eq!(a.time, bars[i].time);
         assert_eq!(a.price, bars[i].high);
 
         // Ohne Magnet kein Einrasten auf das High.
-        let (a_free, snapped_free) =
-            anchor_at(&bars, 300, &view, (x, y_high + 10.0), 0.01, false).unwrap();
+        let (a_free, snapped_free) = anchor_at(
+            &BarClock::new(&bars, 300),
+            &view,
+            (x, y_high + 10.0),
+            0.01,
+            false,
+        )
+        .unwrap();
         assert!(!snapped_free);
         assert_ne!(a_free.price, bars[i].high);
     }
@@ -2199,17 +2052,16 @@ mod tests {
             style: LineStyle::Solid,
             width: StrokeWidth::Thin,
         };
-        let ax = time_to_x(&bars, 300, &view, a.time).unwrap();
+        let ax = BarClock::new(&bars, 300).x(&view, a.time).unwrap();
         let ay = view.price_to_y(a.price);
-        let bx = time_to_x(&bars, 300, &view, b.time).unwrap();
+        let bx = BarClock::new(&bars, 300).x(&view, b.time).unwrap();
         let by = view.price_to_y(b.price);
 
         // Ohne Auswahl trifft die obere Linie (id 2), aber am Griff B trifft Trendline (id 1).
         assert_eq!(
             hit_test(
                 &[trend.clone(), hline.clone()],
-                &bars,
-                300,
+                &BarClock::new(&bars, 300),
                 &view,
                 (bx, by),
                 None
@@ -2223,8 +2075,7 @@ mod tests {
         assert_eq!(
             hit_test(
                 &[trend.clone(), hline.clone()],
-                &bars,
-                300,
+                &BarClock::new(&bars, 300),
                 &view,
                 (ax, ay),
                 Some(1)
@@ -2238,8 +2089,7 @@ mod tests {
         assert_eq!(
             hit_test(
                 &[trend],
-                &bars,
-                300,
+                &BarClock::new(&bars, 300),
                 &view,
                 ((ax + bx) * 0.5, (ay + by) * 0.5),
                 None
@@ -2264,7 +2114,7 @@ mod tests {
             price: 120.0,
         };
         let origin = DrawingShape::Trendline { a, b };
-        let ax = time_to_x(&bars, 300, &view, a.time).unwrap();
+        let ax = BarClock::new(&bars, 300).x(&view, a.time).unwrap();
         let ay = view.price_to_y(a.price);
         let drag = DrawingDrag {
             key: "SPY".into(),
@@ -2273,12 +2123,11 @@ mod tests {
             origin: origin.clone(),
             start_px: (ax, ay),
         };
-        let target_x = time_to_x(&bars, 300, &view, bars[35].time).unwrap();
+        let target_x = BarClock::new(&bars, 300).x(&view, bars[35].time).unwrap();
         let target_y = view.price_to_y(117.0);
         let moved = apply_drag(
             &drag,
-            &bars,
-            300,
+            &BarClock::new(&bars, 300),
             &view,
             (target_x, target_y),
             0.01,
@@ -2299,7 +2148,15 @@ mod tests {
             }
         );
         // Zurück zum Ausgangspunkt: exakt die ursprüngliche Form.
-        let back = apply_drag(&drag, &bars, 300, &view, (ax, ay), 0.01, false, false);
+        let back = apply_drag(
+            &drag,
+            &BarClock::new(&bars, 300),
+            &view,
+            (ax, ay),
+            0.01,
+            false,
+            false,
+        );
         assert_eq!(back, origin);
     }
 
@@ -2355,6 +2212,7 @@ mod tests {
         let mut scene = Scene::default();
         let layer = DrawingLayer {
             bar_seconds: 300,
+            weekend: None,
             drawings: &drawings,
             draft: None,
             selected: Some(3),
@@ -2452,6 +2310,7 @@ mod tests {
         let mut scene = Scene::default();
         let layer = DrawingLayer {
             bar_seconds: 300,
+            weekend: None,
             drawings: &[d],
             draft: None,
             selected: None,
@@ -2501,6 +2360,7 @@ mod tests {
         let mut scene = Scene::default();
         let layer = DrawingLayer {
             bar_seconds: 3600,
+            weekend: None,
             drawings: &[],
             draft: None,
             selected: None,
@@ -2543,6 +2403,7 @@ mod tests {
             let (a, b) = (&bars[30], &bars[50]);
             let layer = DrawingLayer {
                 bar_seconds: 300,
+                weekend: None,
                 drawings: &[],
                 draft: None,
                 selected: None,
@@ -2600,6 +2461,7 @@ mod tests {
         let mut scene = Scene::default();
         let layer = DrawingLayer {
             bar_seconds: 300,
+            weekend: None,
             drawings: &[d],
             draft: None,
             selected: None,
@@ -2630,16 +2492,24 @@ mod tests {
             time: bars[90].time,
             price: bars[90].close,
         };
-        let ax = time_to_x(&bars, 300, &view, a.time).unwrap();
+        let ax = BarClock::new(&bars, 300).x(&view, a.time).unwrap();
         let ay = view.price_to_y(a.price);
 
         // ~45° nach rechts oben (dx ≈ +80, dy ≈ -80).
         let b_diag = Anchor {
-            time: x_to_time(&bars, 300, &view, ax + 80.0).unwrap(),
+            time: BarClock::new(&bars, 300).time(&view, ax + 80.0).unwrap(),
             price: view.y_to_price(ay - 72.0),
         };
-        let snapped = constrain_anchor(&bars, 300, &view, a, b_diag, 0.01, true, true);
-        let sx = time_to_x(&bars, 300, &view, snapped.time).unwrap();
+        let snapped = constrain_anchor(
+            &BarClock::new(&bars, 300),
+            &view,
+            a,
+            b_diag,
+            0.01,
+            true,
+            true,
+        );
+        let sx = BarClock::new(&bars, 300).x(&view, snapped.time).unwrap();
         let sy = view.price_to_y(snapped.price);
         let ratio = ((sy - ay).abs()) / ((sx - ax).abs().max(1.0));
         assert!(
@@ -2649,12 +2519,28 @@ mod tests {
 
         // Senkrecht bei allow_vertical=true vs diagonal bei allow_vertical=false (Kanal).
         let b_vert = Anchor {
-            time: x_to_time(&bars, 300, &view, ax + 5.0).unwrap(),
+            time: BarClock::new(&bars, 300).time(&view, ax + 5.0).unwrap(),
             price: view.y_to_price(ay - 90.0),
         };
-        let v_ok = constrain_anchor(&bars, 300, &view, a, b_vert, 0.01, true, true);
+        let v_ok = constrain_anchor(
+            &BarClock::new(&bars, 300),
+            &view,
+            a,
+            b_vert,
+            0.01,
+            true,
+            true,
+        );
         assert_eq!(v_ok.time, a.time);
-        let v_no = constrain_anchor(&bars, 300, &view, a, b_vert, 0.01, true, false);
+        let v_no = constrain_anchor(
+            &BarClock::new(&bars, 300),
+            &view,
+            a,
+            b_vert,
+            0.01,
+            true,
+            false,
+        );
         assert_ne!(v_no.time, a.time);
     }
 
@@ -2672,8 +2558,8 @@ mod tests {
             .collect();
         let t_a = hourly[2].time + 300; // +5m
         let t_b = hourly[2].time + 1200; // +20m
-        let shifted_a = shift_time(&hourly, 3600, t_a, 1);
-        let shifted_b = shift_time(&hourly, 3600, t_b, 1);
+        let shifted_a = BarClock::new(&hourly, 3600).shift(t_a, 1);
+        let shifted_b = BarClock::new(&hourly, 3600).shift(t_b, 1);
         assert_eq!(shifted_a, hourly[3].time + 300);
         assert_eq!(shifted_b, hourly[3].time + 1200);
         assert_ne!(shifted_a, shifted_b);
@@ -2703,7 +2589,14 @@ mod tests {
         assert!(view.spacing < crate::view::SUBPIXEL);
         let x43 = view.column_of(43) as f64 + 0.5;
         let y_high = view.price_to_y(120.0);
-        let (a, snapped) = anchor_at(&bars, 300, &view, (x43, y_high + 2.0), 0.01, true).unwrap();
+        let (a, snapped) = anchor_at(
+            &BarClock::new(&bars, 300),
+            &view,
+            (x43, y_high + 2.0),
+            0.01,
+            true,
+        )
+        .unwrap();
         assert!(snapped);
         assert_eq!(a.price, 120.0);
         assert_eq!(a.time, bars[43].time);
@@ -2732,10 +2625,11 @@ mod tests {
             },
         ];
         assert!(!drawings[1].is_valid());
-        assert!(time_to_index(&bars, 300, i64::MIN).is_some());
+        assert!(BarClock::new(&bars, 300).index(i64::MIN).is_some());
         let mut scene = Scene::default();
         let layer = DrawingLayer {
             bar_seconds: 300,
+            weekend: None,
             drawings: &drawings,
             draft: None,
             selected: None,
@@ -2803,7 +2697,15 @@ mod tests {
             origin: rect_origin,
             start_px: (200.0, 100.0),
         };
-        let moved = apply_drag(&drag, &bars, 300, &view, (200.0, 260.0), 0.01, false, false);
+        let moved = apply_drag(
+            &drag,
+            &BarClock::new(&bars, 300),
+            &view,
+            (200.0, 260.0),
+            0.01,
+            false,
+            false,
+        );
         let DrawingShape::Rectangle { a, b } = moved else {
             panic!("Rechteck erwartet");
         };
@@ -2832,15 +2734,14 @@ mod tests {
                 price_offset: 15.0,
             },
         };
-        let ax = time_to_x(&bars, 300, &view, bars[10].time).unwrap();
-        let bx = time_to_x(&bars, 300, &view, bars[25].time).unwrap();
+        let ax = BarClock::new(&bars, 300).x(&view, bars[10].time).unwrap();
+        let bx = BarClock::new(&bars, 300).x(&view, bars[25].time).unwrap();
         let ay2 = view.price_to_y(35.0);
         let by2 = view.price_to_y(135.0);
         let (hx, hy) = ((ax + bx) * 0.5, (ay2 + by2) * 0.5);
         let hit = hit_test(
             std::slice::from_ref(&ch),
-            &bars,
-            300,
+            &BarClock::new(&bars, 300),
             &view,
             (hx, hy),
             Some(2),
@@ -2857,8 +2758,7 @@ mod tests {
                 time: bars[25].time,
                 price: 120.0,
             },
-            &bars,
-            300,
+            &BarClock::new(&bars, 300),
             &view,
             (hx, hy - 20.0),
             0.01,
@@ -2880,11 +2780,18 @@ mod tests {
             time: bars[15].time,
             price: 200.0,
         };
-        let ax2 = time_to_x(&bars, 300, &view, a2.time).unwrap();
-        let bx2 = time_to_x(&bars, 300, &view, b2.time).unwrap();
+        let ax2 = BarClock::new(&bars, 300).x(&view, a2.time).unwrap();
+        let bx2 = BarClock::new(&bars, 300).x(&view, b2.time).unwrap();
         let x_beyond = ax2 + 2.0 * (bx2 - ax2);
         let y_150 = view.price_to_y(150.0);
-        let off_beyond = channel_offset_at(a2, b2, &bars, 300, &view, (x_beyond, y_150), 0.01);
+        let off_beyond = channel_offset_at(
+            a2,
+            b2,
+            &BarClock::new(&bars, 300),
+            &view,
+            (x_beyond, y_150),
+            0.01,
+        );
         assert!(
             a2.price + off_beyond > 0.0 && b2.price + off_beyond > 0.0,
             "Log-Kanal jenseits der Basisstrecke darf nicht negativ werden: off={off_beyond}"
@@ -2894,7 +2801,7 @@ mod tests {
             b: b2,
             price_offset: off_beyond,
         };
-        let handles = handles_of(&shape_beyond, &bars, 300, &view);
+        let handles = handles_of(&shape_beyond, &BarClock::new(&bars, 300), &view);
         assert!(
             handles.iter().any(|&(k, x, y)| {
                 k == HandleKind::ChannelOffset && x.is_finite() && y.is_finite()
@@ -2924,7 +2831,15 @@ mod tests {
             origin: drag_ch,
             start_px: (ax2, y_start),
         };
-        let moved = apply_drag(&drag, &bars, 300, &view, (ax2, y_end), 1.0, false, false);
+        let moved = apply_drag(
+            &drag,
+            &BarClock::new(&bars, 300),
+            &view,
+            (ax2, y_end),
+            1.0,
+            false,
+            false,
+        );
         let DrawingShape::Channel {
             a: ma,
             b: mb,
@@ -2940,7 +2855,7 @@ mod tests {
             mb.price,
             moff
         );
-        let moved_handles = handles_of(&moved, &bars, 300, &view);
+        let moved_handles = handles_of(&moved, &BarClock::new(&bars, 300), &view);
         assert!(
             moved_handles
                 .iter()

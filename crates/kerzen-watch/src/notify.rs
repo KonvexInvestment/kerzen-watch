@@ -14,7 +14,6 @@
 //!   Konsolenfenster hinüber.
 //! - Andere Systeme: nichts (der Toast im Fenster bleibt).
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Längster Text einer System-Mitteilung in Zeichen: Notizen haben keine
@@ -36,7 +35,54 @@ fn bounded(text: &str) -> String {
 /// Ausbruch keine Prozessflut erzeugt.
 const MIN_NOTIFY_GAP: Duration = Duration::from_secs(2);
 
-static LAST_NOTIFY: Mutex<Option<Instant>> = Mutex::new(None);
+/// Meldungen ausgelöster Alarme auf dem Weg zum System. Was innerhalb von
+/// [`MIN_NOTIFY_GAP`] nach der letzten Mitteilung dazukommt, wartet und geht
+/// danach gemeinsam hinaus, was nicht hineinpasst, mit der nächsten; keine
+/// Meldung fällt weg.
+#[derive(Debug, Default)]
+pub struct Outbox {
+    last: Option<Instant>,
+    waiting: Vec<String>,
+}
+
+impl Outbox {
+    pub fn push(&mut self, messages: impl IntoIterator<Item = String>) {
+        self.waiting.extend(messages);
+    }
+
+    /// Text der nächsten Mitteilung, sobald sie hinaus darf.
+    pub fn take(&mut self, now: Instant) -> Option<String> {
+        if self.waiting.is_empty() || self.deadline().is_some_and(|d| now < d) {
+            return None;
+        }
+        self.last = Some(now);
+        // So viele, wie ungekürzt in eine Mitteilung passen; der Rest folgt.
+        let mut length = "999 Alarme: ".len();
+        let fit = self.waiting.iter().take_while(|m| {
+            length += m.chars().count() + 2;
+            length <= MAX_NOTIFY_CHARS
+        });
+        let count = fit.count().max(1);
+        let mut messages: Vec<String> = self.waiting.drain(..count).collect();
+        if count == 1 {
+            return messages.pop();
+        }
+        Some(format!("{count} Alarme: {}", messages.join("; ")))
+    }
+
+    /// Wann wartende Meldungen hinaus dürfen; `None`, wenn keine warten oder
+    /// noch nie eine hinausging.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.last
+            .filter(|_| !self.waiting.is_empty())
+            .map(|last| last + MIN_NOTIFY_GAP)
+    }
+
+    /// Verwirft wartende Meldungen (Ton und Mitteilungen ausgeschaltet).
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+    }
+}
 
 /// Escape für AppleScript-Zeichenketten (`\` und `"`, Zeilenumbrüche entfernen).
 #[cfg(any(target_os = "macos", test))]
@@ -171,19 +217,10 @@ fn show_windows_toast(title: &str, body: &str) {
 
 /// Sendet eine System-Benachrichtigung samt Ton im Hintergrund.
 /// Blockiert nie die Ereignisschleife; in Tests ein No-op.
-pub fn send_alert(title: &str, body: &str, enabled: bool) {
-    if !enabled || cfg!(test) {
+/// Den Abstand zwischen zwei Mitteilungen hält [`Outbox`].
+pub fn send_alert(title: &str, body: &str) {
+    if cfg!(test) {
         return;
-    }
-    let now = Instant::now();
-    {
-        let mut guard = LAST_NOTIFY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some_and(|prev| now.duration_since(prev) < MIN_NOTIFY_GAP) {
-            return;
-        }
-        *guard = Some(now);
     }
     #[cfg(target_os = "macos")]
     {
@@ -213,6 +250,36 @@ pub fn send_alert(title: &str, body: &str, enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alerts_within_the_gap_go_out_together_afterwards() {
+        let t0 = Instant::now();
+        let after = |ms| t0 + Duration::from_millis(ms);
+        let mut out = Outbox::default();
+        assert_eq!(out.take(t0), None);
+        out.push(["A".to_owned()]);
+        assert_eq!(out.take(t0).as_deref(), Some("A"));
+        assert_eq!(out.deadline(), None);
+        out.push(["B".to_owned()]);
+        out.push(["C".to_owned(), "D".to_owned()]);
+        assert_eq!(out.take(after(500)), None);
+        assert_eq!(out.deadline(), Some(after(2000)));
+        assert_eq!(out.take(after(2000)).as_deref(), Some("3 Alarme: B; C; D"));
+        // Lange Notizen: nur ganze Meldungen, der Rest kommt danach.
+        out.push((0..5).map(|i| format!("{i}{}", "x".repeat(130))));
+        let mut seen = String::new();
+        for (k, ms) in [4000, 6000, 8000].into_iter().enumerate() {
+            let text = out.take(after(ms)).unwrap();
+            assert!(text.chars().count() <= MAX_NOTIFY_CHARS, "{k}");
+            seen += &text;
+        }
+        assert!((0..5).all(|i| seen.contains(&format!("{i}{}", "x".repeat(130)))));
+        assert_eq!(out.deadline(), None);
+        // Ausgeschaltet: Wartendes verfällt.
+        out.push(["E".to_owned()]);
+        out.clear();
+        assert_eq!(out.take(after(19000)), None);
+    }
 
     #[test]
     fn applescript_escaping_strips_controls_and_quotes() {

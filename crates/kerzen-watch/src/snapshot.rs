@@ -1068,6 +1068,7 @@ fn snapshot_layout_drawings() {
             name: Some("DEMO · 5m".into()),
             drawings: Some(PaneDrawings {
                 bar_seconds: base.bar_size.seconds(),
+                weekend: None,
                 drawings: sample_drawings.clone(),
                 draft: None,
                 selected: Some(1),
@@ -1253,6 +1254,7 @@ fn snapshot_layout_drawings() {
                 name: Some(names[i].into()),
                 drawings: (i == 0).then(|| PaneDrawings {
                     bar_seconds: base.bar_size.seconds(),
+                    weekend: None,
                     drawings: sample_drawings[..3].to_vec(),
                     ..PaneDrawings::default()
                 }),
@@ -1421,6 +1423,7 @@ fn snapshot_layout_drawings() {
             name: Some("DEMO · 5m".into()),
             drawings: Some(PaneDrawings {
                 bar_seconds: base.bar_size.seconds(),
+                weekend: None,
                 drawings: sample_drawings[..3].to_vec(),
                 ..PaneDrawings::default()
             }),
@@ -2865,6 +2868,8 @@ fn snapshot_p2a() {
             InstrumentKind::Stock,
             &p.chart.time_zone,
             true,
+            None,
+            None,
         );
         let alerts = vec![Alert {
             id: 1,
@@ -2917,7 +2922,10 @@ fn snapshot_p2a() {
             ),
             ContextEntry::toggle(KEY_LEVELS_LABEL, true, ContextAction::ToggleKeyLevels),
             ContextEntry::Separator,
-            ContextEntry::command("Alle Alarme löschen (1)", ContextAction::ClearSymbolAlerts),
+            ContextEntry::command(
+                "Alle Alarme löschen (1)",
+                ContextAction::AskClearSymbolAlerts,
+            ),
         ];
         let ctx = ContextMenuLayout::new((820.0, 420.0), w, h, scale, metrics, &entries).unwrap();
         context_menu_scene(&ctx, Some(0), &mut scene);
@@ -3092,6 +3100,7 @@ fn snapshot_optionen() {
     let near = jiff::civil::date(2026, 12, 18);
     let far = jiff::civil::date(2027, 1, 15);
     let option = |con_id, right, strike: f64, expiry, quantity, avg_cost| Holding {
+        currency: "USD".into(),
         trading_class: Some("DEMO".into()),
         con_id,
         kind: HoldingKind::Option,
@@ -3240,7 +3249,15 @@ fn snapshot_optionen() {
             StrokeWidth, alert_lines, context_menu_scene, key_levels, settings_scene,
         };
         let metrics = kw_render::metrics();
-        let levels = key_levels(&bars, BarSize::D1, InstrumentKind::Stock, &zone, false);
+        let levels = key_levels(
+            &bars,
+            BarSize::D1,
+            InstrumentKind::Stock,
+            &zone,
+            false,
+            None,
+            None,
+        );
         let alert = Alert {
             id: 1,
             symbol: "DEMO".into(),
@@ -3264,6 +3281,7 @@ fn snapshot_optionen() {
         }];
         let layer = DrawingLayer {
             bar_seconds: BarSize::D1.seconds(),
+            weekend: None,
             drawings: &own,
             draft: None,
             selected: None,
@@ -4825,6 +4843,7 @@ fn snapshot_werkzeuge() {
             show_last_price: true,
             drawings: (!empty).then(|| PaneDrawings {
                 bar_seconds: base.bar_size.seconds(),
+                weekend: None,
                 drawings: drawings.clone(),
                 draft: None,
                 selected: Some(1),
@@ -4906,7 +4925,7 @@ fn snapshot_werkzeuge() {
         }
         entries.push(ContextEntry::command(
             "Alle Alarme löschen (3)",
-            ContextAction::ClearSymbolAlerts,
+            ContextAction::AskClearSymbolAlerts,
         ));
         let anchor = (f64::from(w) * 0.3, f64::from(h) * 0.3);
         let menu = ContextMenuLayout::new(anchor, w, h, scale, metrics, &entries).unwrap();

@@ -1415,6 +1415,7 @@ fn holding_of(p: &Position) -> Holding {
         con_id: i64::from(c.contract_id),
         kind,
         symbol: c.symbol.0.to_ascii_uppercase(),
+        currency: c.currency.0.to_ascii_uppercase(),
         quantity: p.position,
         avg_cost: p.average_cost,
         multiplier: positive(&c.multiplier).unwrap_or(match kind {
@@ -1817,6 +1818,7 @@ mod tests {
             right: Some(OptionRight::Put),
             multiplier: "100".into(),
             trading_class: "SPY".into(),
+            currency: ibapi::contracts::Currency::from("usd"),
             ..Default::default()
         };
         let p = Position {
@@ -1829,6 +1831,7 @@ mod tests {
         assert_eq!(h.con_id, 123);
         assert_eq!(h.kind, HoldingKind::Option);
         assert_eq!(h.symbol, "SPY");
+        assert_eq!(h.currency, "USD");
         assert_eq!((h.quantity, h.avg_cost, h.multiplier), (-2.0, 235.0, 100.0));
         assert_eq!(
             h.option,
