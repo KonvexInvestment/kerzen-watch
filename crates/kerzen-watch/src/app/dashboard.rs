@@ -473,7 +473,10 @@ impl App {
                 return true;
             }
             WindowEvent::KeyboardInput { event: key, .. }
-                if matches!(shortcut(key, w.modifiers), Some(Shortcut::CloseWindow)) =>
+                if matches!(
+                    shortcut(key, w.modifiers),
+                    Some(Shortcut::CloseWindow | Shortcut::Quit)
+                ) =>
             {
                 return false;
             }

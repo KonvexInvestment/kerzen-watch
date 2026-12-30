@@ -987,6 +987,7 @@ impl Live {
     pub fn older(&mut self, answer: OlderBars, chart: &mut Chart, nav: &mut Navigator) -> Applied {
         if self.stopped.is_some()
             || answer.generation != self.generation
+            || self.instrument.as_ref().map(|i| i.con_id) != Some(answer.con_id)
             || self.older.pending != Some(answer.before)
         {
             return Applied::default();
@@ -2236,6 +2237,7 @@ mod tests {
         let older = |epoch, outcome| OlderBars {
             chart: 1,
             generation: r.generation,
+            con_id: r.instrument.con_id,
             before: r.before,
             outcome,
             rolls: vec![roll(300 * 100, "TESTZ6", true)],
@@ -2273,6 +2275,7 @@ mod tests {
             OlderBars {
                 chart: 1,
                 generation: r.generation,
+                con_id: r.instrument.con_id,
                 before: r.before,
                 outcome: OlderOutcome::End,
                 rolls: marks.clone(),
@@ -2392,6 +2395,7 @@ mod tests {
             OlderBars {
                 chart: 1,
                 generation: r.generation,
+                con_id: r.instrument.con_id,
                 before: r.before,
                 outcome: OlderOutcome::Bars((40..100).map(|i| bar(300 * i, 10.5)).collect()),
                 rolls: all.clone(),
@@ -2511,12 +2515,23 @@ mod tests {
         let answer = |before, outcome| OlderBars {
             chart: 1,
             generation: r.generation,
+            con_id: r.instrument.con_id,
             before,
             outcome,
             rolls: Vec::new(),
             epoch: r.epoch,
             took: Duration::ZERO,
         };
+        // Ebenso eine für den Kontrakt vor dem Verfall.
+        let old_contract = OlderBars {
+            con_id: r.instrument.con_id + 1,
+            ..answer(r.before, OlderOutcome::End)
+        };
+        assert_eq!(
+            live.older(old_contract, &mut chart, &mut nav),
+            Applied::default()
+        );
+        assert_eq!(live.older.pending, Some(r.before), "die eigene steht aus");
         // Eine Antwort für einen anderen Anfang gilt nicht.
         let older: Vec<Bar> = (40..100).map(|i| bar(300 * i, 10.5)).collect();
         let stale = live.older(
@@ -2567,6 +2582,7 @@ mod tests {
             OlderBars {
                 chart: 2,
                 generation: r.generation,
+                con_id: r.instrument.con_id,
                 before: r.before,
                 outcome: OlderOutcome::Failed("weg".into()),
                 rolls: Vec::new(),

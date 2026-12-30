@@ -21,6 +21,17 @@ fn command_n_and_w_open_and_close_windows() {
         shortcut_for(&key("W"), true, cmd, true),
         Some(Shortcut::CloseWindow)
     );
+    // Beenden: unter Windows Strg + Q, am Mac macht es das Menü.
+    assert_eq!(
+        shortcut_for(&key("q"), true, ctrl, false),
+        Some(Shortcut::Quit)
+    );
+    assert_eq!(shortcut_for(&key("q"), true, cmd, true), None);
+    assert_eq!(
+        shortcut_for(&key("@"), true, ctrl | ModifiersState::ALT, false),
+        None,
+        "AltGr + Q"
+    );
     assert_eq!(shortcut_for(&key("n"), true, ctrl, true), None);
     assert_eq!(shortcut_for(&key("n"), false, cmd, true), None);
     assert_eq!(
@@ -76,7 +87,6 @@ fn command_n_and_w_open_and_close_windows() {
         Some(Shortcut::Redo)
     );
     assert_eq!(shortcut_for(&key("y"), true, cmd, true), None);
-    assert_eq!(shortcut_for(&key("q"), true, ctrl, false), None);
     assert_eq!(shortcut_for(&key("n"), true, cmd, false), None);
     assert_eq!(shortcut_for(&key("n"), true, cmd | ctrl, false), None);
 }
@@ -2120,6 +2130,7 @@ fn history_loads_in_turn_without_panning_and_stops_at_the_first_available_bar() 
     let answer = |r: OlderRequest, outcome| OlderBars {
         chart: r.chart,
         generation: r.generation,
+        con_id: r.instrument.con_id,
         before: r.before,
         outcome,
         rolls: Vec::new(),

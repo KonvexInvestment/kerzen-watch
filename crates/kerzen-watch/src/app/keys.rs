@@ -384,6 +384,8 @@ impl ChartWindow {
 pub enum Shortcut {
     NewWindow,
     CloseWindow,
+    /// Programm beenden (Strg + Q); am Mac beendet das Menü mit Befehl + Q.
+    Quit,
     /// Watchlist-Leiste ein- oder ausblenden.
     ToggleList,
     /// Menü der Einstellungen auf oder zu (Befehl bzw. Strg + Komma).
@@ -397,7 +399,7 @@ pub enum Shortcut {
 }
 
 /// Befehl + N, W, L, I, Komma, Z (und Shift+Z) am Mac, sonst Strg + N, W, L, I,
-/// Komma, Z, Y (und Shift+Z); ohne Wiederholung.
+/// Komma, Z, Y (und Shift+Z) und Q; ohne Wiederholung.
 pub fn shortcut(event: &KeyEvent, m: ModifiersState) -> Option<Shortcut> {
     let pressed = event.state == ElementState::Pressed && !event.repeat;
     shortcut_for(
@@ -434,6 +436,7 @@ pub(super) fn shortcut_for(
     match key {
         Key::Character(k) if k.eq_ignore_ascii_case("n") => Some(Shortcut::NewWindow),
         Key::Character(k) if k.eq_ignore_ascii_case("w") => Some(Shortcut::CloseWindow),
+        Key::Character(k) if !mac && k.eq_ignore_ascii_case("q") => Some(Shortcut::Quit),
         Key::Character(k) if k.eq_ignore_ascii_case("l") => Some(Shortcut::ToggleList),
         Key::Character(k) if k == "," => Some(Shortcut::Settings),
         Key::Character(k) if k.eq_ignore_ascii_case("i") => Some(Shortcut::Indicators),

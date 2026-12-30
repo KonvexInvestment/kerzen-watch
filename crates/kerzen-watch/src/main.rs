@@ -340,6 +340,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     attach_console();
     logger::install();
+    log::info!("Version {}", logger::VERSION);
     let cli = match parse_cli() {
         Ok(cli) => cli,
         Err(code) => return code,
@@ -394,7 +395,6 @@ fn main() -> ExitCode {
     let loaded_settings = einstellungen::load();
     let mut app = App::new(event_loop.create_proxy()).with_settings(loaded_settings);
     // Lebt bis zum Programmende und schreibt dann den letzten Stand.
-    let mut line_journal = None;
     if let Some(mut t) = target {
         let endpoint = Endpoint {
             host: t.host.clone(),
@@ -505,7 +505,7 @@ fn main() -> ExitCode {
             app.restore_mobile();
             if let Some(dir) = zuletzt::dir() {
                 match datenlinien::Journal::start(&dir) {
-                    Ok(j) => line_journal = Some(j),
+                    Ok(j) => app.journal = Some(j),
                     Err(e) => log::warn!("Datenlinien ohne Tagesbuch: {e}"),
                 }
             }
@@ -532,9 +532,9 @@ fn main() -> ExitCode {
         app.add_chart(chart, cli.auto_pan.map(Duration::from_secs));
     }
     let ran = event_loop.run_app(&mut app);
+    // Lief schon beim Ende der Schleife, außer sie scheiterte beim Start.
     // Schließen wartet nicht auf den Worker; bei --record kommt die Reihe dazu.
     let saved = app.close_live();
-    drop(line_journal);
     if let Err(e) = ran {
         eprintln!("{}", error_line(&format!("Ereignisschleife: {e}")));
         return ExitCode::FAILURE;

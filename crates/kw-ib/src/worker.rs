@@ -978,15 +978,7 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             );
         }
         self.reresolved = true;
-        self.remembered = false;
-        self.instrument = None;
-        self.raw = None;
-        self.chain = None;
-        self.rolls_sent = None;
-        self.announced = None;
-        // Der neue Kontrakt hat eine eigene Reihe im Cache.
-        self.primed = false;
-        self.pending.clear();
+        self.forget_contract();
         self.sup.switch(false);
         true
     }
@@ -995,7 +987,10 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
     /// Sitzung im Supervisor, dann [`LiveEvent::Switched`]. Bleibt das
     /// Instrument, folgt es gleich noch einmal für den neuen Chart.
     fn switch(&mut self, switch: Switch) {
-        let keep = switch.spec == self.request.spec && switch.month == self.request.month;
+        let now = wall();
+        let keep = switch.spec == self.request.spec
+            && switch.month == self.request.month
+            && !self.contract_ended(now);
         log::info!(
             "Wechsel {}: {} {}{}",
             switch.generation,
@@ -1039,9 +1034,67 @@ impl<E: FnMut(LiveEvent) -> bool> Run<E> {
             generation: switch.generation,
         });
         self.known_chain();
-        let now = wall();
         self.refront(now);
         self.prime_at(now);
+    }
+
+    /// Ist der aufgelöste Kontrakt einer Futures-Wurzel zur Zeit `now`
+    /// (Unix-Sekunden) am Handelsende und muss ein neuer her? Ein fester
+    /// Monat und eine conId bleiben, was sie sind, ebenso ein Chart mit
+    /// `--record`. Der fortlaufende Chart zeigt seit dem Roll schon den
+    /// nächsten: Dann rückt nur der aufgelöste nach, der Stream läuft weiter.
+    fn contract_ended(&mut self, now: i64) -> bool {
+        if !matches!(self.request.spec, InstrumentSpec::Future(_))
+            || self.request.month.is_some()
+            || self.hub.is_exclusive()
+        {
+            return false;
+        }
+        let ended = |i: &Instrument| {
+            let end = self.request.spec.trading_end(i);
+            end.is_some_and(|end| now >= end.as_second())
+        };
+        if !self.raw.as_ref().is_some_and(ended) {
+            return false;
+        }
+        if self.continuous_root().is_some()
+            && let Some(shown) = self.instrument.as_ref().filter(|i| !ended(i))
+        {
+            self.raw = Some(shown.clone());
+            return false;
+        }
+        true
+    }
+
+    /// Nach dem Verfall verlässt der Chart den Stream und löst die Wurzel
+    /// neu auf: Es gilt der nächste Kontrakt. `true`, wenn das geschah. Gilt
+    /// in jedem Zustand: Der alte Stream kann schon mit einem Fehler geendet
+    /// haben, oder der Rechner schlief.
+    fn follow_expiry(&mut self, now: i64) -> bool {
+        if !self.contract_ended(now) {
+            return false;
+        }
+        if let Some(old) = &self.raw {
+            log::info!("{} ist verfallen, löse neu auf", old.local_symbol);
+        }
+        drop(self.conn.as_mut().and_then(|c| c.sub.take()));
+        self.forget_contract();
+        self.reresolved = false;
+        self.sup.switch(false);
+        true
+    }
+
+    /// Vergisst Kontrakt, Kette und Gemeldetes; der nächste Kontrakt hat eine
+    /// eigene Reihe im Cache.
+    fn forget_contract(&mut self) {
+        self.instrument = None;
+        self.raw = None;
+        self.remembered = false;
+        self.chain = None;
+        self.rolls_sent = None;
+        self.announced = None;
+        self.primed = false;
+        self.pending.clear();
     }
 
     /// Nach einem Fehler ohne Antwort der TWS (Frist, Socket): Antwortet
@@ -1214,6 +1267,7 @@ fn run(
             // Der neue Chart beginnt ohne Zustand: ihn sicher senden.
             shown = None;
         }
+        r.follow_expiry(wall());
         let now = Instant::now();
         let step = r.sup.step(now);
         if r.sup.take_teardown() {
@@ -2367,6 +2421,77 @@ mod tests {
             r.prime_at(t);
             let seen = events.lock().unwrap().clone();
             assert_eq!(seen[..2], [shown(front), series(front)], "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_futures_chart_takes_the_next_contract_after_the_expiry() {
+        // ESZ6 endet am 18.12.2026 um 08:30 Chicago (14:30 UTC).
+        use crate::select::FutureRoot;
+        let chain = crate::continuous::tests::es_chain();
+        let old = chain.links()[chain.position(15).unwrap()]
+            .instrument
+            .clone();
+        assert_eq!(old.local_symbol, "ESZ6");
+        let end = "2026-12-18T14:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_second();
+        let endpoint = || crate::ib::Endpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+            client_id: 81,
+        };
+        let request = |spec: InstrumentSpec, month: Option<&str>| LiveRequest {
+            spec,
+            month: month.map(str::to_owned),
+            bar_size: BarSize::H1,
+            extended_hours: false,
+            continuous: false,
+        };
+        let root = InstrumentSpec::Future(FutureRoot::Es);
+        let run = |request: LiveRequest| {
+            let (_, emit) = collect();
+            let mut r = Run::new(Arc::new(Hub::new(endpoint())), request, emit);
+            r.on(1, Input::Connected);
+            r.raw = Some(old.clone());
+            r.instrument = Some(old.clone());
+            r.primed = true;
+            r
+        };
+        let mut r = run(request(root.clone(), None));
+        assert!(!r.follow_expiry(end - 1));
+        assert!(r.raw.is_some());
+        assert!(r.follow_expiry(end));
+        assert!(r.raw.is_none() && r.instrument.is_none() && !r.primed);
+        assert!(!r.follow_expiry(end + 60), "nur einmal");
+        // Endete der alte Stream schon mit einem Endzustand, geht es weiter.
+        let mut r = run(request(root.clone(), None));
+        r.on(1, Input::ResolveFailed(Fault::UnknownContract));
+        assert_eq!(r.sup.step(Instant::now()), Step::Idle);
+        assert!(r.follow_expiry(end));
+        assert_ne!(r.sup.step(Instant::now()), Step::Idle);
+        // Der fortlaufende Chart zeigt seit dem Roll schon ESH7: Er bleibt
+        // am Stream, nur der aufgelöste Kontrakt rückt nach.
+        let new = chain.links()[chain.position(15).unwrap() + 1]
+            .instrument
+            .clone();
+        let mut r = run(LiveRequest {
+            continuous: true,
+            ..request(root.clone(), None)
+        });
+        r.chain = Some(chain.clone());
+        r.instrument = Some(new.clone());
+        assert!(!r.follow_expiry(end));
+        assert_eq!(r.raw.as_ref().map(|i| i.con_id), Some(new.con_id));
+        assert_eq!(r.instrument.as_ref().map(|i| i.con_id), Some(new.con_id));
+        assert!(r.primed, "nichts neu begonnen");
+        // Fester Monat und conId bleiben beim Kontrakt.
+        for r in [
+            request(root, Some("2026-12")),
+            request(InstrumentSpec::Contract(old.con_id), None),
+        ] {
+            assert!(!run(r).follow_expiry(end + 60));
         }
     }
 

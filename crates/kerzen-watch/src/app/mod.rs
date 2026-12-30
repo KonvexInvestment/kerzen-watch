@@ -380,6 +380,10 @@ pub struct App {
     /// Ohne: Testdatei oder künstliche Reihe, nur ein Fenster.
     setup: Option<LiveSetup>,
     failure: Option<String>,
+    /// Ergebnis von [`Self::close_live`], sobald es gelaufen ist.
+    closed: Option<Result<(), String>>,
+    /// Tagesbuch der Datenlinien; schreibt seinen Rest beim Schließen.
+    pub journal: Option<crate::datenlinien::Journal>,
     /// Nächste Nummer für Fenster und Worker; geteilt mit dem
     /// [`Starter`] der Zellen, die Formeln anlegen.
     ids: Rc<std::cell::Cell<u64>>,
@@ -473,6 +477,8 @@ impl App {
             proxy,
             setup: None,
             failure: None,
+            closed: None,
+            journal: None,
             ids: Rc::new(std::cell::Cell::new(1)),
             started: false,
             watchlist: Watchlist::default(),
@@ -2063,9 +2069,22 @@ impl App {
     }
 
     /// Speichert alle Live-Fenster nach `zuletzt.txt`, beendet ihre Worker
-    /// ohne zu warten und speichert bei `--record` die Reihe; nach dem Ende
-    /// der Schleife aufrufen. `Err`, wenn ein Speichern der Reihe scheiterte.
+    /// ohne zu warten und speichert bei `--record` die Reihe. `Err`, wenn ein
+    /// Speichern der Reihe scheiterte. Läuft einmal, am Ende der Schleife
+    /// (`exiting`): Nach Befehl + Q oder beim Abmelden beendet macOS das
+    /// Programm, ohne dass `run_app` zurückkehrt. Ein weiterer Aufruf gibt
+    /// nur das Ergebnis.
     pub fn close_live(&mut self) -> Result<(), String> {
+        if let Some(result) = &self.closed {
+            return result.clone();
+        }
+        let result = self.finish_live();
+        self.journal = None;
+        self.closed = Some(result.clone());
+        result
+    }
+
+    fn finish_live(&mut self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             self.mobile = mobile::Mobile::default();
@@ -2199,6 +2218,18 @@ impl App {
             }
             Err(e) => log::error!("{e}"),
         }
+    }
+
+    /// Beendet das Programm (Strg + Q); alle Fenster bleiben in `zuletzt.txt`.
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        for w in &mut self.windows {
+            w.abort_drag(&mut self.drawings);
+            for p in &mut w.panes {
+                p.halt();
+            }
+            w.gfx = None;
+        }
+        event_loop.exit();
     }
 
     /// Schließt das Fenster `i`. Das letzte beendet das Programm; es bleibt

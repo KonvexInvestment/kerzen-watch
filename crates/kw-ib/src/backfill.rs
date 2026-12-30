@@ -86,6 +86,9 @@ pub enum OlderOutcome {
 pub struct OlderBars {
     pub chart: u64,
     pub generation: u64,
+    /// Kontrakt der Anfrage: Nach dem Verfall wechselt er ohne neue
+    /// `generation`.
+    pub con_id: i64,
     pub before: i64,
     pub outcome: OlderOutcome,
     /// Fortlaufend: bei [`OlderOutcome::Bars`] alle bekannten Rolls nach
@@ -415,6 +418,7 @@ fn run(hub: Arc<Hub>, rx: Receiver<Command>, mut emit: impl FnMut(OlderBars) -> 
         let answer = OlderBars {
             chart: r.chart,
             generation: r.generation,
+            con_id: r.instrument.con_id,
             before: r.before,
             outcome,
             rolls,

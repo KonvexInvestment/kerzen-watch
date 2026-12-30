@@ -65,6 +65,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Err(e) = self.close_live() {
+            log::error!("{e}");
+        }
+        log::info!("Beendet");
+    }
+
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         for w in &mut self.windows {
             if w.dashboard.page.is_some()
@@ -117,7 +124,17 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 };
-                let is_switched = matches!(event, LiveEvent::Switched { .. });
+                // Ein anderer Kontrakt (Verfall, Roll) zählt für Alarme wie
+                // ein Wechsel: Der Preis davor ist keine Basis für ihn.
+                let is_switched = match &event {
+                    LiveEvent::Switched { .. } => true,
+                    LiveEvent::Instrument(new) => self.windows[i].panes[k]
+                        .live
+                        .as_ref()
+                        .and_then(Live::instrument)
+                        .is_some_and(|old| old.con_id != new.con_id),
+                    _ => false,
+                };
                 let snap_session = match event {
                     LiveEvent::Snapshot { session, .. } => Some(session),
                     _ => None,
@@ -487,6 +504,7 @@ impl ApplicationHandler<UserEvent> for App {
             } => match shortcut(key, self.windows[i].modifiers) {
                 Some(Shortcut::NewWindow) => return self.new_window(event_loop, i),
                 Some(Shortcut::CloseWindow) => return self.close_window(event_loop, i),
+                Some(Shortcut::Quit) => return self.quit(event_loop),
                 Some(Shortcut::Indicators) => {
                     self.windows[i].toggle_library(&self.settings);
                     return;

@@ -5,13 +5,23 @@
 #
 #   scripts/mac-app.sh [ZIELORDNER]
 #
-# Das Log steht in ~/Library/Application Support/kerzen-watch/kerzen-watch.log.
+# Das Log steht in ~/Library/Application Support/kerzen-watch/kerzen-watch.log,
+# das des vorigen Starts daneben in kerzen-watch.vorher.log.
 set -eu
 cd "$(dirname "$0")/.."
 
-cargo build --release -p kerzen-watch
-
+# Letzte Stelle der Version ist die Zahl der Commits: So zeigen Finder und
+# Log, welcher Stand läuft. „+“ steht für nicht committete Änderungen.
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# Ohne Git (etwa aus einem Archiv) bleibt die Version aus Cargo.toml.
+stand="ohne Git"
+if count=$(git rev-list --count HEAD 2>/dev/null); then
+  version=${version%.*}.$count
+  stand=$(git rev-parse --short HEAD)
+  [ -z "$(git status --porcelain --untracked-files=no)" ] || stand="$stand+"
+fi
+KW_BUILD="$version ($stand)" cargo build --release -p kerzen-watch
+
 release=${CARGO_TARGET_DIR:-target}/release
 app=$release/kerzen-watch.app
 rm -rf "$app"
