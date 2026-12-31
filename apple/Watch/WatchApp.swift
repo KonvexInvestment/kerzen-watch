@@ -9,6 +9,9 @@ struct KerzenWatchApp: App {
             WatchList()
                 .modifier(ReadLifecycle())
                 .environment(reader)
+                #if DEBUG && targetEnvironment(simulator)
+                .transformEnvironment(\.redactionReasons) { if WatchPreview.lowered { $0 = .privacy } }
+                #endif
         }
         .backgroundTask(.watchConnectivity) {
             await reader.prepare()
@@ -19,6 +22,7 @@ struct KerzenWatchApp: App {
 
 private struct WatchList: View {
     @Environment(Reader.self) private var reader
+    @Environment(\.redactionReasons) private var redacted
     @State private var choosing = false
     @State private var scope = WatchScope.all
     @State private var selected: String?
@@ -48,7 +52,8 @@ private struct WatchList: View {
                 .padding(.horizontal, Space.tight)
             }
             .id(scope)
-            .navigationTitle(scope == .all ? "Kerzen" : scope.title)
+            .navigationTitle(scope == .all || (scope.group == "Depot" && redacted.contains(.privacy))
+                             ? "Kerzen" : scope.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if reader.snapshot?.rows.isEmpty == false {
@@ -64,7 +69,7 @@ private struct WatchList: View {
                     }
                 }
             }
-            .navigationDestination(for: String.self) { _ in WatchDetail() }
+            .navigationDestination(for: String.self) { _ in WatchDetail(scope: scope) }
             .sheet(isPresented: $choosing, onDismiss: {
                 if let row = reader.snapshot?.quote(for: selected) { reader.selection = reader.choice(for: row) }
                 selected = nil
@@ -90,7 +95,7 @@ private struct WatchList: View {
         if let error = reader.error { WatchNotice(text: error.localizedDescription) }
         if sections.isEmpty {
             hint(scope == .favorites ? "Tippe am iPhone auf den Stern im Chart, um hier Favoriten zu sehen."
-                 : "Diese Gruppe ist leer.")
+                 : snapshot.depotPending ? Snapshot.depotWaits + "." : "Diese Gruppe ist leer.")
             Button("Alle Symbole") { scope = .all }.buttonStyle(WatchRowStyle())
         }
         ForEach(sections) { section in
@@ -98,6 +103,7 @@ private struct WatchList: View {
                 if !section.title.isEmpty {
                     Text(section.title).font(.footnote.weight(.medium)).foregroundStyle(Ink.muted)
                         .lineLimit(1).accessibilityAddTraits(.isHeader)
+                        .privacySensitive(section.title == "Depot")
                 }
                 Spacer(minLength: 0)
                 if section.id == sections.first?.id { WatchConnection(place: .top, list: true) }
@@ -110,6 +116,7 @@ private struct WatchList: View {
                 }
                 .buttonStyle(WatchRowStyle())
                 .accessibilityIdentifier("watch.row." + row.id)
+                .privacySensitive(snapshot.revealsDepot(row.id, in: scope))
                 if row.id != section.rows.last?.id { WatchLine() }
             }
         }
@@ -157,20 +164,22 @@ struct WatchLine: View {
     }
 }
 
-/// Datenstand: leise am Ende, solange alles stimmt, sonst oben.
-private struct WatchConnection: View {
-    enum Place { case top, end }
+/// Datenstand: leise am Ende, solange alles stimmt, sonst oben. Im Vollbild
+/// steht er unter dem Chart, sonst dort `note`.
+struct WatchConnection: View {
+    enum Place { case top, end, chart }
 
     @Environment(Reader.self) private var reader
     let place: Place
     var list = false
+    var note: String?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 10)) { time in
             let date = list ? reader.snapshot?.date : reader.displayDate
             let outdated = date.map { abs(time.date.timeIntervalSince($0)) > 30 } ?? false
             let problem = reader.cached || outdated || (!list && reader.showingSavedChart)
-            if problem, place == .top, let date {
+            if problem, place != .end, let date {
                 let today = Calendar.current.isDate(date, inSameDayAs: time.date)
                 let stamp = date.formatted(today ? .dateTime.hour().minute()
                                            : .dateTime.day().month(.twoDigits).hour().minute())
@@ -178,8 +187,13 @@ private struct WatchConnection: View {
                 ViewThatFits(in: .horizontal) {
                     Text(state + " " + stamp)
                     Text("Stand " + stamp)
-                    Label(stamp, systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon)
-                    Image(systemName: "clock.arrow.circlepath")
+                    if place == .chart {
+                        // Hier bleibt die Uhrzeit auch mit Datum stehen, nur kleiner.
+                        Text("Stand " + stamp).minimumScaleFactor(0.6)
+                    } else {
+                        Label(stamp, systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon)
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
                 }
                 .font(.footnote.monospacedDigit()).foregroundStyle(Ink.warning)
                 .lineLimit(1).minimumScaleFactor(1)
@@ -187,6 +201,8 @@ private struct WatchConnection: View {
                 .accessibilityLabel(state + ", Stand " + stamp)
             } else if !problem, place == .end {
                 ConnectionLabel(compact: true, list: list)
+            } else if place == .chart, let note {
+                Text(note).font(.footnote).foregroundStyle(Ink.warning).minimumScaleFactor(0.6)
             }
         }
     }
@@ -278,9 +294,14 @@ private struct WatchChange: View {
 
 private struct WatchDetail: View {
     @Environment(Reader.self) private var reader
+    @Environment(\.redactionReasons) private var redacted
+    let scope: WatchScope
     @State private var expanded = false
     @AppStorage("watch.style") private var plot = PlotType.candles
     @State private var choosingInterval = false
+    private var depot: Bool { reader.snapshot?.revealsDepot(reader.selection?.symbol, in: scope) ?? false }
+    /// SwiftUI ersetzt nur Texte und Symbole. Titel und Zeichnung des Charts blendet die Ansicht selbst aus.
+    private var masked: Bool { depot && redacted.contains(.privacy) }
 
     var body: some View {
         ScrollView {
@@ -310,10 +331,11 @@ private struct WatchDetail: View {
                 if reader.error == nil { WatchRefresh() }
             }
             .padding(.horizontal, Space.tight)
+            .privacySensitive(depot)
         }
-        .navigationTitle(reader.current?.name ?? "Chart")
+        .navigationTitle(masked ? "Chart" : reader.current?.name ?? "Chart")
         .sheet(isPresented: $choosingInterval) { WatchIntervals() }
-        .fullScreenCover(isPresented: $expanded) { WatchFullChart(plot: $plot) }
+        .fullScreenCover(isPresented: $expanded) { WatchFullChart(plot: $plot, depot: depot) }
         #if DEBUG && targetEnvironment(simulator)
         .onAppear {
             if CommandLine.arguments.contains("-PreviewFullChart") { expanded = true }
@@ -341,6 +363,7 @@ private struct WatchDetail: View {
     private func chart(_ series: Series) -> some View {
         Button { expanded = true } label: {
             PriceChart(series: series, window: ChartWindow(count: 32), type: plot, showVolume: false)
+                .opacity(masked ? 0 : 1)
                 .containerRelativeFrame(.vertical) { height, _ in max(60, height - 122) }
                 .contentShape(Rectangle())
         }

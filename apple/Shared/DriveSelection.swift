@@ -97,7 +97,7 @@ enum DriveRequest: Hashable, Sendable {
 }
 
 enum DriveProblem: Error, Equatable, Sendable {
-    case notPaired, disabled, noHoldings, noList, missing, expired, old, offline, storage, noChanges
+    case notPaired, disabled, noHoldings, noList, missing, pending, expired, old, offline, unreadable, storage, noChanges
 
     var message: String {
         switch self {
@@ -106,9 +106,11 @@ enum DriveProblem: Error, Equatable, Sendable {
         case .noHoldings: "Die Depotansage ist nicht freigegeben."
         case .noList: "Für die Kursansage sind gerade keine Titel verfügbar."
         case .missing: "Dieser Titel ist für die Abfrage nicht verfügbar."
+        case .pending: "Der Mac wartet noch auf die Positionen aus der TWS."
         case .expired: "Der Mac hat den Zugriff beendet."
         case .old: "Der Kursabruf vom Mac ist nicht aktuell."
         case .offline: "Ich kann gerade keine Kurse vom Mac abrufen."
+        case .unreadable: "Die Antwort vom Mac ist nicht lesbar. Bitte die App auf beiden Geräten aktualisieren."
         case .storage: "Die Einstellungen für die Kursansage sind gerade nicht verfügbar."
         case .noChanges: "Es gibt gerade keine vergleichbaren Tagesänderungen."
         }
@@ -120,6 +122,7 @@ enum DriveProblem: Error, Equatable, Sendable {
         case .expired, .identity, .denied: self = .expired
         case .needsPairing: self = .notPaired
         case .keychain: self = .storage
+        case .invalidData: self = .unreadable
         default: self = .offline
         }
     }
@@ -151,7 +154,11 @@ struct DriveAuthorization: Equatable, Sendable {
         _ = try DriveAuthorization(source: source, options: options, request: request)
         guard abs(now.timeIntervalSince(snapshot.date)) <= 60 else { throw DriveProblem.old }
         if request == .widget {
-            guard let id = options.widgetID, let row = snapshot.quote(for: id) else { throw DriveProblem.missing }
+            guard let id = options.widgetID, let row = snapshot.quote(for: id) else {
+                // Nach einem Neustart des Macs fehlen reine Depottitel, bis die
+                // TWS Positionen meldet. Neu wählen wäre dann der falsche Rat.
+                throw snapshot.device?.depotPending == true ? DriveProblem.pending : .missing
+            }
             return [row]
         }
         if request == .holdings {

@@ -126,7 +126,10 @@ struct ReadLifecycle: ViewModifier {
             #if !os(iOS)
             .preferredColorScheme(.dark)
             #endif
+            #if !os(watchOS)
+            // Auf der Watch schützen die Ansichten nur das Depot, siehe `revealsDepot`.
             .privacySensitive()
+            #endif
             .task { await reader.prepare() }
             .task(id: key) {
                 if key.active { await reader.follow() } else { reader.pause() }

@@ -4,7 +4,10 @@ struct WatchFullChart: View {
     @Environment(Reader.self) private var reader
     @Environment(\.dismiss) private var dismiss
     @Environment(\.isLuminanceReduced) private var dimmed
+    @Environment(\.redactionReasons) private var redacted
     @Binding var plot: PlotType
+    /// Der Chart lässt das Depot erkennen und bleibt bei gesenktem Handgelenk geschützt.
+    let depot: Bool
     @State private var window = Self.latest
     @State private var startWindow: ChartWindow?
     @State private var zoom = 32.0
@@ -24,11 +27,13 @@ struct WatchFullChart: View {
         return chart.bars.last { $0.time == time }
     }
 
+    private var price: WatchPrice? { WatchPrice(quote: reader.current, series: chart, window: window) }
+
     var body: some View {
         GeometryReader { geo in content(top: geo.safeAreaInsets.top) }
             .toolbar(.hidden, for: .navigationBar)
             .background(Ink.base.ignoresSafeArea())
-            .privacySensitive()
+            .privacySensitive(depot)
             .focusable()
             .digitalCrownRotation($zoom, from: 12, through: 56, by: 1, sensitivity: .medium,
                                   isContinuous: false, isHapticFeedbackEnabled: true)
@@ -38,7 +43,7 @@ struct WatchFullChart: View {
                 reset()
             }
             .sheet(isPresented: $choosing) { WatchIntervals() }
-            .sheet(item: $reading) { value in WatchOHLC(reading: value) }
+            .sheet(item: $reading) { value in WatchOHLC(reading: value, depot: depot) }
         #if DEBUG && targetEnvironment(simulator)
             .onAppear {
                 guard WatchPreview.enabled else { return }
@@ -70,6 +75,11 @@ struct WatchFullChart: View {
                     ProgressView("Chart lädt …").font(.footnote).foregroundStyle(Ink.muted)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                // Der Kurs steht schon oben, sein Stand sonst erst unter dem Chart.
+                if price != nil {
+                    WatchConnection(place: .chart, note: WatchPrice.note(quote: reader.current, status: "live"))
+                        .frame(minHeight: 20)
+                }
             }
         }
         .lineLimit(1)
@@ -98,18 +108,14 @@ struct WatchFullChart: View {
             Button { choosing = true } label: {
                 VStack(alignment: .leading, spacing: 0) {
                     // Nur neben der Uhr ist es eng, der Kurs darunter nutzt die ganze Breite.
-                    Text(reader.current?.name ?? "Chart").font(.caption2.weight(.semibold))
+                    caption.font(.caption2.weight(.semibold))
                         .padding(.trailing, 52)
                     HStack(alignment: .firstTextBaseline, spacing: Space.tight) {
-                        if let chart, let bar {
-                            Text(chart.prices.text(bar.close))
+                        if let price {
+                            // Weiß wie in der Liste. Kerzenfarben trägt nur der Schluss einer Kerze.
+                            Text(price.text)
                                 .font(.headline.monospacedDigit()).minimumScaleFactor(0.5)
-                                .foregroundStyle(bar.rising ? Ink.up : Ink.down)
-                            if reader.cached || reader.showingSavedChart || reader.current?.stale == true
-                                || reader.current?.delayed == true || chart.status != "live" {
-                                Image(systemName: "clock").font(.caption2).foregroundStyle(Ink.warning)
-                                    .accessibilityLabel(reader.cached ? "Gespeichert" : chart.status == "live" ? "Kurs veraltet" : chart.status)
-                            }
+                                .foregroundStyle(price.bar.map { $0.rising ? Ink.up : Ink.down } ?? Ink.bright)
                         }
                         Spacer(minLength: 0)
                         HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -129,10 +135,23 @@ struct WatchFullChart: View {
         .padding(.trailing, 10)
     }
 
+    /// Über dem Schluss einer Kerze steht, dass es einer ist. Neben der Uhr
+    /// weicht dafür notfalls der Name.
+    private var caption: some View {
+        let name = reader.current?.name ?? "Chart"
+        let close = price?.bar != nil
+        return ViewThatFits(in: .horizontal) {
+            Text(close ? name + " · Schluss" : name)
+            Text(close ? "Schluss" : name)
+        }
+        .accessibilityLabel(close ? name + ", Schluss" : name)
+    }
+
     private func surface(_ chart: Series) -> some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width)
             PriceChart(series: chart, window: window, type: plot)
+                .opacity(depot && redacted.contains(.privacy) ? 0 : 1)
                 .contentShape(Rectangle())
                 .gesture(drag(width: width, bars: chart.bars))
                 .simultaneousGesture(SpatialTapGesture().onEnded { tap in
@@ -169,13 +188,18 @@ struct WatchFullChart: View {
             .accessibilityIdentifier("watch.style")
             if let bar {
                 Button { reading = WatchReading(series: chart, bar: bar) } label: {
-                    Text(chart.timestamp(bar))
-                        .font(.caption2.monospacedDigit()).minimumScaleFactor(0.5)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .foregroundStyle(window.inspection == nil ? Ink.muted : Ink.bright)
-                        .contentShape(Rectangle())
+                    VStack(spacing: 0) {
+                        Text(chart.timestamp(bar))
+                            .font(.caption2.monospacedDigit()).minimumScaleFactor(0.5)
+                            .foregroundStyle(window.followsLatest(in: chart.bars) ? Ink.muted : Ink.bright)
+                            .accessibilityLabel("Kerzenwerte, " + chart.timestamp(bar))
+                        WatchConnection(place: .chart, note: WatchPrice.note(quote: reader.current, status: chart.status))
+                            // Neben den Symbolen ist Luft, ein Stand mit Datum braucht sie.
+                            .padding(.horizontal, -8)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Kerzenwerte, " + chart.timestamp(bar))
                 .accessibilityIdentifier("watch.reading")
             }
             Button { reset() } label: {
@@ -240,7 +264,9 @@ private struct WatchReading: Identifiable {
 }
 
 private struct WatchOHLC: View {
+    @Environment(\.redactionReasons) private var redacted
     let reading: WatchReading
+    let depot: Bool
 
     var body: some View {
         let series = reading.series
@@ -264,9 +290,10 @@ private struct WatchOHLC: View {
                 .lineLimit(1).minimumScaleFactor(0.68)
                 .padding(.horizontal, Space.small)
             }
-            .navigationTitle("\(series.name) · \(series.interval.title)")
+            .navigationTitle(depot && redacted.contains(.privacy) ? series.interval.title
+                             : "\(series.name) · \(series.interval.title)")
             .navigationBarTitleDisplayMode(.inline)
-            .modifier(WatchSheet())
+            .modifier(WatchSheet(hidden: depot))
         }
     }
 

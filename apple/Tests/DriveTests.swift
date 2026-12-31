@@ -163,6 +163,155 @@ struct DriveTests {
         #expect(expired.map(\.1) == [.unavailable(.old)])
     }
 
+    private func seen(_ date: Date) -> DriveMemory.Seen { .init(quote: DriveQuote(row("Beta", "85.25")), date: date) }
+
+    @Test func unreachableMacKeepsLastQuoteForThirtyMinutes() throws {
+        let access = try authorize(selection, .widget)
+        let good = DriveOutcome(seen(now), access: access, now: now)
+        #expect(good.memory == DriveMemory(access, seen: seen(now)))
+        #expect(good.next == now.addingTimeInterval(900))
+        let end = now.addingTimeInterval(1800)
+        var memory = good.memory
+        for (minute, wait) in [(15.0, 5.0), (20, 15)] {
+            let at = now.addingTimeInterval(minute * 60)
+            let miss = DriveOutcome(.offline, access: access, known: memory, now: at)
+            #expect(miss.entries.map(\.0) == [at, end])
+            #expect(miss.entries.map(\.1) == [.quote(seen(now).quote, now, aged: true), .unavailable(.offline)])
+            #expect(miss.next == at.addingTimeInterval(wait * 60))
+            #expect(miss.memory == DriveMemory(access, seen: seen(now), failing: now.addingTimeInterval(900)))
+            memory = miss.memory
+        }
+        let over = DriveOutcome(.offline, access: access, known: memory, now: end)
+        #expect(over.entries.map(\.1) == [.unavailable(.offline)])
+        #expect(over.memory?.seen == nil && over.memory?.failing == now.addingTimeInterval(900))
+        // Auch gleich nach dem Abruf ist ein nicht prüfbarer Kurs gekennzeichnet.
+        #expect(DriveCard.offline(quote: seen(now).quote, fetched: now, now: now).first?.1
+            == .quote(seen(now).quote, now, aged: true))
+        #expect(DriveOutcome(seen(end), access: access, now: end).memory?.failing == nil)
+    }
+
+    @Test func everyOtherAnswerRemovesTheLastQuoteAtOnce() throws {
+        let access = try authorize(selection, .widget)
+        let known = DriveMemory(access, seen: seen(now))
+        for problem: DriveProblem in [.missing, .pending, .expired, .old, .storage, .noHoldings, .unreadable] {
+            let outcome = DriveOutcome(problem, access: access, known: known, now: now)
+            #expect(outcome.entries.map(\.1) == [.unavailable(problem)])
+            #expect(outcome.memory?.seen == nil && outcome.next != nil && outcome.memory?.refused == now)
+        }
+        for problem: DriveProblem in [.disabled, .notPaired] {
+            let outcome = DriveOutcome(problem, access: nil, known: known, now: now)
+            #expect(outcome.entries.map(\.1) == [.setup])
+            #expect(outcome.memory == nil && outcome.next == nil)
+        }
+        var other = selection
+        other.widgetID = "Alpha"
+        let moved = DriveSelection(source: UUID(), widget: true, widgetID: "Beta")
+        for access in [try authorize(other, .widget),
+                       try DriveAuthorization(source: moved.source, options: moved, request: .widget)] {
+            let outcome = DriveOutcome(.offline, access: access, known: known, now: now)
+            #expect(outcome.entries.map(\.1) == [.unavailable(.offline)])
+            #expect(outcome.memory == DriveMemory(access, seen: nil, failing: now))
+        }
+    }
+
+    @Test func storedQuoteContainsOnlyTheChosenTitle() throws {
+        let access = try authorize(selection, .widget)
+        let memory = DriveMemory(access, seen: seen(now), failing: now)
+        let data = try JSONEncoder().encode(memory)
+        #expect(try JSONDecoder().decode(DriveMemory.self, from: data) == memory)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(fields.keys) == ["source", "symbol", "seen", "failing"])
+        let text = String(decoding: data, as: UTF8.self)
+        for hidden in ["Alpha", "Gamma", "PRIVATE", "depot", "token", "host"] { #expect(!text.contains(hidden)) }
+    }
+
+    @Test func leavingTheAppHandsOverOnlyFreshAndNewQuotes() throws {
+        let access = try authorize(selection, .widget)
+        func hand(_ known: DriveMemory?, after seconds: Double = 5) -> DriveMemory? {
+            DriveMemory.handover(list(), access: access, known: known, now: now.addingTimeInterval(seconds))
+        }
+        let fresh = hand(nil)
+        #expect(fresh?.seen == .init(quote: DriveQuote(row("Beta", "85.25", "-4.60%")), date: now))
+        #expect(hand(fresh) == nil)
+        #expect(hand(DriveMemory(access, seen: seen(now.addingTimeInterval(-59)))) == nil)
+        #expect(hand(DriveMemory(access, seen: seen(now.addingTimeInterval(-60)))) == fresh)
+        #expect(hand(DriveMemory(access, seen: seen(now), failing: now)) == fresh)
+        #expect(hand(nil, after: 61) == nil)
+        // Entzogen und danach offline: Der Stand von davor kommt nicht zurück.
+        let refused = DriveOutcome(.expired, access: access, known: fresh, now: now).memory
+        let later = DriveOutcome(.offline, access: access, known: refused, now: now.addingTimeInterval(3)).memory
+        #expect(hand(refused) == nil && hand(later) == nil)
+        #expect(hand(DriveMemory(access, seen: nil, failing: now, refused: now.addingTimeInterval(-1))) == fresh)
+        #expect(DriveProblem(ConnectionError.invalidData) == .unreadable && DriveProblem(ConnectionError.service) == .offline)
+        var other = selection
+        other.widgetID = "REMOVED"
+        #expect(DriveMemory.handover(list(), access: try authorize(other, .widget), known: nil, now: now) == nil)
+    }
+
+    @Test func missingTitleWaitsForPositionsAfterMacRestart() throws {
+        var config = selection
+        config.widgetID = "REMOVED"
+        let access = try authorize(config, .widget)
+        var value = list()
+        for (pending, problem): (Bool?, DriveProblem) in [(nil, .missing), (false, .missing), (true, .pending)] {
+            value.device?.depotPending = pending
+            #expect(throws: problem) { _ = try access.resolve(.widget, in: value, now: now) }
+        }
+        #expect(try authorize(selection, .widget).resolve(.widget, in: value, now: now).map(\.id) == ["Beta"])
+        let old = try JSONDecoder().decode(DeviceInfo.self, from: Data(#"{"number":1,"depot":true}"#.utf8))
+        #expect(old.depotPending == nil)
+    }
+
+    private func newYork(_ text: String) throws -> Date {
+        var style = Date.ISO8601FormatStyle(timeZone: try #require(TimeZone(identifier: "America/New_York")))
+        style = style.year().month().day().time(includingFractionalSeconds: false)
+        return try style.parse(text)
+    }
+
+    @Test func widgetRhythmFollowsFuturesHoursInNewYork() throws {
+        // 9. Januar und 10. Juli 2026 sind Freitage, vor und nach der Zeitumstellung.
+        for (text, minutes) in [
+            ("2026-01-08T03:59:59", 30), ("2026-01-08T04:00:00", 15), ("2026-01-08T15:59:59", 15),
+            ("2026-01-08T16:00:00", 30), ("2026-01-08T17:00:00", 60), ("2026-01-08T18:00:00", 30),
+            ("2026-01-09T16:59:59", 30), ("2026-01-09T17:00:00", 60), ("2026-01-09T18:00:00", 60),
+            ("2026-01-10T12:00:00", 60), ("2026-01-11T17:59:59", 60), ("2026-01-11T18:00:00", 30),
+            ("2026-07-10T04:00:00", 15), ("2026-07-10T17:00:00", 60), ("2026-07-12T18:00:00", 30)
+        ] {
+            #expect(DriveRhythm.pause(at: try newYork(text)) == Double(minutes * 60), "\(text)")
+        }
+    }
+
+    @Test func widgetStaysWithinTheDailyBudget() throws {
+        let start = try newYork("2026-01-05T00:00:00")
+        for offset in stride(from: 0.0, to: 3600, by: 300) {
+            var visits = [Int](repeating: 0, count: 7)
+            var at = start.addingTimeInterval(offset)
+            while at < start.addingTimeInterval(7 * 86_400) {
+                visits[Int(at.timeIntervalSince(start) / 86_400)] += 1
+                at.addTimeInterval(DriveRhythm.pause(at: at))
+            }
+            #expect(visits.max() ?? 0 <= 72, "\(visits)")
+        }
+        var waits = [Double]()
+        var down = 0.0
+        for _ in 0..<6 {
+            waits.append(DriveRhythm.retry(failingFor: down) / 60)
+            down += waits.last! * 60
+        }
+        #expect(waits == [5, 15, 30, 60, 60, 60])
+        #expect(DriveRhythm.retry(failingFor: 20) == 300)
+    }
+
+    @Test func closedMarketKeepsTheQuoteUntilTheNextPlannedRequest() throws {
+        let access = try authorize(selection, .widget)
+        let saturday = try newYork("2026-01-10T12:00:00")
+        let outcome = DriveOutcome(seen(saturday), access: access, now: saturday)
+        #expect(outcome.next == saturday.addingTimeInterval(3600))
+        #expect(outcome.entries.map(\.0) == [0, 300, 3600].map(saturday.addingTimeInterval))
+        let open = DriveOutcome(seen(now), access: access, now: now)
+        #expect(open.entries.last?.0 == now.addingTimeInterval(1800))
+    }
+
     @Test func shortcutIDsNeverCrossPairingsOrSplitFormulas() {
         let id = source.uuidString + "/A/B"
         #expect(DriveSearch.symbol(in: id, source: source) == "A/B")

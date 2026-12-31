@@ -11,6 +11,7 @@ use crate::watchlist::{GroupId, Item, Slot, Watchlist};
 use jiff::Timestamp;
 use kw_core::{Bar, BarSize, Indicator, indicators::Place};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 pub const MAX_GRID: usize = 16;
 
@@ -43,6 +44,10 @@ pub struct Query {
     /// Nur der Server entscheidet anhand der Kopplung, nie die URL.
     #[serde(skip)]
     pub include_depot: bool,
+    /// Ebenso die Gerätenummer. Nach ihr gibt der Mac beim Trennen die
+    /// reservierten Reihen frei.
+    #[serde(skip)]
+    pub device: usize,
 }
 
 #[derive(Serialize, Debug)]
@@ -54,6 +59,9 @@ pub struct Snapshot {
     pub chart: Option<Series>,
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<DeviceInfo>,
+    /// Für [`DeviceInfo::depot_pending`]; das Gerät trägt erst der Server ein.
+    #[serde(skip)]
+    depot_pending: bool,
     // Ein leeres Array signalisiert mobilen Geräten die Unterstützung für Raster.
     pub grid: Vec<Series>,
     pub note: Option<&'static str>,
@@ -63,6 +71,11 @@ pub struct Snapshot {
 struct DeviceInfo {
     number: usize,
     depot: bool,
+    /// Das Gerät darf das Depot sehen, aber es ist seit dem Start noch nicht
+    /// geladen. Die App behält dann Depot-Gruppe und Auswahl, statt
+    /// die fehlende Gruppe für ein leeres Depot zu halten.
+    #[serde(rename = "depotPending", skip_serializing_if = "std::ops::Not::not")]
+    depot_pending: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -162,7 +175,7 @@ impl Series {
                     .map(|line| {
                         line[start..]
                             .iter()
-                            .map(|&v| v.is_finite().then_some(v))
+                            .map(|&v| v.is_finite().then(|| shortened(v)))
                             .collect()
                     })
                     .collect();
@@ -195,6 +208,32 @@ impl Series {
             studies,
         }
     }
+}
+
+/// Kürzt einen Indikatorwert für die Übertragung auf acht geltende Ziffern,
+/// mindestens vier Nachkommastellen. Geltende Ziffern statt fester Stellen,
+/// weil Titel unter einem Dollar, Devisen und Formeln kleine Werte haben. In
+/// der Linie ist die Abweichung (ein Zehnmillionstel des Werts) nicht zu sehen.
+///
+/// Der Rest wird abgeschnitten, und eine 0 oder 5 am Ende steigt dabei um
+/// eins. Gewöhnliches Runden träfe manchmal genau die Mitte zwischen zwei
+/// Anzeigestellen, und das Gerät zeigte beim Ablesen eine andere letzte
+/// Ziffer als mit dem vollen Wert. Auf welcher Seite der Mitte der Wert liegt,
+/// zeigt erst der Vergleich mit ihm selbst, denn schon das Produkt ist gerundet.
+fn shortened(value: f64) -> f64 {
+    // Zehnerpotenzen bis 10^22 sind als f64 exakt.
+    let places = (7.0 - value.abs().log10().floor()).clamp(4.0, 22.0);
+    let unit = 10f64.powi(places as i32);
+    let mut digits = (value.abs() * unit).floor();
+    if digits % 5.0 == 0.0 {
+        let cut = digits / unit;
+        if cut < value.abs() {
+            digits += 1.0;
+        } else if cut > value.abs() {
+            digits -= 1.0;
+        }
+    }
+    (digits / unit).copysign(value)
 }
 
 /// Ein stabiler Schlüssel hält mehrere Kontraktmonate auseinander. Die App
@@ -265,7 +304,7 @@ pub fn overview<'a>(
                 } else {
                     downsample(row.spark, 36)
                 },
-                performance: row.extra,
+                performance: row.extra.map(|v| v.map(shortened)),
                 open: vec![],
             });
         }
@@ -354,6 +393,7 @@ pub fn overview<'a>(
             rows,
             chart: None,
             device: None,
+            depot_pending: query.include_depot && !list.depot_loaded(Instant::now()),
             grid: Vec::new(),
             note: None,
         },
@@ -434,6 +474,85 @@ mod tests {
         let watch = Series::from_pane(&item, &pane, true);
         assert_eq!(watch.bars, pane.chart.bars[309..]);
         assert!(watch.studies.is_empty());
+    }
+
+    #[test]
+    fn shortened_indicator_values_read_the_same_on_the_device() {
+        let mut values = vec![
+            0.0,
+            540.12,
+            540.125,
+            540.135,
+            540.1249999999,
+            1.234_999_999_9,
+            99.999_999_999_9,
+            112.515_625,
+            1_234_567_890.0,
+            123_456_789.015,
+            // Tagesänderung knapp über und unter der Mitte.
+            (42.89 / 40.0 - 1.0) * 100.0,
+            7.225_f64.next_up(),
+            7.225_f64.next_down(),
+        ];
+        // Aktien, Cent-Werte, Devisen, Yen-Future, Index, Volumensummen.
+        for base in [
+            540.12, 0.0231, 0.4567, 1.08345, 0.0064125, 45_123.4, 7.3e9, 3.2e-7,
+        ] {
+            values.extend((1..400).map(|k| base * (1.0 + f64::from(k).sqrt() / 97.0)));
+        }
+        for v in values.iter().flat_map(|&v| [v, -v]) {
+            let short = shortened(v);
+            assert!(
+                (short - v).abs() <= (v.abs() * 1e-7).max(1e-22),
+                "{v} → {short}"
+            );
+            let digits = short.abs().to_string();
+            let digits = digits.trim_start_matches(['0', '.']).len();
+            // Ganze Volumensummen behalten alle Stellen vor dem Komma.
+            assert!(digits <= 9 || v.abs() >= 1e4, "{v} → {short}");
+            // Zwei Stellen in der Ableseliste, sonst das Format des Ticks.
+            let places = (7.0 - v.abs().log10().floor()).clamp(4.0, 22.0) as usize;
+            for n in 0..places {
+                assert_eq!(format!("{short:.n$}"), format!("{v:.n$}"), "{v} → {short}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_depot_is_pending_only_until_the_first_report_and_only_for_shared_devices() {
+        let mut list = Watchlist::parse("[Test]\nALFA\n");
+        let pending = |list: &Watchlist, include_depot| {
+            let query = Query {
+                include_depot,
+                ..Query::default()
+            };
+            overview(list, std::iter::empty(), &query).0.depot_pending
+        };
+        assert!(pending(&list, true));
+        assert!(!pending(&list, false));
+        // Gemeldet und leer heißt geladen: keine Positionen.
+        list.set_depot(&[]);
+        assert!(!pending(&list, true));
+        assert!(!pending(&list, false));
+        // Der Basiswert einer Option fehlt noch, also auch ihre Zeile.
+        list.set_depot_incomplete(true);
+        assert!(pending(&list, true));
+        assert!(!pending(&list, false));
+        assert!(list.depot_loaded(Instant::now() + crate::watchlist::DEPOT_LOOKUP));
+        list.set_depot_incomplete(false);
+        assert!(!pending(&list, true));
+        // Eine Option auf die Aktie `ES` bekommt ihre Zeile erst mit der Nummer.
+        let mut target = kw_core::holdings::DepotTarget {
+            currency: None,
+            key: kw_core::holdings::DepotKey::Symbol("ES".into()),
+            label: "ES".into(),
+            con_id: None,
+        };
+        list.set_depot(std::slice::from_ref(&target));
+        assert!(pending(&list, true));
+        target.con_id = Some(1);
+        list.set_depot(&[target]);
+        assert!(!pending(&list, true));
     }
 
     #[test]

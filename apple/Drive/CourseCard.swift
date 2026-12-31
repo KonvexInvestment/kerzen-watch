@@ -50,7 +50,9 @@ struct CourseCard<Refresh: View>: View {
                 case .expired, .noHoldings: message("Kein Zugriff", "Freigabe am Mac prüfen", icon: "lock")
                 case .storage: message("Gesperrt", "Gerät einmal entsperren", icon: "lock")
                 case .missing, .noList: message("Titel fehlt", "In der App neu wählen", icon: "questionmark.circle")
+                case .pending: message("Noch kein Kurs", "Wartet auf die TWS", icon: "hourglass")
                 case .old: message("Kein neuer Stand", "Der letzte Abruf ist zu alt", icon: "clock.badge.exclamationmark")
+                case .unreadable: message("Kein neuer Stand", "Beide Apps aktualisieren", icon: "arrow.triangle.2.circlepath")
                 default: message("Mac offline", "Mac und Tailscale prüfen", icon: "wifi.slash")
                 }
             }

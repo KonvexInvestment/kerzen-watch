@@ -96,7 +96,7 @@ use kw_core::Formula;
 use kw_core::alerts::{AlertTarget, extended_right, line_ended};
 use kw_core::chart::MIN_WINDOW_LOGICAL;
 use kw_core::drawings::{anchor_at, apply_drag, channel_offset_at, constrain_anchor, hit_test};
-use kw_core::holdings::{belongs_to, depot_targets, held_symbols};
+use kw_core::holdings::{belongs_to, depot_incomplete, depot_targets, held_symbols};
 use kw_core::indicator_menu::{Effect as LibraryEffect, Favorites, Hit as LibraryHit, Library};
 use kw_core::indicators::{self, Indicator};
 use kw_core::price_lines::snap;
@@ -375,6 +375,10 @@ fn schedule_history<'a>(
 pub struct App {
     #[cfg(target_os = "macos")]
     mobile: mobile::Mobile,
+    /// Gegen die Drosselung verdeckter Programme, solange Geräte oder
+    /// Alarme auf den Mac warten ([`Self::mobile_tick`]).
+    #[cfg(target_os = "macos")]
+    no_nap: crate::nap::NoNap,
     windows: Vec<ChartWindow>,
     proxy: EventLoopProxy<UserEvent>,
     /// Ohne: Testdatei oder künstliche Reihe, nur ein Fenster.
@@ -473,6 +477,8 @@ impl App {
         App {
             #[cfg(target_os = "macos")]
             mobile: mobile::Mobile::default(),
+            #[cfg(target_os = "macos")]
+            no_nap: crate::nap::NoNap::default(),
             windows: Vec::new(),
             proxy,
             setup: None,

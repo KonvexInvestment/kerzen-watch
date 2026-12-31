@@ -112,16 +112,15 @@ struct PhoneFeatureTests {
         let history = ChartHistory([chart("ALFA"),chart("ALFA"),chart("BETA")])
         try await library.save(favorites, source: source)
         try await library.save(history, source: source)
-        let (stars, charts) = await library.load(source: source)
-        #expect(stars == favorites)
-        #expect(charts.entries.map(\.id.symbol) == ["ALFA","BETA"])
-        let (other, hidden) = await library.load(source: UUID())
-        #expect(other.isEmpty && hidden.entries.isEmpty)
+        #expect(await library.loadFavorites(source: source) == favorites)
+        #expect(await library.loadHistory(source: source)?.entries.map(\.id.symbol) == ["ALFA","BETA"])
+        #expect(await library.loadFavorites(source: UUID()) == [])
+        #expect(await library.loadHistory(source: UUID())?.entries.isEmpty == true)
         try await library.save(ChartHistory(), source: source)
-        let (kept, cleared) = await library.load(source: source)
-        #expect(kept == favorites && cleared.entries.isEmpty)
+        #expect(await library.loadFavorites(source: source) == favorites)
+        #expect(await library.loadHistory(source: source)?.entries.isEmpty == true)
         try await library.clear()
-        #expect(await library.load(source: source).0.isEmpty)
+        #expect(await library.loadFavorites(source: source) == [])
     }
 
     @Test func indicatorsAlignWithTheMacAndNeverDuplicateStudies() throws {

@@ -31,26 +31,20 @@ private struct KursProvider: TimelineProvider {
     func getSnapshot(in context: Context, completion: @escaping @Sendable (Entry) -> Void) {
         if context.isPreview { completion(example()); return }
         Task {
-            let card = await DriveAccess.card()
-            completion(Entry(date: .now, card: card))
+            let outcome = await DriveAccess.load()
+            completion(entries(outcome).first ?? Entry(date: .now, card: .setup))
         }
     }
 
     func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<Entry>) -> Void) {
         Task {
-            let card = await DriveAccess.card()
-            let now = Date()
-            switch card {
-            case .setup:
-                completion(Timeline(entries: [Entry(date: now, card: card)], policy: .never))
-            case .unavailable:
-                completion(Timeline(entries: [Entry(date: now, card: card)], policy: .after(now.addingTimeInterval(300))))
-            case .quote(let quote, let date, _):
-                let entries = DriveCard.timeline(quote: quote, fetched: date, now: now)
-                    .map { Entry(date: $0.0, card: $0.1) }
-                completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(900))))
-            }
+            let outcome = await DriveAccess.load()
+            completion(Timeline(entries: entries(outcome), policy: outcome.next.map { .after($0) } ?? .never))
         }
+    }
+
+    private func entries(_ outcome: DriveOutcome) -> [Entry] {
+        outcome.entries.map { Entry(date: $0.0, card: $0.1) }
     }
 }
 

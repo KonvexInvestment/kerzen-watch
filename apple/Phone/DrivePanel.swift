@@ -335,9 +335,9 @@ private struct DriveCardExample: View {
     }
 
     private var card: some View {
-        let state: DriveCard = offline ? .unavailable(.offline)
-            : DriveCard.timeline(quote: DriveQuote(quote), fetched: date, now: .now).first?.1 ?? .unavailable(.old)
-        return CourseCard(card: state) {
+        let entries = offline ? DriveCard.offline(quote: DriveQuote(quote), fetched: date, now: .now)
+            : DriveCard.timeline(quote: DriveQuote(quote), fetched: date, now: .now)
+        return CourseCard(card: entries.first?.1 ?? .unavailable(.old)) {
             Button { reader.retry() } label: { CardReloadGlyph() }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Kurs aktualisieren")

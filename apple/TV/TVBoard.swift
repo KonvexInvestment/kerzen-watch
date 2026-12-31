@@ -5,7 +5,6 @@ struct TVBoard: View {
     @FocusState private var hovered: String?
     @FocusState private var tileFocus: String?
     @State private var selectedTile: String?
-    @State private var clean = false
     @State private var search = false
     @State private var inspecting = false
     @State private var chooseGroup = false
@@ -23,8 +22,15 @@ struct TVBoard: View {
         reader.snapshot?.rows.contains(where: { reader.favorites.contains($0.id) }) == true
     }
 
+    private var depotPending: Bool { reader.snapshot?.depotPending == true }
+    private var single: Bool { inspecting || reader.television.expanded }
+
     private var page: ChartPage? {
         reader.television.page(in: reader.snapshot, favorites: reader.favorites)
+    }
+
+    private var memory: TVMemory? {
+        TVMemory(reader.television, selection: reader.selection, snapshot: reader.snapshot, favorites: reader.favorites)
     }
 
     var body: some View {
@@ -37,6 +43,9 @@ struct TVBoard: View {
             }
         }
         .onChange(of: reader.chart?.selection) { if reader.chart == nil { inspecting = false } }
+        .onChange(of: memory) { memory?.save() }
+        .modifier(TVAwake(fullscreen: inspecting || (reader.television.fullscreen && page?.rows.isEmpty != true),
+                          live: !reader.cached && reader.error == nil && !(single && reader.showingSavedChart)))
         .alert("Favoriten konnten nicht gespeichert werden", isPresented: $reader.storageWarning) {
             Button("OK") {}
         }
@@ -73,8 +82,17 @@ struct TVBoard: View {
         .padding(.horizontal, -TVSpace.inset)
         .onChange(of: reader.defaultSelection, initial: true) {
             if let choice = reader.defaultSelection {
-                // Beim Start ist die freigegebene Depotgruppe direkt im Blick.
-                let first = quotes.first.map { reader.choice(for: $0) } ?? choice
+                // Beim Start ist die freigegebene Depotgruppe direkt im Blick. Nur
+                // der Einzelchart im Vollbild zeigt wieder den letzten Titel.
+                let last = reader.television.expanded ? TVMemory.load() : nil
+                if depotPending, let last, reader.snapshot?.quote(for: last.symbol) == nil {
+                    // Der Titel kann aus dem Depot stammen, das der Mac noch lädt.
+                    reader.selection = Selection(symbol: last.symbol, interval: last.interval)
+                    hovered = last.symbol
+                    return
+                }
+                let row = quotes.first { $0.id == last?.symbol } ?? quotes.first ?? reader.snapshot?.rows.first
+                let first = row.map { reader.choice(for: $0) } ?? choice
                 reader.selection = first
                 hovered = first.symbol
             }
@@ -88,22 +106,24 @@ struct TVBoard: View {
                 reader.television.pageIndex = 0
             }
         }
-        .onChange(of: quotes.map(\.id)) {
+        .onChange(of: depotPending ? nil : quotes.map(\.id)) {
             // Der aktive Wert kann aus einer Gruppe oder aus den Favoriten
             // verschwinden, ohne aus der Mac-Watchlist gelöscht zu werden.
-            guard reader.television.scope != .all else { return }
+            // Solange das Depot aussteht, fehlt er nur vorübergehend.
+            guard !depotPending, reader.television.scope != .all else { return }
             if quotes.isEmpty {
                 changeGroup(.all)
             } else if !quotes.contains(where: { $0.id == reader.selection?.symbol }) {
                 changeGroup(reader.television.scope)
             }
         }
-        .onChange(of: page?.index) {
-            if let page { reader.television.pageIndex = page.index }
+        .onChange(of: depotPending ? nil : page?.index) {
+            // Mit halbem Depot gibt es die gemerkte Seite nur vorübergehend nicht.
+            if !depotPending, let page, !page.rows.isEmpty { reader.television.pageIndex = page.index }
         }
         .onPlayPauseCommand {
             if reader.television.expanded { back() }
-            else if reader.television.size != nil { clean.toggle() }
+            else if reader.television.size != nil { reader.television.clean.toggle() }
             else if reader.current != nil { reader.television.expanded = true }
         }
         .onExitCommand(perform: reader.television.expanded || reader.television.size != nil ? { back() } : nil)
@@ -146,7 +166,7 @@ struct TVBoard: View {
         let anchor = reader.television.size != nil && !reader.television.expanded ? selectedTile : reader.selection?.symbol
         let requested = ChartPage(rows: quotes, size: newSize, index: reader.television.pageIndex, anchor: anchor)
         reader.television.expanded = false
-        clean = false
+        reader.television.clean = false
         reader.television.pageIndex = requested.index
         reader.television.size = newSize
         focusTile(anchor)
@@ -165,7 +185,7 @@ struct TVBoard: View {
 
     private func showList() {
         reader.television.expanded = false
-        clean = false
+        reader.television.clean = false
         reader.television.size = nil
         reader.television.pageIndex = 0
         hovered = reader.selection?.symbol
@@ -174,9 +194,9 @@ struct TVBoard: View {
     private func back() {
         if reader.television.expanded && reader.television.size != nil {
             reader.television.expanded = false
-            focusTile(selectedTile)
-        } else if !reader.television.expanded && clean {
-            clean = false
+            focusTile(selectedTile ?? reader.selection?.symbol)
+        } else if !reader.television.expanded && reader.television.clean {
+            reader.television.clean = false
         } else {
             showList()
         }
@@ -258,6 +278,14 @@ struct TVBoard: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 4) {
+                        if sections.isEmpty, depotPending {
+                            Text(Snapshot.depotWaits)
+                                .font(TVFont.caption).foregroundStyle(Ink.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, TVSpace.inset)
+                                .padding(.top, 14)
+                                .accessibilityIdentifier("tv.depotWaits")
+                        }
                         ForEach(sections) { section in
                             if !section.title.isEmpty {
                                 HStack(spacing: 10) {
@@ -335,6 +363,15 @@ struct TVBoard: View {
                             title(quote)
                             TVQuote(quote: quote, size: 64, change: 34)
                         }
+                    } else if let chart = reader.chart {
+                        // Ohne Kurszeile stünde der gespeicherte Chart namenlos da.
+                        HStack(alignment: .firstTextBaseline, spacing: 24) {
+                            Text(chart.title).font(TVFont.title).foregroundStyle(Ink.bright)
+                            if let note = reader.snapshot?.note {
+                                Text(note).font(TVFont.caption).foregroundStyle(Ink.muted)
+                            }
+                        }
+                        .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)
@@ -418,7 +455,9 @@ struct TVBoard: View {
     // MARK: - Vollbildraster
 
     private func wall(_ page: ChartPage, _ snapshot: Snapshot) -> some View {
-        VStack(spacing: 10) {
+        // Ohne Kacheln hätte die Fernbedienung sonst kein Ziel.
+        let clean = reader.television.clean && !page.rows.isEmpty
+        return VStack(spacing: 10) {
             if !clean {
                 HStack(spacing: TVSpace.group) {
                     HStack(spacing: 4) {
@@ -465,7 +504,7 @@ struct TVBoard: View {
                         .padding(.leading, 8)
                         TVAction(title: "Vollbild", icon: "playpause.fill", id: "grid.clean") {
                             focusTile(selectedTile)
-                            clean = true
+                            reader.television.clean = true
                         }
                         .accessibilityHint("Blendet die Leiste aus")
                     }
@@ -478,10 +517,21 @@ struct TVBoard: View {
             } else if clean && (reader.cached || reader.error != nil) {
                 ConnectionLabel(compact: true, list: true)
             }
-            TVWall(page: page, snapshot: snapshot, interval: reader.interval,
-                   plot: plot, offline: reader.cached, focus: $tileFocus, open: inspect)
-                .defaultFocus($tileFocus, selectedTile ?? page.rows.first?.id)
-                .onAppear { focusTile(selectedTile) }
+            if page.rows.isEmpty, depotPending {
+                VStack(spacing: 24) {
+                    Text(Snapshot.depotWaits).font(TVFont.title)
+                    Text(Snapshot.depotHint).foregroundStyle(Ink.muted)
+                    // Ohne Kacheln und Leiste hätte die Fernbedienung sonst kein Ziel.
+                    TVAction(title: "Alle Symbole", id: "grid.all") { changeGroup(.all) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .focusSection()
+            } else {
+                TVWall(page: page, snapshot: snapshot, interval: reader.interval,
+                       plot: plot, offline: reader.cached, focus: $tileFocus, open: inspect)
+                    .defaultFocus($tileFocus, selectedTile ?? page.rows.first?.id)
+                    .onAppear { focusTile(selectedTile) }
+            }
         }
     }
 }

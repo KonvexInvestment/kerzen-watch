@@ -43,11 +43,13 @@ struct WatchPacket: Codable, Sendable {
             let rows = snapshot.rows.filter { visible.contains($0.id) }.map { $0.compact() }
             let groups = snapshot.groups.compactMap { group -> Group? in
                 let members = group.symbols.filter { visible.contains($0) }
-                return members.isEmpty ? nil : Group(title: group.title, symbols: members)
+                // Leer ankommen darf nur das Depot, das noch auf die TWS wartet.
+                return members.isEmpty && !group.symbols.isEmpty ? nil : Group(title: group.title, symbols: members)
             }
             let small = Snapshot(version: snapshot.version, at: snapshot.at, groups: groups,
                                  rows: rows, chart: snapshot.chart, note: "Gekürzte Watchlist",
-                                 watchFavorites: snapshot.watchFavorites?.filter { visible.contains($0) })
+                                 watchFavorites: snapshot.watchFavorites?.filter { visible.contains($0) },
+                                 watchDepotPending: snapshot.watchDepotPending, device: snapshot.device)
             if let data = try? encoder.encode(WatchPacket(source: source, snapshot: small)),
                data.count < 56_000 { return data }
             count /= 2

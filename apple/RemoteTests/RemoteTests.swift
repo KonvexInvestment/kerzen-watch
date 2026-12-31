@@ -11,7 +11,10 @@ final class RemoteTests: XCTestCase {
         }
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-LocalMacTest", "-AppleLanguages", "(de)", "-AppleLocale", "de_DE"]
+        let arguments = ["-LocalMacTest", "-AppleLanguages", "(de)", "-AppleLocale", "de_DE"]
+        // 0 ist keine Rastergröße: Start in der Übersicht, auch wenn ein
+        // früherer Lauf eine Chartwand hinterlassen hat.
+        app.launchArguments = arguments + ["-tv.startGrid", "0"]
         app.launch()
         let remote = XCUIRemote.shared
         func capture(_ name: String) {
@@ -87,7 +90,7 @@ final class RemoteTests: XCTestCase {
         if ProcessInfo.processInfo.environment["KW_SIMULATOR_RESUME"] == "1" {
             // Die eigenständige Prüfung verwendet eine vorbereitete Kopplung.
             app.terminate()
-            app.launchArguments += ["-tv.startGrid", "4", "-tv.startInterval", "1d"]
+            app.launchArguments = arguments + ["-tv.startGrid", "4", "-tv.startInterval", "1d"]
             app.launch()
             verifyGrid(16, interval: "1D")
             for attempt in 1...2 {
@@ -232,8 +235,26 @@ final class RemoteTests: XCTestCase {
         verifyGrid(5, interval: "15m")
         XCTAssertEqual(app.buttons["grid.group"].label, "Testdaten")
         capture("tvSmallGroup")
+        // Ohne Startargument steht nach dem Beenden wieder dieselbe Chartwand,
+        // zunächst aus dem gespeicherten Stand.
+        remote.press(.playPause)
+        XCTAssertTrue(app.buttons["grid.list"].waitForNonExistence(timeout: 3))
+        app.terminate()
+        app.launchArguments = arguments
+        app.launch()
+        verifyGrid(5, interval: "15m")
+        XCTAssertFalse(app.buttons["grid.list"].exists)
+        capture("tvRestored")
+        remote.press(.playPause)
+        XCTAssertTrue(app.buttons["grid.list"].waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons["grid.group"].label, "Testdaten")
         remote.press(.menu)
         XCTAssertTrue(first.waitForExistence(timeout: 3))
+        // Die Wahl in der Watchlist behält das Intervall des Rasters.
+        focusNext(app.buttons["watchlist.BETA"])
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["watchlist.BETA"].wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertTrue(app.buttons["interval.15m"].isSelected)
         reach("tv.group", Array(repeating: .up, count: 7) + [.left])
         reach("tv.search", [.right])
         remote.press(.select)
@@ -251,7 +272,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["PSI"].waitForExistence(timeout: 6))
         XCTAssertTrue(app.buttons["watchlist.PSI"].isSelected)
         app.terminate()
-        app.launchArguments += ["-tv.startGrid", "4", "-tv.startInterval", "1d"]
+        app.launchArguments = arguments + ["-tv.startGrid", "4", "-tv.startInterval", "1d"]
         app.launch()
         verifyGrid(16, interval: "1D")
         XCTAssertTrue(app.buttons["grid.refresh"].exists)
@@ -261,5 +282,144 @@ final class RemoteTests: XCTestCase {
         #else
         throw XCTSkip("Diese Prüfung benötigt den lokalen Simulator.")
         #endif
+    }
+    // Die folgenden Prüfungen brauchen die Kopplung aus `testViewer`. XCTest
+    // führt sie in der Reihenfolge ihrer Namen danach aus.
+    @MainActor private var app: XCUIApplication { XCUIApplication() }
+    @MainActor private var tiles: XCUIElementQuery {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'grid.tile.' AND value ENDSWITH '56 Kerzen'"))
+    }
+
+    @MainActor private func open(_ arguments: String...) throws -> XCUIApplication {
+        #if targetEnvironment(simulator)
+        guard ProcessInfo.processInfo.environment["KW_SIMULATOR_CODE"] != nil else {
+            throw XCTSkip("Nur mit lokalem Simulator-Testserver starten.")
+        }
+        continueAfterFailure = false
+        let app = app
+        app.launchArguments = ["-LocalMacTest", "-AppleLanguages", "(de)", "-AppleLocale", "de_DE"] + arguments
+        app.launch()
+        return app
+        #else
+        throw XCTSkip("Diese Prüfung benötigt den lokalen Simulator.")
+        #endif
+    }
+
+    /// Stellt den Testserver um. Er liest seine Betriebsart aus der
+    /// Markierungsdatei, denn die Schnittstelle nimmt keine Änderungen an.
+    private func serve(_ mode: String) throws {
+        guard let path = ProcessInfo.processInfo.environment["KW_SIMULATOR_FLAG"] else {
+            throw XCTSkip("Dafür die Markierungsdatei des Testservers angeben.")
+        }
+        try mode.write(toFile: path, atomically: true, encoding: .utf8)
+        // Auch nach einem Fehlschlag, sonst liefe der nächste Test darin weiter.
+        addTeardownBlock { try? "".write(toFile: path, atomically: true, encoding: .utf8) }
+    }
+
+    @MainActor private func picture(_ name: String) {
+        guard ProcessInfo.processInfo.environment["KW_SIMULATOR_SHOTS"] == "1" else { return }
+        let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        image.name = name
+        image.lifetime = .keepAlways
+        add(image)
+    }
+
+    @MainActor private func press(_ id: String, after path: [XCUIRemote.Button]) {
+        let item = app.buttons[id].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5), id)
+        for direction in path where !item.hasFocus { XCUIRemote.shared.press(direction) }
+        XCTAssertTrue(item.wait(for: \.hasFocus, toEqual: true, timeout: 2), id)
+        XCUIRemote.shared.press(.select)
+    }
+
+    /// Zurück schließt jeweils nur die oberste Ebene. Erst in der Übersicht
+    /// gehört die Taste dem System und verlässt die App.
+    @MainActor
+    func testViewerBackButton() throws {
+        let app = try open("-tv.startGrid", "3")
+        let remote = XCUIRemote.shared
+        XCTAssertTrue(tiles.element(boundBy: 8).waitForExistence(timeout: 12))
+        remote.press(.up)
+        for (button, dialog) in [("grid.group", "Weitere"), ("grid.interval", "15m")] {
+            press(button, after: Array(repeating: .left, count: 10) + Array(repeating: .right, count: 3))
+            XCTAssertTrue(app.buttons[dialog].firstMatch.waitForExistence(timeout: 5))
+            remote.press(.menu)
+            XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["grid.list"].exists, button)
+            XCTAssertTrue(app.buttons[button].wait(for: \.hasFocus, toEqual: true, timeout: 3), button)
+        }
+        remote.press(.menu)
+        XCTAssertTrue(app.buttons["tv.search"].waitForExistence(timeout: 5))
+        press("tv.search", after: Array(repeating: .up, count: 12) + [.left, .right])
+        let field = app.textFields["tv.searchField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        remote.press(.menu)
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(app.state, .runningForeground)
+        remote.press(.menu)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6) || app.state == .runningBackgroundSuspended)
+    }
+
+    /// Der Mac startet neu, während die TWS noch aus ist. Die Kopplung darf das
+    /// Depot sehen, `OMIKRON` steht nur dort.
+    @MainActor
+    func testWallWaitsForDepot() throws {
+        try serve("depot")
+        var app = try open("-tv.startGrid", "3")
+        let remote = XCUIRemote.shared
+        let toolbar = app.buttons["grid.list"]
+        let waits = app.staticTexts["Depot wartet auf die TWS"].firstMatch
+        let name = app.staticTexts["OMIKRON"].firstMatch
+        let plot = app.descendants(matching: .any)["tv.plot"].firstMatch
+        XCTAssertTrue(tiles.element(boundBy: 8).waitForExistence(timeout: 12))
+        remote.press(.up)
+        press("grid.group", after: Array(repeating: .left, count: 10) + [.right])
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 3))
+        press("Depot", after: Array(repeating: .down, count: 3))
+        XCTAssertTrue(tiles.element(boundBy: 2).waitForExistence(timeout: 12))
+        XCTAssertEqual(tiles.count, 3)
+        remote.press(.playPause)
+        XCTAssertTrue(toolbar.waitForNonExistence(timeout: 3))
+        picture("tvDepotWall")
+
+        try serve("depot-wartet")
+        XCTAssertTrue(waits.waitForExistence(timeout: 12))
+        XCTAssertEqual(app.buttons["grid.group"].label, "Depot")
+        XCTAssertTrue(app.buttons["grid.all"].exists)
+        picture("tvDepotWaits")
+        app = try open()
+        XCTAssertTrue(waits.waitForExistence(timeout: 12))
+        XCTAssertEqual(app.buttons["grid.group"].label, "Depot")
+
+        try serve("depot")
+        XCTAssertTrue(tiles.element(boundBy: 2).waitForExistence(timeout: 12))
+        XCTAssertFalse(waits.exists)
+        XCTAssertTrue(toolbar.waitForNonExistence(timeout: 3))
+        picture("tvDepotBack")
+        press("grid.tile.OMIKRON", after: [.down])
+        XCTAssertTrue(app.buttons["tv.back"].waitForExistence(timeout: 5))
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+
+        // Auch der Einzelchart bleibt mit seinem Namen stehen, und Zurück
+        // führt ins Raster.
+        try serve("depot-wartet")
+        XCTAssertTrue(waits.waitForExistence(timeout: 12))
+        XCTAssertTrue(name.exists)
+        XCTAssertTrue(plot.exists)
+        picture("tvDepotChartWaits")
+        app = try open()
+        XCTAssertTrue(waits.waitForExistence(timeout: 12))
+        XCTAssertTrue(name.exists)
+        XCTAssertTrue(plot.exists)
+        try serve("depot")
+        XCTAssertTrue(waits.waitForNonExistence(timeout: 12))
+        XCTAssertTrue(name.exists)
+        XCTAssertTrue(plot.exists)
+        remote.press(.menu)
+        XCTAssertTrue(tiles.element(boundBy: 2).waitForExistence(timeout: 12))
+        remote.press(.menu)
+        XCTAssertTrue(toolbar.waitForExistence(timeout: 5))
+        remote.press(.menu)
+        XCTAssertTrue(app.buttons["watchlist.OMIKRON"].waitForExistence(timeout: 5))
     }
 }

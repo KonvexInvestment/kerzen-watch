@@ -4,6 +4,8 @@ import Foundation
 /// Lokale Vorschau auf einem Watch-Simulator ohne gekoppeltes iPhone.
 enum WatchPreview {
     static let enabled = has("-LocalWatchTest")
+    /// Zeigt die Ansichten wie bei gesenktem Handgelenk.
+    static let lowered = has("-PreviewWristDown")
 
     static func has(_ argument: String) -> Bool { CommandLine.arguments.contains(argument) }
 
@@ -39,8 +41,9 @@ enum WatchPreview {
             }
         }
         let rows = names.enumerated().map { n, name in
+            // ALFA hat einen Vorbörsenkurs, der nicht in den Kerzen steht.
             Quote(id: name, name: has("-PreviewLong") ? long[name] ?? name : name,
-                  price: PriceFormat(tick: 0.01).text(data[n].last?.close ?? 0),
+                  price: PriceFormat(tick: 0.01).text((data[n].last?.close ?? 0) + (n == 0 ? 1.5 : 0)),
                   change: n == 4 ? "verz." : n.isMultiple(of: 2) ? "+1.25%" : "-0.81%",
                   stale: n == 5, spark: [], performance: [], open: n == 0 ? [.five] : [])
         }

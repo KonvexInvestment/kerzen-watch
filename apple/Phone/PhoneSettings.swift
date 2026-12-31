@@ -6,6 +6,7 @@ struct PhoneSettings: View {
     @AppStorage("appearance") private var appearance = Appearance.dark
     @AppStorage("showSparks") private var sparks = true
     @AppStorage("watch.order") private var order = WatchOrder.original
+    @AppStorage(KeepsScreenOn.key) private var awake = false
     @AppStorage("chart.style") private var plot = PlotType.candles
     @State private var confirm = false
     @State private var refreshing = false
@@ -39,7 +40,7 @@ struct PhoneSettings: View {
                 }
                 Button("Abbrechen", role: .cancel) {}
             } message: {
-                Text("Favoriten, Zeichnungen und Chartverlauf werden auf diesem Gerät gelöscht. Für die nächste Kopplung brauchst du einen neuen Code vom Mac.")
+                Text("Zeichnungen, Favoriten, Verlauf und die Siri-Auswahl werden auf diesem Gerät gelöscht. Für die nächste Kopplung brauchst du einen neuen Code vom Mac.")
             }
         }
         .preferredColorScheme(appearance.scheme)
@@ -56,6 +57,14 @@ struct PhoneSettings: View {
                 ForEach(WatchOrder.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .tint(Ink.muted)
+            Toggle(isOn: $awake) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Bildschirm anlassen")
+                    Text("Gilt im Raster und im Vollbild. Das kostet Akku.")
+                        .font(.footnote).foregroundStyle(Ink.muted)
+                }
+            }
+            .accessibilityIdentifier("settings.awake")
         } header: {
             SettingsTitle("Darstellung")
         }

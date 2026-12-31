@@ -79,6 +79,8 @@ struct Quote: Identifiable, Codable, Sendable {
     var delayed: Bool { change == "verz." }
     var weekend: Bool { price.hasPrefix("~") }
     var priceText: String { price == "..." ? "…" : price }
+    /// Der Mac schickt hier auch „...“, „kein Abo“ oder „n. def.“.
+    var hasPrice: Bool { price.contains(where: \.isNumber) }
 
     func compact() -> Quote {
         Quote(id: id, name: name, price: price, change: change, stale: stale, spark: [],
@@ -102,6 +104,9 @@ struct QuoteSection: Identifiable, Sendable {
 struct DeviceInfo: Codable, Sendable {
     let number: Int
     let depot: Bool
+    /// Der Mac hat das Depot seit seinem Start noch nicht vollständig geladen.
+    /// Ältere Macs lassen das Feld aus.
+    var depotPending: Bool? = nil
 
     var title: String { "Gerät \(number) · Depot \(depot ? "freigegeben" : "aus")" }
 }
@@ -109,15 +114,17 @@ struct DeviceInfo: Codable, Sendable {
 struct Snapshot: Codable, Sendable {
     let version: Int
     let at: Int64
-    let groups: [Group]
+    var groups: [Group]
     let rows: [Quote]
     let chart: Series?
-    let note: String?
+    var note: String?
     // Ältere Macs lassen das Feld aus. Ein leeres Array kündigt Raster-Unterstützung an.
     var grid: [Series]? = nil
     // Nur in der kompakten Übertragung vom iPhone zur gekoppelten Watch.
     // nil lässt ältere iPhones und vorübergehend gesperrte Daten erkennen.
     var watchFavorites: [String]? = nil
+    /// Ebenso, weil die Uhr dabei keine Geräteangaben bekommt.
+    var watchDepotPending: Bool? = nil
     var device: DeviceInfo? = nil
 
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
@@ -129,6 +136,30 @@ struct Snapshot: Codable, Sendable {
     var depotSymbols: [String] {
         groups.first(where: { $0.title == "Depot" })?.symbols ?? []
     }
+
+    /// Das Depot ist freigegeben, aber der Mac wartet noch auf die TWS. Der Mac
+    /// lässt leere Gruppen weg; ein leeres „Depot“ setzt nur `checked` ein. So
+    /// behalten alle Ansichten die gewählte Gruppe.
+    var depotPending: Bool {
+        device?.depot == true && device?.depotPending == true || watchDepotPending == true
+            || groups.contains { $0.title == "Depot" && $0.symbols.isEmpty }
+    }
+
+    /// Ob Auswahl und Gespeichertes zu einem Symbol bleiben dürfen. Solange
+    /// das Depot aussteht, belegt eine fehlende Zeile keinen Entzug.
+    func keeps(_ symbol: String) -> Bool {
+        depotPending || quote(for: symbol) != nil
+    }
+
+    /// Ist die Ansicht nur leer, weil das Depot aussteht?
+    func awaitsDepot(_ scope: WatchScope, favorites: Set<String>) -> Bool {
+        guard depotPending else { return false }
+        if scope == .favorites { return favorites.contains { quote(for: $0) == nil } }
+        return scope.group == "Depot"
+    }
+
+    static let depotWaits = "Depot wartet auf die TWS"
+    static let depotHint = "Sobald die TWS am Mac verbunden ist, erscheinen deine Depotwerte hier von selbst."
 
     /// Depot zuerst, übrige Titel in der gewohnten Reihenfolge. In einer
     /// ausgewählten eigenen Gruppe bleiben auch deren Depotwerte sichtbar.
@@ -152,7 +183,7 @@ struct Snapshot: Codable, Sendable {
 
     func compactList() -> Snapshot {
         Snapshot(version: version, at: at, groups: groups, rows: rows.map { $0.compact() },
-                 chart: nil, note: nil)
+                 chart: nil, note: nil, watchDepotPending: depotPending ? true : nil)
     }
 
     /// Falls iOS bei gesperrtem Telefon die Sterne nicht lesen konnte,
@@ -184,7 +215,18 @@ struct Snapshot: Codable, Sendable {
               Set(rows.map(\.id)).count == rows.count,
               chart.map({ $0.valid && $0.selection == selection && quote(for: $0.id) != nil }) ?? true
         else { throw ConnectionError.invalidData }
-        return self
+        return waitingForDepot(selection)
+    }
+
+    private func waitingForDepot(_ selection: Selection?) -> Snapshot {
+        guard depotPending else { return self }
+        var copy = self
+        if !groups.contains(where: { $0.title == "Depot" }) {
+            copy.groups.insert(Group(title: "Depot", symbols: []), at: 0)
+        }
+        // Der Mac meldet den Titel sonst als nicht mehr verfügbar.
+        if selection.map({ quote(for: $0.symbol) == nil }) ?? rows.isEmpty { copy.note = Self.depotWaits }
+        return copy
     }
 
     /// Exakte Treffer vor Präfixen und Teiltreffern, bei Gleichstand Mac-Reihenfolge.

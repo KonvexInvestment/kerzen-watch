@@ -224,17 +224,31 @@ async fn handle(
     }
     let (tx, rx) = oneshot::channel();
     query.include_depot = include_depot;
+    query.device = number;
     post(Event::Read(query, tx));
-    let Ok(Ok(mut snapshot)) = timeout(Duration::from_secs(3), rx).await else {
+    let answer = timeout(Duration::from_secs(3), rx).await;
+    // Während der Mac die Kurse zusammenstellte, kann er das Gerät getrennt
+    // oder ihm das Depot entzogen haben. Der Schlüssel entscheidet, die
+    // Nummer kann schon wieder vergeben sein.
+    {
+        let Ok(auth) = access.lock() else {
+            return empty(Status::SERVICE_UNAVAILABLE);
+        };
+        if !auth.authorized(token) {
+            return empty(Status::UNAUTHORIZED);
+        }
+        if include_depot && !auth.allows_depot(token) {
+            return empty(Status::FORBIDDEN);
+        }
+    }
+    let Ok(Ok(mut snapshot)) = answer else {
         return empty(Status::SERVICE_UNAVAILABLE);
     };
     snapshot.device = Some(super::DeviceInfo {
         number,
         depot: include_depot,
+        depot_pending: snapshot.depot_pending,
     });
-    if include_depot && !access.lock().is_ok_and(|auth| auth.allows_depot(token)) {
-        return empty(Status::FORBIDDEN);
-    }
     let gzip = request
         .headers()
         .get_all(ACCEPT_ENCODING)
@@ -250,7 +264,78 @@ async fn handle(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream};
+
+    fn request(addr: SocketAddr, route: &str, user: &str, authorization: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(stream, "{route} HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: {user}\r\nAuthorization: {authorization}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut result = String::new();
+        stream.read_to_string(&mut result).unwrap();
+        result
+    }
+
+    /// Das Trennen wirkt auch auf eine Anfrage, deren Kurse der Mac gerade
+    /// zusammenstellt, selbst wenn der Platz schon wieder belegt ist.
+    #[test]
+    fn revoking_a_device_stops_its_running_request_but_not_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut auth = Access::new(temp.path().join("mobil.json"), "owner");
+        let pair = |auth: &mut Access| {
+            let now = Instant::now();
+            auth.issue(now).unwrap();
+            let code = auth.challenge(now).unwrap().0.to_owned();
+            let token = auth.pair(code.as_bytes(), now).unwrap().unwrap();
+            format!("Bearer {token}")
+        };
+        let bearers = [pair(&mut auth), pair(&mut auth), pair(&mut auth)];
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let server = Server::start(listener, auth, move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let start = |bearer: &String| {
+            let bearer = bearer.clone();
+            std::thread::spawn(move || request(addr, "GET /v1/snapshot", "owner", &bearer))
+        };
+        let next = || match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(Event::Read(query, reply)) => (query, reply),
+            other => panic!("{other:?}"),
+        };
+        let answer = |query: &Query, reply: oneshot::Sender<Snapshot>| {
+            let list = crate::watchlist::Watchlist::standard();
+            let _ = reply.send(super::super::overview(&list, std::iter::empty(), query).0);
+        };
+        for (device, renewed) in [(1, false), (2, true)] {
+            let caller = start(&bearers[device - 1]);
+            let (query, reply) = next();
+            assert_eq!(query.device, device);
+            {
+                let mut auth = server.access.lock().unwrap();
+                auth.revoke(device).unwrap();
+                if renewed {
+                    pair(&mut auth);
+                }
+            }
+            answer(&query, reply);
+            let result = caller.join().unwrap();
+            assert!(result.starts_with("HTTP/1.1 401"), "{result}");
+            assert!(!result.contains("SPY"));
+        }
+        let caller = start(&bearers[2]);
+        let (query, reply) = next();
+        answer(&query, reply);
+        let result = caller.join().unwrap();
+        assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+        assert!(result.contains(r#""device":{"number":3,"#));
+        for bearer in &bearers[..2] {
+            assert!(request(addr, "GET /v1/snapshot", "owner", bearer).starts_with("HTTP/1.1 401"));
+        }
+    }
 
     #[test]
     fn compress_only_requested_market_data_and_keep_prices_exact() {
@@ -307,29 +392,26 @@ mod tests {
         let code = auth.challenge(now).unwrap().0.to_owned();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = Server::start(listener, auth, |event| {
+        let reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let known = reported.clone();
+        let server = Server::start(listener, auth, move |event| {
             if let Event::Read(query, reply) = event {
                 let mut list = crate::watchlist::Watchlist::standard();
-                list.set_depot(&[kw_core::holdings::DepotTarget {
-                    currency: None,
-                    label: "ALFA".into(),
-                    key: kw_core::holdings::DepotKey::Symbol("ALFA".into()),
-                    con_id: Some(12),
-                }]);
+                if known.load(std::sync::atomic::Ordering::SeqCst) {
+                    list.set_depot(&[kw_core::holdings::DepotTarget {
+                        currency: None,
+                        label: "ALFA".into(),
+                        key: kw_core::holdings::DepotKey::Symbol("ALFA".into()),
+                        con_id: Some(12),
+                    }]);
+                }
                 let (data, _) = super::super::overview(&list, std::iter::empty(), &query);
                 let _ = reply.send(data);
             }
         })
         .unwrap();
         let call = |route: &str, user: &str, authorization: &str| {
-            let mut stream = TcpStream::connect(addr).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            write!(stream, "{route} HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: {user}\r\nAuthorization: {authorization}\r\nContent-Length: 0\r\n\r\n").unwrap();
-            let mut result = String::new();
-            stream.read_to_string(&mut result).unwrap();
-            result
+            request(addr, route, user, authorization)
         };
         let get = "GET /v1/snapshot";
         let pair = "POST /v1/pair";
@@ -386,8 +468,14 @@ mod tests {
         );
         server.access.lock().unwrap().toggle_depot_for(1).unwrap();
         assert!(call("GET /v1/positions", "owner", &bearer).starts_with("HTTP/1.1 404"));
+        // Vor der ersten Meldung der TWS: freigegeben, aber noch nicht geladen.
+        let early = call(get, "owner", &bearer);
+        assert!(early.contains(r#""device":{"number":1,"depot":true,"depotPending":true}"#));
+        assert!(!early.contains("Depot\""));
+        reported.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = call(get, "owner", &bearer);
         assert!(result.contains("Depot") && result.contains("ALFA"));
+        assert!(!result.contains("depotPending"));
         for key in [
             "pnl", "quantity", "avg_cost", "holdings", "account", "con_id",
         ] {

@@ -425,6 +425,17 @@ pub fn depot_targets(holdings: &[Holding]) -> Vec<DepotTarget> {
     out
 }
 
+/// Fehlt in [`depot_targets`] noch eine Zeile, weil der Basiswert einer Option
+/// erst nachgeschlagen wird? Dann ist die Gruppe „Depot“ noch nicht vollständig.
+pub fn depot_incomplete(holdings: &[Holding]) -> bool {
+    holdings.iter().any(|h| {
+        h.quantity != 0.0
+            && h.quantity.is_finite()
+            && h.needs_underlying()
+            && depot_key(h).is_none()
+    })
+}
+
 /// Stückzahl mit Vorzeichen, ganze Zahlen ohne Stellen: `-2`, `+100`,
 /// `+0.5`.
 fn quantity_text(q: f64) -> String {
@@ -1181,6 +1192,11 @@ mod tests {
                 target(DepotKey::Contract(500), "VX", Some(500)),
             ]
         );
+        // Nur die Option auf einen Future ohne Basiswert fehlt noch. Bei `QQQ`
+        // steht die Zeile auch ohne ihn fest.
+        assert!(depot_incomplete(&holdings));
+        assert!(!depot_incomplete(&holdings[..7]));
+        assert!(!depot_incomplete(&[fop(22, Right::Put, 5500.0, 0.0, None)]));
     }
 
     #[test]

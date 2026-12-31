@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 @MainActor @Observable
 final class Reader {
@@ -27,13 +30,18 @@ final class Reader {
     @ObservationIgnored private var source: UUID?
     @ObservationIgnored private var lastSave: Date?
     @ObservationIgnored private var savedSelection: Selection?
+    @ObservationIgnored private var unsaved = false
     @ObservationIgnored private var generation = 0
 
     #if os(iOS)
     @ObservationIgnored private let library = DeviceLibrary()
     private(set) var history = ChartHistory()
+    @ObservationIgnored private var historyUnsaved = false
     private(set) var drawings = DrawingBook()
+    @ObservationIgnored private var historyLoaded = false
     @ObservationIgnored private var drawingsLoaded = false
+    /// Der Start hat bei gesperrtem Gerät angehalten und läuft nach dem Entsperren neu.
+    @ObservationIgnored private var waiting = false
     var route: SymbolRoute?
     @ObservationIgnored private var refreshEnd: AsyncStream<Void>.Continuation?
     #elseif os(tvOS)
@@ -42,9 +50,23 @@ final class Reader {
 
     #if !os(watchOS)
     private(set) var favorites: Set<String> = []
+    @ObservationIgnored private var favoritesLoaded = false
     var storageWarning = false
     private(set) var link: Link?
     var pairing: Pairing?
+    #endif
+
+    #if os(iOS)
+    init() {
+        // Eine angehaltene App erfährt vom Entsperren nichts. Dann holt das
+        // Aktivwerden alles nach.
+        for name in [UIApplication.protectedDataDidBecomeAvailableNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.unlocked() }
+            }
+        }
+    }
     #endif
 
     var current: Quote? { snapshot?.quote(for: selection?.symbol) }
@@ -53,11 +75,15 @@ final class Reader {
         if let recent = history.latest(symbol: quote.id) { return recent.id }
         #endif
         #if os(watchOS)
-        if let lastChart, lastChart.series.id == quote.id { return lastChart.series.selection }
+        let chosen = UserDefaults.standard.string(forKey: "watch.interval").flatMap(Interval.init(rawValue:))
+        return quote.choice(keeping: chosen, saved: lastChart?.series.selection)
         #else
-        if cached, let lastChart, lastChart.series.id == quote.id { return lastChart.series.selection }
+        #if os(tvOS)
+        if let chosen = selection?.interval ?? TVMemory.load()?.interval { return quote.choice(keeping: chosen) }
         #endif
+        if cached, let lastChart, lastChart.series.id == quote.id { return lastChart.series.selection }
         return quote.initial
+        #endif
     }
     var defaultSelection: Selection? {
         guard selection == nil else { return nil }
@@ -77,7 +103,8 @@ final class Reader {
             return saved
         }
         #endif
-        guard cached, let lastChart, lastChart.series.selection == selection else { return nil }
+        guard let lastChart, lastChart.series.selection == selection,
+              cached || (snapshot?.depotPending == true && current == nil) else { return nil }
         return lastChart
     }
     var showingSavedChart: Bool { fallback != nil }
@@ -99,7 +126,12 @@ final class Reader {
 
     var interval: Interval {
         get { selection?.interval ?? .five }
-        set { selection?.interval = newValue }
+        set {
+            selection?.interval = newValue
+            #if os(watchOS)
+            UserDefaults.standard.set(newValue.rawValue, forKey: "watch.interval")
+            #endif
+        }
     }
 
     func retry() { revision &+= 1 }
@@ -120,7 +152,13 @@ final class Reader {
         do {
             link = try Vault.load()
             source = link?.id
-        } catch { self.error = .keychain }
+            error = nil
+        } catch {
+            self.error = .keychain
+            #if os(iOS)
+            if waitForUnlock() { return }
+            #endif
+        }
         if link == nil {
             loaded = true
             return
@@ -133,23 +171,23 @@ final class Reader {
         }
         #if os(iOS)
         if let source {
-            (favorites, history) = await library.load(source: source)
-            await loadDrawings(source: source)
-            // Übernahme des letzten Charts aus älteren App-Versionen.
-            let migrated = lastChart != nil
-            if let lastChart, history.chart(for: lastChart.id) == nil { history.record(lastChart) }
-            let removed = snapshot.map { history.retain(Set($0.rows.map(\.id))) } ?? false
-            if migrated || removed {
-                do { try await library.save(history, source: source) } catch { storageWarning = true }
+            await loadLibrary(source: source)
+            if !(favoritesLoaded && historyLoaded && drawingsLoaded) {
+                if waitForUnlock() { return }
+                // Während des Ladens entsperrt.
+                await loadLibrary(source: source)
             }
-            self.lastChart = history.entries.first
         }
         #elseif os(tvOS)
-        if let source { favorites = await library.loadFavorites(source: source) ?? [] }
+        if let source { await loadFavorites(source: source) }
         // Optionaler Start direkt in einem Raster. Es werden ausschließlich
         // bereits freigegebene Zeilen derselben Kopplung verwendet.
         let defaults = UserDefaults.standard
-        if let size = ChartGridSize(rawValue: defaults.integer(forKey: "tv.startGrid")),
+        if let saved = TVMemory.load() {
+            // Ohne Startargument steht wieder die letzte Chartwand.
+            television = saved.layout(in: snapshot, favorites: favorites)
+            selection = saved.selection(for: television, in: snapshot)
+        } else if let size = ChartGridSize(rawValue: defaults.integer(forKey: "tv.startGrid")),
            ChartGridSize.television.contains(size), let snapshot, snapshot.grid != nil,
            let first = snapshot.sections().first?.rows.first {
             let period = defaults.string(forKey: "tv.startInterval").flatMap(Interval.init(rawValue:))
@@ -243,6 +281,7 @@ final class Reader {
     private func reset() {
         #if os(tvOS)
         television = TVLayout()
+        TVMemory.clear()
         savedGrid = nil
         #else
         grid = nil
@@ -258,11 +297,13 @@ final class Reader {
         cached = true
         fetching = false
         favorites = []
+        favoritesLoaded = false
         #if os(iOS)
         refreshEnd?.finish()
         do { try DriveStore.clear() } catch { storageWarning = true }
         route = nil
         history = ChartHistory()
+        historyLoaded = false
         drawings = DrawingBook()
         drawingsLoaded = false
         if let link { PhoneBridge.shared.publish(nil, from: link) }
@@ -271,40 +312,50 @@ final class Reader {
     }
     #endif
 
-    private func remember(_ value: Snapshot, id: UUID) async {
-        let due = savedSelection != value.chart?.selection
-            || lastSave.map({ Date.now.timeIntervalSince($0) >= 20 }) ?? true
+    private func remember(_ value: Snapshot) async {
+        // Ein neuer Chart zählt erst mit Kerzen, sonst fehlte er bis zum
+        // nächsten regulären Speichern.
+        let opened = value.chart.flatMap { $0.bars.isEmpty ? nil : $0.selection }
+        var due = SavePlan.due(opened, saved: savedSelection, at: lastSave)
         #if os(iOS)
-        var shouldSave = due
-        let removed = history.retain(Set(value.rows.map(\.id)))
-        let chart = value.chart.flatMap { $0.bars.isEmpty ? nil : SavedChart(at: value.at, series: $0) }
-        if let chart {
-            shouldSave = shouldSave || history.entries.first?.id != chart.id
-            history.record(chart)
+        let removed = history.retain(in: value)
+        if let series = value.chart, opened != nil {
+            due = due || history.entries.first?.id != opened
+            history.record(SavedChart(at: value.at, series: series))
         }
-        shouldSave = shouldSave || removed
+        due = due || removed
+        historyUnsaved = historyUnsaved || opened != nil || removed
         #elseif os(tvOS)
         let progress = GridProgress(grid, snapshot: value)
-        let shouldSave = due || savedGrid != progress
+        due = due || savedGrid != progress
         savedGrid = progress
-        #else
-        let shouldSave = due
         #endif
-        guard shouldSave else { return }
-        savedSelection = value.chart?.selection
+        unsaved = true
+        guard due else { return }
+        savedSelection = opened
         lastSave = .now
+        await store()
+    }
+
+    private func store() async {
+        guard unsaved, let source, let snapshot else { return }
+        unsaved = false
         #if os(iOS)
         // Kein zweites Archiv in der Listendatei. Beim Listenabruf allein
         // muss das wesentlich größere Chartarchiv nicht neu geschrieben werden.
-        if chart != nil || removed {
-            do { try await library.save(history, source: id) } catch { storageWarning = true }
+        if historyUnsaved {
+            historyUnsaved = false
+            do { try await library.save(history, source: source) } catch {
+                historyUnsaved = true
+                storageWarning = true
+            }
         }
-        guard source == id, snapshot?.at == value.at else { return }
-        await cache.save(value.withoutChart, source: id)
+        guard self.source == source, self.snapshot?.at == snapshot.at else { return }
+        await cache.save(snapshot.withoutChart, source: source)
         #elseif os(tvOS)
-        await cache.save(value, source: id, previous: lastChart, progress: progress)
+        await cache.save(snapshot, source: source, previous: lastChart, progress: savedGrid)
         #else
-        await cache.save(value, source: id, previous: lastChart)
+        await cache.save(snapshot, source: source, previous: lastChart)
         #endif
     }
 
@@ -323,9 +374,22 @@ final class Reader {
     #endif
 
     #if !os(watchOS)
+    private func loadFavorites(source: UUID) async {
+        let saved = await library.loadFavorites(source: source)
+        guard source == self.source, !favoritesLoaded, let saved else { return }
+        favorites = saved
+        favoritesLoaded = true
+    }
+
     func toggleFavorite(_ id: String) async {
         guard let source, snapshot?.quote(for: id) != nil else { return }
-        if !favorites.insert(id).inserted { favorites.remove(id) }
+        // Es gilt der sichtbare Stern: Kommt die Liste erst jetzt dazu, darf
+        // das Setzen keinen gespeicherten entfernen.
+        let add = !favorites.contains(id)
+        if !favoritesLoaded { await loadFavorites(source: source) }
+        guard source == self.source else { return }
+        guard favoritesLoaded else { storageWarning = true; return }
+        if add { favorites.insert(id) } else { favorites.remove(id) }
         do { try await library.save(favorites, source: source) } catch { storageWarning = true }
         #if os(iOS)
         guard link?.id == source else { return }
@@ -335,13 +399,61 @@ final class Reader {
     #endif
 
     #if os(iOS)
+    /// Wecken Watch oder Siri die App bei gesperrtem iPhone, sind die Dateien nicht
+    /// lesbar. Was fehlt, bleibt unbekannt und wird nach dem Entsperren geladen.
+    private func loadLibrary(source: UUID) async {
+        if !favoritesLoaded {
+            await loadFavorites(source: source)
+            // Bis hierher bekam die Uhr eine Liste ohne Angabe zu den Sternen.
+            if loaded, favoritesLoaded, source == self.source, let snapshot {
+                PhoneBridge.shared.publish(snapshot, from: link, favorites: favorites, force: true)
+            }
+        }
+        if !historyLoaded { await loadHistory(source: source) }
+        if !drawingsLoaded { await loadDrawings(source: source) }
+    }
+
+    private func loadHistory(source: UUID) async {
+        let saved = await library.loadHistory(source: source)
+        guard source == self.source, !historyLoaded, let saved else { return }
+        // Übernahme des letzten Charts aus älteren App-Versionen.
+        let added = lastChart != nil || !history.entries.isEmpty
+        history.add(older: saved)
+        historyLoaded = true
+        if let lastChart, history.chart(for: lastChart.id) == nil { history.record(lastChart) }
+        let removed = snapshot.map { history.retain(in: $0) } ?? false
+        lastChart = history.entries.first
+        if added || removed {
+            do { try await library.save(history, source: source) } catch { storageWarning = true }
+        }
+    }
+
+    /// Solange das Gerät gesperrt ist, sieht niemand die App. Dann wartet der Start,
+    /// statt leere Listen oder den Kopplungsbildschirm bereitzulegen.
+    private func waitForUnlock() -> Bool {
+        waiting = !UIApplication.shared.isProtectedDataAvailable
+        return waiting
+    }
+
+    private func unlocked() async {
+        if waiting {
+            waiting = false
+            await prepare()
+        } else if loaded, link == nil, error == .keychain, (try? Vault.load()) != nil {
+            loaded = false
+            await prepare()
+        } else if loaded, let source {
+            await loadLibrary(source: source)
+        }
+    }
+
+    /// Gesperrt ist kein Speicherfehler. Erst eine Änderung, die deshalb
+    /// verfällt, braucht einen Hinweis.
     private func loadDrawings(source: UUID) async {
-        do {
-            let saved = try await library.loadDrawings(source: source)
-            guard source == self.source else { return }
-            drawings = saved
-            drawingsLoaded = true
-        } catch { storageWarning = true }
+        guard let saved = try? await library.loadDrawings(source: source),
+              source == self.source, !drawingsLoaded else { return }
+        drawings = saved
+        drawingsLoaded = true
     }
 
     func editDrawings(_ edit: (inout DrawingBook) -> Void) async {
@@ -349,13 +461,17 @@ final class Reader {
         // Auch beim Start über die Watch unter Gerätesperre darf eine
         // vorübergehend unlesbare Datei nicht überschrieben werden.
         if !drawingsLoaded { await loadDrawings(source: source) }
-        guard source == self.source, drawingsLoaded else { return }
+        guard source == self.source else { return }
+        guard drawingsLoaded else { storageWarning = true; return }
         edit(&drawings)
         do { try await library.save(drawings, source: source) } catch { storageWarning = true }
     }
 
     func removeSaved(_ selection: Selection?) async {
         guard let source else { return }
+        if !historyLoaded { await loadHistory(source: source) }
+        guard source == self.source else { return }
+        guard historyLoaded else { storageWarning = true; return }
         if let selection { history.remove(selection) }
         else { history = ChartHistory() }
         lastChart = history.entries.first
@@ -370,6 +486,8 @@ final class Reader {
         generation &+= 1
         fetching = false
         cached = true
+        // Im Hintergrund kann das System die App jederzeit beenden.
+        Task { await store() }
     }
 
     /// Die View bindet den Task an Szene, Auswahl und Wiederholungswunsch.
@@ -426,17 +544,17 @@ final class Reader {
                 failures = 0
                 #if os(iOS)
                 refreshEnd?.finish()
-                PhoneBridge.shared.publish(value, from: link, favorites: favorites, force: depotRevoked)
+                PhoneBridge.shared.publish(value, from: link, favorites: favoritesLoaded ? favorites : nil, force: depotRevoked)
                 if depotRevoked {
                     let allowed = Set(value.rows.map(\.id))
                     await editDrawings { $0.retain(allowed) }
                     guard cycle == generation, source == id else { return }
                 }
                 #endif
-                if let wanted, value.quote(for: wanted.symbol) == nil {
+                if let wanted, !value.keeps(wanted.symbol) {
                     selection = nil
                 }
-                await remember(value, id: id)
+                await remember(value)
                 #if os(iOS)
                 if (depotRevoked || titlesChanged) && source == id { DriveStore.changed() }
                 #endif

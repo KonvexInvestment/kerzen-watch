@@ -45,13 +45,30 @@ final class PhoneTests: XCTestCase {
     /// Listen legen ihre Zeilen erst beim Blättern an.
     private func reach(_ name: String) -> XCUIElement {
         let item = app.descendants(matching: .any)[name].firstMatch
-        for _ in 0..<4 where !(item.exists && item.isHittable) { app.swipeUp() }
+        // In kleinen Schritten ohne Schwung: Im niedrigen Blatt des iPads
+        // liefe ein Wischen über die gesuchte Zeile hinweg.
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        for _ in 0..<12 where !(item.exists && item.isHittable) {
+            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -200)),
+                         withVelocity: .default, thenHoldForDuration: 0.1)
+        }
         XCTAssertTrue(item.waitForExistence(timeout: 8), name)
         return item
     }
     private func tab(_ name: String) {
         if iPad { app.segmentedControls.buttons[name].firstMatch.tap() }
         else { app.tabBars.buttons[name].firstMatch.tap() }
+    }
+
+    /// Stellt den Testserver um. Er liest seine Betriebsart aus der
+    /// Markierungsdatei, denn die Schnittstelle nimmt keine Änderungen an.
+    private func serve(_ mode: String) throws {
+        guard let path = ProcessInfo.processInfo.environment["KW_SIMULATOR_FLAG"] else {
+            throw XCTSkip("Dafür die Markierungsdatei des Testservers angeben.")
+        }
+        try mode.write(toFile: path, atomically: true, encoding: .utf8)
+        // Auch nach einem Fehlschlag, sonst liefe der nächste Test darin weiter.
+        addTeardownBlock { try? "".write(toFile: path, atomically: true, encoding: .utf8) }
     }
 
     private func capture(_ name: String) {
@@ -96,9 +113,9 @@ final class PhoneTests: XCTestCase {
 
     func testCarPlay() throws {
         try start()
+        let hasDepot = app.buttons["scope.Depot"].exists
         let settings = button("board.settings")
         settings.tap()
-        let hasDepot = app.descendants(matching: .any)["settings.device"].firstMatch.label.contains("Depot freigegeben")
         button("settings.drive").tap()
 
         let title = app.navigationBars["Siri & CarPlay"]
@@ -106,10 +123,9 @@ final class PhoneTests: XCTestCase {
         capture("DriveStart")
         setDriveSwitch("drive.voice", on: true)
         button("drive.list").tap()
-        let beta = button("drive.item.BETA")
-        if !beta.isHittable { app.swipeUp() }
         let betaRemove = app.buttons["drive.remove.BETA"].firstMatch
         XCTAssertTrue(betaRemove.waitForExistence(timeout: 4))
+        let beta = reach("drive.item.BETA")
         beta.tap()
         XCTAssertTrue(betaRemove.waitForNonExistence(timeout: 4))
         beta.tap()
@@ -163,9 +179,8 @@ final class PhoneTests: XCTestCase {
             let response = try await definitions.intents[name].makeIntent().run()
             return try response.value
         }
+        let depot = app.buttons["scope.Depot"].exists
         button("board.settings").tap()
-        let info = app.descendants(matching: .any)["settings.device"].firstMatch
-        let depot = info.label.contains("Depot freigegeben")
         button("settings.drive").tap()
 
         setDriveSwitch("drive.voice", on: false)
@@ -371,21 +386,25 @@ final class PhoneTests: XCTestCase {
         try start()
         let settings = button("board.settings")
         settings.tap()
-        let info = app.descendants(matching: .any)["settings.device"].firstMatch
-        XCTAssertTrue(info.waitForExistence(timeout: 5))
-        XCTAssertTrue(info.label.contains("Gerät"))
-        XCTAssertTrue(info.label.contains("Depot"))
+        let awake = app.switches["settings.awake"].firstMatch
+        XCTAssertTrue(awake.waitForExistence(timeout: 5))
+        XCTAssertTrue(awake.label.contains("Akku"))
+        XCTAssertEqual(awake.value as? String, "0")
         capture("Settings")
         button("settings.chart").tap()
         XCTAssertTrue(app.switches["chart.rsi14"].firstMatch.waitForExistence(timeout: 5))
         capture("SettingsChart")
         app.navigationBars.buttons.firstMatch.tap()
-        button("settings.refresh").tap()
         let appearance = app.descendants(matching: .any)["settings.appearance"].firstMatch
         XCTAssertTrue(appearance.waitForExistence(timeout: 5))
         appearance.tap()
         button("Hell").tap()
         capture("SettingsLight")
+        // Auf dem iPad liegt die Verbindung unter dem sichtbaren Teil des Blatts.
+        let info = reach("settings.device")
+        XCTAssertTrue(info.label.contains("Gerät"))
+        XCTAssertTrue(info.label.contains("Depot"))
+        button("settings.refresh").tap()
         button("settings.done").tap()
         XCTAssertTrue(app.buttons["settings.done"].waitForNonExistence(timeout: 5))
         capture("Light")
@@ -486,6 +505,65 @@ final class PhoneTests: XCTestCase {
         }
         button("wall.close").tap()
         XCTAssertTrue(opener.waitForExistence(timeout: 4))
+    }
+
+    /// Der Mac startet neu, während die TWS noch aus ist. `OMIKRON` steht nur
+    /// im Depot, das dieses Gerät als erstes gekoppeltes sehen darf.
+    func testDepotWaitsAfterMacRestart() throws {
+        try serve("depot")
+        try start()
+        button("scope.Depot").tap()
+        button("watchlist.OMIKRON").tap()
+        button("interval.15m").tap()
+        let surface = app.descendants(matching: .any)["chart.surface"].firstMatch
+        XCTAssertTrue(surface.waitForExistence(timeout: 8))
+        let star = button("favorite.toggle")
+        if star.label == "Zu Favoriten" { star.tap() }
+
+        try serve("depot-wartet")
+        let waits = app.staticTexts["Depot wartet auf die TWS"].firstMatch
+        XCTAssertTrue(waits.waitForExistence(timeout: 12))
+        XCTAssertTrue(star.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(surface.exists)
+        XCTAssertTrue(button("interval.15m").isSelected)
+        capture("DepotWaitsChart")
+        button("chart.expand").tap()
+        _ = button("chart.close")
+        capture("DepotWaitsFull")
+        button("chart.close").tap()
+        if !iPad { app.navigationBars.buttons.firstMatch.tap() }
+        XCTAssertTrue(button("scope.Depot").isSelected)
+        XCTAssertTrue(waits.waitForExistence(timeout: 4))
+        capture("DepotWaitsList")
+        tab("Charts")
+        button("library.grid").tap()
+        XCTAssertEqual(button("wall.scope").value as? String, "Depot")
+        XCTAssertTrue(waits.waitForExistence(timeout: 4))
+        capture("DepotWaitsWall")
+        button("wall.close").tap()
+
+        app.terminate()
+        app.launch()
+        _ = button("watchlist.ALFA")
+        tab("Charts")
+        let saved = button("history.OMIKRON.15m")
+        capture("DepotWaitsLibrary")
+        saved.tap()
+        XCTAssertTrue(surface.waitForExistence(timeout: 8))
+        XCTAssertTrue(waits.waitForExistence(timeout: 8))
+
+        try serve("depot")
+        XCTAssertTrue(waits.waitForNonExistence(timeout: 12))
+        XCTAssertEqual(button("favorite.toggle").label, "Aus Favoriten entfernen")
+        XCTAssertTrue(button("interval.15m").isSelected)
+        capture("DepotReturned")
+        button("favorite.toggle").tap()
+
+        // Mit geladenem Depot heißt eine fehlende Zeile wieder: verkauft.
+        try serve("")
+        XCTAssertTrue(app.buttons["favorite.toggle"].waitForNonExistence(timeout: 12) || iPad)
+        tab("Charts")
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 8))
     }
 
     func testDrawingTools() throws {

@@ -53,11 +53,45 @@ fn pane(symbol: &str, interval: BarSize, index: usize) -> Pane {
     p
 }
 
+/// Betriebsart aus dem Inhalt der Markierungsdatei. Leer heißt Normalbetrieb.
+/// Der Test im Simulator schreibt sie um, weil die Schnittstelle nur liest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Normal,
+    /// Mit `OMIKRON`, das nur im Depot steht.
+    Depot,
+    /// Der Mac ist neu gestartet und hat noch keine Positionen.
+    Waiting,
+    /// Dieses Gerät trennen. Danach leert der Testserver die Datei.
+    Revoke(usize),
+}
+
+impl Mode {
+    fn parse(text: &str) -> Self {
+        let text = text.trim();
+        match text {
+            "depot" => Self::Depot,
+            "depot-wartet" => Self::Waiting,
+            _ => text
+                .strip_prefix("trennen ")
+                .and_then(|n| n.parse().ok())
+                .map_or(Self::Normal, Self::Revoke),
+        }
+    }
+}
+
 pub(super) fn example(query: &Query) -> Snapshot {
+    example_in(query, Mode::Normal)
+}
+
+fn example_in(query: &Query, mode: Mode) -> Snapshot {
     let mut list = Watchlist::parse(
         "[Testdaten]\nALFA\nBETA\nGAMMA\nDELTA\nEPSILON\n[Weitere]\nTAU\nZETA\nETA\nOMEGA\n[Raster]\nIOTA\nKAPPA\nLAMBDA\nMU\nNU\nXI\nRHO\nSIGMA\nTHETA\nPHI\nPSI\n",
     );
-    let keys: Vec<String> = list.items().iter().map(|item| item.word()).collect();
+    let mut keys: Vec<String> = list.items().iter().map(|item| item.word()).collect();
+    if mode == Mode::Depot {
+        keys.push("OMIKRON".into());
+    }
     let mut rows = vec![];
     for (i, key) in keys.iter().enumerate() {
         let p = pane(key, BarSize::M5, i);
@@ -103,14 +137,15 @@ pub(super) fn example(query: &Query) -> Snapshot {
         }
     }
     list.set_quotes(rows);
-    list.set_depot(
-        &["ALFA", "GAMMA"].map(|name| kw_core::holdings::DepotTarget {
+    if mode != Mode::Waiting {
+        let held = ["ALFA", "GAMMA", "OMIKRON"].map(|name| kw_core::holdings::DepotTarget {
             currency: None,
             label: name.to_owned(),
             key: kw_core::holdings::DepotKey::Symbol(name.into()),
             con_id: None,
-        }),
-    );
+        });
+        list.set_depot(&held[..if mode == Mode::Depot { 3 } else { 2 }]);
+    }
     let primary = pane("ALFA", BarSize::M5, 0);
     let (mut output, requested) = overview(&list, [&primary].into_iter(), query);
     for item in requested {
@@ -146,6 +181,12 @@ fn mobile_simulator() {
     .unwrap();
     let end = Instant::now() + Duration::from_secs(1800);
     while flag.exists() && Instant::now() < end {
+        let mode = Mode::parse(&std::fs::read_to_string(&flag).unwrap_or_default());
+        if let Mode::Revoke(number) = mode {
+            server.access.lock().unwrap().revoke(number).unwrap();
+            std::fs::write(&flag, "").unwrap();
+            println!("Simulator · Gerät {number} getrennt");
+        }
         {
             let mut auth = server.access.lock().unwrap();
             let now = Instant::now();
@@ -159,7 +200,7 @@ fn mobile_simulator() {
         }
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(server::Event::Read(query, reply)) => {
-                let _ = reply.send(example(&query));
+                let _ = reply.send(example_in(&query, mode));
             }
             Ok(server::Event::PairingChanged) => {
                 let mut auth = server.access.lock().unwrap();

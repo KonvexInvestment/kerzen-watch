@@ -38,6 +38,7 @@ final class PhoneBridge: NSObject, WCSessionDelegate, Sendable {
         Task { @MainActor in self.flush() }
     }
 
+    /// Ohne `favorites` sind die Sterne unbekannt, und die Uhr behält ihre.
     @MainActor
     func publish(_ snapshot: Snapshot?, from link: Link?, favorites: Set<String>? = nil, force: Bool = false) {
         guard WCSession.isSupported() else { return }
@@ -84,6 +85,7 @@ final class PhoneBridge: NSObject, WCSessionDelegate, Sendable {
         do {
             guard let link = try Vault.load() else { return WatchPacket(error: .needsPairing) }
             let value = try await MacClient.snapshot(link: link, selection: request.selection, compact: true)
+            // Bei gesperrtem iPhone `nil`: Die Uhr behält dann ihre Favoriten.
             let stars = await DeviceLibrary().loadFavorites(source: link.id)
             guard try Vault.load()?.id == link.id else { return WatchPacket(error: .needsPairing) }
             return WatchPacket(source: link.id, snapshot: value, favorites: stars)

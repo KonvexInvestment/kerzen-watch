@@ -24,6 +24,9 @@ struct PhoneWall: View {
                 }
             }
             .background(PhoneBackground())
+            // An der Rasterseite, nicht am Stapel: Ein daraus geöffneter
+            // Einzelchart hält den Bildschirm erst im Vollbild an.
+            .keepsScreenOn()
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $detail) {
                 PhoneChart(wide: UIDevice.current.userInterfaceIdiom == .pad)
@@ -114,11 +117,17 @@ struct PhoneWall: View {
             }
             if reader.error != nil { RetryNotice(list: true) }
             if page.rows.isEmpty {
+                let waits = snapshot.awaitsDepot(scope, favorites: reader.favorites)
                 ContentUnavailableView {
-                    Label(scope == .favorites ? "Keine Favoriten" : "Gruppe ist leer",
-                          systemImage: scope == .favorites ? "star" : "square.grid.2x2")
+                    if waits {
+                        Label(Snapshot.depotWaits, systemImage: "clock")
+                    } else {
+                        Label(scope == .favorites ? "Keine Favoriten" : "Gruppe ist leer",
+                              systemImage: scope == .favorites ? "star" : "square.grid.2x2")
+                    }
                 } description: {
-                    Text("Wähle oben eine Gruppe oder markiere Titel in der Watchlist mit dem Stern.")
+                    Text(waits ? Snapshot.depotHint
+                         : "Wähle oben eine Gruppe oder markiere Titel in der Watchlist mit dem Stern.")
                 } actions: {
                     Button("Alle Symbole") { scope = .all }
                 }
@@ -308,5 +317,66 @@ private struct PhoneTile: View {
             }
         }
         .lineLimit(1).minimumScaleFactor(0.63)
+    }
+}
+
+extension View {
+    /// Mit „Bildschirm anlassen“ sperrt sich das Gerät nicht, solange diese
+    /// Ansicht zu sehen und die App aktiv ist.
+    func keepsScreenOn() -> some View { modifier(KeepsScreenOn()) }
+}
+
+struct KeepsScreenOn: ViewModifier {
+    static let key = "screen.awake"
+    @AppStorage(key) private var enabled = false
+
+    func body(content: Content) -> some View {
+        content.background(AwakeMarker(enabled: enabled).accessibilityHidden(true))
+    }
+}
+
+/// Eine leere UIView statt `onAppear` und `onDisappear`: Sie verliert ihr Fenster
+/// auch dann, wenn die ganze Ansicht wegfällt, etwa beim Entzug der Kopplung.
+private struct AwakeMarker: UIViewRepresentable {
+    let enabled: Bool
+
+    func makeUIView(context: Context) -> AwakeView { AwakeView() }
+    func updateUIView(_ view: AwakeView, context: Context) { view.enabled = enabled }
+    static func dismantleUIView(_ view: AwakeView, coordinator: ()) { view.enabled = false }
+}
+
+private final class AwakeView: UIView {
+    private static var screen = ScreenAwake<ObjectIdentifier>()
+    var enabled = false { didSet { if enabled != oldValue { report() } } }
+    private var active = false
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(activated), name: UIScene.didActivateNotification, object: nil)
+        center.addObserver(self, selector: #selector(deactivated), name: UIScene.willDeactivateNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        active = window?.windowScene?.activationState == .foregroundActive
+        report()
+    }
+
+    @objc private func activated(_ note: Notification) { sceneChanged(note, active: true) }
+    @objc private func deactivated(_ note: Notification) { sceneChanged(note, active: false) }
+
+    private func sceneChanged(_ note: Notification, active: Bool) {
+        guard let scene = window?.windowScene, note.object as? UIScene === scene else { return }
+        self.active = active
+        report()
+    }
+
+    private func report() {
+        Self.screen.update(ObjectIdentifier(self), enabled: enabled, visible: window != nil, active: active)
+        UIApplication.shared.isIdleTimerDisabled = Self.screen.isOn
     }
 }

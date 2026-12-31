@@ -31,6 +31,8 @@ for bundle in "$app" "$watch" "$tv" "$widget"; do
 done
 test "$(plutil -extract WKCompanionAppBundleIdentifier raw "$watch/Info.plist")" = \
      "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")"
+# Alle Fenster teilten sich Titel und Abruf, siehe project.yml.
+test "$(plutil -extract UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes raw "$app/Info.plist")" = false
 plutil -extract TVTopShelfImage.TVTopShelfPrimaryImageWide raw "$tv/Info.plist" >/dev/null
 phone_id=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
 test "$(plutil -extract KerzenHostID raw "$widget/Info.plist")" = "$phone_id"

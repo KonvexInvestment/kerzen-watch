@@ -319,10 +319,17 @@ struct OrderMenu: View {
 }
 
 struct EmptyScope: View {
+    @Environment(Reader.self) private var reader
     let scope: WatchScope
 
     var body: some View {
-        if scope == .favorites {
+        if reader.snapshot?.awaitsDepot(scope, favorites: reader.favorites) == true {
+            ContentUnavailableView {
+                Label(Snapshot.depotWaits, systemImage: "clock")
+            } description: {
+                Text(Snapshot.depotHint)
+            }
+        } else if scope == .favorites {
             ContentUnavailableView {
                 Label("Keine Favoriten", systemImage: "star")
             } description: {

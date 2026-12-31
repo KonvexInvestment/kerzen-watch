@@ -40,6 +40,8 @@ mod live;
 mod logger;
 #[cfg(target_os = "macos")]
 mod mobile;
+#[cfg(target_os = "macos")]
+mod nap;
 mod notify;
 mod pace;
 mod pane;

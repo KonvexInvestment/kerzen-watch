@@ -13,20 +13,34 @@ const LEFT: i64 = PAD - 10;
 /// Reichlich geschätzter Vorschub je Zeichen in [`Face::Body`], logisch.
 const BODY_ADVANCE: f64 = 7.1;
 
+/// Zeile der Geräteliste. Nach dem Trennen haben die Nummern Lücken.
+struct Device {
+    number: usize,
+    name: Option<&'static str>,
+    depot: bool,
+}
+
+impl Device {
+    fn title(&self) -> String {
+        match self.name {
+            Some(name) => format!("{name} · Gerät {}", self.number),
+            None => format!("Gerät {}", self.number),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     host: String,
-    devices: usize,
+    devices: Vec<Device>,
     keep_awake: bool,
-    depot: bool,
-    grants: Vec<(Option<&'static str>, bool)>,
     device_page: Option<usize>,
     code: Option<String>,
     qr: Option<Rc<qrcodegen::QrCode>>,
     notice: Option<&'static str>,
     starting: bool,
     remembered: bool,
-    confirm: bool,
+    confirm: Option<Scope>,
 }
 
 impl Mobile {
@@ -43,13 +57,16 @@ impl Mobile {
             && let Ok(access) = s.server.access.lock()
         {
             p.host = s.tunnel.host.clone();
-            p.devices = access.count();
-            p.keep_awake = access.keep_awake();
-            p.depot = access.shares_depot();
-            p.device_page = self.device_page;
-            p.grants = (1..=p.devices)
-                .map(|n| (access.platform(n), access.depot_for(n)))
+            p.devices = access
+                .numbers()
+                .map(|number| Device {
+                    number,
+                    name: access.platform(number),
+                    depot: access.depot_for(number),
+                })
                 .collect();
+            p.keep_awake = access.keep_awake();
+            p.device_page = self.device_page;
             p.code = access
                 .challenge(Instant::now())
                 .map(|(code, _)| code.to_owned());
@@ -69,24 +86,42 @@ fn button(c: &mut Canvas, rect: UiBox, text: &str, command: Command, control: Co
 /// Rechte Seite einer Zeile.
 enum Side {
     Switch(bool),
+    /// Schalter mit eigener Aufschrift, weil die Zeile das Gerät nennt.
+    Depot(bool),
     /// Führt weiter, davor ein kurzer Stand.
     More(String),
 }
 
-/// Zeile über die ganze Breite: Aufschrift, wenn Platz ist mit Erklärung,
-/// rechts Schalter oder Stand.
-fn row(c: &mut Canvas, (y, h): (i64, i64), label: &str, note: &str, side: &Side, command: Command) {
-    let w = c.width;
+/// Zeile von `w` Breite: Aufschrift, wenn Platz ist mit Erklärung, rechts
+/// Schalter oder Stand.
+fn row(
+    c: &mut Canvas,
+    (y, w, h): (i64, i64, i64),
+    label: &str,
+    note: &str,
+    side: &Side,
+    command: Command,
+) {
     let rect = (PAD - 8, y, w - 2 * PAD + 16, h);
     if c.target(rect, Action::Mobile(command)) {
         c.area(rect, Ink::HoverBack, ui::ROW_RADIUS);
     }
     let end = w - PAD;
     let taken = match side {
-        Side::Switch(on) => {
+        Side::Switch(on) | Side::Depot(on) => {
             let r = c.rect((end - 32, y, 32, h));
             ui::switch(c.scene, r, c.scale, *on);
-            40
+            if matches!(side, Side::Depot(_)) {
+                c.text(
+                    (end - 74, y, 36, h),
+                    "Depot",
+                    Face::Caption,
+                    TextStyle::Normal,
+                );
+                82
+            } else {
+                40
+            }
         }
         Side::More(state) => {
             c.text((end - 86, y, 70, h), state, Face::Button, TextStyle::Normal);
@@ -168,8 +203,8 @@ impl Panel {
             return;
         }
         let bottom = h - 49;
-        if self.confirm {
-            self.draw_confirm(c, bottom);
+        if let Some(scope) = self.confirm {
+            self.draw_confirm(c, scope, bottom);
             return;
         }
         if let Some(page) = self.device_page {
@@ -197,7 +232,7 @@ impl Panel {
         }
         if self.code.is_some() {
             self.draw_code(c, start, end);
-        } else if self.devices > 0 {
+        } else if !self.devices.is_empty() {
             self.draw_access(c, start, end);
         } else {
             self.draw_steps(c, start, end);
@@ -223,7 +258,7 @@ impl Panel {
                 c,
                 (LEFT, bottom, 96, 32),
                 "Alle trennen",
-                Command::Revoke,
+                Command::Revoke(Scope::All),
                 Control::Danger,
             );
         }
@@ -412,7 +447,7 @@ impl Panel {
         let full = c.width - 2 * PAD;
         let mut y = start.unwrap_or(74);
         if start.is_none() {
-            let title = match self.devices {
+            let title = match self.devices.len() {
                 1 => "1 Gerät verbunden".to_owned(),
                 n => format!("{n} Geräte verbunden"),
             };
@@ -433,16 +468,16 @@ impl Panel {
             c.area((1, y, c.width - 2, 1), Ink::Axis, 0.);
             y += 8;
         }
-        let h = ((end - y) / 2).min(50);
-        let count = self.grants.iter().filter(|(_, shared)| *shared).count();
-        let side = if self.devices > 1 {
-            Side::More(format!("{count} von {}", self.devices))
+        let (w, h) = (c.width, ((end - y) / 3).min(50));
+        let count = self.devices.iter().filter(|d| d.depot).count();
+        let side = if self.devices.len() > 1 {
+            Side::More(format!("{count} von {}", self.devices.len()))
         } else {
-            Side::Switch(self.depot)
+            Side::Switch(count > 0)
         };
         row(
             c,
-            (y, h),
+            (y, w, h),
             "Depot teilen",
             "Nur Kurse, keine Stückzahlen.",
             &side,
@@ -451,11 +486,20 @@ impl Panel {
         y += h;
         row(
             c,
-            (y, h),
+            (y, w, h),
             "Mac wach halten",
             "Nur am Netzteil, Bildschirm darf aus sein.",
             &Side::Switch(self.keep_awake),
             Command::Power,
+        );
+        y += h;
+        row(
+            c,
+            (y, w, h),
+            "Geräte verwalten",
+            "Nummern ansehen, ein Gerät trennen.",
+            &Side::More(String::new()),
+            Command::Devices(0),
         );
         y += h;
         if y + 36 <= end {
@@ -464,27 +508,47 @@ impl Panel {
         }
     }
 
-    fn draw_confirm(&self, c: &mut Canvas, bottom: i64) {
+    /// Die App löscht ihre Daten erst, wenn der Mac ihren Schlüssel ablehnt.
+    /// Ein ausgeschaltetes Gerät behält sie bis dahin.
+    fn draw_confirm(&self, c: &mut Canvas, scope: Scope, bottom: i64) {
         let (w, full) = (c.width, c.width - 2 * PAD);
-        c.text(
-            (PAD, 60, full, 26),
-            "Alle Geräte trennen?",
-            Face::Title,
-            TextStyle::Strong,
-        );
-        for (i, text) in [
-            "Der Zugriff endet sofort.",
-            "Danach braucht jedes Gerät einen neuen Code.",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            c.text(
-                (PAD, 92 + i as i64 * 22, full, 22),
-                text,
-                Face::Body,
-                TextStyle::Normal,
-            );
+        let device = match scope {
+            Scope::All => None,
+            Scope::Device(number) => self.devices.iter().find(|d| d.number == number),
+        };
+        let title = match (scope, device) {
+            (Scope::All, _) => "Alle Geräte trennen?".to_owned(),
+            (_, Some(device)) => format!("{} trennen?", device.title()),
+            (Scope::Device(number), None) => format!("Gerät {number} trennen?"),
+        };
+        let access = match scope {
+            Scope::All => "Der Zugriff endet sofort. Danach braucht jedes Gerät einen neuen Code.",
+            Scope::Device(_) => {
+                "Der Zugriff endet sofort. Danach braucht das Gerät einen neuen Code."
+            }
+        };
+        let data = match device {
+            None => {
+                "Beim nächsten Kontakt löscht jedes auch Zeichnungen, Favoriten, Verlauf und Siri-Auswahl."
+            }
+            // Zeichnungen und Siri gibt es dort nicht.
+            Some(d) if d.name == Some("Apple TV") => {
+                "Beim nächsten Kontakt löscht es auch Favoriten und gespeicherte Kurse."
+            }
+            Some(_) => {
+                "Beim nächsten Kontakt löscht es auch Zeichnungen, Favoriten, Verlauf und Siri-Auswahl."
+            }
+        };
+        let low = bottom < 240;
+        let (top, step) = if low { (46, 18) } else { (60, 22) };
+        c.text((PAD, top, full, 26), &title, Face::Title, TextStyle::Strong);
+        let mut y = top + if low { 28 } else { 32 };
+        for text in [access, data] {
+            for line in wrapped(text, full) {
+                c.text((PAD, y, full, step), &line, Face::Body, TextStyle::Normal);
+                y += step;
+            }
+            y += if low { 0 } else { 8 };
         }
         button(
             c,
@@ -493,10 +557,14 @@ impl Panel {
             Command::Cancel,
             Control::Quiet,
         );
+        let (text, width) = match scope {
+            Scope::All => ("Alle trennen", 96),
+            Scope::Device(_) => ("Trennen", 72),
+        };
         button(
             c,
-            (w - PAD - 86, bottom, 96, 32),
-            "Alle trennen",
+            (w - LEFT - width, bottom, width, 32),
+            text,
             Command::Confirm,
             Control::Danger,
         );
@@ -508,17 +576,17 @@ impl Panel {
         let roomy = w >= 570 && bottom >= 240;
         let top = if roomy { 124 } else { 78 };
         let rows = ((bottom - top - 4) / 42).max(1) as usize;
-        let pages = self.grants.len().div_ceil(rows).max(1);
+        let pages = self.devices.len().div_ceil(rows).max(1);
         let page = page.min(pages - 1);
         c.text(
             (PAD, 48, full, 24),
-            "Depot teilen",
+            "Geräte verwalten",
             Face::Body,
             TextStyle::Strong,
         );
         if roomy {
             for (i, text) in [
-                "Nur Symbole und Kurse, keine Stückzahlen. Die Watch gehört zum iPhone.",
+                "Depot: nur Symbole und Kurse, keine Stückzahlen. Die Watch gehört zum iPhone.",
                 "Die Gerätenummer steht in der App unter „Mac-Verbindung“.",
             ]
             .into_iter()
@@ -532,19 +600,23 @@ impl Panel {
                 );
             }
         }
-        for (i, (name, enabled)) in self.grants.iter().enumerate().skip(page * rows).take(rows) {
-            let number = i + 1;
-            let label = match name {
-                Some(name) => format!("{name} · Gerät {number}"),
-                None => format!("Gerät {number}"),
-            };
+        for (i, device) in self.devices.iter().skip(page * rows).take(rows).enumerate() {
+            let y = top + i as i64 * 42;
+            // Die Zeile schaltet das Depot, „Trennen“ steht daneben.
             row(
                 c,
-                (top + (i % rows) as i64 * 42, 40),
-                &label,
+                (y, w - 72, 40),
+                &device.title(),
                 "",
-                &Side::Switch(*enabled),
-                Command::Share(number),
+                &Side::Depot(device.depot),
+                Command::Share(device.number),
+            );
+            button(
+                c,
+                (w - LEFT - 72, y + 4, 72, 32),
+                "Trennen",
+                Command::Revoke(Scope::Device(device.number)),
+                Control::Quiet,
             );
         }
         if pages > 1 {
@@ -660,6 +732,19 @@ mod tests {
         (scene, hits)
     }
 
+    /// Erfundene Geräte, die ersten `shared` sehen das Depot.
+    fn devices(numbers: impl IntoIterator<Item = usize>, shared: usize) -> Vec<Device> {
+        numbers
+            .into_iter()
+            .enumerate()
+            .map(|(i, number)| Device {
+                number,
+                name: Some("Apple TV"),
+                depot: i < shared,
+            })
+            .collect()
+    }
+
     /// Einzelne Ziffern in Lesereihenfolge.
     fn digits(labels: &[kw_core::Label]) -> String {
         labels
@@ -673,12 +758,12 @@ mod tests {
     fn device_selector_keeps_every_grant_separate_and_reachable() {
         for size in [(380, 260, 1.), (710, 540, 1.25), (1480, 1000, 2.)] {
             let mut panel = Panel {
-                devices: 16,
-                grants: (0..16).map(|i| (Some("Apple TV"), i < 2)).collect(),
+                // Nummer 3 und 7 sind getrennt.
+                devices: devices((1..=16).filter(|n| ![3, 7].contains(n)), 2),
                 device_page: Some(0),
                 ..Panel::default()
             };
-            let mut numbers = vec![];
+            let (mut numbers, mut separate) = (vec![], vec![]);
             loop {
                 let (_, hits) = view(&panel, size);
                 let mut next = None;
@@ -694,6 +779,7 @@ mod tests {
                     );
                     match action {
                         Action::Mobile(Command::Share(n)) => numbers.push(*n),
+                        Action::Mobile(Command::Revoke(Scope::Device(n))) => separate.push(*n),
                         Action::Mobile(Command::Devices(page))
                             if Some(*page) > panel.device_page =>
                         {
@@ -706,7 +792,10 @@ mod tests {
                 let Some(next) = next else { break };
                 panel.device_page = Some(next);
             }
-            assert_eq!(numbers, (1..=16).collect::<Vec<_>>());
+            let expected: Vec<usize> = panel.devices.iter().map(|d| d.number).collect();
+            assert_eq!(expected.len(), 14);
+            assert_eq!(numbers, expected);
+            assert_eq!(separate, expected);
         }
     }
 
@@ -741,10 +830,9 @@ mod tests {
     #[test]
     fn every_view_fits_from_the_smallest_window_on() {
         const LONG_HOST: &str = "ein-recht-langer-mac-name-im-netz.tail12ab34.ts.net";
-        let connected = |devices: usize| Panel {
+        let connected = |count: usize| Panel {
             host: "simulator.test.ts.net".into(),
-            devices,
-            grants: vec![(Some("Apple TV"), true); devices],
+            devices: devices(1..=count, count),
             ..Panel::default()
         };
         let panels = [
@@ -773,9 +861,31 @@ mod tests {
                 notice: Some(POWER_ERROR),
                 ..example()
             },
+            // Die längste Meldung bei verbundenen Geräten.
             Panel {
-                confirm: true,
+                notice: Some(UNSAVED),
+                ..connected(16)
+            },
+            Panel {
+                confirm: Some(Scope::All),
                 ..connected(2)
+            },
+            Panel {
+                confirm: Some(Scope::Device(16)),
+                ..connected(16)
+            },
+            Panel {
+                devices: vec![Device {
+                    number: 16,
+                    name: None,
+                    depot: true,
+                }],
+                confirm: Some(Scope::Device(16)),
+                ..connected(1)
+            },
+            Panel {
+                device_page: Some(0),
+                ..connected(1)
             },
             Panel {
                 device_page: Some(1),
@@ -863,10 +973,87 @@ mod tests {
                 .any(|(_, a)| *a == Action::Mobile(Command::Power))
         };
         assert!(!has_power(&panel));
-        panel.devices = 1;
+        panel.devices = devices([1], 0);
         assert!(has_power(&panel));
-        panel.confirm = true;
+        panel.confirm = Some(Scope::All);
         assert!(!has_power(&panel));
+    }
+
+    /// Der Schalter bleibt beim einzigen Gerät direkt erreichbar, die Liste
+    /// und das Trennen ebenso, auch im kleinsten Fenster mit Meldung.
+    #[test]
+    fn a_single_device_keeps_its_switch_and_reaches_the_list() {
+        for size in [(362, 236, 1.), (740, 500, 1.), (1480, 1000, 2.)] {
+            for (count, notice) in [(1, None), (1, Some(UNSAVED)), (3, None)] {
+                let (scene, hits) = view(
+                    &Panel {
+                        host: "simulator.test.ts.net".into(),
+                        devices: devices(4..4 + count, 1),
+                        notice,
+                        ..Panel::default()
+                    },
+                    size,
+                );
+                for command in [Command::Depot, Command::Devices(0), Command::Power] {
+                    assert!(
+                        hits.buttons
+                            .iter()
+                            .any(|((_, _, _, h), a)| *a == Action::Mobile(command)
+                                && *h as f64 >= 24. * size.2),
+                        "{size:?} {command:?}"
+                    );
+                }
+                let state = format!("1 von {count}");
+                assert_eq!(
+                    scene.layers[0].labels.iter().any(|l| l.text == state),
+                    count > 1
+                );
+            }
+        }
+    }
+
+    /// Beide Rückfragen nennen Gerät und Folgen vollständig.
+    #[test]
+    fn revoke_questions_name_the_device_and_what_it_deletes() {
+        let panel = |confirm| Panel {
+            host: "simulator.test.ts.net".into(),
+            devices: vec![Device {
+                number: 12,
+                name: Some("iPhone"),
+                depot: true,
+            }],
+            device_page: Some(0),
+            confirm: Some(confirm),
+            ..Panel::default()
+        };
+        for size in [(362, 236, 1.), (740, 500, 1.), (1480, 1000, 2.)] {
+            for (scope, title) in [
+                (Scope::All, "Alle Geräte trennen?"),
+                (Scope::Device(12), "iPhone · Gerät 12 trennen?"),
+            ] {
+                let (scene, hits) = view(&panel(scope), size);
+                let labels = &scene.layers[0].labels;
+                assert!(labels.iter().any(|l| l.text == title), "{title}");
+                let text: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+                let text = text.join(" ");
+                for part in [
+                    "Zeichnungen, Favoriten, Verlauf und Siri-Auswahl",
+                    "einen neuen Code",
+                ] {
+                    assert!(text.contains(part), "{size:?} {text}");
+                }
+                let actions: Vec<_> = hits
+                    .buttons
+                    .iter()
+                    .filter(|(_, a)| *a != Action::Close)
+                    .map(|(_, a)| a.clone())
+                    .collect();
+                assert_eq!(
+                    actions,
+                    [Command::Cancel, Command::Confirm].map(Action::Mobile)
+                );
+            }
+        }
     }
 
     #[test]
@@ -888,7 +1075,7 @@ mod tests {
                     .iter()
                     .any(|(_, a)| *a == Action::Mobile(Command::Confirm))
             );
-            panel.confirm = true;
+            panel.confirm = Some(Scope::All);
             let (scene, hits) = view(&panel, size);
             assert_eq!(digits(&scene.layers[0].labels), "");
             assert!(
@@ -914,17 +1101,23 @@ mod tests {
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mobile-qa");
         std::fs::create_dir_all(&out).unwrap();
         let gpu = kw_render::Headless::new().expect("Grafikadapter");
-        let connected = |devices: usize| Panel {
+        let connected = |count: usize| Panel {
             host: "simulator.test.ts.net".into(),
-            devices,
+            devices: [
+                (1, Some("iPhone"), true),
+                (2, Some("Apple TV"), true),
+                (4, Some("iPad"), false),
+                (16, None, false),
+            ]
+            .into_iter()
+            .take(count)
+            .map(|(number, name, depot)| Device {
+                number,
+                name,
+                depot,
+            })
+            .collect(),
             keep_awake: true,
-            grants: [
-                (Some("iPhone"), true),
-                (Some("Apple TV"), true),
-                (Some("iPad"), false),
-            ][..devices]
-                .to_vec(),
-            depot: true,
             ..Panel::default()
         };
         let normal = (740, 500, 1.);
@@ -936,17 +1129,57 @@ mod tests {
                 "mac-geraete",
                 Panel {
                     device_page: Some(0),
+                    ..connected(4)
+                },
+                normal,
+            ),
+            (
+                "mac-schmal-geraete",
+                Panel {
+                    device_page: Some(0),
+                    ..connected(4)
+                },
+                (362, 236, 1.),
+            ),
+            (
+                "mac-trennen",
+                Panel {
+                    confirm: Some(Scope::All),
                     ..connected(3)
                 },
                 normal,
             ),
             (
-                "mac-trennen",
+                "mac-trennen-einzeln",
                 Panel {
-                    confirm: true,
+                    confirm: Some(Scope::Device(1)),
                     ..connected(3)
                 },
                 normal,
+            ),
+            (
+                "mac-schmal-trennen",
+                Panel {
+                    confirm: Some(Scope::All),
+                    ..connected(3)
+                },
+                (362, 236, 1.),
+            ),
+            (
+                "mac-schmal-trennen-einzeln",
+                Panel {
+                    confirm: Some(Scope::Device(1)),
+                    ..connected(3)
+                },
+                (362, 236, 1.),
+            ),
+            (
+                "mac-schmal-ungespeichert",
+                Panel {
+                    notice: Some(UNSAVED),
+                    ..connected(3)
+                },
+                (362, 236, 1.),
             ),
             (
                 "mac-meldung",

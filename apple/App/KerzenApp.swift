@@ -30,6 +30,7 @@ private struct RootView: View {
     @State private var invite = Pairing()
     @State private var pendingInvite: Pairing?
     #if os(iOS)
+    @Environment(\.scenePhase) private var phase
     @State private var driveLinks = DriveLinks()
     #endif
 
@@ -75,6 +76,11 @@ private struct RootView: View {
         }
         .onChange(of: reader.link?.id) {
             if reader.link != nil { invite = Pairing() }
+        }
+        // Schon beim ersten Schritt aus dem Vordergrund: Solange die App noch
+        // vorn ist, zählt das Neuladen nicht gegen das Tagesbudget des Widgets.
+        .onChange(of: phase) { old, _ in
+            if old == .active { DriveAccess.leave(reader.snapshot, source: reader.link?.id) }
         }
         #endif
     }

@@ -34,11 +34,21 @@ struct ChartHistory: Sendable {
         if entries.count > Self.limit { entries.removeLast() }
     }
 
+    /// Charts, die vor dem Lesen des Archivs dazukamen, sind neuer als dieses.
+    mutating func add(older saved: ChartHistory) {
+        self = ChartHistory(entries + saved.entries)
+    }
+
     @discardableResult
     mutating func retain(_ available: Set<String>) -> Bool {
         let before = entries.count
         entries.removeAll { !available.contains($0.id.symbol) }
         return before != entries.count
+    }
+
+    @discardableResult
+    mutating func retain(in snapshot: Snapshot) -> Bool {
+        !snapshot.depotPending && retain(Set(snapshot.rows.map(\.id)))
     }
 
     mutating func remove(_ selection: Selection) {
@@ -49,6 +59,10 @@ struct ChartHistory: Sendable {
 /// Favoriten und Zeichnungen bleiben bei einer Cache-Bereinigung erhalten.
 /// Die Dateien gehören nur zu einer Kopplung, enthalten keine Schlüssel und sind
 /// von Backups ausgeschlossen.
+///
+/// Bei gesperrtem iPhone sind sie nicht lesbar. Das ist ein eigener Zustand und
+/// nie eine leere Liste: Eine Datei, die sich zuletzt nicht lesen ließ, wird erst
+/// nach einem gelungenen Lesen wieder ersetzt.
 actor DeviceLibrary {
     private struct Pins: Codable {
         let source: UUID
@@ -67,6 +81,7 @@ actor DeviceLibrary {
     private let annotations: URL
     private let pins: URL
     private let archive: URL
+    private var locked = Set<URL>()
 
     init(support: URL = .applicationSupportDirectory, cache: URL = .cachesDirectory) {
         annotations = support.appending(path: "kerzen-drawings-v1.json")
@@ -74,30 +89,32 @@ actor DeviceLibrary {
         archive = cache.appending(path: "kerzen-charts-v1.json")
     }
 
+    /// `nil` heißt gesperrt, also unbekannt.
     func loadFavorites(source: UUID) -> Set<String>? {
         do {
-            let data = try Data(contentsOf: pins)
-            guard data.count <= 256_000, let saved = try? JSONDecoder().decode(Pins.self, from: data),
+            guard let saved = try read(Pins.self, from: pins, limit: 256_000),
                   saved.source == source else { return [] }
             return saved.symbols
-        } catch CocoaError.fileReadNoSuchFile {
-            return []
         } catch {
             return nil
         }
     }
 
-    func load(source: UUID) -> (Set<String>, ChartHistory) {
-        let stars = loadFavorites(source: source) ?? []
-        var history = ChartHistory()
-        if let data = try? Data(contentsOf: archive), data.count <= 12_000_000,
-           let saved = try? JSONDecoder().decode(Archive.self, from: data), saved.source == source {
-            history = ChartHistory(saved.charts)
+    /// `nil` heißt gesperrt, also unbekannt.
+    func loadHistory(source: UUID) -> ChartHistory? {
+        do {
+            guard let saved = try read(Archive.self, from: archive, limit: 12_000_000),
+                  saved.source == source else { return ChartHistory() }
+            return ChartHistory(saved.charts)
+        } catch {
+            return nil
         }
-        return (stars, history)
     }
 
+    /// Der Verlauf läuft bei jedem Abruf mit. Solange das Archiv gesperrt ist,
+    /// bleibt er im Speicher und kommt nach dem Entsperren dazu; das ist kein Fehler.
     func save(_ history: ChartHistory, source: UUID) throws {
+        guard !locked.contains(archive) else { return }
         if history.entries.isEmpty {
             try remove(archive)
         } else {
@@ -106,6 +123,7 @@ actor DeviceLibrary {
     }
 
     func save(_ favorites: Set<String>, source: UUID) throws {
+        try requireRead(pins)
         if favorites.isEmpty {
             try remove(pins)
         } else {
@@ -113,18 +131,15 @@ actor DeviceLibrary {
         }
     }
 
+    /// Wirft nur, solange die Datei gesperrt ist.
     func loadDrawings(source: UUID) throws -> DrawingBook {
-        do {
-            let data = try Data(contentsOf: annotations)
-            let saved = try JSONDecoder().decode(Annotations.self, from: data)
-            guard saved.source == source else { return DrawingBook() }
-            return DrawingBook(saved.drawings)
-        } catch CocoaError.fileReadNoSuchFile {
-            return DrawingBook()
-        }
+        guard let saved = try read(Annotations.self, from: annotations),
+              saved.source == source else { return DrawingBook() }
+        return DrawingBook(saved.drawings)
     }
 
     func save(_ book: DrawingBook, source: UUID) throws {
+        try requireRead(annotations)
         if book.items.isEmpty {
             try remove(annotations)
         } else {
@@ -134,10 +149,32 @@ actor DeviceLibrary {
 
     func clear() throws {
         var failure: Error?
+        locked = []
         for file in [archive, pins, annotations] {
             do { try remove(file) } catch { failure = error }
         }
         if let failure { throw failure }
+    }
+
+    /// Fehlende und kaputte Dateien ergeben `nil`: Dort ist nichts mehr zu holen,
+    /// und Warten würde das Speichern für immer sperren. Jeder andere Fehler kommt
+    /// vom Lesen selbst, in der Regel vom Dateischutz, und der Inhalt ist noch da.
+    private func read<Value: Decodable>(_ type: Value.Type, from file: URL, limit: Int = .max) throws -> Value? {
+        do {
+            let data = try Data(contentsOf: file)
+            locked.remove(file)
+            return data.count <= limit ? try? JSONDecoder().decode(type, from: data) : nil
+        } catch CocoaError.fileReadNoSuchFile {
+            locked.remove(file)
+            return nil
+        } catch {
+            locked.insert(file)
+            throw error
+        }
+    }
+
+    private func requireRead(_ file: URL) throws {
+        if locked.contains(file) { throw CocoaError(.fileWriteNoPermission) }
     }
 
     private func remove(_ file: URL) throws {

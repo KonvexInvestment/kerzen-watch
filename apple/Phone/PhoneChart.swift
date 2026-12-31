@@ -100,6 +100,7 @@ struct PhoneChart: View {
                 immersive(height: geo.size.height, compact: geo.size.height < 500, covers: true)
             }
             .background(Ink.base.ignoresSafeArea())
+            .keepsScreenOn()
             .privacySensitive()
             .sheet(isPresented: $fullscreenSearch) { SymbolSearch().driveLinkTarget() }
             .driveLinkTarget()
@@ -111,7 +112,15 @@ struct PhoneChart: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 let offline = reader.error != nil && series != nil
-                if let quote = reader.current { QuoteHeader(quote: quote, showsSource: !offline) }
+                if let quote = reader.current {
+                    QuoteHeader(quote: quote, showsSource: !offline)
+                } else if !offline, series != nil, let note = reader.snapshot?.note {
+                    // Ohne Kurszeile fehlte dem gespeicherten Chart sein Stand.
+                    HStack(spacing: 10) {
+                        SourceLabel()
+                        Text(note).font(.caption).foregroundStyle(Ink.muted)
+                    }
+                }
                 if offline {
                     RetryNotice().padding(.vertical, Space.small)
                 }
@@ -173,7 +182,7 @@ struct PhoneChart: View {
                     .keyboardShortcut(.cancelAction)
                     Button { fullscreenSearch = true } label: {
                         HStack(spacing: 5) {
-                            Text(reader.current?.name ?? "Chart").font(.headline)
+                            Text(reader.current?.name ?? reader.chart?.title ?? "Chart").font(.headline)
                             Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                                 .foregroundStyle(Ink.muted)
                         }

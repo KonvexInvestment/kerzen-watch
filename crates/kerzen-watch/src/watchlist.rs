@@ -29,6 +29,9 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+use std::time::Instant;
 
 use kw_core::holdings::{DepotKey, DepotTarget};
 use kw_core::{BarSize, Formula, PriceFormat};
@@ -54,6 +57,11 @@ pub const FILE: &str = "watchlist.txt";
 pub const DEPOT: &str = kw_core::sidebar::DEPOT_TITLE;
 /// Höchstens so viele eigene Gruppen.
 pub const MAX_GROUPS: usize = 12;
+/// So lange nach der ersten Positionsmeldung dürfen in der Gruppe „Depot“
+/// Zeilen fehlen, bevor sie als geladen gilt. Das Nachschlagen beginnt 30 s
+/// nach dem Verbinden und braucht mindestens 2,5 s je Option.
+#[cfg(target_os = "macos")]
+pub const DEPOT_LOOKUP: Duration = Duration::from_mins(10);
 /// Höchstens so viele Zeichen im Namen einer Gruppe.
 pub const MAX_GROUP_NAME: usize = 20;
 /// Ohne Datei.
@@ -337,6 +345,16 @@ pub struct Watchlist {
     depot_collapsed: bool,
     /// Ziele der Gruppe „Depot“, aus den Positionen.
     depot: Vec<DepotRow>,
+    /// Erste Positionsmeldung der TWS seit dem Start, auch eine leere Liste.
+    /// Bis dahin sagt ein leeres Depot nichts über die Positionen.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    depot_since: Option<Instant>,
+    /// Es fehlen noch Zeilen ([`kw_core::holdings::depot_incomplete`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    depot_incomplete: bool,
+    /// Ziele, deren Zeile erst mit der Kontraktnummer entsteht ([`depot_item`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    depot_unnamed: bool,
     quotes: Vec<QuoteRow>,
     /// Implizite Wochenendkurse aus Hyperliquid; überschreiben am Wochenende
     /// die Anzeige passender Symbole, ohne IB-Kurse zu verändern.
@@ -526,6 +544,22 @@ impl Watchlist {
         &self.depot
     }
 
+    /// Ist die Gruppe „Depot“ seit dem Start geladen? Optionen auf Futures und
+    /// in fremder Währung bekommen ihre Zeile erst mit dem nachgeschlagenen
+    /// Basiswert. Weil das Nachschlagen auch ganz scheitern kann, gilt das
+    /// Depot nach [`DEPOT_LOOKUP`] in jedem Fall als geladen.
+    #[cfg(target_os = "macos")]
+    pub fn depot_loaded(&self, now: Instant) -> bool {
+        let missing = self.depot_incomplete || self.depot_unnamed;
+        self.depot_since
+            .is_some_and(|t| !missing || now >= t + DEPOT_LOOKUP)
+    }
+
+    /// Fehlen der Gruppe „Depot“ noch Zeilen?
+    pub fn set_depot_incomplete(&mut self, incomplete: bool) {
+        self.depot_incomplete = incomplete;
+    }
+
     /// Neue Ziele der Gruppe „Depot“ aus den Positionen
     /// ([`kw_core::holdings::depot_targets`]); `true`, wenn sich dadurch die
     /// Symbole geändert haben (dann braucht der Thread der Kurse die neue
@@ -543,7 +577,9 @@ impl Watchlist {
             .collect();
         let same_items = rows.len() == self.depot.len()
             && rows.iter().zip(&self.depot).all(|(a, b)| a.item == b.item);
+        self.depot_unnamed = rows.len() < targets.len();
         self.depot = rows;
+        self.depot_since.get_or_insert_with(Instant::now);
         !same_items
     }
 

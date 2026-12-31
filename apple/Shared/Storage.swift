@@ -27,11 +27,16 @@ enum Vault {
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &item)
+        return try link(status: status, data: item as? Data)
+    }
+
+    /// Ein fehlender oder kaputter Eintrag braucht eine neue Kopplung. Jeder andere
+    /// Fehler heißt „gerade nicht lesbar“, etwa vor dem ersten Entsperren nach
+    /// einem Neustart. Die Kopplung besteht dann weiter.
+    static func link(status: OSStatus, data: Data?) throws -> Link? {
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data,
-              let link = try? JSONDecoder().decode(Link.self, from: data)
-        else { throw ConnectionError.keychain }
-        return link
+        guard status == errSecSuccess else { throw ConnectionError.keychain }
+        return data.flatMap { try? JSONDecoder().decode(Link.self, from: $0) }
     }
 
     #if !KW_WIDGET
@@ -65,8 +70,21 @@ struct SavedChart: Codable, Sendable {
         if let chart = snapshot.chart, !chart.bars.isEmpty {
             return SavedChart(at: snapshot.at, series: chart)
         }
-        guard let previous, snapshot.quote(for: previous.series.id) != nil else { return nil }
+        guard let previous, snapshot.keeps(previous.series.id) else { return nil }
         return previous
+    }
+}
+
+/// Fast jeder Abruf ändert eine Kerze. Jedes Mal alle gespeicherten Charts neu
+/// zu schreiben, wäre im Dauerbetrieb zu viel. Ein Absturz kostet höchstens
+/// den Stand aus `interval`, und den liefert der Mac beim nächsten Abruf nach.
+enum SavePlan {
+    static let interval: TimeInterval = 5 * 60
+
+    static func due(_ chart: Selection?, saved: Selection?, at last: Date?, now: Date = .now) -> Bool {
+        guard chart == saved, let last else { return true }
+        // Auch eine zurückgestellte Uhr hält das Speichern nicht auf.
+        return abs(now.timeIntervalSince(last)) >= interval
     }
 }
 

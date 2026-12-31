@@ -432,6 +432,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Holdings(holdings) => {
                 self.watchlist.set_held(held_symbols(&holdings));
+                self.watchlist
+                    .set_depot_incomplete(depot_incomplete(&holdings));
                 // Gruppe „Depot“: neue Symbole brauchen Kurse und Vorladen.
                 if self.watchlist.set_depot(&depot_targets(&holdings)) {
                     log::info!("Depot: {} Ziele", self.watchlist.depot().len());

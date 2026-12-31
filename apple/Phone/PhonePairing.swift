@@ -94,7 +94,7 @@ struct PhonePairing: View {
             Button("Neu koppeln", role: .destructive, action: submit)
             Button("Abbrechen", role: .cancel) {}
         } message: {
-            Text("Beim Wechsel werden der lokale Verlauf und die Favoriten gelöscht. Prüfe vorher die Mac-Adresse. Eine Depotfreigabe bleibt an die alte Kopplung gebunden.")
+            Text("Beim Wechsel werden Zeichnungen, Favoriten, Verlauf und die Siri-Auswahl auf diesem Gerät gelöscht. Prüfe vorher die Mac-Adresse. Eine Depotfreigabe bleibt an die alte Kopplung gebunden.")
         }
         .alert("Kamera nicht verfügbar", isPresented: $scannerUnavailable) {
             Button("OK") {}

@@ -154,6 +154,8 @@ private struct WatchOrders: View {
 /// in der Akzentfarbe gefüllt und damit lauter als der Inhalt.
 struct WatchSheet: ViewModifier {
     @Environment(\.dismiss) private var dismiss
+    /// Bei gesenktem Handgelenk unkenntlich, etwa Gruppennamen und Suche.
+    var hidden = true
 
     func body(content: Content) -> some View {
         content
@@ -167,7 +169,7 @@ struct WatchSheet: ViewModifier {
                 }
             }
             .containerBackground(Ink.base, for: .navigation)
-            .privacySensitive()
+            .privacySensitive(hidden)
     }
 }
 

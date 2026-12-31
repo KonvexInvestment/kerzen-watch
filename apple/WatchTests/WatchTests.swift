@@ -34,12 +34,16 @@ final class WatchTests: XCTestCase {
         XCTAssertTrue(find("watch.row.BETA").exists)
         XCTAssertFalse(app.descendants(matching: .any)["watch.row.GAMMA"].firstMatch.exists)
         capture("Favorites")
+        let price = first.label.firstMatch(of: /\d+\.\d\d(?![\d%])/).map { String($0.output) }
         first.tap()
         let expand = find("watch.expand")
         capture("Detail")
         expand.tap()
         let plot = find("watch.surface")
         capture("Full")
+        let header = find("watch.fullInterval")
+        XCTAssertTrue(header.label.contains(try XCTUnwrap(price)))
+        XCTAssertFalse(header.label.contains("Schluss"))
         let before = plot.label
         XCUIDevice.shared.rotateDigitalCrown(delta: 0.3)
         let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", before), object: plot)
@@ -60,6 +64,7 @@ final class WatchTests: XCTestCase {
         let old = plot.value as? String
         plot.coordinate(withNormalizedOffset: .init(dx: 0.28, dy: 0.44)).tap()
         XCTAssertNotEqual(plot.value as? String, old)
+        XCTAssertTrue(header.label.contains("Schluss"))
         capture("Inspect")
         find("watch.reading").tap()
         XCTAssertTrue(app.staticTexts["Hoch"].firstMatch.waitForExistence(timeout: 4))

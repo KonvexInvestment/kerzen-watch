@@ -5,7 +5,9 @@
 use super::panel::{Action, Page};
 use super::*;
 use crate::mobile::{
-    Helper, MAX_GRID, Query, Series, overview,
+    Helper, MAX_GRID, Query, Series,
+    auth::Access,
+    overview,
     server::{Event, Server},
     tailscale::{self, Ready, Tunnel},
 };
@@ -22,6 +24,7 @@ const MOBILE_STREAMS: usize = 6;
 const GRID_STARTS: usize = 4;
 const GRID_PENDING: &str = "Raster wird geladen";
 const MIN_HOLD: Duration = Duration::from_secs(3);
+const UNSAVED: &str = "Gerät gesperrt, aber nicht gespeichert. Nach Neustart erneut trennen.";
 const POWER_ERROR: &str = "Wachhalten nicht aktiv. Ruhezustand am Mac prüfen.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,15 +35,33 @@ pub(super) enum Command {
     Devices(usize),
     Share(usize),
     Done,
-    Revoke,
+    Revoke(Scope),
     Confirm,
     Cancel,
+}
+
+/// Was die Rückfrage trennt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Scope {
+    All,
+    Device(usize),
 }
 
 pub(super) struct Lease {
     pub pane: Pane,
     expires: Instant,
     grid: bool,
+    /// Gerätenummern und bis wann sie die Reihe halten. Nach dem Trennen
+    /// eines Geräts zählt nur noch der letzte Abruf der übrigen.
+    users: Vec<(usize, Instant)>,
+}
+
+impl Lease {
+    fn keep(&mut self, device: usize, until: Instant) {
+        self.expires = until;
+        self.users.retain(|&(number, _)| number != device);
+        self.users.push((device, until));
+    }
 }
 
 struct Session {
@@ -77,8 +98,10 @@ pub(super) struct Mobile {
     starting: bool,
     remembered: bool,
     pending_pair: bool,
+    /// Getrennte Geräte, die noch in der Datei stehen ([`Access::withdraw`]).
+    withdrawn: Vec<[u8; 32]>,
     device_page: Option<usize>,
-    confirm: bool,
+    confirm: Option<Scope>,
     notice: Option<&'static str>,
     code_until: Option<Instant>,
     qr: Option<Rc<qrcodegen::QrCode>>,
@@ -87,6 +110,15 @@ pub(super) struct Mobile {
 impl Mobile {
     pub fn watching(&self) -> bool {
         self.watching_until.is_some()
+    }
+
+    fn paired(&self, device: usize) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.server
+                .access
+                .lock()
+                .is_ok_and(|auth| auth.numbers().any(|n| n == device))
+        })
     }
 
     fn issue(&mut self) {
@@ -108,7 +140,7 @@ impl Mobile {
     fn cancel(&mut self) {
         self.pending_pair = false;
         self.device_page = None;
-        self.confirm = false;
+        self.confirm = None;
         self.qr = None;
         self.code_until = None;
         if let Some(s) = &self.session
@@ -137,6 +169,20 @@ impl Mobile {
             }
         }
         old != self.leases.len()
+    }
+
+    /// Reihen, die nur das getrennte Gerät hielt, enden sofort.
+    fn release(&mut self, device: usize) {
+        self.leases.retain_mut(|lease| {
+            lease.users.retain(|&(number, _)| number != device);
+            match lease.users.iter().map(|&(_, until)| until).max() {
+                Some(until) => {
+                    lease.expires = until;
+                    true
+                }
+                None => false,
+            }
+        });
     }
 
     /// Bei schnellem Durchblättern nicht laufend gerade angelegte Worker
@@ -228,8 +274,9 @@ impl App {
             let Ready {
                 listener,
                 tunnel,
-                access,
+                mut access,
             } = *ready;
+            access.withdraw(&self.mobile.withdrawn);
             let server = Server::start(listener, access, move |event| {
                 let _ = proxy.send_event(UserEvent::Mobile(event));
             })
@@ -270,7 +317,9 @@ impl App {
                     } else {
                         let number = match command {
                             Command::Share(n) => n,
-                            _ => 1,
+                            // Nach dem Trennen ist das einzige Gerät nicht
+                            // immer die Nummer 1.
+                            _ => auth.numbers().next().unwrap_or_default(),
                         };
                         self.mobile.notice = auth
                             .toggle_depot_for(number)
@@ -279,7 +328,10 @@ impl App {
                     }
                 }
             }
-            Command::Devices(page) => self.mobile.device_page = Some(page),
+            Command::Devices(page) => {
+                self.mobile.device_page = Some(page);
+                self.mobile.notice = None;
+            }
             Command::Done => {
                 self.mobile.device_page = None;
                 self.mobile.notice = None;
@@ -297,7 +349,7 @@ impl App {
                     self.start_mobile();
                 }
             }
-            Command::Revoke => {
+            Command::Revoke(scope) => {
                 if let Some(s) = &self.mobile.session
                     && let Ok(mut auth) = s.server.access.lock()
                 {
@@ -305,31 +357,69 @@ impl App {
                 }
                 self.mobile.qr = None;
                 self.mobile.code_until = None;
-                self.mobile.confirm = true;
+                self.mobile.confirm = Some(scope);
             }
-            Command::Cancel => self.mobile.confirm = false,
-            Command::Confirm if self.mobile.confirm => {
-                let deleted = if let Some(s) = self.mobile.session.as_ref() {
-                    s.server
-                        .access
-                        .lock()
-                        .is_ok_and(|mut a| a.revoke_all().is_ok())
-                } else {
-                    tailscale::path()
-                        .is_some_and(|p| !p.exists() || std::fs::remove_file(p).is_ok())
-                };
-                self.mobile = Mobile::default();
-                if !deleted {
-                    self.mobile.remembered = true;
-                    self.mobile.notice =
-                        Some("Zugriff gestoppt. mobil.json vor Neustart entfernen.");
-                }
-                self.sync_weekend_charts();
-                self.sync_market();
-            }
+            Command::Cancel => self.mobile.confirm = None,
+            Command::Confirm => match self.mobile.confirm.take() {
+                Some(Scope::All) => self.revoke_all_devices(),
+                Some(Scope::Device(number)) => self.revoke_device(number),
+                None => {}
+            },
             _ => {}
         }
         self.refresh_mobile_panel();
+    }
+
+    fn revoke_device(&mut self, number: usize) {
+        let Some(session) = &self.mobile.session else {
+            return;
+        };
+        let Ok(mut auth) = session.server.access.lock() else {
+            return;
+        };
+        if auth.numbers().eq([number]) {
+            drop(auth);
+            // Ohne Gerät endet auch die Freigabe im Tailscale-Netz.
+            self.revoke_all_devices();
+            return;
+        }
+        let id = auth.id(number);
+        let saved = auth.revoke(number).is_ok();
+        drop(auth);
+        self.mobile.release(number);
+        self.mobile.notice = None;
+        if !saved {
+            self.mobile.withdrawn.extend(id);
+            // Für die Fußzeile der Geräteliste ist die Meldung zu lang.
+            self.mobile.device_page = None;
+            self.mobile.notice = Some(UNSAVED);
+        }
+        self.sync_weekend_charts();
+    }
+
+    fn revoke_all_devices(&mut self) {
+        let mut withdrawn = std::mem::take(&mut self.mobile.withdrawn);
+        let mut revoke = |access: &mut Access| {
+            withdrawn.extend(access.numbers().filter_map(|n| access.id(n)));
+            access.revoke_all().is_ok()
+        };
+        let deleted = if let Some(s) = self.mobile.session.as_ref() {
+            s.server.access.lock().is_ok_and(|mut a| revoke(&mut a))
+        } else {
+            tailscale::path().is_some_and(|p| match Access::load(p.clone()) {
+                Ok(mut access) => revoke(&mut access),
+                Err(_) => !p.exists() || std::fs::remove_file(p).is_ok(),
+            })
+        };
+        self.mobile = Mobile::default();
+        if !deleted {
+            // Auch neu koppeln darf die alten Geräte nicht zurückholen.
+            self.mobile.withdrawn = withdrawn;
+            self.mobile.remembered = true;
+            self.mobile.notice = Some("Zugriff gestoppt. mobil.json vor Neustart entfernen.");
+        }
+        self.sync_weekend_charts();
+        self.sync_market();
     }
 
     pub(super) fn mobile_panel_closed(&mut self) {
@@ -372,6 +462,11 @@ impl App {
                 if reply.is_closed() {
                     return;
                 }
+                // Inzwischen getrennt: keine Reihe mehr reservieren. Der Server
+                // weist die Anfrage selbst ab.
+                if !self.mobile.paired(query.device) {
+                    return;
+                }
                 let now = Instant::now();
                 if self.mobile.watching_until.replace(now + IDLE).is_none() {
                     self.sync_market();
@@ -393,7 +488,7 @@ impl App {
                                     .current_item()
                                     .is_some_and(|it| items.contains(&it))
                             {
-                                lease.expires = now + IDLE;
+                                lease.keep(query.device, now + IDLE);
                             }
                         }
                     }
@@ -439,7 +534,7 @@ impl App {
             return Ok(Series::from_pane(item, p, compact));
         }
         if let Some(lease) = self.mobile.leases.iter_mut().find(|l| matches(&l.pane)) {
-            lease.expires = now + IDLE;
+            lease.keep(query.device, now + IDLE);
             return Ok(Series::from_pane(item, &lease.pane, compact));
         }
         let slots = MAX_CHARTS.saturating_sub(self.charts());
@@ -457,6 +552,7 @@ impl App {
             pane,
             expires: now + IDLE,
             grid,
+            users: vec![(query.device, now + IDLE)],
         });
         Ok(series)
     }
@@ -501,6 +597,8 @@ impl App {
         {
             self.sync_weekend_charts();
         }
+        self.no_nap
+            .set(self.mobile.session.is_some() || self.alerts.all().iter().any(|a| a.enabled));
         self.mobile
             .leases
             .iter()
@@ -532,6 +630,7 @@ mod tests {
                 pane,
                 expires: now + IDLE,
                 grid: false,
+                users: vec![],
             });
         }
         assert!(state.reserve(now, MOBILE_STREAMS, 1, false).is_err());
@@ -548,6 +647,45 @@ mod tests {
         assert!(state.trim(now + IDLE, MOBILE_STREAMS));
         assert!(state.leases.is_empty());
     }
+
+    #[test]
+    fn a_disconnected_device_gives_up_only_the_series_nobody_else_reads() {
+        let start = Instant::now();
+        let now = start + MIN_HOLD;
+        let mut state = Mobile::default();
+        for (id, users) in [&[1][..], &[2], &[1, 2]].into_iter().enumerate() {
+            let live = Live::new("TEST", BarSize::M5, None);
+            let mut lease = Lease {
+                pane: Pane::new(
+                    id as u64,
+                    live.empty_chart(),
+                    Some(live),
+                    kw_render::metrics(),
+                ),
+                expires: start,
+                grid: false,
+                users: vec![],
+            };
+            // Gerät 2 hat zuletzt abgerufen, auch die gemeinsame Reihe.
+            for &device in users {
+                lease.keep(device, if device == 2 { now } else { start } + IDLE);
+                lease.keep(device, if device == 2 { now } else { start } + IDLE);
+            }
+            assert_eq!(lease.users.len(), users.len());
+            state.leases.push(lease);
+        }
+        assert_eq!(state.leases[2].expires, now + IDLE);
+        state.release(2);
+        assert_eq!(
+            state.leases.iter().map(|l| l.pane.id).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        // Ihr Ende richtet sich wieder nach dem Abruf von Gerät 1.
+        assert!(state.leases.iter().all(|l| l.expires == start + IDLE));
+        state.release(1);
+        assert!(state.leases.is_empty());
+    }
+
     #[test]
     fn grid_reservations_yield_to_other_clients_and_do_not_evict_the_current_page() {
         let start = Instant::now();
@@ -564,6 +702,7 @@ mod tests {
                 ),
                 expires: if index == 0 { start + IDLE } else { now + IDLE },
                 grid: index != 0,
+                users: vec![],
             });
         }
         let count = state.leases.len();

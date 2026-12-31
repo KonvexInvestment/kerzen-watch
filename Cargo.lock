@@ -1441,6 +1441,7 @@ dependencies = [
  "kw-ib",
  "kw-render",
  "log",
+ "objc2-foundation 0.3.2",
  "qrcodegen",
  "ring",
  "serde",

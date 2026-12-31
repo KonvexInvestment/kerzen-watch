@@ -45,6 +45,127 @@ struct ChartGridTests {
         #expect(mode.request(in: list, favorites: [], interval: .day) == nil)
     }
 
+    /// Eigener Bereich je Test, die Einstellungen des Macs bleiben unberührt.
+    private func withStore(_ body: (UserDefaults) throws -> Void) throws {
+        let name = "kerzen-test-" + UUID().uuidString
+        let store = try #require(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        try body(store)
+    }
+
+    private func list(_ count: Int, groups: [Group] = [], device: DeviceInfo? = nil) -> Snapshot {
+        Snapshot(version: 1, at: 9, groups: groups, rows: quotes(count), chart: nil, note: nil, grid: [], device: device)
+    }
+
+    @Test func televisionReturnsToItsWallAfterRelaunch() throws {
+        let list = list(21, groups: [Group(title: "Eigene", symbols: ["X3", "X4"])])
+        try withStore { store in
+            #expect(TVMemory.load(from: store) == nil)
+            let wall = TVLayout(size: .four, pageIndex: 1, clean: true)
+            let chosen = Selection(symbol: "X17", interval: .day)
+            try #require(TVMemory(wall, selection: chosen, snapshot: list, favorites: [])).save(to: store)
+            var saved = try #require(TVMemory.load(from: store))
+            #expect(saved.layout(in: list, favorites: []) == wall)
+            #expect(saved.selection(for: wall, in: list) == chosen)
+            #expect(wall.request(in: list, favorites: [], interval: saved.interval)?.symbols.first == "X16")
+
+            // Einzelchart über dem Raster einer eigenen Gruppe.
+            let single = TVLayout(size: .three, scope: .group("Eigene"), expanded: true)
+            try #require(TVMemory(single, selection: Selection(symbol: "X4", interval: .hour),
+                                  snapshot: list, favorites: [])).save(to: store)
+            saved = try #require(TVMemory.load(from: store))
+            #expect(saved.layout(in: list, favorites: []) == single)
+            // Ohne gespeicherte Liste entscheidet erst der erste Abruf.
+            #expect(saved.layout(in: nil, favorites: []) == single)
+            #expect(saved.selection(for: single, in: nil) == nil)
+
+            store.set(4, forKey: "tv.startGrid")
+            #expect(TVMemory.load(from: store) == nil)
+            store.removeObject(forKey: "tv.startGrid")
+            store.set("line", forKey: "tv.plot")
+            TVMemory.clear(in: store)
+            #expect(TVMemory.load(from: store) == nil && store.object(forKey: "tv.plot") == nil)
+        }
+    }
+
+    @Test func televisionOnlyRestoresWhatTheMacStillShares() throws {
+        let before = list(21, groups: [Group(title: "Eigene", symbols: ["X20"])])
+        let single = TVLayout(size: .three, pageIndex: 2, scope: .group("Eigene"), expanded: true)
+        let saved = try #require(TVMemory(single, selection: Selection(symbol: "X20", interval: .week),
+                                          snapshot: before, favorites: []))
+        // Gruppe und Titel sind am Mac verschwunden.
+        let after = list(5)
+        let layout = saved.layout(in: after, favorites: [])
+        #expect(layout == TVLayout(size: .three))
+        #expect(saved.selection(for: layout, in: after) == nil)
+        #expect(layout.request(in: after, favorites: [], interval: saved.interval)?.symbols == after.rows.map(\.id))
+
+        let stars = try #require(TVMemory(TVLayout(size: .four, scope: .favorites), selection: Selection(symbol: "X1", interval: .five),
+                                          snapshot: after, favorites: ["X1"]))
+        #expect(stars.layout(in: after, favorites: ["X1"]).scope == .favorites)
+        #expect(stars.layout(in: after, favorites: []).scope == .all)
+        #expect(stars.layout(in: nil, favorites: []).scope == .all)
+
+        // Die Übersicht beginnt beim ersten Titel, nur das Intervall bleibt.
+        let overview = try #require(TVMemory(TVLayout(), selection: Selection(symbol: "X2", interval: .day),
+                                             snapshot: after, favorites: []))
+        #expect(overview.selection(for: overview.layout(in: after, favorites: []), in: after) == nil)
+    }
+
+    @Test func televisionKeepsTheDepotUntilTheMacHasLoadedIt() throws {
+        let depot = Group(title: "Depot", symbols: ["X0", "X1"])
+        let wall = TVLayout(size: .three, scope: .group("Depot"), clean: true)
+        let chosen = Selection(symbol: "X0", interval: .hour)
+        let saved = try #require(TVMemory(wall, selection: chosen, snapshot: list(9, groups: [depot]), favorites: []))
+        let shared = list(9, device: DeviceInfo(number: 1, depot: true))
+        #expect(saved.layout(in: shared, favorites: []) == wall)
+        #expect(saved.selection(for: wall, in: shared) == chosen)
+        // Auch der Einzelchart eines Depotwerts wartet.
+        let single = TVLayout(expanded: true)
+        let held = try #require(TVMemory(single, selection: Selection(symbol: "D1", interval: .hour),
+                                         snapshot: shared, favorites: []))
+        #expect(held.layout(in: shared, favorites: []) == single)
+        #expect(held.layout(in: list(9), favorites: []) == TVLayout())
+        // Die leere Gruppe überschreibt den letzten Stand nicht.
+        #expect(TVMemory(wall, selection: chosen, snapshot: shared, favorites: []) == nil)
+        #expect(TVMemory(wall, selection: nil, snapshot: list(9, groups: [depot]), favorites: []) == nil)
+        let revoked = list(9, device: DeviceInfo(number: 1, depot: false))
+        #expect(saved.layout(in: revoked, favorites: []).scope == .all)
+    }
+
+    @Test func screenSaverStaysAwayOnlyWhileSomeoneWatchesLiveCharts() {
+        let start = ContinuousClock.now
+        let hold = ScreenHold(fullscreen: true, live: true, active: true, lastPress: start)
+        #expect(hold.remaining(at: start) == .seconds(14_400))
+        #expect(hold.remaining(at: start + .seconds(14_399)) == .seconds(1))
+        #expect(hold.remaining(at: start + .seconds(14_400)) == nil)
+        #expect(hold.remaining(at: start + .seconds(90_000)) == nil)
+        var pressed = hold
+        pressed.lastPress = start + .seconds(14_000)
+        #expect(pressed.remaining(at: start + .seconds(14_400)) == .seconds(14_000))
+        for change in [\ScreenHold.fullscreen, \.live, \.active] {
+            var other = hold
+            other[keyPath: change] = false
+            #expect(other.remaining(at: start) == nil)
+        }
+        // Nur ein Fehlabruf bekommt Aufschub, Verlassen und Zeitablauf nicht.
+        #expect(ScreenHold(fullscreen: true, live: false, active: true, lastPress: start).grace == .seconds(60))
+        #expect(hold.grace == .zero)
+        #expect(ScreenHold(fullscreen: false, live: false, active: true, lastPress: start).grace == .zero)
+        #expect(ScreenHold(fullscreen: true, live: false, active: false, lastPress: start).grace == .zero)
+        #expect(!TVLayout().fullscreen && !TVLayout(size: .four).fullscreen && !TVLayout(clean: true).fullscreen)
+        #expect(TVLayout(size: .four, clean: true).fullscreen && TVLayout(expanded: true).fullscreen)
+    }
+
+    @Test func changingTheSymbolKeepsTheInterval() {
+        let quote = Quote(id: "X1", name: "Test", price: "1.00", change: "", stale: false, spark: [],
+                          performance: [], open: [.day, .five])
+        #expect(quote.choice(keeping: .fifteen) == Selection(symbol: "X1", interval: .fifteen))
+        #expect(quote.choice(keeping: nil) == quote.initial)
+        #expect(quote.choice(keeping: .fifteen, saved: Selection(symbol: "X1", interval: .hour)).interval == .hour)
+        #expect(quote.choice(keeping: .fifteen, saved: Selection(symbol: "X2", interval: .hour)).interval == .fifteen)
+    }
+
     @Test func gridCacheReportsPartialProgressWithoutKeepingTileHistory() async throws {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

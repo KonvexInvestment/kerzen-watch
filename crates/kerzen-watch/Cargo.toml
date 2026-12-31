@@ -30,6 +30,8 @@ getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# Schon über wgpu dabei; hier nur für nap.rs.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSProcessInfo", "NSString"] }
 qrcodegen = "1.8"
 ring = "0.17"
 serde_urlencoded = "0.7"
